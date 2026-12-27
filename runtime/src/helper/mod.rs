@@ -21,10 +21,9 @@ pub(crate) mod algorithms {
 
 #[cfg(target_os = "linux")]
 pub(crate) mod identity {
-    use crate::sys::os::procfs;
+    use crate::sys::{abi::*, linux::stat, os::procfs};
     use crate::PROCESS;
-    use core::ffi::CStr;
-    use core::sync::atomic::Ordering::*;
+    use core::{ffi::CStr, sync::atomic::Ordering::*};
 
     // A worker stack ends at its thread pointer. Only the main stack
     // may extend to the end of the readable mapping without a nearby TP.
@@ -47,8 +46,7 @@ pub(crate) mod identity {
     super::adapters::vm_helper!(cgroup_id => {
         return_if!(!PROCESS.fork_ready.load(Relaxed), 0);
         let id = procfs::cached(&PROCESS.cgroup, read_cgroup);
-        return_if!(id == u64::MAX, 0);
-        id
+        if id == u64::MAX { 0 } else { id }
     });
 
     // Groups may be arbitrarily long. Match only line starts and stream
@@ -67,8 +65,7 @@ pub(crate) mod identity {
     #[inline(never)]
     fn read_cgroup() -> Option<u64> {
         // Only the unified hierarchy has a v2 ID. Reject truncated files.
-        let mut path = [0; 4100];
-        let mut left = path.len() - 1;
+        let (mut path, mut left) = ([0; 4100], 4099);
         let file = procfs::proc_bytes::<512>(c"/proc/self/cgroup")?;
         let mut bytes = file.take(left).inspect(|_| left -= 1);
         field(&mut bytes, b"0::/")?;
@@ -78,18 +75,16 @@ pub(crate) mod identity {
             *dest.next()? = b;
         }
         bytes.for_each(drop);
-        let name = CStr::from_bytes_until_nul(&path).ok()?;
         return_if!(left == 0, None);
-        use crate::sys::abi::{AT_FDCWD, S_IFDIR, S_IFMT};
-        let [_, ino, _, mode, ..] = crate::sys::linux::stat(AT_FDCWD as i32, name)?;
+        let [_, ino, _, mode, ..] = stat(AT_FDCWD as i32, CStr::from_bytes_until_nul(&path).ok()?)?;
         (mode & S_IFMT == S_IFDIR).then_some(ino)
     }
 
     pub(crate) fn nspid(root: &[u8], suffix: &[u8]) -> Option<u32> {
         let root = CStr::from_bytes_until_nul(root).ok()?.to_bytes();
         let mut path = [0; 1024 + b"/thread-self/status".len()];
-        for (dst, &b) in path.iter_mut().zip(root.iter().chain(suffix)) {
-            *dst = b;
+        for (d, &b) in path.iter_mut().zip(root.iter().chain(suffix)) {
+            *d = b;
         }
         let mut bytes = procfs::proc_bytes::<512>(CStr::from_bytes_until_nul(&path).ok()?)?;
         field(&mut bytes, b"NSpid:")?;
@@ -124,8 +119,7 @@ pub(crate) fn render(
     mut string: impl FnMut(u64, &mut [u8]) -> usize,
     mut emit: impl FnMut(u8, usize),
 ) -> Result<(), i64> {
-    let mut fmt = bytes.peekable();
-    let mut scratch = [0; 512];
+    let (mut fmt, mut scratch) = (bytes.peekable(), [0; 512]);
     let mut free = scratch.len();
     while let Some(c) = fmt.next() {
         return_if!(c == 0, Ok(()));
@@ -136,11 +130,10 @@ pub(crate) fn render(
         }
 
         let arg = args.next().ok_or(-EINVAL)?;
-        let mut alternate = false;
-        let (mut zero, mut left, mut sign) = (false, false, b"".as_slice());
+        let (mut alt, mut zero, mut left, mut sign) = (false, false, false, b"".as_slice());
         while let Some(f) = fmt.next_if(|b| matches!(b, b'0' | b'+' | b'-' | b' ' | b'#')) {
             match f {
-                b'#' => alternate = true,
+                b'#' => alt = true,
                 b'0' => zero = true,
                 b'-' => left = true,
                 b'+' => sign = b"+",
@@ -150,28 +143,21 @@ pub(crate) fn render(
         }
 
         let width = decimal(&mut fmt, if trace { 256 } else { i32::MAX as usize })?;
-        let precision = (trace && fmt.next_if_eq(&b'.').is_some())
-            .then(|| decimal(&mut fmt, 256))
-            .transpose()?;
+        let prec = (trace && fmt.next_if_eq(&b'.').is_some()).then(|| decimal(&mut fmt, 256));
+        let prec = prec.transpose()?;
         let length = fmt.next_if(|b| matches!(b, b'l' | b'z'));
-        if length == Some(b'l') {
-            fmt.next_if_eq(&b'l');
-        }
+        (length == Some(b'l')).then(|| fmt.next_if_eq(&b'l'));
         let spec = fmt.next().ok_or(-EINVAL)?;
-        let long = length.is_some();
-        let octal = spec == b'o';
-        let hex = matches!(spec, b'x' | b'X');
-        return_if!(alternate && !hex && !octal, Err(-EINVAL));
+        let (long, octal, hex) = (length.is_some(), spec == b'o', matches!(spec, b'x' | b'X'));
+        return_if!(alt && !hex && !octal, Err(-EINVAL));
 
-        let mut prefix: &[u8] = b"";
-        let mut zeros = 0;
+        let (mut prefix, mut zeros) = (b"".as_slice(), 0);
         let value: &[u8] = match spec {
             b's' if !long => {
                 return_if!(free == 0, Err(-ENOSPC));
                 let n = string(arg, scratch.get_mut(..free).ok_or(-EINVAL)?);
                 free = free.saturating_sub(n + 1);
-                let len = n.min(precision.unwrap_or(n));
-                scratch.get(..len).ok_or(-EINVAL)?
+                scratch.get(..n.min(prec.unwrap_or(n))).ok_or(-EINVAL)?
             }
             b'c' if !long => &[arg as u8],
             b'p' if long || (!trace && fmt.peek().is_some_and(u8::is_ascii_alphanumeric)) => {
@@ -181,30 +167,26 @@ pub(crate) fn render(
             b'i' | b'd' | b'u' | b'x' | b'X' | b'o' | b'p' => {
                 let wide = long || spec == b'p';
                 let mut v = if wide { arg } else { arg as u32 as u64 };
-                let base = if octal { 8 } else { 10 };
+                let base = 10 - 2 * u64::from(octal);
                 let radix = if hex || spec == b'p' { 16 } else { base };
                 if matches!(spec, b'i' | b'd') {
-                    let signed = if long { v as i64 } else { v as i32 as i64 };
-                    prefix = if signed < 0 { b"-" } else { sign };
-                    v = signed.unsigned_abs();
-                } else if spec == b'p' || (alternate && hex && v != 0) {
+                    let s = if long { v as i64 } else { v as i32 as i64 };
+                    (prefix, v) = (if s < 0 { b"-" } else { sign }, s.unsigned_abs());
+                } else if spec == b'p' || (alt && hex && v != 0) {
                     prefix = if spec == b'X' { b"0X" } else { b"0x" };
                 }
-                let letters = if spec == b'X' { b'A' } else { b'a' };
+                let lo = if spec == b'X' { b'A' - 10 } else { b'a' - 10 };
                 let mut start = scratch.len();
-                while v != 0 || (start == scratch.len() && precision != Some(0)) {
+                while v != 0 || (start == scratch.len() && prec != Some(0)) {
                     start -= 1;
                     let d = (v % radix) as u8;
-                    *scratch.get_mut(start).ok_or(-EINVAL)? =
-                        if d < 10 { b'0' + d } else { letters + (d - 10) };
+                    *scratch.get_mut(start).ok_or(-EINVAL)? = d + if d < 10 { b'0' } else { lo };
                     v /= radix;
                 }
                 let digits = scratch.get(start..).ok_or(-EINVAL)?;
-                zeros = precision.unwrap_or(0).saturating_sub(digits.len());
-                if alternate && octal && zeros == 0 && digits.first() != Some(&b'0') {
-                    zeros = 1
-                }
-                zero &= precision.is_none();
+                zeros = prec.unwrap_or(0).saturating_sub(digits.len());
+                zeros |= usize::from(alt && octal && zeros == 0 && digits.first() != Some(&b'0'));
+                zero &= prec.is_none();
                 digits
             }
             _ => return Err(-EINVAL),
