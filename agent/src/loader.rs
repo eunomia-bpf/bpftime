@@ -111,7 +111,9 @@ pub(super) extern "C" fn fini() {
     let owner = OWNER.load(Acquire) == pid;
     return_if!(!owner && active != pid);
     #[cfg(target_os = "linux")]
-    owner.then(bpftime_trace_end);
+    if owner {
+        bpftime_trace_end();
+    }
     leave_shm(pid, false);
 }
 
