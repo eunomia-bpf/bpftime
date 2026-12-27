@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 #![forbid(unsafe_code)]
 
-use bpftime_attach_common::linux::{OwnedFd, EEXIST, EINVAL, ENOENT};
+use bpftime_runtime::linux::{OwnedFd, EEXIST, EINVAL, ENOENT};
 use bpftime_runtime::return_if;
 use core::ffi::CStr;
 
@@ -139,7 +139,7 @@ pub fn parse(s: &str) -> Result<Probe, i32> {
 
 #[test]
 fn linux_open_flags() {
-    assert_eq!(bpftime_attach_common::linux::O_CLOEXEC, 0x80000);
+    assert_eq!(bpftime_runtime::linux::O_CLOEXEC, 0x80000);
     let arm = cfg!(any(target_arch = "aarch64", target_arch = "arm"));
     assert_eq!(O_DIRECTORY, if arm { 0x4000 } else { 0x10000 });
 }

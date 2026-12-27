@@ -14,7 +14,7 @@ use sys::{platform, EFAULT, EINVAL, ENOTSUP};
 mod ops;
 pub use ops::{
     attach_callback, detach_callback, has_backend, register_attach, Attach, ATTACH_DEVICE,
-    ATTACH_SIGNAL, ATTACH_UPROBE,
+    ATTACH_SIGNAL, ATTACH_UPROBE, ATTACH_UPROBE_SYM,
 };
 pub(crate) use ops::{register_attach_locked, signal_helper, walk_stack};
 use ops::{register_uprobe_helpers, Backend, Message};
@@ -90,7 +90,7 @@ pub fn local<T>(value: T) -> Result<NonNull<T>, i32> {
 }
 fn local_bytes<T>(bytes: usize) -> Result<NonNull<T>, i32> {
     #[cfg(target_os = "linux")]
-    let ptr = bpftime_attach_common::linux::MappedRegion::writable(bytes)?.leak() as *mut T;
+    let ptr = crate::linux::MappedRegion::writable(bytes)?.leak() as *mut T;
     #[cfg(target_os = "macos")]
     let ptr = unsafe { sys::shm::mmap(null_mut(), bytes, 3, 0x1002, -1, 0) }.cast::<T>();
     NonNull::new(ptr)

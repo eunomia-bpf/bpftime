@@ -10,7 +10,7 @@ pub(crate) use std::ptr::{null, null_mut};
 pub(crate) use std::{env, thread, time::Duration};
 
 pub type Ptr = *mut u8;
-pub use bpftime_attach_common::Str as Name;
+pub use bpftime_runtime::Str as Name;
 extern "C" {
     fn fork() -> i32;
     fn _exit(code: i32) -> !;
@@ -21,7 +21,7 @@ extern "C" {
 }
 
 pub fn preserves_errno<T>(run: impl FnOnce() -> T) -> T {
-    let e = bpftime_attach_common::linux::errno_slot();
+    let e = bpftime_runtime::errno_slot();
     e.set(33);
     let result = run();
     assert_eq!(e.get(), 33);
@@ -76,7 +76,7 @@ impl Drop for Session {
     }
 }
 
-pub struct Collector(pub Sampler, bpftime_attach_common::Addr);
+pub struct Collector(pub Sampler, bpftime_runtime::Addr);
 // Only one thread polls. Workers execute already-loaded programs through the shared context.
 unsafe impl Sync for Collector {}
 impl Default for Collector {

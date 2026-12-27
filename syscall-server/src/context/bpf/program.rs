@@ -108,7 +108,7 @@ fn publish(fd: i32, code: &[u8], name: &CStr, ty: i32) -> i32 {
     #[cfg(feature = "llvm-aot")]
     if n != 0 && unsafe { (*bpftime_config()).jit_enabled } {
         let (cuda, rocm) = (cfg!(feature = "cuda"), cfg!(feature = "rocm"));
-        if bpftime_attach_common::device_program(name.to_bytes(), cuda, rocm) == (false, false) {
+        if bpftime_runtime::device_program(name.to_bytes(), cuda, rocm) == (false, false) {
             type Pub =
                 unsafe extern "C" fn(i32, *const u8, usize, Name, i32, *const u8, usize) -> i32;
             let p = provider(c"bpftime_compile_prog");

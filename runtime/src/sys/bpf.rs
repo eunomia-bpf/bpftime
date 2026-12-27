@@ -4,7 +4,7 @@
 #[cfg(target_os = "linux")]
 unsafe fn bpf<T>(cmd: usize, attr: &mut T) -> i64 {
     let p = core::ptr::from_mut(attr);
-    unsafe { bpftime_attach_common::linux!(321, 280, cmd, p, size_of::<T>(), 0, 0, 0) as i64 }
+    unsafe { crate::linux!(321, 280, cmd, p, size_of::<T>(), 0, 0, 0) as i64 }
 }
 #[cfg(target_os = "macos")]
 unsafe fn bpf<T>(_: usize, _: &mut T) -> i64 {

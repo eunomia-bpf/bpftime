@@ -23,10 +23,64 @@
 #![deny(clippy::unwrap_used)]
 #![deny(clippy::expect_used)]
 
-#[macro_use(return_if, some_or_return)]
-extern crate bpftime_attach_common;
+// Short-circuit validation without evaluating the error path on success.
 #[doc(hidden)]
-pub use bpftime_attach_common::{return_if, some_or_return};
+#[macro_export]
+macro_rules! return_if {
+    ($condition:expr $(, $value:expr)? $(,)?) => {
+        if $condition {
+            return $($value)?;
+        }
+    };
+}
+
+// A failed lookup at the ABI edge returns the caller's sentinel, or
+// returns directly from a void callback.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! some_or_return {
+    ($value:expr $(, $miss:expr)? $(,)?) => {
+        match $value {
+            Some(v) => v,
+            None => return $($miss)?,
+        }
+    };
+}
+
+// Rust stable has no extern thread_local. Match attach_callback.h's initial-exec
+// accesses so the first callback never needs a dynamic TLS allocation.
+#[macro_export]
+macro_rules! tls {
+    ($name:literal, $ty:ty) => {{
+        let ptr: *mut $ty;
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        core::arch::asm!("mov {p}, qword ptr fs:0", concat!("add {p}, qword ptr [rip + ", $name, "@gottpoff]"),
+            p=out(reg) ptr, options(nostack, readonly));
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        core::arch::asm!(concat!("adrp {p}, :gottprel:",$name),
+            concat!("ldr {p}, [{p}, #:gottprel_lo12:",$name,"]"),
+            "mrs {t}, tpidr_el0", "add {p}, {p}, {t}", p=out(reg) ptr, t=out(reg) _, options(nostack,readonly));
+        #[cfg(all(target_os = "linux", target_arch = "riscv64"))]
+        core::arch::asm!(concat!("la.tls.ie {0}, ", $name), "add {0}, {0}, tp",out(reg) ptr,options(nostack,readonly));
+        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+        core::arch::asm!(concat!("mov rdi, [rip + _", $name, "@TLVP]"), "call [rdi]",
+            lateout("rax") ptr, clobber_abi("C"));
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        core::arch::asm!(concat!("adrp x0, _", $name, "@TLVPPAGE"),
+            concat!("ldr x0, [x0, _", $name, "@TLVPPAGEOFF]"),
+            "ldr x8, [x0]", "blr x8", lateout("x0") ptr, clobber_abi("C"));
+        ptr
+    }}
+}
+
+// Linux syscall numbers on x86-64 and asm-generic (arm64, riscv64).
+#[cfg(target_os = "linux")]
+#[macro_export]
+macro_rules! linux {
+    ($x:literal, $a:literal, $($arg:expr),+) => {
+        $crate::sys::raw(if cfg!(target_arch="x86_64") {$x} else {$a}, [$($arg as usize),+])
+    };
+}
 
 // Preserve the negative status when a fallible operation reaches an ABI callback.
 #[macro_export]
@@ -79,9 +133,9 @@ macro_rules! fixture {
 #[allow(clippy::missing_safety_doc, reason = "See crate safety contract")]
 mod attach;
 pub mod btf;
-use bpftime_attach_common::tls;
 pub use btf::TaskStruct;
 mod config;
+pub mod elf;
 #[allow(
     clippy::missing_safety_doc,
     unsafe_code,
@@ -94,10 +148,11 @@ mod handler;
 mod helper;
 mod logger;
 mod map;
+pub mod maps;
 #[allow(clippy::missing_safety_doc, reason = "See crate safety contract")]
 mod prog;
 mod shm;
-mod sys;
+pub mod sys;
 
 pub use attach::owner::*;
 pub use config::{apply as apply_config, bootstrap, BootstrapConfig, RuntimeConfig};
@@ -120,6 +175,8 @@ pub use shm::{
     segment::{created as bpftime_created, state_mapping},
     session::{rules as async_rules, *},
 };
+#[cfg(target_os = "linux")]
+pub use sys::linux;
 pub use sys::lock::{init_once, lock, try_with, wait_while, wake, Bss};
 pub use sys::platform::{
     bpftime_possible_cpus, bpftime_vcpu_slot_count, my_sched_getcpu, tls as execution_tls,
@@ -129,6 +186,7 @@ pub use sys::task::{
     bpftime_callback_state, set_override, suppress_callbacks, with_callback, with_callback_context,
     with_override, Callbacks, PerfSample, ThreadState, ZERO_STACK,
 };
+pub use sys::{errno_slot, host_errno, process_attach_callbacks_suppressed};
 
 use core::ffi::{c_char, c_void, CStr};
 use core::ptr::null_mut;
@@ -142,18 +200,26 @@ use sys::{
     os::local_pid,
     task::{tls, PROCESS},
 };
-type Ptr = *mut c_void;
-type Name = *const c_char;
+pub type Addr = *mut c_void;
+pub type Str = *const c_char;
+pub type Path = [u8; 4096];
+type Ptr = Addr;
+type Name = Str;
+
+// The loader and VM must agree on which programs bypass host compilation.
+pub fn device_program(n: &[u8], cuda: bool, rocm: bool) -> (bool, bool) {
+    (
+        cuda && n.starts_with(b"cuda__"),
+        rocm && n.ends_with(b"__rocm"),
+    )
+}
 pub const INVALID: i32 = -sys::EINVAL as i32;
 const MISSING: i32 = -sys::ENOENT as i32;
 // Consume each value before the next getenv. As in C, callers must keep
 // the environment stable during startup/reload.
 #[allow(unsafe_code)]
 pub fn env<T>(key: &CStr, read: impl FnOnce(Option<&[u8]>) -> T) -> T {
-    extern "C" {
-        fn getenv(name: Name) -> Name;
-    }
-    let p = unsafe { getenv(key.as_ptr()) };
+    let p = unsafe { sys::os::getenv(key.as_ptr()) };
     read((!p.is_null()).then(|| unsafe { CStr::from_ptr(p).to_bytes() }))
 }
 #[allow(unsafe_code)]
@@ -174,7 +240,9 @@ unsafe extern "C" fn startup() {
             -> i32;
     }
     #[cfg(target_os = "linux")]
-    sys::os::init_vdso();
+    for (slot, addr) in sys::os::VDSO.iter().zip(sys::linux::vdso()) {
+        slot.store(addr, Release);
+    }
     unsafe { defaults() };
     let rc = unsafe { pthread_atfork(before_fork, parent_fork, after_fork) };
     PROCESS.fork_ready.store(rc == 0, Release);

@@ -29,11 +29,11 @@ pub(super) fn resolve(
     append(path, base, b"/maps")?;
     let file = {
         let fd = open_cstr(cstr(path)?, 0, 0).ok()?;
-        maps::scan(range, logical, |buf| fd.read(buf).unwrap_or(0))?
+        maps::scan_range(range, logical, |buf| fd.read(buf).unwrap_or(0))?
     };
     let name = cstr(logical)?;
     join(path.get_mut(base..)?, &[b"/root", name.to_bytes()])?;
-    let stat = |p| Stat::path(p, 0).map(|s| bpftime_attach_common::linux::stat_id(&s.0));
+    let stat = |p| Stat::path(p, 0).map(|s| bpftime_runtime::linux::stat_id(&s.0));
     let root = cstr(path)?;
     let local = pick_file(file, stat(root), || stat(name).ok())?;
     Some((name, if local { name } else { root }))
@@ -49,10 +49,10 @@ pub(super) fn open_backing(link: maps::Link, flags: i32, mode: u32) -> i32 {
 #[test]
 fn exact_links_and_file_identity() {
     assert_eq!(
-        maps::parse(b"/proc/1234/map_files/7f0000-7f1000"),
+        maps::link(b"/proc/1234/map_files/7f0000-7f1000"),
         Some((1234, (0x7f0000, 0x7f1000)))
     );
-    assert!(maps::parse(b"/proc/1/map_files/0-1").is_some());
+    assert!(maps::link(b"/proc/1/map_files/0-1").is_some());
     for s in [
         "",
         "/proc/0/map_files/1-2",
@@ -62,7 +62,7 @@ fn exact_links_and_file_identity() {
         "/proc/abc/map_files/1-2",
         "/proc/1/maps/1-2",
     ] {
-        assert!(maps::parse(s.as_bytes()).is_none());
+        assert!(maps::link(s.as_bytes()).is_none());
     }
     let choose = |rc, dev, ino, want| {
         let st = [ino, dev, 0];

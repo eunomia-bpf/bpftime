@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 use super::{open_event, page, PERF_SIZES, SP};
 use crate::support::*;
-use bpftime_attach_common::sys::tid as gettid;
+use bpftime_runtime::linux::tid as gettid;
 use bpftime_runtime::*;
 use std::sync::{atomic::Ordering::Acquire, Barrier, Mutex, MutexGuard};
 use std::{collections::BTreeSet, io::Error, time::Instant};
@@ -146,17 +146,10 @@ fn wrapped_and_shared_mappings() {
     assert_eq!(p as usize % page(), 0);
     let name = env::var("BPFTIME_GLOBAL_SHM_NAME").unwrap();
     let path = CString::new(format!("/dev/shm/{name}")).unwrap();
-    let file = bpftime_attach_common::linux::OwnedFd::open(&path, 2).unwrap();
+    let file = bpftime_runtime::linux::OwnedFd::open(&path, 2).unwrap();
     let offset = meta.mapping.offset.load(Acquire);
     let alias = unsafe {
-        bpftime_attach_common::linux::MappedRegion::try_map(
-            0,
-            3 * page(),
-            3,
-            1,
-            file.as_raw(),
-            offset,
-        )
+        bpftime_runtime::linux::MappedRegion::try_map(0, 3 * page(), 3, 1, file.as_raw(), offset)
     }
     .unwrap();
     set_meta(p, 0, 99);
@@ -327,9 +320,9 @@ fn thread_bases_in_anonymous_and_named_mappings() {
     use std::os::unix::net::UnixDatagram;
     fn name_mapping(fs: usize) -> bool {
         let maps = std::fs::read("/proc/self/maps").unwrap();
-        bpftime_attach_common::maps::find(&maps, fs).is_some_and(|(v, _)| unsafe {
+        bpftime_runtime::maps::find(&maps, fs).is_some_and(|(v, _)| unsafe {
             let name = c"tls test".as_ptr();
-            bpftime_attach_common::linux!(157, 167, 0x53564d41, 0, v.lo, v.hi - v.lo, name, 0) == 0
+            bpftime_runtime::linux!(157, 167, 0x53564d41, 0, v.lo, v.hi - v.lo, name, 0) == 0
         })
     }
     for (workers, named) in [(16, false), (4, true)] {

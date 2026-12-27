@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 #![forbid(unsafe_code)]
-use bpftime_attach_common::{lines, maps};
+use bpftime_runtime::maps::{self, lines};
 use core::ops::Range;
 
 pub fn mappings<'a>(
@@ -31,7 +31,7 @@ pub fn scan(excluded: Option<&core::ffi::CStr>, visit: impl FnMut(Range<usize>, 
     let bytes = excluded.map_or(&b""[..], core::ffi::CStr::to_bytes);
     let id = excluded
         .filter(|p| !p.is_empty())
-        .and_then(bpftime_attach_common::linux::id);
+        .and_then(bpftime_runtime::linux::id);
     lines::<8192>(maps::reader(), mappings(bytes, id, visit));
 }
 

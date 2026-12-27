@@ -4,7 +4,7 @@
 use bpftime_attach_common::Addr;
 use bpftime_runtime::{
     probe_read_words, register_attach, return_if, some_or_return, with_attach_writer,
-    with_callback_context, Attach, AttachGuard, Callback, Dispatch, Points, ATTACH_UPROBE,
+    with_callback_context, Attach, AttachGuard, Callback, Dispatch, Points, ATTACH_UPROBE, ATTACH_UPROBE_SYM,
     UPROBE_TYPES as TYPES,
 };
 use verihook::{AttachResult, Context, Handler, Hook, HookConfig, IH_LIVE, IH_QUIESCENT};
@@ -75,7 +75,7 @@ impl Attach for InlineHook {
         })
     }
     fn flags(&self) -> u8 {
-        ATTACH_UPROBE
+        ATTACH_UPROBE | ATTACH_UPROBE_SYM
     }
     fn uprobe(&self, arg: Option<u32>) -> Option<u64> {
         with_callback_context::<Context, _>(|c| match arg {

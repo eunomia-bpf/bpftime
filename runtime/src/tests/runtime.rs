@@ -2,6 +2,7 @@
 #![allow(unsafe_code)]
 extern crate std;
 use super::*;
+pub(crate) use crate::sys::os::getpagesize;
 use crate::{
     map::{dispatch, hash, perf},
     shm::{
@@ -47,7 +48,6 @@ extern "C" {
     pub(crate) fn raise(sig: i32) -> i32;
     pub(crate) fn _exit(status: i32) -> !;
     fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
-    pub(crate) fn getpagesize() -> i32;
     pub(crate) fn mmap(p: *mut u8, n: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
     pub(crate) fn mprotect(addr: *mut u8, len: usize, prot: i32) -> i32;
     pub(crate) fn munmap(addr: *mut u8, len: usize) -> i32;
@@ -55,7 +55,7 @@ extern "C" {
 
 // Guard both ends so a partial copy reaches an inaccessible page.
 pub(crate) unsafe fn pages(count: usize, body: impl FnOnce(usize, usize)) {
-    let n = unsafe { getpagesize() } as usize;
+    let n = getpagesize() as usize;
     const ANON: i32 = if cfg!(target_os = "linux") {
         0x20
     } else {
@@ -91,10 +91,10 @@ pub(crate) fn wait(pid: i32) -> i32 {
 }
 
 pub(crate) unsafe fn preserves_errno<T>(value: i32, f: impl FnOnce() -> T) -> T {
-    let p = unsafe { sys::errno() }.cast_mut();
-    unsafe { *p = value };
+    let p = sys::errno_slot();
+    p.set(value);
     let result = f();
-    assert_eq!(unsafe { *p }, value);
+    assert_eq!(p.get(), value);
     result
 }
 

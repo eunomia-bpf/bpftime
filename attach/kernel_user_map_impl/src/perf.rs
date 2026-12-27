@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 use crate::maps::*;
-use bpftime_attach_common::{linux::*, Addr as Ptr, Str};
+use bpftime_runtime::{linux::*, Addr as Ptr, Str};
 use bpftime_runtime::{return_if, some_or_return, MapAttr};
 use bpftime_vm::{insn as I, Insn};
 use core::ptr::null_mut;

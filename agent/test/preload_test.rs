@@ -2,8 +2,8 @@
 #![allow(unsafe_code)]
 #![cfg(target_os = "linux")]
 //! Linux integration tests run serially because the runtime owns one global session.
-use bpftime_attach_common::{Addr as Ptr, Str};
 use bpftime_runtime::*;
+use bpftime_runtime::{Addr as Ptr, Str};
 use std::ffi::{CStr, CString, OsStr};
 use std::process::{self, Command};
 use std::{env, mem::DropGuard, ops::Deref, path::PathBuf};

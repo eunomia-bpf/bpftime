@@ -192,7 +192,7 @@ fn direct_arguments_and_accept_alias() {
 
 #[test]
 fn lifecycle_contexts_and_errno() {
-    let errno = bpftime_attach_common::linux::errno_slot();
+    let errno = bpftime_runtime::errno_slot();
     let events = RefCell::new(Vec::new());
     let record = |i, b: &[u8]| {
         events.borrow_mut().push((i, b.to_vec()));
@@ -220,7 +220,7 @@ fn lifecycle_contexts_and_errno() {
 
 #[test]
 fn overrides_and_failed_exit_preserve_errno() {
-    let errno = bpftime_attach_common::linux::errno_slot();
+    let errno = bpftime_runtime::errno_slot();
     for phase in [Some(true), Some(false), None] {
         let calls = RefCell::new(Vec::new());
         let mut originals = 0;

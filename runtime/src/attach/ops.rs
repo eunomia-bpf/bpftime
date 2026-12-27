@@ -6,13 +6,14 @@ use super::*;
 pub const ATTACH_SIGNAL: u8 = 1;
 pub const ATTACH_UPROBE: u8 = 2;
 pub const ATTACH_DEVICE: u8 = 4;
+pub const ATTACH_UPROBE_SYM: u8 = 8;
 
 /// Single attach interface for all backends.
 pub trait Attach: Sync {
     fn parse(&self, _arg: &CStr) -> Result<usize, i32> {
         #[cfg(target_os = "linux")]
         if self.flags() & ATTACH_UPROBE != 0 {
-            return bpftime_attach_common::uprobe::parse(_arg);
+            return crate::maps::uprobe_parse(_arg, self.flags() & ATTACH_UPROBE_SYM != 0);
         }
         Err(INVALID)
     }
@@ -34,7 +35,7 @@ pub trait Attach: Sync {
     fn is_mapped(&self, _module: &CStr) -> bool {
         #[cfg(target_os = "linux")]
         if self.flags() & ATTACH_UPROBE != 0 {
-            return bpftime_attach_common::uprobe::is_module_mapped(_module);
+            return crate::maps::uprobe_mapped(_module, self.flags() & ATTACH_UPROBE_SYM != 0);
         }
         true
     }

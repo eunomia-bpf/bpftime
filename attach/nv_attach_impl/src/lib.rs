@@ -76,7 +76,7 @@ static HOOKS: DeviceHooks = DeviceHooks {
     types: &[8, 9],
 };
 
-use bpftime_attach_common::{Addr, Str};
+use bpftime_runtime::{Addr, Str};
 use std::{ffi::OsStr, os::unix::ffi::OsStrExt, path::PathBuf};
 
 #[allow(unsafe_code)]

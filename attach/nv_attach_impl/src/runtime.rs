@@ -10,7 +10,7 @@ use crate::module::{handle, Module};
 use crate::passes::{self, Pipeline, Probes};
 use crate::ptx::{self, Sources};
 use crate::{log, Addr, OnDrop};
-use bpftime_attach_common::tls;
+use bpftime_runtime::tls;
 use bpftime_runtime::*;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};

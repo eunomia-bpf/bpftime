@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 #![forbid(unsafe_code)]
-use super::{Addr, Str};
 use core::ffi::CStr;
 
 pub const MAGIC: &[u8; 4] = b"\x7fELF";
@@ -42,26 +41,6 @@ pub fn name<'a>(strings: &'a [u8], record: &[u8]) -> Option<&'a CStr> {
 }
 
 pub type Phdr = [u8; 56];
-
-/// Shared prefix of Linux dl_phdr_info.
-#[repr(C)]
-pub struct Module {
-    pub bias: usize,
-    pub name: Str,
-    pub headers: *const Phdr,
-    pub count: u16,
-}
-
-#[repr(C)]
-#[derive(Default)]
-pub struct DlInfo {
-    pub file: Str,
-    pub base: Addr,
-    pub name: Str,
-    pub addr: Addr,
-}
-#[cfg(target_os = "linux")]
-pub use crate::raw::{dl_iterate_phdr, dladdr};
 
 pub struct Program {
     pub kind: usize,
@@ -344,7 +323,11 @@ impl<'a> Object<'a> {
                 s => {
                     let d = s.strip_prefix(b"_bpf_helper_ext_")?;
                     // The ABI requires exactly four decimal digits, with no leading sign.
-                    Some((d.len() == 4).then(|| crate::number(d, 10)).flatten()? as u32)
+                    Some(
+                        (d.len() == 4)
+                            .then(|| crate::maps::number(d, 10))
+                            .flatten()? as u32,
+                    )
                 }
             };
             apply(off, id, branch)?;
@@ -352,3 +335,6 @@ impl<'a> Object<'a> {
         Some(self.entry)
     }
 }
+
+#[cfg(target_os = "linux")]
+pub use crate::sys::linux::symbol;

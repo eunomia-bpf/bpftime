@@ -97,7 +97,7 @@ pub fn wait_while(word: &AtomicU32, busy: u32) -> u32 {
         return_if!(value != busy, value);
         let addr = core::ptr::from_ref(word);
         #[cfg(target_os = "linux")]
-        let _ = unsafe { bpftime_attach_common::linux!(202, 98, addr, 128, busy, 0, 0, 0) };
+        let _ = unsafe { crate::linux!(202, 98, addr, 128, busy, 0, 0, 0) };
         #[cfg(target_os = "macos")]
         let _ = unsafe { __ulock_wait(0x01000001, addr, busy as u64, 0) };
     }
@@ -107,7 +107,7 @@ pub fn wake(word: &AtomicU32, all: bool) {
     #[cfg(target_os = "linux")]
     let count = if all { i32::MAX } else { 1 };
     #[cfg(target_os = "linux")]
-    let _ = unsafe { bpftime_attach_common::linux!(202, 98, addr, 129, count, 0, 0, 0) };
+    let _ = unsafe { crate::linux!(202, 98, addr, 129, count, 0, 0, 0) };
     #[cfg(target_os = "macos")]
     let _ = unsafe { __ulock_wake(if all { 0x01000101 } else { 0x01000001 }, addr, 0) };
 }

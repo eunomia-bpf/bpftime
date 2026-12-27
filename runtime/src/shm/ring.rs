@@ -360,3 +360,17 @@ impl LogRing {
         count
     }
 }
+
+impl Ring {
+    /// Copy one part of a reserved split record from non-overlapping storage.
+    #[allow(unsafe_code)]
+    #[inline]
+    pub unsafe fn write(&self, base: crate::map::Data, pos: u64, src: crate::map::Key, len: usize) {
+        return_if!(len == 0);
+        let (off, first) = self.span(pos);
+        unsafe { core::ptr::copy_nonoverlapping(src, base.add(off), len.min(first)) };
+        if len > first {
+            unsafe { core::ptr::copy_nonoverlapping(src.add(first), base, len - first) };
+        }
+    }
+}
