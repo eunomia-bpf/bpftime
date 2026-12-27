@@ -168,7 +168,7 @@ fn low_fds_and_startup_failure() {
         let m = bpftime_maps_create(-1, c"low".as_ptr(), array(1));
         assert!(m >= 3);
         release(m);
-        let fd = call(fd::MEMFD, [c"low".as_ptr() as i64, 0, 0, 0, 0, 0]);
+        let fd = call(MEMFD, [c"low".as_ptr() as i64, 0, 0, 0, 0, 0]);
         assert!(fd >= 3 && fcntl(fd, 1) >= 0);
         assert!(backing(fd).contains("memfd:"));
         release(fd);
