@@ -55,7 +55,7 @@ fn inherited_launch_state() {
             c"BPFTIME_TEST_DUP=second",
             c"BPFTIME_DISABLE_JIT=older",
         ];
-        child_env(&mut cmd, false, entries.map(CStr::to_owned).into(), &[]);
+        spawn_setup(&mut cmd, entries.map(CStr::to_owned).into(), false, 0);
         assert!(cmd.status().unwrap().success());
         return;
     }
@@ -78,11 +78,11 @@ fn inherited_launch_state() {
         // Coverage startup can append its own variables after exec.
         let mut entries = inherited();
         entries.retain(|entry| entry.as_bytes().starts_with(b"BPFTIME_"));
-        child_env(
+        spawn_setup(
             &mut cmd,
+            merge_env(entries, &[("BPFTIME_DISABLE_JIT", "true".into())]),
             keep_pipe,
-            entries,
-            &[("BPFTIME_DISABLE_JIT", "true".into())],
+            0,
         );
         let out = cmd.output().unwrap();
         assert!(out.status.success());
@@ -124,6 +124,10 @@ fn log_rotation_locks_the_new_generation() {
     assert!(other.setup(target).is_none());
     drop(out);
     fs::remove_dir_all(dir).unwrap();
+}
+
+fn configured(v: Option<OsString>, d: impl Into<OsString>) -> OsString {
+    v.filter(|t| !t.is_empty()).unwrap_or_else(|| d.into())
 }
 
 #[test]

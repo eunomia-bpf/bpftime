@@ -2,7 +2,6 @@
 //! Live process attachment (`trace`), injector-based `detach`, and CUDA PTX extraction.
 
 use super::*;
-use bpftime_runtime::return_if;
 
 fn detach_one(pid: i32, agent: &Path, ctx: &str) -> i32 {
     let Err(e) = attach(pid, agent, OsStr::new("detach")) else {
@@ -21,13 +20,9 @@ pub(crate) fn detach(agent: &Path) -> i32 {
             log!(LOG_INFO, "No attached process found.");
             0
         }
-        Some(xs) => {
-            let mut rc = 0;
-            for p in xs {
-                rc = rc.max(detach_one(p, agent, "Unable to detach"));
-            }
-            rc
-        }
+        Some(xs) => xs
+            .into_iter()
+            .fold(0, |r, p| r.max(detach_one(p, agent, "Unable to detach"))),
     }
     #[cfg(target_os = "macos")]
     {
@@ -45,11 +40,9 @@ pub(crate) fn target(pid: i32, comm: &OsStr) -> Exit {
         _ => {}
     }
     let mut found = Vec::new();
-    if cfg!(target_os = "linux") {
-        for (id, l) in proc_ids("/proc", "comm") {
-            if l.split(|&b| b == b'\n').next() == Some(comm.as_bytes()) {
-                found.push(id);
-            }
+    for (id, l) in proc_ids("/proc", "comm").filter(|_| cfg!(target_os = "linux")) {
+        if l.split(|&b| b == b'\n').next() == Some(comm.as_bytes()) {
+            found.push(id);
         }
     }
     let q = format!("--pidof {}", comm.to_string_lossy());
@@ -80,16 +73,16 @@ pub(crate) fn run(pid: i32, keep: bool, agent: &Path, server: PathBuf, mut cmd: 
     #[cfg(all(target_os = "linux", feature = "cuda"))]
     let (ref data, _dir) = {
         let d = cuda::extract(pid, _ids);
-        let p = d
-            .as_ref()
-            .map(|t| format!("cuda_late_ptx_dir={}", t.0.display()));
-        let suf = p.as_deref().unwrap_or("cuda_disable_cuobjdump=1");
+        let suf = match &d {
+            Some(t) => format!("cuda_late_ptx_dir={}", t.0.display()),
+            None => "cuda_disable_cuobjdump=1".into(),
+        };
         (format!("{data};{suf}"), d)
     };
     let (sd, ad) = (server.display(), agent.display());
     log!(LOG_INFO, "trace: server `{sd}` agent `{ad}`");
     let ev = [("LD_PRELOAD", server.into()), ("AGENT_SO", "".into())];
-    child_env(&mut cmd, keep, inherited(), &ev);
+    spawn_setup(&mut cmd, merge_env(inherited(), &ev), keep, 0);
     let (child, _g) = spawn(&mut cmd).map_err(|e| format!("trace: spawn failed: {e}"))?;
     log!(LOG_INFO, "trace: loader pid={}", child.id());
     #[cfg(target_os = "macos")]
@@ -111,12 +104,15 @@ mod linux {
 
     // Drop loader privileges to match target uid/gid when trace runs as root.
     pub(super) fn owner(pid: i32, cmd: &mut Command, path: &Path) -> Option<(u32, u32)> {
-        return_if!(bpftimetool::ffi::euid() != 0, None);
+        return_if!(bpftime_runtime::linux::euid() != 0, None);
         let st = fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
         let col = |k| -> Option<u32> {
             let l = st.lines().find_map(|l| l.strip_prefix(k))?;
-            let w = l.split_whitespace().next()?;
-            w.parse().ok().filter(|&v| v != u32::MAX)
+            l.split_whitespace()
+                .next()?
+                .parse()
+                .ok()
+                .filter(|&v| v != u32::MAX)
         };
         let (Some(u), Some(g)) = (col("Uid:"), col("Gid:")) else {
             log!(
@@ -148,17 +144,15 @@ mod linux {
         // Header.magic (offset 0) is stored last with Release when startup finishes.
         let ready = || {
             let mut m = [0u8; 8];
-            let ok = fs::File::open(shm)
-                .and_then(|mut f| f.read_exact(&mut m))
-                .is_ok();
-            ok && u64::from_ne_bytes(m) != 0
+            let ok = fs::File::open(shm).and_then(|mut f| f.read_exact(&mut m));
+            ok.is_ok() && u64::from_ne_bytes(m) != 0
         };
-        let mut up = || match child.try_wait() {
-            Ok(None) => true,
-            _ => {
+        let mut up = || {
+            let live = matches!(child.try_wait(), Ok(None));
+            if !live {
                 CHILD.store(0, Relaxed);
-                false
             }
+            live
         };
         for sig in [2, 15] {
             _ = set_signal(sig, interrupt as *const () as usize);
@@ -190,29 +184,21 @@ mod cuda {
     use super::*;
     use std::os::unix::fs::{chown, DirBuilderExt};
 
-    fn entries(dir: &Path) -> impl Iterator<Item = fs::DirEntry> {
-        fs::read_dir(dir).into_iter().flatten().flatten()
-    }
-
-    fn ptx_files(dir: &Path) -> impl Iterator<Item = fs::DirEntry> {
-        entries(dir).filter(|e| e.file_name().as_bytes().ends_with(b".ptx") && e.path().is_file())
-    }
-
     fn extractor() -> PathBuf {
-        let get = |k: &str| var_os(k).filter(|v| !v.is_empty());
-        if let Some(s) = get("BPFTIME_CUOBJDUMP") {
-            if !s.as_bytes().contains(&b'/') || Path::new(&s).exists() {
-                return s.into();
-            }
+        let get = |k| var_os(k).filter(|v| !v.is_empty());
+        let ok = |s: &OsString| !s.as_bytes().contains(&b'/') || Path::new(s).exists();
+        if let Some(s) = get("BPFTIME_CUOBJDUMP").filter(ok) {
+            return s.into();
         }
         let roots = "BPFTIME_CUDA_ROOT CUDA_HOME CUDA_PATH LLVMBPF_CUDA_PATH CUDAToolkit_ROOT";
-        let local = entries(Path::new("/usr/local"))
-            .filter(|e| e.file_name() == "cuda" || e.file_name().as_bytes().starts_with(b"cuda-"));
+        let local = dir_entries(Path::new("/usr/local"))
+            .filter(|e| e.file_name() == "cuda" || e.file_name().as_bytes().starts_with(b"cuda-"))
+            .map(|e| e.path());
         roots
             .split_whitespace()
             .filter_map(get)
             .map(PathBuf::from)
-            .chain(local.map(|e| e.path()))
+            .chain(local)
             .map(|p| p.join("bin/cuobjdump"))
             .find(|p| p.exists())
             .unwrap_or_else(|| "cuobjdump".into())
@@ -245,18 +231,19 @@ mod cuda {
             chown(&dir.0, Some(u), Some(g)).ok()?;
         }
         let ext = extractor();
-        let ptx = || ptx_files(&dir.0).filter(|e| e.file_name() != ".ptx");
+        let ok = |e: &fs::DirEntry| {
+            let n = e.file_name();
+            n != ".ptx" && n.as_bytes().ends_with(b".ptx") && e.path().is_file()
+        };
+        let ptx = || dir_entries(&dir.0).filter(ok);
         for path in &files {
             ptx().for_each(|f| _ = fs::remove_file(f.path()));
             let mut c = Command::new("/bin/sh");
             c.args(["-c", r#"umask 077 && exec "$@""#, "sh"]).arg(&ext);
             c.args(["--extract-ptx", "all"]).arg(path);
             c.current_dir(&dir.0).env("LD_PRELOAD", "");
-            let n = if c.status().is_ok_and(|s| s.success()) {
-                ptx().count()
-            } else {
-                0
-            };
+            let ok = c.status().is_ok_and(|s| s.success());
+            let n = if ok { ptx().count() } else { 0 };
             if n > 0 {
                 let d = dir.0.display();
                 log!(LOG_INFO, "trace: extracted {n} PTX file(s) to {d}");
