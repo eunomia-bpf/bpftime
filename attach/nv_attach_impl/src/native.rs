@@ -191,12 +191,6 @@ fn array() -> MapAttr {
     }
 }
 unsafe_shm_test!(gpu_ring_polls_the_published_map, _state, {
-    unsafe extern "C" fn emit(data: *const u8, len: u64, ctx: *mut ()) {
-        if len == 8 {
-            unsafe { *ctx.cast::<u64>() += data.cast::<u64>().read_unaligned() };
-        }
-    }
-
     let a = MapAttr {
         ty: 1527,
         gpu_thread_count: 1,
@@ -251,7 +245,7 @@ unsafe_shm_test!(gpu_watcher_stops_before_unmap, _state, {
     (*host).request.store(1, Release);
     std::thread::sleep(Duration::from_millis(5));
     assert_eq!((*host).response.load(Acquire), 0);
-    release(Box::into_raw(ctx).cast());
+    drop(ctx);
 });
 unsafe_shm_test!(gpu_context_and_descriptor_reuse, _state, {
     assert_eq!(device::cuInit(0), 0);
@@ -278,7 +272,9 @@ unsafe_shm_test!(gpu_context_and_descriptor_reuse, _state, {
         bpftime_close(fd)
     }
 });
-unsafe_shm_test!(gpu_close_releases_device_buffer, _state, {
+#[test]
+fn gpu_close_releases_device_buffer() {
+    let _state = State::new();
     let a = MapAttr {
         value_size: 1 << 20,
         max_ents: 256,
@@ -288,7 +284,7 @@ unsafe_shm_test!(gpu_close_releases_device_buffer, _state, {
     let before = available();
     bpftime_close(7);
     assert!(available() >= before + (128 << 20));
-});
+}
 #[test]
 fn gpu_import_lives_until_final_close() {
     unsafe {
@@ -330,12 +326,12 @@ fn gpu_import_lives_until_final_close() {
 unsafe_shm_test!(gpu_retirement_invalidates_cached_address, _state, {
     assert_eq!(create(7, array()), 7);
     let map = &*bpftime_map_storage(7).cast::<maps::Map>();
-    let p = map.device_address(false);
+    let p = map.view(false, |v| v.base).unwrap_or(0);
     assert!(live(p));
     maps::release(map, true);
-    assert_eq!(map.device_address(false), 0);
+    assert_eq!(map.view(false, |v| v.base).unwrap_or(0), 0);
     assert!(!live(p));
-    assert_eq!(map.device_address(false), 0);
+    assert_eq!(map.view(false, |v| v.base).unwrap_or(0), 0);
     bpftime_close(7);
 });
 

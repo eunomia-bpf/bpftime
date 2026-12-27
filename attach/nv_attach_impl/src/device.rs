@@ -379,12 +379,6 @@ fn primary(index: i32) -> Option<(i32, usize)> {
     output(|c| cuDevicePrimaryCtxRetain(c, dev)).map(|c| (dev, c))
 }
 
-fn default_device() -> Option<i32> {
-    (cuInit(0) == 0)
-        .then(|| output(|o| cuDeviceGet(o, 0)))
-        .flatten()
-}
-
 // Lazily retain and bind the primary context of the preferred device when none is current.
 pub(crate) fn ensure_context() {
     if output(cuCtxGetCurrent).unwrap_or(0) == 0 && cuInit(0) == 0 {
@@ -399,9 +393,10 @@ pub(crate) fn map_context() {
     static CTX: Mutex<usize> = Mutex::new(0);
     let mut ctx = CTX.lock().unwrap();
     if *ctx == 0 {
-        let dev = default_device();
-        *ctx = dev
-            .and_then(|d| output(|o| cuCtxCreate_v2(o, 0, d)).filter(|&c| c != 0))
+        *ctx = (cuInit(0) == 0)
+            .then(|| output(|o| cuDeviceGet(o, 0)))
+            .flatten()
+            .and_then(|d| output(|o| cuCtxCreate_v2(o, 0, d)))
             .unwrap_or(0);
     } else if output(cuCtxGetCurrent).is_some_and(|c| c != *ctx) {
         unsafe { cuCtxPushCurrent_v2(*ctx) };
@@ -410,12 +405,13 @@ pub(crate) fn map_context() {
 
 // CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR (75) and MINOR (76).
 pub(crate) fn compute_capability() -> Option<i32> {
-    let dev = output(cuCtxGetDevice).or_else(default_device)?;
-    let (maj, min) = (
-        output(|o| cuDeviceGetAttribute(o, 75, dev))?,
-        output(|o| cuDeviceGetAttribute(o, 76, dev))?,
-    );
-    Some(10 * maj + min)
+    let dev = output(cuCtxGetDevice).or_else(|| {
+        (cuInit(0) == 0)
+            .then(|| output(|o| cuDeviceGet(o, 0)))
+            .flatten()
+    })?;
+    let attr = |k| output(|o| cuDeviceGetAttribute(o, k, dev));
+    Some(10 * attr(75)? + attr(76)?)
 }
 
 // Address translation only; does not read or write host bytes.
