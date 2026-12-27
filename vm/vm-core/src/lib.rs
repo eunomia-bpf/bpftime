@@ -6,7 +6,6 @@
 #![allow(clippy::missing_safety_doc)]
 #![deny(clippy::unwrap_used, clippy::expect_used)]
 
-use bpftime_attach_common::{Addr as Ptr, Str};
 use core::cell::UnsafeCell;
 use core::ffi::{c_char, c_void, CStr};
 use core::mem::MaybeUninit;
@@ -27,8 +26,6 @@ fn panic(_info: &core::panic::PanicInfo) -> ! {
     unsafe { __bpftime_nostd_panic_forbidden() }
 }
 
-mod aot;
-pub mod elf;
 mod patch;
 mod ubpf;
 
@@ -36,12 +33,15 @@ use patch::Helpers;
 pub use patch::{insn, Insn};
 pub use ubpf::*;
 
+type Ptr = *mut c_void;
+type Str = *const c_char;
 type Backend = NonNull<c_void>;
 type BoundsFn = Option<extern "C" fn(Ptr, u64, u64) -> bool>;
 type Diagnostic = Option<NonNull<c_char>>;
 // A C caller need not initialize the diagnostic slot before passing it in.
 type ErrorOut<'a> = Option<&'a mut MaybeUninit<Diagnostic>>;
-type Jit = Option<aot::Entry>;
+pub type Entry = unsafe extern "C" fn(Ptr, usize) -> u64;
+type Jit = Option<Entry>;
 type Resolve<T = u32> = Option<extern "C" fn(T) -> u64>;
 
 #[derive(Default)]
@@ -100,7 +100,6 @@ static LARGE: [Slot<[Insn; MAX_INSNS]>; 4] = [const { slot([EMPTY; MAX_INSNS]) }
 pub struct Vm {
     raw: Backend,
     helpers: Helpers,
-    image: Option<(aot::Image, aot::Entry)>,
     slot: Claim,
 }
 
@@ -126,30 +125,18 @@ impl Vm {
         };
     }
 
-    /// Resolve the same registered target used during relocation.
-    pub fn helper(&self, id: u32) -> Option<Ptr> {
-        self.helpers.target(Some(id)).map(|(_, addr)| addr as Ptr)
+    /// Resolve the same registered slot and target used during relocation.
+    pub fn helper(&self, id: Option<u32>) -> Option<(usize, usize)> {
+        self.helpers.target(id)
     }
 
     // Slots are never reused. Replacing a helper invalidates its old slot.
-    pub fn aot_signal_safe(&self, check: fn(u32, *const c_void) -> bool) -> bool {
-        self.image.as_ref().is_some_and(|(image, _)| {
-            // The bit above the slots marks the map-value callback, unsafe in a signal handler.
-            let slots = &self.helpers.slots;
-            slots.iter().enumerate().all(|(i, &(id, addr))| {
-                image.0 & (1 << i) == 0 || id.is_some_and(|n| check(n, addr as Ptr))
-            }) && image.0 >> slots.len() == 0
-        })
+    pub fn helper_slots(&self) -> &[(Option<u32>, usize)] {
+        &self.helpers.slots
     }
 }
 
-#[cfg(all(
-    test,
-    any(
-        feature = "native-tests",
-        all(target_os = "linux", target_arch = "x86_64")
-    )
-))]
+#[cfg(all(test, feature = "native-tests"))]
 #[allow(unsafe_code)]
 fn with_vm(run: impl FnOnce(&mut Vm)) {
     unsafe {

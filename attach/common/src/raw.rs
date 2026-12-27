@@ -65,7 +65,6 @@ pub unsafe fn register_helpers(
     }
     0
 }
-
 #[cfg(target_os = "linux")]
 mod linux_raw {
     use super::*;
@@ -105,7 +104,6 @@ mod linux_raw {
         }
         rc
     }
-
     // Linux syscall numbers on x86-64 and asm-generic (arm64, riscv64).
     #[macro_export]
     macro_rules! linux {
@@ -113,7 +111,6 @@ mod linux_raw {
             $crate::sys::raw(if cfg!(target_arch="x86_64") {$x} else {$a}, [$($arg as usize),+])
         };
     }
-
     // Both ends of the trampoline use the same ten-word C ABI.
     #[macro_export]
     macro_rules! syscall_entry {
@@ -126,9 +123,7 @@ mod linux_raw {
             }
         };
     }
-
     pub type Hook = Option<extern "C" fn(i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64>;
-
     /// # Safety
     /// The pointer must be null or a live syscall hook with the trampoline ABI.
     #[inline]
@@ -137,35 +132,28 @@ mod linux_raw {
         let hook = unsafe { core::mem::transmute::<*mut (), Hook>(ptr) };
         hook.map_or(-ENOSYS, |hook| hook(nr, a, b, c, d, e, f, ip, sp, bp))
     }
-
     #[inline]
     pub fn pid() -> i32 {
         unsafe { linux!(39, 172, 0, 0, 0, 0, 0, 0) as i32 }
     }
-
     #[inline]
     pub fn euid() -> u32 {
         unsafe { linux!(107, 175, 0, 0, 0, 0, 0, 0) as u32 }
     }
-
     #[inline]
     pub fn tid() -> i32 {
         unsafe { linux!(186, 178, 0, 0, 0, 0, 0, 0) as i32 }
     }
-
     #[inline]
     pub fn nofile_limit() -> Option<usize> {
-        let mut limit = [0usize; 2];
-        let rc = unsafe { linux!(97, 163, 7, limit.as_mut_ptr(), 0, 0, 0, 0) };
-        (rc == 0).then_some(limit[0])
+        let mut lim = [0usize; 2];
+        (unsafe { linux!(97, 163, 7, lim.as_mut_ptr(), 0, 0, 0, 0) } == 0).then_some(lim[0])
     }
-
     #[inline]
     pub fn vm_read(pid: i32, addr: u64, buf: &mut [u8]) -> bool {
-        let len = buf.len();
-        let [local, remote] = [buf.as_mut_ptr() as usize, addr as usize].map(|base| [base, len]);
-        let n = unsafe { linux!(310, 270, pid, local.as_ptr(), 1, remote.as_ptr(), 1, 0) };
-        n == len as isize
+        let n = buf.len();
+        let [l, r] = [buf.as_mut_ptr() as usize, addr as usize].map(|b| [b, n]);
+        unsafe { linux!(310, 270, pid, l.as_ptr(), 1, r.as_ptr(), 1, 0) == n as isize }
     }
 
     /// Change protections without writing the host thread's errno.
@@ -198,7 +186,6 @@ mod linux_raw {
         #[cfg(target_arch = "riscv64")]
         fn __riscv_flush_icache(start: usize, end: usize, flags: usize) -> i32;
     }
-
     pub fn errno_slot() -> &'static core::cell::Cell<i32> {
         // SAFETY: libc always provides a valid thread-local errno slot.
         unsafe { &*__errno_location() }
@@ -219,9 +206,11 @@ mod linux_raw {
     #[inline]
     pub unsafe fn perf_event_open(attr: &[u64], p: i32, c: i32, g: i32, f: usize) -> isize {
         return_if!(attr.is_empty(), -EINVAL as isize);
-        let size = (attr[0] >> 32) as usize;
-        let need = if size == 0 { 64 } else { size };
-        return_if!(need > core::mem::size_of_val(attr), -EINVAL as isize);
+        let sz = (attr[0] >> 32) as usize;
+        return_if!(
+            if sz == 0 { 64 } else { sz } > size_of_val(attr),
+            -EINVAL as isize
+        );
         unsafe { linux!(298, 241, attr.as_ptr(), p, c, g, f, 0) }
     }
     /// RISC-V needs the Linux all-hart flush; generic `__clear_cache` can be a no-op.
@@ -229,18 +218,18 @@ mod linux_raw {
     /// # Safety
     /// `[addr, addr + len)` must be a valid, mapped instruction range.
     #[inline]
-    pub unsafe fn flush_icache(_addr: usize, _len: usize) {
-        let Some(_end) = _addr.checked_add(_len) else {
-            return;
-        };
-        #[cfg(target_arch = "aarch64")]
-        unsafe {
-            __clear_cache(_addr, _end)
-        };
-        #[cfg(target_arch = "riscv64")]
-        unsafe {
-            __riscv_flush_icache(_addr, _end, 0)
-        };
+    pub unsafe fn flush_icache(_a: usize, _n: usize) {
+        #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+        if let Some(end) = _a.checked_add(_n) {
+            #[cfg(target_arch = "aarch64")]
+            unsafe {
+                __clear_cache(_a, end)
+            };
+            #[cfg(target_arch = "riscv64")]
+            unsafe {
+                __riscv_flush_icache(_a, end, 0)
+            };
+        }
     }
     /// Rust cannot dereference a null pointer, even when page zero is mapped.
     /// # Safety
@@ -253,7 +242,6 @@ mod linux_raw {
                 in("al") 0x90u8, inout("rsi") jump.as_ptr() => _, options(nostack))
         };
     }
-
     pub struct DlHandle(Addr);
     // SAFETY: The loader reference is process-wide. Only the loader accesses
     // the opaque pointer, and Drop releases the reference exactly once.
@@ -280,7 +268,6 @@ mod linux_raw {
             unsafe { dlclose(self.0) };
         }
     }
-
     #[repr(transparent)]
     pub struct OwnedFd(i32);
     impl OwnedFd {
@@ -322,7 +309,6 @@ mod linux_raw {
             unsafe { linux!(3, 57, self.0, 0, 0, 0, 0, 0) };
         }
     }
-
     pub struct MappedRegion(*mut u8, usize);
     impl MappedRegion {
         /// # Safety
@@ -333,19 +319,18 @@ mod linux_raw {
         /// # Safety
         /// As for [Self::map], preserving the kernel error for retries.
         pub unsafe fn try_map(
-            at: usize,
+            a: usize,
             n: usize,
-            prot: i32,
-            mode: i32,
+            p: i32,
+            m: i32,
             fd: i32,
-            off: usize,
+            o: usize,
         ) -> Result<Self, i32> {
-            let p = unsafe { linux!(9, 222, at, n, prot, mode, fd, off) };
-            return_if!(p < 0, Err(p as i32));
-            Ok(Self(p as *mut u8, n))
+            let r = unsafe { linux!(9, 222, a, n, p, m, fd, o) };
+            (r >= 0).then_some(Self(r as *mut u8, n)).ok_or(r as i32)
         }
-        pub fn writable(len: usize) -> Result<Self, i32> {
-            unsafe { Self::map(0, len, 3, 0x22, -1) }
+        pub fn writable(n: usize) -> Result<Self, i32> {
+            unsafe { Self::map(0, n, 3, 0x22, -1) }
                 .filter(|m| !m.0.is_null())
                 .ok_or(-ENOMEM)
         }
@@ -355,35 +340,39 @@ mod linux_raw {
         pub fn leak(self) -> usize {
             core::mem::ManuallyDrop::new(self).0 as usize
         }
+        /// # Safety
+        /// Non-null `*ptr` with `*len` must come from `leak` and be reclaimed once.
+        pub unsafe fn take(ptr: &mut Addr, len: &mut usize) -> Option<Self> {
+            let p = core::mem::replace(ptr, core::ptr::null_mut());
+            let n = core::mem::replace(len, 0);
+            (!p.is_null()).then_some(Self(p.cast(), n))
+        }
     }
     impl Drop for MappedRegion {
         fn drop(&mut self) {
             unsafe { linux!(11, 215, self.0, self.1, 0, 0, 0, 0) };
         }
     }
-
     pub fn with_file<T>(path: &CStr, flags: i32, visit: impl FnOnce(i32) -> T) -> Option<T> {
         OwnedFd::open(path, flags).map(|fd| visit(fd.as_raw()))
     }
-
     pub fn read(fd: i32, buf: &mut [u8]) -> usize {
         unsafe { linux!(0, 63, fd, buf.as_mut_ptr(), buf.len(), 0, 0, 0) }.max(0) as usize
     }
-
     // Most maps records fit in the stack window. Only long paths and map_files
     // resolution need a separate mapping.
     #[derive(Default)]
     pub struct LongPath(Option<MappedRegion>);
     impl LongPath {
         pub fn get(&mut self) -> Option<&mut Path> {
-            if self.0.is_none() {
-                self.0 = MappedRegion::writable(size_of::<Path>()).ok();
-            }
+            self.0 = self
+                .0
+                .take()
+                .or_else(|| MappedRegion::writable(size_of::<Path>()).ok());
             // Private anonymous storage, borrowed only until the next mutable access.
             unsafe { self.0.as_ref()?.as_ptr().cast::<Path>().as_mut() }
         }
     }
-
     // LP64 newfstatat: dev, ino and size are at byte offsets 0, 8 and 48.
     pub fn stat(fd: i32, path: &CStr) -> Option<[u64; 18]> {
         let mut st = [0u64; 18];
@@ -391,46 +380,39 @@ mod linux_raw {
         let rc = unsafe { linux!(262, 79, fd, path.as_ptr(), st.as_mut_ptr(), flags, 0, 0) };
         (rc == 0).then_some(st)
     }
-
     pub fn id(path: &CStr) -> Option<Id> {
         // QEMU user mode redirects open of /proc/self/exe to the guest, but a
         // pathname stat can identify the emulator. O_PATH needs no read access.
         let st = if path == EXE {
-            let fd = OwnedFd::open(path, 0x200000)?; // O_PATH
-            stat(fd.as_raw(), c"")?
+            stat(OwnedFd::open(path, 0x200000)?.as_raw(), c"")
         } else {
-            stat(-100, path)?
-        };
+            stat(-100, path)
+        }?;
         Some(stat_id(&st))
     }
-
     pub fn stat_id(&[d, ino, ..]: &[u64; 18]) -> Id {
         let major = (d >> 8 & 0xfff) | (d >> 32 & 0xfffff000);
         [ino, major, (d & 0xff) | (d >> 12 & 0xffffff00)]
     }
-
     pub fn symbol(path: &CStr, base: usize, name: &CStr) -> Option<usize> {
         // The private view outlives the file but not its mapping.
-        unsafe {
-            let fd = OwnedFd::open(path, 0)?;
-            let len = stat(fd.as_raw(), c"")?[6] as usize;
-            (64..=isize::MAX as usize).contains(&len).then_some(())?;
-            let map = MappedRegion::map(0, len, 1, 2, fd.as_raw())?;
-            drop(fd);
-            let ptr = core::ptr::NonNull::new(map.as_ptr())?;
-            let bytes = core::slice::from_raw_parts(ptr.as_ptr(), len);
-            let bias = if bytes.get(16) == Some(&2) { 0 } else { base };
-            bias.checked_add(elf::lookup(bytes, name.to_bytes_with_nul(), false)?)
-        }
+        let fd = OwnedFd::open(path, 0)?;
+        let len = stat(fd.as_raw(), c"")?[6] as usize;
+        return_if!(!(64..=isize::MAX as usize).contains(&len), None);
+        let map = unsafe { MappedRegion::map(0, len, 1, 2, fd.as_raw()) }?;
+        drop(fd);
+        let bytes = unsafe {
+            core::slice::from_raw_parts(core::ptr::NonNull::new(map.as_ptr())?.as_ptr(), len)
+        };
+        let bias = if bytes.get(16) == Some(&2) { 0 } else { base };
+        bias.checked_add(elf::lookup(bytes, name.to_bytes_with_nul(), false)?)
     }
-
     /// # Safety
     /// A non-null name must be a valid C string.
     #[cfg(feature = "uprobe")]
     pub unsafe extern "C" fn bpftime_uprobe_mapped(_: Addr, name: Str) -> bool {
         name.is_null() || uprobe::is_module_mapped(unsafe { CStr::from_ptr(name) })
     }
-
     /// # Safety
     /// Supply a valid C string and writable address slot.
     #[cfg(feature = "uprobe")]
@@ -448,7 +430,6 @@ mod linux_raw {
         unsafe { *out = result.unwrap_or(0) as Addr };
         result.err().unwrap_or(0)
     }
-
     pub type Argv = *mut Str;
     pub type Main = unsafe extern "C" fn(i32, Argv, Argv) -> i32;
     pub type Start = unsafe extern "C" fn(Main, i32, Argv, Addr, Addr, Addr, Addr) -> i32;
@@ -459,9 +440,7 @@ mod linux_raw {
     macro_rules! preload_main {
         ($lookup:path $(, before = $prepare:expr)? $(, main = $original:ident, $skip:expr, $init:expr)?) => {
             $(
-                static $original: core::sync::atomic::AtomicPtr<core::ffi::c_void> =
-                    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
-
+                static $original: core::sync::atomic::AtomicPtr<core::ffi::c_void> = core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
                 #[no_mangle]
                 unsafe extern "C" fn bpftime_hooked_main(argc: i32, argv: $crate::linux::Argv, envp: $crate::linux::Argv) -> i32 {
                     $init;
@@ -469,16 +448,10 @@ mod linux_raw {
                     unsafe { main(argc, argv, envp) }
                 }
             )?
-
             #[no_mangle]
             unsafe extern "C" fn __libc_start_main(
-                main: $crate::linux::Main,
-                argc: i32,
-                argv: $crate::linux::Argv,
-                init: $crate::Addr,
-                fini: $crate::Addr,
-                rtld_fini: $crate::Addr,
-                stack: $crate::Addr,
+                main: $crate::linux::Main, argc: i32, argv: $crate::linux::Argv,
+                init: $crate::Addr, fini: $crate::Addr, rtld_fini: $crate::Addr, stack: $crate::Addr,
             ) -> i32 {
                 let symbol = unsafe { $lookup(usize::MAX as $crate::Addr, c"__libc_start_main".as_ptr()) };
                 let start: Option<$crate::linux::Start> = unsafe { core::mem::transmute(symbol) };
