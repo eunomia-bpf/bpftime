@@ -203,7 +203,7 @@ fn usage(sub: &str) -> &'static str {
             "Usage: load [--no-jit] [--spdlog-level L] ",
             "[--bpftime-log-output O] [--memory-size MB] COMMAND...\n",
         ),
-        _ => "Usage: bpftime [-i DIR] [-v] [-h] {attach,detach,load,start,trace} [ARGS...]\n",
+        _ => "Usage: bpftime [-i DIR] [-v] [-h] {attach,detach,load,start,trace,tool} [ARGS...]\n",
     }
 }
 
@@ -223,9 +223,9 @@ struct Options<'a> {
 fn parse(input: &[OsString]) -> CliResult<Options<'_>> {
     let (mut o, mut seen, mut sh) = (Options::default(), HashSet::new(), &b""[..]);
     let mut args: VecDeque<_> = input.iter().map(OsString::as_os_str).collect();
-    let emit = |t| {
+    let emit = |output| {
         Ok(Options {
-            output: Some(t),
+            output: Some(output),
             ..Default::default()
         })
     };
@@ -393,10 +393,27 @@ fn run(mut o: Options<'_>, had_input: bool) -> Exit {
 }
 
 fn main() {
+    let mut raw = env::args_os();
+    let prog = raw.next().unwrap_or_else(|| "bpftime".into());
+    let args: Vec<_> = raw.collect();
+    let first = args.first().and_then(|a| a.to_str());
+    let is_tool = matches!(
+        first,
+        Some("export" | "import" | "remove" | "run" | "run-on-cuda" | "tool")
+    ) || Path::new(&prog).file_stem() == Some(OsStr::new("bpftimetool"));
+    if is_tool {
+        let rest = &args[usize::from(first == Some("tool"))..];
+        let lvl = bpftime_standalone::bpftime_setup_cli_logging();
+        #[cfg(feature = "cuda")]
+        let code =
+            bpftimetool::cli::main(&prog, rest, lvl, bpftime_nv_attach_impl::bpftime_cuda_run);
+        #[cfg(not(feature = "cuda"))]
+        let code = bpftimetool::cli::main(&prog, rest, lvl);
+        std::process::exit(code);
+    }
     for sig in [2, 15, if cfg!(target_os = "macos") { 18 } else { 20 }] {
         _ = set_signal(sig, forward as *const () as usize);
     }
-    let args: Vec<_> = env::args_os().skip(1).collect();
     let res = parse(&args).and_then(|o| run(o, !args.is_empty()));
     std::process::exit(res.unwrap_or_else(|e| {
         log!(LOG_ERR, "{e}");

@@ -16,7 +16,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libelf-dev libncurses-dev zlib1g-dev
-          git submodule update --init --depth 1 third_party/bpftool third_party/spdlog third_party/ubpf
+          git submodule update --init --depth 1 third_party/bpftool third_party/spdlog third_party/ubpf third_party/bpftime-inline-hook
           git -C third_party/bpftool submodule update --init --depth 1 libbpf
           git -C third_party/ubpf submodule update --init --depth 1 external/bpf_conformance
       - name: Build the runtime without optional backends

@@ -3,31 +3,33 @@
 
 use std::{
     env, fs,
-    os::unix::{ffi::OsStrExt, fs::MetadataExt},
+    os::unix::{ffi::OsStrExt, fs::symlink, fs::MetadataExt},
     path::Path,
     process::Command,
 };
 
-const EXE: &str = env!("CARGO_BIN_EXE_bpftimetool");
+const EXE: &str = env!("CARGO_BIN_EXE_bpftime");
 
 #[test]
 fn snapshot_commands() -> std::io::Result<()> {
     let name = format!("bpftime-json-{}", std::process::id());
     let dir = env::temp_dir().join(&name);
     fs::create_dir(&dir)?;
+    let alias = dir.join("bpftimetool");
+    symlink(EXE, &alias)?;
     struct Cleanup<'a>(&'a str, &'a Path);
     impl Drop for Cleanup<'_> {
         fn drop(&mut self) {
             let _ = Command::new(EXE)
                 .env("BPFTIME_GLOBAL_SHM_NAME", self.0)
-                .arg("remove")
+                .args(["tool", "remove"])
                 .status();
             let _ = fs::remove_dir_all(self.1);
         }
     }
     let _cleanup = Cleanup(&name, &dir);
     let run = |args: &[&str], code: i32| {
-        let out = Command::new(EXE)
+        let out = Command::new(&alias)
             .current_dir(&dir)
             .env("BPFTIME_GLOBAL_SHM_NAME", &name)
             .env("BPFTIME_SHM_MEMORY_MB", "4")
@@ -37,6 +39,11 @@ fn snapshot_commands() -> std::io::Result<()> {
             .unwrap();
         assert_eq!(out.status.code(), Some(code), "{args:?}: {out:?}");
     };
+    // Verify `bpftime tool ...` dispatches identically to the `bpftimetool` argv[0] alias.
+    assert_eq!(
+        Command::new(EXE).args(["tool", "--help"]).status()?.code(),
+        Some(0)
+    );
     let snapshot = || {
         run(&["export", "./--help"], 0);
         fs::read_to_string(dir.join("--help")).unwrap()
@@ -104,7 +111,7 @@ fn snapshot_commands() -> std::io::Result<()> {
             "-c",
             r#"trap '' XFSZ && ulimit -f 0 && exec "$0" export "$1""#,
         ])
-        .arg(EXE)
+        .arg(&alias)
         .arg(&target)
         .env("BPFTIME_GLOBAL_SHM_NAME", &name)
         .status()?;
@@ -116,7 +123,7 @@ fn snapshot_commands() -> std::io::Result<()> {
         let path = dir.join(mask);
         let status = Command::new("/bin/sh")
             .args(["-c", r#"umask "$0"; exec "$1" export "$2""#, mask])
-            .arg(EXE)
+            .arg(&alias)
             .arg(&path)
             .env("BPFTIME_GLOBAL_SHM_NAME", &name)
             .status()?;
