@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 use super::*;
+use abi::{SYS_PRCTL as PRCTL, SYS_READ as READ};
+pub(crate) const X86: bool = cfg!(target_arch = "x86_64");
 use std::{
     env,
     ffi::CString,
@@ -27,6 +29,7 @@ unsafe extern "C" {
     pub(crate) fn alarm(n: u32) -> u32;
     fn epoll_wait(fd: i32, event: *mut Event, n: i32, t: i32) -> i32;
     fn __real_dlsym(h: Ptr, s: Name) -> Ptr;
+    pub(crate) fn __errno_location() -> *mut i32;
 }
 
 // Re-exec just this test for process-wide effects (startup, signals, stdio,

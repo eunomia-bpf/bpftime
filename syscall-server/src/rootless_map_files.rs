@@ -9,35 +9,33 @@ pub(super) const EACCES: i32 = -13;
 fn pick_file(
     f: File,
     root: Result<File, i32>,
-    local_stat: impl FnOnce() -> Option<File>,
+    stat: impl FnOnce() -> Option<File>,
 ) -> Option<bool> {
     let local = matches!(root, Err(EPERM | EACCES));
-    let st = if local { local_stat()? } else { root.ok()? };
+    let st = if local { stat()? } else { root.ok()? };
     // A known inode takes precedence across mount namespaces.
     return_if!(f[0] != 0, (st[0] == f[0]).then_some(local));
     (st[1..] == f[1..]).then_some(local)
 }
 
 // Keep the logical name for readlink and probes, and the accessible path for open/stat.
-pub(super) fn resolve(
-    (pid, range): maps::Link,
-    [logical, path]: &mut [Path; 2],
-) -> Option<(&CStr, &CStr)> {
+pub(super) fn resolve((pid, r): maps::Link, [log, p]: &mut [Path; 2]) -> Option<(&CStr, &CStr)> {
     let mut digits = core::fmt::NumBuffer::new();
     let pid = utils::decimal(u32::try_from(pid).ok()?, &mut digits);
-    let base = join(path, &[b"/proc/", pid])?;
-    join(path.get_mut(base..)?, &[b"/maps"])?;
-    let fd = open_cstr(cstr(path)?, 0, 0).ok()?;
-    let file = maps::scan_range(range, logical, |buf| fd.read(buf).unwrap_or(0))?;
+    let base = join(p, &[b"/proc/", pid])?;
+    join(p.get_mut(base..)?, &[b"/maps"])?;
+    let fd = open_cstr(cstr(p)?, 0, 0).ok()?;
+    let file = maps::scan_range(r, log, |buf| fd.read(buf).unwrap_or(0))?;
     drop(fd);
-    let name = cstr(logical)?;
-    join(path.get_mut(base..)?, &[b"/root", name.to_bytes()])?;
-    let st = |p| stat(AT_FDCWD as i32, p, 0).map(|s| bpftime_runtime::linux::stat_id(&s));
-    let root = cstr(path)?;
+    let name = cstr(log)?;
+    join(p.get_mut(base..)?, &[b"/root", name.to_bytes()])?;
+    let st = |q| stat(AT_FDCWD as i32, q, 0).map(|s| linux::stat_id(&s));
+    let root = cstr(p)?;
     let local = pick_file(file, st(root), || st(name).ok())?;
     Some((name, if local { name } else { root }))
 }
 
+#[cfg(all(test, native_tests))]
 pub(super) fn open_backing(link: maps::Link, flags: i32, mode: u32) -> i32 {
     let mut buf = [[0; 4096]; 2];
     let (_, path) = some_or_return!(resolve(link, &mut buf), EACCES);

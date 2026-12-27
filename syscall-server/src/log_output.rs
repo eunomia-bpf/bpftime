@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#![cfg_attr(not(test), forbid(unsafe_code))]
 //! Only the consumer owns output descriptors. Producers never wait for it.
 use super::*;
 use core::sync::atomic::{AtomicBool, Ordering::*};
@@ -10,7 +11,6 @@ const TTY: u32 = 0o020000;
 const REG: u32 = 0o100000;
 const SOCKET: u32 = 0o140000;
 
-static BUSY: AtomicBool = AtomicBool::new(false);
 pub(super) static ENABLED: AtomicBool = AtomicBool::new(false);
 
 pub struct Output<const N: usize> {
@@ -22,21 +22,6 @@ pub struct Output<const N: usize> {
     minimum: i32,
     staged: usize,
     batch: [LogRecord; N],
-}
-static OUTPUT: Bss<Output<64>> = Bss::new(Output::EMPTY);
-#[allow(unsafe_code)]
-fn with_output(f: impl FnOnce(&mut Output<64>)) {
-    // Nested writes skip the batch. Only the winner borrows the buffer.
-    try_with(&BUSY, || f(unsafe { &mut *OUTPUT.0.get() }))
-}
-
-// The compiled logger probes stdout before accepting the configured sink.
-// Only references within the preload library bind here. The host keeps its
-// own isatty, including normal errno reporting.
-#[export_name = "__wrap_isatty"]
-#[allow(unsafe_code)]
-extern "C" fn terminal(fd: i32) -> i32 {
-    i32::from(io(Io::Terminal(fd, &mut [0; 8])) == 0)
 }
 
 fn writable(fd: i64) -> bool {
@@ -89,9 +74,7 @@ impl<const N: usize> Output<N> {
         self.file = None;
         let [path, first, second] = &mut self.paths;
         let n = match target {
-            [b'~', tail @ ..] if tail.starts_with(b"/") => {
-                env(c"HOME", |h| join(path, &[h?, tail]))?
-            }
+            [b'~', b'/', ..] => env(c"HOME", |h| join(path, &[h?, &target[1..]]))?,
             [b'~', ..] => return None,
             _ => join(path, &[target])?,
         };
@@ -109,17 +92,14 @@ impl<const N: usize> Output<N> {
 
     // The launcher writes full lines directly and observes changes since open.
     pub fn write_file(&mut self, bytes: &[u8]) -> Option<()> {
-        let fd = self.file.as_ref()?.0;
         let n = bytes.len();
         return_if!(n > CAP, None);
         if N == 0 {
-            self.remaining = CAP.saturating_sub(stat(fd as i32, c"", 0).ok()?[5] as usize);
+            self.remaining =
+                CAP.saturating_sub(stat(self.file.as_ref()?.0 as i32, c"", 0).ok()?[5] as usize);
         }
-        if n > self.remaining {
-            self.open_log(n)?;
-        }
-        let fd = self.file.as_ref()?.0;
-        (io(Io::Write(fd, bytes)) == n as i64).then_some(())?;
+        return_if!(n > self.remaining && self.open_log(n).is_none(), None);
+        (io(Io::Write(self.file.as_ref()?.0, bytes)) == n as i64).then_some(())?;
         self.remaining -= n;
         Some(())
     }
@@ -128,11 +108,10 @@ impl<const N: usize> Output<N> {
     // after ppoll cannot raise SIGPIPE, and stderr's flags never change.
     fn private_fd(&self) -> Option<Fd> {
         return_if!(self.kind == PIPE && !writable(2), None);
-        let fd = if self.kind == REG {
-            Fd::new(io(Io::Dup(2))).ok()?
-        } else {
-            let access = if self.kind == PIPE { 2 } else { 1 };
-            sys::open_cstr(c"/proc/self/fd/2", access | NONBLOCK | 0o400, 0).ok()?
+        let acc = if self.kind == PIPE { 2 } else { 1 };
+        let fd = match self.kind {
+            REG => Fd::new(io(Io::DupFd(2, true, 3))).ok()?,
+            _ => sys::open_cstr(c"/proc/self/fd/2", acc | NONBLOCK | 0o400, 0).ok()?,
         };
         (kind(stat(fd.0 as i32, c"", 0).ok()?) == self.kind).then_some(fd)
     }
@@ -151,8 +130,7 @@ impl<const N: usize> Output<N> {
                 level if (minimum..LOG_LEVELS.len() as i32).contains(&level) => {
                     let label = LOG_LEVELS[level as usize].as_bytes();
                     // A bounded record plus the longest label fits in line.
-                    let len =
-                        join(&mut line, &[b"[", label, b"] ", data, b"\n"]).unwrap_or_default();
+                    let len = join(&mut line, &[b"[", label, b"] ", data, b"\n"]).unwrap_or(0);
                     &line[..len]
                 }
                 _ => continue,
@@ -179,12 +157,9 @@ impl<const N: usize> Output<N> {
         self.file = None;
     }
 }
-#[allow(unsafe_code)]
 pub fn message(level: i32, bytes: &[u8]) {
     return_if!(!ENABLED.load(Acquire));
-    if bpftime_global_shm_is_initialized() {
-        return unsafe { log_emit(level, bytes) };
-    }
+    return_if!(bpftime_global_shm_is_initialized(), emit_log(level, bytes));
     with_output(|out| {
         return_if!(out.staged >= out.batch.len());
         let record = &mut out.batch[out.staged];
@@ -214,8 +189,8 @@ extern "C" fn finish() {
 
 pub(super) fn setup_from_env(standalone: bool) -> i32 {
     env(c"BPFTIME_LOG_OUTPUT", |value| {
-        let default = option_env!("DEFAULT_LOGGER_OUTPUT_PATH").unwrap_or_default();
-        let target = value.unwrap_or(default.as_bytes());
+        let def = option_env!("DEFAULT_LOGGER_OUTPUT_PATH").unwrap_or("");
+        let target = value.unwrap_or(def.as_bytes());
         let level = log_level(target == b"console");
         setup(target, level, standalone);
         return_if!(!ENABLED.load(Acquire), 6);
