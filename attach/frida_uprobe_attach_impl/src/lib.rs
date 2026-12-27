@@ -57,9 +57,7 @@ impl Attach for Frida {
     }
     fn destroy(&self, g: &mut AttachGuard, close: bool) {
         return_if!(!close);
-        if let Some(m) = unsafe { (*self.0 .0.get()).take() } {
-            let _ = m.clear(g, None);
-        }
+        let _ = unsafe { (*self.0 .0.get()).take() }.map(|m| m.clear(g, None));
     }
     fn flags(&self) -> u8 {
         ATTACH_UPROBE
@@ -80,9 +78,7 @@ pub extern "C" fn register(ctx: Ptr) -> i32 {
     let fuzzy = unsafe { (*bpftime_config()).enable_frida_fuzzy_backtracer };
     *slot = Some(Manager::new(fuzzy));
     let rc = register_attach(ctx, &UPROBE_TYPES, &MANAGER);
-    if rc < 0 {
-        *slot = None;
-    }
+    let _ = (rc < 0).then(|| *slot = None);
     rc
 }
 

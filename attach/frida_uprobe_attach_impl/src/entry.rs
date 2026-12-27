@@ -73,6 +73,7 @@ extern "C" fn query_region(addr: u64, range: &mut [u64; 2], prot: &mut i32) -> i
 pub(super) fn uprobe(arg: Option<u32>) -> Option<u64> {
     let ctx = gum_interceptor_get_current_invocation()?;
     Some(match arg {
+        Some(n) if n >= if cfg!(target_arch = "x86_64") { 6 } else { 8 } => return None,
         Some(n) => unsafe { nth(ctx, n) },
         None => unsafe { gum_invocation_context_get_return_value(ctx) },
     } as u64)
