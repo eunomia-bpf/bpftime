@@ -15,9 +15,11 @@ fn main() {
     ]
     .map(|s| root.join(format!("ubpf_{s}.c")));
     let out = native::out();
-    std::fs::write(out.join("ubpf_config.h"), "").unwrap();
+    // Route uBPF diagnostics to bpftime_ubpf_log so runtime archives never import stdio.
+    const LOG: &str = "#include <stdarg.h>\n#include <stdio.h>\nextern void bpftime_ubpf_log(const char *s, size_t n);\nstatic inline int bpftime_ubpf_vprintf(FILE *s, const char *f, ...) { char b[256]; va_list a; (void)s; va_start(a, f); int n = vsnprintf(b, sizeof(b), f, a); va_end(a); if (n > 0) bpftime_ubpf_log(b, (size_t)n < sizeof(b) ? (size_t)n : sizeof(b) - 1); return n; }\n#define fprintf bpftime_ubpf_vprintf\n#undef stderr\n#define stderr ((FILE *)0)\n";
+    std::fs::write(out.join("ubpf_config.h"), LOG).unwrap();
     let include = format!("-I{}", out.display());
-    let mut flags = vec!["-I../../third_party/ubpf/vm/inc", &include];
+    let mut flags = vec!["-DNDEBUG", "-I../../third_party/ubpf/vm/inc", &include];
     if std::env::var("CARGO_CFG_TARGET_OS").unwrap() == "macos" {
         flags.push("-I../../third_party/ubpf/vm/compat/macos");
     }

@@ -13,15 +13,12 @@ impl Drop for OwnedError {
     }
 }
 
-type ErrorPrint = unsafe extern "C" fn(Ptr, Str, ...) -> i32;
-
 extern "C" {
     pub(super) fn free(p: Ptr);
-    fn ubpf_error(fmt: Str, ...) -> Diagnostic;
+    fn ubpf_error(fmt: Str, ...) -> Option<NonNull<c_char>>;
     fn ubpf_create() -> Option<Backend>;
     fn ubpf_destroy(vm: Backend);
     fn ubpf_toggle_bounds_check(vm: Backend, enabled: bool) -> bool;
-    fn ubpf_set_error_print(vm: Backend, print: ErrorPrint);
     fn ubpf_register_data_bounds_check(vm: Backend, ctx: Ptr, check: BoundsFn) -> i32;
     fn ubpf_set_unwind_function_index(vm: Backend, idx: u32) -> i32;
     fn ubpf_exec(vm: Backend, mem: Ptr, len: usize, out: NonNull<u64>) -> i32;
@@ -30,12 +27,7 @@ extern "C" {
     fn ubpf_load(vm: Backend, code: *const Insn, len: u32, error: &mut Option<OwnedError>) -> i32;
     fn ubpf_set_instruction_limit(vm: Backend, limit: u32, prev: Option<&mut u32>) -> i32;
     fn ubpf_set_jit_code_size(vm: Backend, size: usize) -> i32;
-    fn ubpf_compile(vm: Backend, error: &mut Option<OwnedError>) -> Jit;
-}
-
-// Never send interpreter faults to the host process's stderr by default.
-unsafe extern "C" fn silent(_: Ptr, _: Str, _: ...) -> i32 {
-    0
+    fn ubpf_compile(vm: Backend, error: &mut Option<OwnedError>) -> Option<Entry>;
 }
 
 impl Drop for Vm {
@@ -45,11 +37,25 @@ impl Drop for Vm {
     }
 }
 
+static ERROR_LOG: AtomicPtr<()> = AtomicPtr::new(null_mut());
+
+/// Route uBPF diagnostics into a caller-supplied log sink (e.g. runtime's shared log ring).
+pub fn set_error_log(sink: fn(&[u8])) {
+    ERROR_LOG.store(sink as *mut (), Release);
+}
+
+#[no_mangle]
+unsafe extern "C" fn bpftime_ubpf_log(s: *const u8, n: usize) {
+    if let Some(f) = NonNull::new(ERROR_LOG.load(Acquire)).filter(|_| !s.is_null() && n != 0) {
+        let sink: fn(&[u8]) = unsafe { core::mem::transmute(f.as_ptr()) };
+        sink(unsafe { core::slice::from_raw_parts(s, n) }.trim_ascii_end());
+    }
+}
+
 fn create(name: Option<&CStr>) -> Option<*mut Vm> {
-    check(name == Some(Vm::NAME))?;
+    (name == Some(Vm::NAME)).then_some(())?;
     let (slot, storage) = claim(&VMS)?;
     let raw = unsafe { ubpf_create() }?;
-    unsafe { ubpf_set_error_print(raw, silent) };
     unsafe { ubpf_set_instruction_limit(raw, 1_000_000, None) };
     // The claim grants exclusive storage and moves into the initialized VM.
     let vm = Vm {
@@ -94,20 +100,24 @@ fn fail(out: ErrorOut, reason: Result<&str, PatchError>, rc: i32) -> i32 {
     rc
 }
 
+fn load_error(no_vm: bool, no_code: bool, n: usize) -> Option<(&'static str, i32)> {
+    Some(match (no_vm, no_code, n) {
+        (true, _, _) => ("VM instance is null", -1),
+        (_, true, _) => ("Null bytecode", -1),
+        (_, _, 0) => ("Empty program", -22),
+        (_, _, n) if !n.is_multiple_of(8) => ("Length of code must be a multiple of 8", -1),
+        (_, _, n) if n / 8 > MAX_INSNS => ("Too many instructions (max 65535)", -1),
+        _ => return None,
+    })
+}
+
 /// # Safety: If non-null, `vm` is exclusively owned and `code` is readable for `len` bytes.
 #[no_mangle]
 pub unsafe extern "C" fn ebpf_load(vm: *mut Vm, code: *const u8, len: u32, err: ErrorOut) -> i32 {
-    let (n, vm) = (len as usize, unsafe { vm.as_mut() });
-    match (vm, code.is_null(), n) {
-        (None, _, _) => fail(err, Ok("VM instance is null"), -1),
-        (_, true, _) => fail(err, Ok("Null bytecode"), -1),
-        (_, _, 0) => fail(err, Ok("Empty program"), -22),
-        (_, _, n) if !n.is_multiple_of(8) => {
-            fail(err, Ok("Length of code must be a multiple of 8"), -1)
-        }
-        (_, _, n) if n / 8 > MAX_INSNS => fail(err, Ok("Too many instructions (max 65535)"), -1),
-        (Some(vm), _, n) => vm.load(unsafe { insns(code.cast(), n / 8) }, err),
+    if let Some((msg, rc)) = load_error(vm.is_null(), code.is_null(), len as usize) {
+        return fail(err, Ok(msg), rc);
     }
+    unsafe { (*vm).load(insns(code.cast(), len as usize / 8), err) }
 }
 
 /// # Safety: If non-null, `vm` must be valid, `out` writable, and `mem` valid for `len` bytes.
@@ -162,7 +172,7 @@ impl Vm {
         words
             .iter_mut()
             .zip(code)
-            .for_each(|(dst, &raw)| *dst = Insn::from_bytes(raw));
+            .for_each(|(d, &r)| *d = Insn::from_bytes(r));
         if let Err(reason) = self.helpers.patch(words) {
             return fail(error, Err(reason), -22);
         }
@@ -177,7 +187,7 @@ impl Vm {
     // Compilation is serialized by the VM owner. It only writes the opaque
     // backend's JIT buffer size, result and code mapping, which ubpf_exec
     // never reads. The Rust Vm can stay shared with interpreter callbacks.
-    pub fn compile(&self) -> Jit {
+    pub fn compile(&self) -> Option<Entry> {
         // Retry only the buffer-size diagnostic, from 64 KiB through 4 MiB.
         for shift in 16..=22 {
             let mut err = None;
@@ -186,7 +196,8 @@ impl Vm {
             if jit.is_some() || shift == 22 {
                 return jit;
             }
-            check(unsafe { CStr::from_ptr(err?.0.as_ptr()) } == c"Target buffer too small")?;
+            (unsafe { CStr::from_ptr(err?.0.as_ptr()) } == c"Target buffer too small")
+                .then_some(())?;
         }
         None
     }

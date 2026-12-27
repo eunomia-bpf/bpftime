@@ -10,7 +10,7 @@ use core::cell::UnsafeCell;
 use core::ffi::{c_char, c_void, CStr};
 use core::mem::MaybeUninit;
 use core::ptr::{null_mut, NonNull};
-use core::sync::atomic::{AtomicBool, Ordering::*};
+use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering::*};
 
 #[cfg(any(feature = "std", panic = "unwind"))]
 extern crate std;
@@ -37,11 +37,9 @@ type Ptr = *mut c_void;
 type Str = *const c_char;
 type Backend = NonNull<c_void>;
 type BoundsFn = Option<extern "C" fn(Ptr, u64, u64) -> bool>;
-type Diagnostic = Option<NonNull<c_char>>;
 // A C caller need not initialize the diagnostic slot before passing it in.
-type ErrorOut<'a> = Option<&'a mut MaybeUninit<Diagnostic>>;
+type ErrorOut<'a> = Option<&'a mut MaybeUninit<Option<NonNull<c_char>>>>;
 pub type Entry = unsafe extern "C" fn(Ptr, usize) -> u64;
-type Jit = Option<Entry>;
 type Resolve<T = u32> = Option<extern "C" fn(T) -> u64>;
 
 #[derive(Default)]
@@ -51,10 +49,6 @@ struct Lddw {
     val: Resolve<u64>,
     var: Resolve,
     code: Resolve,
-}
-
-fn check(valid: bool) -> Option<()> {
-    valid.then_some(())
 }
 
 // A slot stays reserved from before initialization until its last use.
@@ -74,7 +68,7 @@ const fn slot<T>(value: T) -> Slot<T> {
 // needs to acquire the previous owner's writes.
 fn claim<T>(pool: &'static [Slot<T>]) -> Option<(Claim, NonNull<T>)> {
     pool.iter().find_map(|Slot(taken, storage)| {
-        check(!taken.load(Relaxed))?;
+        (!taken.load(Relaxed)).then_some(())?;
         taken.compare_exchange(false, true, Acquire, Relaxed).ok()?;
         Some((Claim(taken), NonNull::new(storage.get())?))
     })
