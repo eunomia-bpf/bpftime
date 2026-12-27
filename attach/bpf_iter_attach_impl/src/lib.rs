@@ -20,27 +20,18 @@
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 use bpftime_perf_event::os::{copy, ids, number, proc_file, read, same_uid};
-use bpftime_runtime::linux::{
-    self, fcntl, getrandom, memfd_create, pidfd_send_signal, ppoll, pwrite, with_anon,
-    with_sealed_map, OwnedFd,
-};
 use bpftime_runtime::sys::abi::{F_ADD_SEALS, MFD_CLOEXEC, POLLIN};
 use bpftime_runtime::{
-    btf::ITER_TASK, maps, publish_prog, return_if, verify_iter, visit_clients, IterProg,
-    TaskStruct, CAP,
+    btf::ITER_TASK, linux, maps, publish_prog, return_if, some_or_return, status, verify_iter,
+    visit_clients, IterProg, TaskStruct, CAP,
 };
-use core::{
-    ffi::CStr,
-    sync::atomic::{AtomicU64, Ordering::*},
-};
+use core::ffi::CStr;
+use core::sync::atomic::{AtomicU64, Ordering::*};
 
 const PROGRAM: i32 = i32::MIN;
-const MAX_CODE: usize = (1 << 20) * 8;
 // Sealed memfd header: [0..8] process nonce, [8..12] selector target,
 // [12..52] NUL-terminated program name, [52..56] 8-byte alignment pad.
 const HDR: usize = 56;
-// F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE.
-const ALL_SEALS: isize = 0x0F;
 static NONCE: AtomicU64 = AtomicU64::new(0);
 static SESSION: AtomicU64 = AtomicU64::new(0);
 
@@ -48,7 +39,7 @@ fn nonce() -> u64 {
     let v = NONCE.load(Acquire);
     return_if!(v != 0, v);
     let mut b = [0u8; 8];
-    let _ = getrandom(&mut b);
+    let _ = linux::getrandom(&mut b);
     let r = u64::from_ne_bytes(b) | 1;
     NONCE
         .compare_exchange(0, r, AcqRel, Acquire)
@@ -60,7 +51,7 @@ fn pwrite_all(fd: i32, chunks: &[&[u8]]) -> Result<(), i32> {
     let mut off = 0;
     for &(mut data) in chunks {
         while !data.is_empty() {
-            match pwrite(fd, data, off) {
+            match linux::pwrite(fd, data, off) {
                 -4 => {}
                 n @ 1.. => (data, off) = (&data[n as usize..], off + n as usize),
                 n => return Err(if n == 0 { -5 } else { n as i32 }),
@@ -71,50 +62,35 @@ fn pwrite_all(fd: i32, chunks: &[&[u8]]) -> Result<(), i32> {
 }
 
 // Write header + payload into a fresh memfd and seal against all mutations.
-fn seal_blob(fd: i32, tag: i32, name: &[u8], payload: &[u8]) -> Result<(), i32> {
+fn seal_blob(fd: i32, tag: i32, name: &[u8], payload: &[u8]) -> Result<i32, i32> {
     let (mut hdr, n) = ([0u8; HDR], name.len().min(39));
     hdr[..8].copy_from_slice(&nonce().to_ne_bytes());
     hdr[8..12].copy_from_slice(&tag.to_ne_bytes());
     hdr[12..12 + n].copy_from_slice(&name[..n]);
     pwrite_all(fd, &[&hdr, payload])?;
-    let rc = fcntl(fd, F_ADD_SEALS as usize, ALL_SEALS);
-    (rc >= 0).then_some(()).ok_or(rc as i32)
+    // F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE.
+    let rc = linux::fcntl(fd, F_ADD_SEALS as usize, 0x0F);
+    (rc >= 0).then_some(fd).ok_or(rc as i32)
 }
 
 // Pin fd via F_DUPFD_CLOEXEC, verify seals before stat(), verify process nonce, and map read-only.
-fn with_sealed_blob<T>(
+fn with_sealed_blob(
     fd: i32,
-    max_payload: usize,
-    f: impl FnOnce(i32, &CStr, &[u8]) -> Result<T, i32>,
-) -> Result<T, i32> {
-    with_sealed_map(fd, HDR.saturating_add(max_payload), |blob| {
-        let bad = blob.len() <= HDR || blob[..8] != nonce().to_ne_bytes() || blob[51] != 0;
+    prog: bool,
+    f: impl FnOnce(i32, &CStr, &[u8]) -> Result<i32, i32>,
+) -> i32 {
+    let r = linux::with_sealed_map(fd, HDR + (1 << 20) * 8, |blob| {
+        let bad = blob.len() <= HDR
+            || !blob.len().is_multiple_of(8)
+            || blob[..8] != nonce().to_ne_bytes()
+            || blob[51] != 0;
         return_if!(bad, Err(-38));
         let tag = i32::from_ne_bytes([blob[8], blob[9], blob[10], blob[11]]);
+        return_if!((tag == PROGRAM) != prog, Err(-38));
         let name = CStr::from_bytes_until_nul(&blob[12..52]).map_err(|_| -38)?;
         f(tag, name, &blob[HDR..])
-    })?
-}
-
-fn pidfd_alive(fd: i32) -> Result<(), i32> {
-    // Retry EINTR once. ENOSYS is reserved for forwarding unsupported links.
-    let probe = |f: fn(i32) -> isize| {
-        let r = match f(fd) {
-            -4 => f(fd),
-            r => r,
-        };
-        if r == -38 {
-            -95
-        } else {
-            r as i32
-        }
-    };
-    // pidfd_send_signal(fd, 0) checks the original task even if fdinfo shows its old PID.
-    let r = probe(|f| pidfd_send_signal(f, 0));
-    return_if!(!matches!(r, 0 | -1), Err(r));
-    // An unreaped zombie still accepts signal 0, and its pidfd is readable.
-    let r = probe(|f| ppoll(f, POLLIN as i16));
-    (r == 0).then_some(()).ok_or(if r < 0 { r } else { -3 })
+    });
+    r.flatten().unwrap_or_else(|e| e)
 }
 
 // Copy caller-provided bytes through process_vm_readv so bad addresses fail with EFAULT.
@@ -126,12 +102,11 @@ fn from_caller(src: u64, dst: &mut [u8]) -> Result<(), i32> {
 
 // Validate a private copy of caller bytecode, seal into fd, and publish to runtime.
 pub fn load(fd: i32, btf: u32, code: u64, count: u32, name: &CStr) -> i32 {
-    let n = count as usize;
     return_if!(btf != ITER_TASK, -38);
-    return_if!(n == 0 || n > 1 << 20, -22);
-    let r = with_anon(n * 8, |bytes| {
+    return_if!(count == 0 || count > 1 << 20, -22);
+    let r = linux::with_anon(count as usize * 8, |bytes| {
         from_caller(code, bytes)?;
-        let _prog = IterProg::prepare(fd, name, bytes)?;
+        IterProg::prepare(fd, name, bytes)?;
         seal_blob(fd, PROGRAM, name.to_bytes(), bytes)?;
         Ok(publish_prog(fd, bytes, name))
     });
@@ -140,16 +115,12 @@ pub fn load(fd: i32, btf: u32, code: u64, count: u32, name: &CStr) -> i32 {
 
 // Parse `/proc/<pid>/stat` comm (handling embedded spaces/parens) and kernel state bits.
 fn stat(data: &[u8]) -> Option<(&[u8], u32)> {
-    let (l, r) = (
-        data.iter().position(|&b| b == b'(')?,
-        data.iter().rposition(|&b| b == b')')?,
-    );
-    let ch = *data.get(r + 2)?;
-    let idx = b"SDTtXZPI".iter().position(|&c| c == ch);
-    Some((
-        data.get(l + 1..r)?,
-        idx.map_or(0, |i| [1, 2, 0x104, 8, 0x80, 0x80, 0x40, 0x402][i]),
-    ))
+    let l = data.iter().position(|&b| b == b'(')?;
+    let r = data.iter().rposition(|&b| b == b')')?;
+    let ch = data.get(r + 2)?;
+    let st = b"SDTtXZPI".iter().position(|c| c == ch);
+    let bits = st.map_or(0, |i| [1, 2, 0x104, 8, 0x80, 0x80, 0x40, 0x402][i]);
+    Some((data.get(l + 1..r)?, bits))
 }
 
 fn field(line: &[u8], key: &[u8]) -> Option<u64> {
@@ -166,22 +137,17 @@ fn scan(read: impl FnMut(&mut [u8]) -> usize, mut visit: impl FnMut(&[u8]) -> bo
     });
 }
 
-fn fields(file: Option<OwnedFd>, visit: impl FnMut(&[u8]) -> bool) {
-    if let Some(f) = file {
-        scan(|b| f.read(b), visit);
-    }
+fn fields(file: Option<linux::OwnedFd>, visit: impl FnMut(&[u8]) -> bool) {
+    let f = some_or_return!(file);
+    scan(|b| f.read(b), visit);
 }
 
 // Populate the synthetic `TaskStruct` fields readable by `iter/task` programs.
 fn snapshot(pid: i32, tid: i32) -> Option<TaskStruct> {
     let mut buf = [0; 512];
     let (comm, __state) = stat(read(pid, tid, c"stat", &mut buf))?;
-    let mut task = TaskStruct {
-        pid: tid as u32,
-        tgid: pid as u32,
-        __state,
-        ..Default::default()
-    };
+    let mut task = TaskStruct::default();
+    (task.pid, task.tgid, task.__state) = (tid as u32, pid as u32, __state);
     let n = comm.len().min(15);
     task.comm[..n].copy_from_slice(&comm[..n]);
     fields(proc_file(pid, tid, c"status"), |line| {
@@ -189,10 +155,10 @@ fn snapshot(pid: i32, tid: i32) -> Option<TaskStruct> {
         task.nivcsw = field(line, b"nonvoluntary_ctxt_switches:").unwrap_or(task.nivcsw);
         false
     });
-    let s = read(pid, tid, c"schedstat", &mut buf)
+    let w = read(pid, tid, c"schedstat", &mut buf)
         .split(|&b| b == b' ')
         .next();
-    task.se.sum_exec_runtime = s.and_then(|w| number(w, 10)).unwrap_or(0);
+    task.se.sum_exec_runtime = w.and_then(|w| number(w, 10)).unwrap_or(0);
     Some(task)
 }
 
@@ -202,15 +168,29 @@ fn pidfd(fd: u32) -> Result<i32, i32> {
     let (mut num, mut path) = (core::fmt::NumBuffer::new(), [0; 32]);
     let d = fd.format_into(&mut num).as_bytes();
     maps::join(&mut path, &[b"/proc/self/fdinfo/", d]).ok_or(-9)?;
-    let file = OwnedFd::open(CStr::from_bytes_until_nul(&path).map_err(|_| -9)?, 0).ok_or(-9)?;
+    let p = CStr::from_bytes_until_nul(&path).map_err(|_| -9)?;
     let mut res = Err(-22);
-    fields(Some(file), |line| {
+    fields(Some(linux::OwnedFd::open(p, 0).ok_or(-9)?), |line| {
         return_if!(!line.starts_with(b"Pid:"), false);
         let v = field(line, b"Pid:").unwrap_or(0);
         res = i32::try_from(v).ok().filter(|&p| p > 0).ok_or(-3);
         true
     });
-    res.and_then(|pid| pidfd_alive(fd).map(|()| pid))
+    let pid = res?;
+    // Retry EINTR once. ENOSYS is reserved for forwarding unsupported links.
+    let probe = |f: fn(i32) -> isize| {
+        let r = f(fd);
+        match if r == -4 { f(fd) } else { r } {
+            -38 => -95,
+            r => r as i32,
+        }
+    };
+    // pidfd_send_signal(fd, 0) checks the original task even if fdinfo shows its old PID.
+    let r = probe(|f| linux::pidfd_send_signal(f, 0));
+    return_if!(!matches!(r, 0 | -1), Err(r));
+    // An unreaped zombie still accepts signal 0, and its pidfd is readable.
+    let r = probe(|f| linux::ppoll(f, POLLIN as i16));
+    (r == 0).then_some(pid).ok_or(if r < 0 { r } else { -3 })
 }
 
 // Decode `bpf_iter_link_info.task` (`tid`, `pid`, or `pidfd`) from caller memory.
@@ -222,52 +202,45 @@ fn selector(ptr: u64, len: u32) -> Result<i32, i32> {
     from_caller(ptr, dst)?;
     let [tid, pid, pfd, pad] = info.map(u32::from_ne_bytes);
     let n = u8::from(tid != 0) + u8::from(pid != 0) + u8::from(pfd != 0);
-    return_if!(
-        pad != 0 || n > 1 || tid.max(pid) > i32::MAX as u32,
-        Err(-22)
-    );
+    let bad = pad != 0 || n > 1 || tid.max(pid) > i32::MAX as u32;
+    return_if!(bad, Err(-22));
     return_if!(pfd != 0, pidfd(pfd));
     Ok(pid as i32 - tid as i32)
 }
 
 // Seal a link memfd binding a validated iterator program to a task/process selector.
 pub fn link(fd: i32, prog: i32, ptr: u64, len: u32) -> i32 {
-    let r = selector(ptr, len).and_then(|target| {
-        with_sealed_blob(prog, MAX_CODE, |t, name, code| {
-            return_if!(t != PROGRAM || !code.len().is_multiple_of(8), Err(-38));
-            verify_iter(code)?;
-            seal_blob(fd, target, name.to_bytes(), code).map(|()| fd)
-        })
-    });
-    r.unwrap_or_else(|e| e)
+    let target = status!(selector(ptr, len));
+    with_sealed_blob(prog, true, |_, name, code| {
+        verify_iter(code)?;
+        seal_blob(fd, target, name.to_bytes(), code)
+    })
 }
 
 // Positive targets select a thread group, negative targets a single TID.
 // With no target, prefer registered processes, otherwise the caller's effective UID.
 fn visit(target: i32, run: &mut impl FnMut(i32, i32)) {
-    if target < 0 {
-        return fields(proc_file(-target, 0, c"status"), |line| {
-            let p = field(line, b"Tgid:").filter(|&v| v > 0);
-            p.is_some_and(|p| (run(p as i32, -target), true).1)
-        });
-    }
     let mut group = |pid| ids(pid, |tid| run(pid, tid));
-    return_if!(target > 0, group(target));
-    let u = linux::euid();
-    ids(0, |pid| {
-        if same_uid(pid, u) {
-            group(pid)
-        }
-    });
+    if target < 0 {
+        fields(proc_file(-target, 0, c"status"), |line| {
+            let p = some_or_return!(field(line, b"Tgid:").filter(|&v| v > 0), false);
+            run(p as i32, -target);
+            true
+        });
+    } else if target > 0 {
+        group(target);
+    } else if !visit_clients(&mut group) {
+        let u = linux::euid();
+        ids(0, |pid| same_uid(pid, u).then(|| group(pid)));
+    }
 }
 
 // Execute a sealed link against selected tasks and return a readable anonymous memfd.
 pub fn create(fd: i32, flags: u32) -> i32 {
-    let r = with_sealed_blob(fd, MAX_CODE, |target, name, code| {
-        return_if!(target == PROGRAM || !code.len().is_multiple_of(8), Err(-38));
+    with_sealed_blob(fd, false, |target, name, code| {
         return_if!(flags != 0, Err(-22));
         let prog = IterProg::prepare(fd, name, code)?;
-        with_anon(CAP + 8, |out| {
+        linux::with_anon(CAP + 8, |out| {
             let (session, mut seq, mut used, mut rc) = (SESSION.fetch_add(1, Relaxed) + 1, 0, 0, 0);
             let mut run = |pid, tid| {
                 return_if!(rc < 0);
@@ -276,18 +249,15 @@ pub fn create(fd: i32, flags: u32) -> i32 {
                 rc = prog.exec((session, seq), out, &mut used, task.as_mut());
                 seq += 1;
             };
-            if target != 0 || !visit_clients(|pid| ids(pid, |tid| run(pid, tid))) {
-                visit(target, &mut run);
-            }
+            visit(target, &mut run);
             run(0, 0); // EOF, including empty selections.
             return_if!(rc < 0, Err(rc));
-            let file = memfd_create(c"iter/task", MFD_CLOEXEC as usize)?;
+            let file = linux::memfd_create(c"iter/task", MFD_CLOEXEC as usize)?;
             // Fresh anonymous descriptor starts at offset zero; pwrite leaves it there.
             pwrite_all(file.as_raw(), &[&out[..used]])?;
             Ok(file.into_raw())
         })?
-    });
-    r.unwrap_or_else(|e| e)
+    })
 }
 
 #[cfg(test)]
