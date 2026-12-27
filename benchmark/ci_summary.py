@@ -270,7 +270,7 @@ def main():
         with open(args.output_json, "w") as f:
             json.dump(results, f, indent=2, sort_keys=True)
     if args.output_md:
-        with open(args.output_md, "w") as f:
+        with open(args.output_md, "w", encoding="utf-8") as f:
             f.write(markdown)
     else:
         print(markdown)
