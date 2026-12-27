@@ -157,6 +157,12 @@ fn bootstrap_has_no_stdio_imports() {
         b"\0write\0",
         b"\0writev\0",
         b"\0dlerror\0",
+        b"\0exit\0",
+        b"\0_exit\0",
+        b"\0_Exit\0",
+        b"\0abort\0",
+        b"\0__assert_fail\0",
+        b"\0__assert_rtn\0",
     ] {
         assert!(
             !raw.windows(s.len()).any(|w| w == s),

@@ -223,8 +223,25 @@ fn attach(cli: &Path, server: &Path, library: &Path) {
         )
         .into_owned();
         for banned in [
-            "dprintf", "printf", "fprintf", "vprintf", "vfprintf", "vdprintf", "puts", "fputs",
-            "fwrite", "putchar", "write", "stderr", "stdout",
+            "dprintf",
+            "printf",
+            "fprintf",
+            "vprintf",
+            "vfprintf",
+            "vdprintf",
+            "puts",
+            "fputs",
+            "fwrite",
+            "putchar",
+            "write",
+            "stderr",
+            "stdout",
+            "exit",
+            "_exit",
+            "_Exit",
+            "abort",
+            "__assert_fail",
+            "__assert_rtn",
         ] {
             assert!(
                 !syms.lines().any(|l| l
