@@ -124,6 +124,41 @@ impl Drop for Child {
 }
 
 #[test]
+fn pidfd_rejects_exited_and_reaped_tasks() {
+    let pid = unsafe { fork() };
+    if pid == 0 {
+        loop {
+            unsafe { pause() };
+        }
+    }
+    assert!(pid > 0);
+    let child = Child(pid);
+    let pidfd = unsafe { syscall(434, pid as i64, 0i64, 0i64, 0i64, 0i64, 0i64) };
+    assert!(pidfd > 0);
+    let pidfd = unsafe { File::from_raw_fd(pidfd as i32) };
+    let call = |info: [i32; 3]| {
+        bpftime_bpf_iter::link(-1, -1, info.as_ptr() as u64, size_of_val(&info) as u32)
+    };
+    // Alive pidfd passes selector() and reaches prog lookup (-ENOSYS for fd -1).
+    assert_eq!(call([0, 0, pidfd.as_raw_fd()]), -38);
+    assert_eq!(call([0, 0, -1]), -9);
+    assert_eq!(
+        call([0, 0, File::open("/dev/null").unwrap().as_raw_fd()]),
+        -22
+    );
+    // Unreaped zombie must fail with -ESRCH even though signal 0 still succeeds.
+    unsafe {
+        assert_eq!(kill(pid, 9), 0);
+        let mut info = [0u64; 16];
+        assert_eq!(waitid(1, pid, info.as_mut_ptr(), 4 | 0x1000000), 0);
+    }
+    assert_eq!(call([0, 0, pidfd.as_raw_fd()]), -3);
+    // Reaped task must still fail with -ESRCH even on Linux 5.4 where fdinfo keeps Pid:.
+    drop(child);
+    assert_eq!(call([0, 0, pidfd.as_raw_fd()]), -3);
+}
+
+#[test]
 fn live() {
     let Some(server) = env::var_os("BPFTIME_ITER_SERVER") else {
         return;
