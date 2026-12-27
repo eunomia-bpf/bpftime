@@ -73,13 +73,14 @@ macro_rules! tls {
     }}
 }
 
-// Linux syscall numbers on x86-64 and asm-generic (arm64, riscv64).
+// Target Linux syscall dispatch using build.rs-probed numbers from sys::abi.
 #[cfg(target_os = "linux")]
 #[macro_export]
-macro_rules! linux {
-    ($x:literal, $a:literal, $($arg:expr),+) => {
-        $crate::sys::raw(if cfg!(target_arch="x86_64") {$x} else {$a}, [$($arg as usize),+])
-    };
+macro_rules! sys {
+    ($n:ident $(,$a:expr)*) => {{
+        let a = [$($a as usize,)* 0, 0, 0, 0, 0, 0];
+        $crate::sys::raw($crate::sys::abi::$n as usize, [a[0], a[1], a[2], a[3], a[4], a[5]])
+    }};
 }
 
 // Preserve the negative status when a fallible operation reaches an ABI callback.

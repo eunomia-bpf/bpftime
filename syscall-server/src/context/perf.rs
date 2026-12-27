@@ -36,7 +36,7 @@ fn resolve(name: &CStr, out: &mut [Path; 2]) -> Name {
     let link = maps::link(bytes);
     let path = name.as_ptr();
     return_if!(link.is_none() && !bytes.starts_with(utils::PROC_FD), path);
-    match io(Io::Link(name, &mut out[0][..4095])) {
+    match bpftime_runtime::linux::readlink(name, &mut out[0][..4095]) as i64 {
         1.. if out[0][0] == b'/' => {}
         -1 | -13 if link.is_some_and(|l| rootless_map_files::resolve(l, out).is_some()) => {}
         _ => return path,

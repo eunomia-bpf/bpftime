@@ -56,11 +56,7 @@ extern "C" {
 // Guard both ends so a partial copy reaches an inaccessible page.
 pub(crate) unsafe fn pages(count: usize, body: impl FnOnce(usize, usize)) {
     let n = getpagesize() as usize;
-    const ANON: i32 = if cfg!(target_os = "linux") {
-        0x20
-    } else {
-        0x1000
-    };
+    const ANON: i32 = crate::sys::abi::MAP_ANONYMOUS;
     let p = unsafe { mmap(core::ptr::null_mut(), (count + 2) * n, 0, ANON | 2, -1, 0) };
     assert_ne!(p as isize, -1);
     assert_eq!(unsafe { mprotect(p.add(n), count * n, 3) }, 0);

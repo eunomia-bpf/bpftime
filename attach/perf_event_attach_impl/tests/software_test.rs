@@ -322,7 +322,7 @@ fn thread_bases_in_anonymous_and_named_mappings() {
         let maps = std::fs::read("/proc/self/maps").unwrap();
         bpftime_runtime::maps::find(&maps, fs).is_some_and(|(v, _)| unsafe {
             let name = c"tls test".as_ptr();
-            bpftime_runtime::linux!(157, 167, 0x53564d41, 0, v.lo, v.hi - v.lo, name, 0) == 0
+            bpftime_runtime::sys!(SYS_PRCTL, 0x53564d41, 0, v.lo, v.hi - v.lo, name) == 0
         })
     }
     for (workers, named) in [(16, false), (4, true)] {

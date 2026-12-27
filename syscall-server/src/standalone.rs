@@ -14,13 +14,13 @@ pub use log_output::{bpftime_setup_cli_logging, message};
 pub type LogFile = log_output::Output<0>;
 
 type Ptr = *mut c_void;
-const EBADF: i32 = 9;
-const EINVAL: i32 = 22;
-const ENOSPC: i32 = 28;
+use bpftime_runtime::sys::abi::EBADF;
+use bpftime_runtime::sys::os::getpid;
+const EINVAL: i32 = bpftime_runtime::sys::abi::EINVAL as i32;
+const ENOSPC: i32 = bpftime_runtime::sys::abi::ENOSPC as i32;
 
 // The runtime accepts arbitrary descriptor numbers. Returned addresses
 // serve only as opaque identities, never as Rust references.
-use bpftime_runtime::sys::os::getpid;
 #[allow(unsafe_code)]
 unsafe extern "C" {
     safe fn atexit(f: extern "C" fn()) -> i32;

@@ -1,17 +1,14 @@
 // SPDX-License-Identifier: MIT
 use super::platform;
 use crate::TaskStruct;
-use core::{
-    cell::UnsafeCell,
-    ffi::{c_char, c_void},
-    ptr::null_mut,
-    sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering::*},
-};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering::*};
+use core::{cell::*, ffi::*, ptr::*};
+
 pub(crate) const SUPPORTED: bool = cfg!(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ));
-pub(crate) fn tp() -> u64 {
+pub fn tp() -> u64 {
     #[cfg(target_os = "linux")]
     unsafe {
         let p: u64;
@@ -34,21 +31,14 @@ pub(crate) const SIZE: usize = 65536;
 pub static ZERO_STACK: [u64; SIZE / 8] = [0; SIZE / 8];
 
 // C layout in attach_callback.h.
-#[repr(C)]
-pub struct Callbacks {
-    pub ip: usize,
-    pub depth: u32,
-    pub suppressed: bool,
-    pub generation: u64,
-    pub signal_depth: u32,
-}
+record! { Callbacks { ip: usize, depth: u32, suppressed: bool, generation: u64, signal_depth: u32 } }
 
 pub(crate) struct Process {
     pub pid: AtomicU32,
     pub host_pid: AtomicU32,
     pub comm: AtomicPtr<c_char>,
     #[cfg(any(test, target_os = "linux"))]
-    pub path: UnsafeCell<[c_char; 4097]>,
+    pub path: UnsafeCell<[u8; 4097]>,
     pub cgroup: AtomicU64,
     pub dev: AtomicU64,
     pub ino: AtomicU64,
@@ -94,10 +84,10 @@ pub(crate) struct Local {
     scratch: UnsafeCell<i32>,
     execution: platform::Tls,
     pub(crate) callbacks: UnsafeCell<Callbacks>,
-    pub(crate) ctx: core::cell::Cell<CallbackCtx>,
-    override_val: core::cell::Cell<(u8, u64)>,
+    pub(crate) ctx: Cell<CallbackCtx>,
+    override_val: Cell<(u8, u64)>,
     pub(crate) leases: AtomicPtr<c_void>,
-    pub(crate) fork: core::cell::Cell<(bool, bool)>,
+    pub(crate) fork: Cell<(bool, bool)>,
 }
 pub(crate) struct ThreadSlot {
     pub(crate) owner: AtomicU64,
@@ -109,36 +99,17 @@ pub(crate) static THREADS: [ThreadSlot; 16384] = [const { unsafe { core::mem::ze
 
 // A fresh TLS guard distinguishes a recycled thread pointer from a nested
 // callback. A signal interrupting the initial claim must skip tracing.
-#[cfg(target_os = "linux")]
-core::arch::global_asm!(
-    ".pushsection .tbss,\"awT\",%nobits",
-    ".balign 8",
-    ".hidden bpftime_guard",
-    ".global bpftime_guard",
-    ".type bpftime_guard,%tls_object",
-    ".size bpftime_guard,8",
-    "bpftime_guard:",
-    ".zero 8",
-    ".popsection"
-);
-#[cfg(target_os = "macos")]
-core::arch::global_asm!(
-    ".tbss _bpftime_guard_data, 8, 3",
-    ".section __DATA,__thread_vars,thread_local_variables",
-    ".p2align 3",
-    ".private_extern _bpftime_guard",
-    "_bpftime_guard:",
-    ".quad __tlv_bootstrap, 0, _bpftime_guard_data",
-    ".text"
-);
+// The hidden initial-exec TLS symbol `bpftime_guard` is compiled by build.rs.
 #[inline]
 pub(crate) fn slot() -> Option<(&'static Local, &'static AtomicU64)> {
     // Only this thread and its signal handlers see the aligned TLS word.
     let guard = unsafe { &*crate::tls!("bpftime_guard", AtomicPtr<ThreadSlot>) };
-    let p = guard.load(Acquire);
-    let p = if p.is_null() { claim(guard) } else { p };
+    let p = match guard.load(Acquire) {
+        p if p.is_null() => claim(guard),
+        p => p,
+    };
     // Only a claimed slot can be dereferenced, including after a lost claim.
-    return_if!(p == core::ptr::dangling_mut(), None);
+    return_if!(p == dangling_mut(), None);
     let slot = unsafe { p.as_ref()? };
     Some((unsafe { &*slot.state.get() }, &slot.owner))
 }
@@ -155,49 +126,46 @@ fn next_owner(old: u64, tid: u32) -> u64 {
 // null, or the in-progress/disabled sentinel.
 #[cold]
 fn claim(guard: &AtomicPtr<ThreadSlot>) -> *mut ThreadSlot {
-    if let Err(p) = guard.compare_exchange(null_mut(), core::ptr::dangling_mut(), Acquire, Acquire)
-    {
+    if let Err(p) = guard.compare_exchange(null_mut(), dangling_mut(), Acquire, Acquire) {
         return p;
     }
-    let key = core::ptr::from_ref(guard) as usize;
+    let key = from_ref(guard) as usize;
     #[cfg(target_os = "linux")]
     let tid = super::os::tid();
     #[cfg(target_os = "linux")]
     return_if!(tid as i32 <= 0, null_mut());
     // Darwin claims by TLS address and leaves TID lookup lazy.
-    #[cfg(target_os = "macos")]
-    let tid = 0;
-    let first = ((key >> 12) ^ (key >> 3)) % THREADS.len();
-    let (before, after) = THREADS.split_at(first);
+    let (before, after) = THREADS.split_at(((key >> 12) ^ (key >> 3)) % THREADS.len());
     for slot in after.iter().chain(before) {
-        let tag = &slot.owner;
-        let old = tag.load(Acquire);
+        let old = slot.owner.load(Acquire);
         #[cfg(target_os = "linux")]
-        let next = {
-            // Only ESRCH proves death. Compare the generation too in case
-            // another claimant recycled this TID during tgkill.
-            if old != 0 && (old as u32 == tid || !super::os::thread_dead(old as u32)) {
-                continue;
-            }
+        // Only ESRCH proves death. Compare the generation too in case
+        // another claimant recycled this TID during tgkill.
+        let next = if old == 0 || (old as u32 != tid && super::os::thread_dead(old as u32)) {
             next_owner(old, tid)
+        } else {
+            continue;
         };
         #[cfg(target_os = "macos")]
-        let next = match old {
-            0 => key as u64,
-            _ if old == key as u64 => old,
-            _ => continue,
-        };
-        if tag.compare_exchange(old, next, AcqRel, Relaxed).is_err() {
+        let next = if old == 0 || old == key as u64 {
+            key as u64
+        } else {
             continue;
+        };
+        if slot
+            .owner
+            .compare_exchange(old, next, AcqRel, Relaxed)
+            .is_ok()
+        {
+            let p = slot.state.get();
+            unsafe {
+                p.write_bytes(0, 1);
+                (*p).execution.init();
+            }
+            let slot_ptr = from_ref(slot).cast_mut();
+            guard.store(slot_ptr, Release);
+            return slot_ptr;
         }
-        let p = slot.state.get();
-        unsafe {
-            p.write_bytes(0, 1);
-            (*p).execution.init();
-        }
-        let slot_ptr = core::ptr::from_ref(slot).cast_mut();
-        guard.store(slot_ptr, Release);
-        return slot_ptr;
     }
     // At live capacity, keep this guard disabled to avoid scanning on every event.
     null_mut()
@@ -216,7 +184,7 @@ pub(crate) fn fill_slots() {
     }
     let exhausted = AtomicPtr::new(null_mut());
     assert!(claim(&exhausted).is_null());
-    assert_eq!(exhausted.load(Acquire), core::ptr::dangling_mut());
+    assert_eq!(exhausted.load(Acquire), dangling_mut());
 }
 pub fn tls() -> *mut ThreadState {
     local().map_or(null_mut(), |t| t.helpers.get())
@@ -225,21 +193,15 @@ pub fn current() -> u64 {
     return_if!(!SUPPORTED, 0);
     // The active callback owns both the task bytes and the optional sample.
     unsafe {
-        // External CO-RE offsets may extend beyond the compact task.
         return_if!((*crate::config_ptr()).external_btf, 0);
-        let t = tls();
-        return_if!(t.is_null(), 0);
-        let p = &raw mut (*t).task;
-        let id = crate::identity();
-        let base = (*t).sample.as_ref().map_or_else(tp, |s| s.fsbase);
-        (*p).pid = id as u32;
-        (*p).tgid = (id >> 32) as u32;
-        (*p).thread.fsbase = base;
-        (*p).thread.uw.tp_value = base;
-        (*p).stack = ZERO_STACK.as_ptr() as usize;
-        (*p).group_leader = p as usize;
-        crate::comm((&raw mut (*p).comm).cast(), 16);
-        p as u64
+        let t = some_or_return!(tls().as_mut(), 0);
+        let (id, p) = (crate::identity(), &mut t.task);
+        let base = t.sample.as_ref().map_or_else(tp, |s| s.fsbase);
+        (p.pid, p.tgid) = (id as u32, (id >> 32) as u32);
+        (p.thread.fsbase, p.thread.uw.tp_value) = (base, base);
+        (p.stack, p.group_leader) = (ZERO_STACK.as_ptr() as usize, from_mut(p) as usize);
+        crate::comm(p.comm.as_mut_ptr().cast(), 16);
+        p.group_leader as u64
     }
 }
 pub fn execution() -> Option<&'static platform::Tls> {
@@ -277,9 +239,10 @@ pub fn with_callback_context<C: 'static, R>(f: impl FnOnce(&C) -> R) -> Option<R
     (tag?() == core::any::TypeId::of::<C>()).then(|| f(unsafe { &*ptr.cast::<C>() }))
 }
 pub fn set_override(value: u64) -> i32 {
-    let Some(t) = local().filter(|t| t.override_val.get().0 != 0) else {
-        return -super::EINVAL as i32;
-    };
+    let t = some_or_return!(
+        local().filter(|t| t.override_val.get().0 != 0),
+        -super::EINVAL as i32
+    );
     t.override_val.set((2, value));
     0
 }
@@ -299,19 +262,16 @@ pub fn suppress_callbacks(value: bool) -> bool {
 /// Called only by the child fork handler while the child is single-threaded.
 pub(crate) unsafe fn reset_identity() {
     // The survivor keeps its active callback, execution scope and pinned frames.
-    PROCESS.pid.store(0, Relaxed);
-    PROCESS.host_pid.store(0, Relaxed);
+    let _ = [&PROCESS.pid, &PROCESS.host_pid].map(|a| a.store(0, Relaxed));
+    let _ = [&PROCESS.cgroup, &PROCESS.ino, &PROCESS.dev].map(|a| a.store(0, Relaxed));
     PROCESS.comm.store(null_mut(), Relaxed);
-    PROCESS.cgroup.store(0, Relaxed);
-    PROCESS.ino.store(0, Relaxed);
-    PROCESS.dev.store(0, Relaxed);
     PROCESS.fork_gen.fetch_add(1, Relaxed);
     // Do not claim a parent's slot just to discard it.
     let guard = unsafe { &*crate::tls!("bpftime_guard", AtomicPtr<ThreadSlot>) };
     let survivor = guard.load(Acquire);
     for slot in &THREADS {
         let old = slot.owner.load(Relaxed);
-        if core::ptr::eq(slot, survivor) {
+        if eq(slot, survivor) {
             unsafe { (*slot.state.get()).helpers.get().write_bytes(0, 1) };
             #[cfg(target_os = "linux")]
             slot.owner.store(next_owner(old, super::os::tid()), Relaxed);
@@ -319,5 +279,5 @@ pub(crate) unsafe fn reset_identity() {
             slot.owner.store(0, Relaxed);
         }
     }
-    let _ = guard.compare_exchange(core::ptr::dangling_mut(), null_mut(), Release, Relaxed);
+    let _ = guard.compare_exchange(dangling_mut(), null_mut(), Release, Relaxed);
 }

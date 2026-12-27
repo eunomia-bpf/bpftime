@@ -26,16 +26,15 @@ pub(super) fn resolve(
     let mut digits = core::fmt::NumBuffer::new();
     let pid = utils::decimal(u32::try_from(pid).ok()?, &mut digits);
     let base = join(path, &[b"/proc/", pid])?;
-    append(path, base, b"/maps")?;
-    let file = {
-        let fd = open_cstr(cstr(path)?, 0, 0).ok()?;
-        maps::scan_range(range, logical, |buf| fd.read(buf).unwrap_or(0))?
-    };
+    join(path.get_mut(base..)?, &[b"/maps"])?;
+    let fd = open_cstr(cstr(path)?, 0, 0).ok()?;
+    let file = maps::scan_range(range, logical, |buf| fd.read(buf).unwrap_or(0))?;
+    drop(fd);
     let name = cstr(logical)?;
     join(path.get_mut(base..)?, &[b"/root", name.to_bytes()])?;
-    let stat = |p| Stat::path(p, 0).map(|s| bpftime_runtime::linux::stat_id(&s.0));
+    let st = |p| stat(AT_FDCWD as i32, p, 0).map(|s| bpftime_runtime::linux::stat_id(&s));
     let root = cstr(path)?;
-    let local = pick_file(file, stat(root), || stat(name).ok())?;
+    let local = pick_file(file, st(root), || st(name).ok())?;
     Some((name, if local { name } else { root }))
 }
 

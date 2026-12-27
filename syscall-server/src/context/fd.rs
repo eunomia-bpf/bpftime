@@ -2,9 +2,9 @@
 //! Each live handle reserves a host descriptor. Links retain their
 //! programs, which in turn retain the maps used by their instructions.
 use super::*;
+use bpftime_runtime::sys::abi::F_DUPFD_CLOEXEC as DUP_CLOEXEC;
 use core::sync::atomic::{fence, AtomicU64};
 static DEFERRED: [AtomicU64; 1 << 14] = [const { AtomicU64::new(0) }; 1 << 14];
-const DUP_CLOEXEC: i32 = 1030;
 
 // Internal reservations bypass both the preload hooks and the listener.
 pub(super) fn release(fd: i32) {
@@ -125,7 +125,7 @@ fn referenced(fd: i32) -> bool {
 }
 pub(super) fn close_handle(fd: i32, worker: bool) -> i32 {
     let host = || {
-        return_if!(worker, io(Io::Close(fd.into())) as i32);
+        return_if!(worker, bpftime_runtime::sys::close(fd));
         native(unsafe { close::call(fd) })
     };
     return_if!(!worker && (fd < 0 || pass_through()), host());
@@ -207,4 +207,3 @@ pub(super) fn dup(fd: i32, args: Option<(i32, i64)>) -> Option<i32> {
         min = i64::from(to) + 1;
     }
 }
-pub(super) const MEMFD: i64 = if X86 { 319 } else { 279 };

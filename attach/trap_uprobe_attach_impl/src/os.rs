@@ -3,11 +3,9 @@
 //! Linux LP64 interfaces used by the trap backend.
 use super::Ptr;
 pub use bpftime_runtime::linux::{
-    flush_icache, getpagesize, mprotect, raise, EEXIST, EINVAL, EIO, ENOENT, EOPNOTSUPP,
+    flush_icache, getpagesize, mprotect, raise, sigaction, EEXIST, EINVAL, EIO, ENOENT, EOPNOTSUPP,
 };
-pub const PROT_READ: i32 = 1;
-pub(crate) const PROT_WRITE: i32 = 2;
-pub(crate) const PROT_EXEC: i32 = 4;
+pub use bpftime_runtime::sys::abi::{PROT_EXEC, PROT_READ, PROT_WRITE};
 pub(crate) const SIGTRAP: i32 = 5;
 pub(crate) const SIG_DFL: usize = 0;
 pub(crate) const SIG_IGN: usize = 1;
@@ -45,8 +43,6 @@ pub(crate) struct UContext {
     fault_address: u64,
     pub regs: super::arch::Gprs,
 }
-
-pub use bpftime_runtime::linux::sigaction;
 
 #[cfg(test)]
 pub(crate) use bpftime_runtime::linux::EBUSY;
