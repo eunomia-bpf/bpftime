@@ -97,17 +97,7 @@ impl Manager {
             hook: RefCell::new(Some(Rc::new(hook))),
         });
         let data = Rc::as_ptr(&p) as usize;
-        let rc = with_attach_writer(|g| {
-            BACKEND
-                .attach(
-                    g,
-                    bpftime_runtime::Callback::Fn(run, data),
-                    addr as usize,
-                    kind,
-                )
-                .unwrap_or_else(|e| e)
-        })
-        .unwrap_or(-os::EBUSY);
+        let rc = probes::attach_cb(addr as usize, kind, Callback::Fn(run, data));
         if rc >= 0 {
             p.id.set(rc);
             self.probes.borrow_mut().push(p);
@@ -355,13 +345,9 @@ fn manager_lifetime() {
     let _guard = REGISTRY.lock().unwrap();
     let p = sum as Ptr;
     let m = Rc::<Manager>::default();
-    assert!([ENTRY, RETURN, OVERRIDE].into_iter().all(|k| {
-        with_attach_writer(|g| {
-            BACKEND
-                .attach(g, bpftime_runtime::Callback::Fn(run, 0), 0, k)
-                .unwrap_or_else(|e| e)
-        }) == Some(-22)
-    }));
+    assert!([ENTRY, RETURN, OVERRIDE]
+        .into_iter()
+        .all(|k| probes::attach_cb(0, k, Callback::Fn(run, 0)) == -22));
     assert_eq!(sum(41, 1), 42);
     let owner = Rc::downgrade(&m);
     let result = Rc::new(Cell::new(0));
