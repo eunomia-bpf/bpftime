@@ -86,8 +86,8 @@ patch for reuse. Call `bpftime_inline_hook::reclaim_quiescent()` only after
 excluding all target-page execution, parked calls, signal handlers and
 pending returns. Otherwise leave disabled patches resident.
 
-Entry-only calls reserve no return frame. Adding a leave probe enables
-return tracking without repatching. Nonlocal unwinding through a pending
-return probe is unsupported. On x86, active shadow stacks prevent installing
-return probes.
+Entry-only calls reserve no return frame; leave probes automatically use
+`IH_STACK_FRAME` (standard 16-byte ABI frame for SP/FP/PC DWARF unwinders) on
+statically proven register-only targets and zero-byte entry SP shift otherwise.
+Nonlocal unwinding through a pending return probe is unsupported; shadow stacks block x86 returns.
 See the [integration limits](../third_party/bpftime-inline-hook/docs/bpftime-integration.md).
