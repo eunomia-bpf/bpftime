@@ -73,9 +73,9 @@ impl Map {
             _ => Some(total),
         }
     }
-    fn view<T>(&self, imported: bool, action: impl FnOnce(&device::View) -> T) -> Option<T> {
+    pub(crate) fn view<T>(&self, imported: bool, f: impl FnOnce(&device::View) -> T) -> Option<T> {
         if !self.retired.load(Acquire) {
-            let res = device::with_view(self, imported, action);
+            let res = device::with_view(self, imported, f);
             return_if!(!self.retired.load(Acquire), res);
         }
         device::release(self.slot, self.token);

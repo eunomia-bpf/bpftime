@@ -105,15 +105,13 @@ impl Mapping {
                     len: total,
                     offset: 0,
                 };
-                let v2 = api
+                let pin_v2 = api
                     .pin_v2
                     .and_then(|p| output(|o| unsafe { p(ctx, base, total, 0, o) }));
-                r.handle =
-                    v2.or_else(|| output(|o| unsafe { (api.pin)(ctx, base, total, 0, 0, o) }))?;
-                return_if!(
-                    unsafe { (api.map)(ctx, r.handle, &mut r.bar, total) } != 0 || r.bar == 0,
-                    None
-                );
+                r.handle = pin_v2
+                    .or_else(|| output(|o| unsafe { (api.pin)(ctx, base, total, 0, 0, o) }))?;
+                r.bar = output(|b| unsafe { (api.map)(ctx, r.handle, b, total) })
+                    .filter(|&b| b != 0)?;
                 let info = output(|i| unsafe { (api.info)(ctx, r.handle, i) })?;
                 r.offset = base.checked_sub(info.0[0])? as usize;
                 (r.offset.checked_add(total)? <= info.0[1] as usize).then_some(r)
