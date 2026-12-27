@@ -25,6 +25,23 @@ unsafe extern "C" {
     fn dlsym(handle: Ptr, name: Str) -> Ptr;
     fn dlclose(handle: Ptr) -> i32;
     fn malloc(n: usize) -> Ptr;
+    #[cfg(target_os = "linux")]
+    fn free(p: Ptr);
+    #[cfg(target_os = "linux")]
+    fn pthread_attr_init(attr: *mut [usize; 8]) -> i32;
+    #[cfg(target_os = "linux")]
+    fn pthread_attr_destroy(attr: *mut [usize; 8]) -> i32;
+    #[cfg(target_os = "linux")]
+    fn pthread_attr_setstacksize(attr: *mut [usize; 8], size: usize) -> i32;
+    #[cfg(target_os = "linux")]
+    fn pthread_create(
+        thread: *mut usize,
+        attr: *const [usize; 8],
+        start: extern "C" fn(Ptr) -> Ptr,
+        arg: Ptr,
+    ) -> i32;
+    #[cfg(target_os = "linux")]
+    fn pthread_join(thread: usize, ret: *mut Ptr) -> i32;
     fn gum_symbol_name_from_address(address: Ptr) -> Str;
     #[cfg_attr(target_os = "macos", link_name = "g_free")]
     fn _frida_g_free(p: Str);
@@ -49,6 +66,7 @@ fn main() {
     resolve();
     #[cfg(target_os = "linux")]
     {
+        small_stack();
         mappings();
         failures();
     }
@@ -359,6 +377,45 @@ fn resolve() {
         assert_eq!((res(module, offset), res(module, usize::MAX)), (target, 0));
     }
     assert!(res("", end - 1) != 0 && res("", end) == 0 && res("/missing.so", 0) == 0);
+}
+
+#[cfg(target_os = "linux")]
+fn small_stack() {
+    static HITS: AtomicUsize = AtomicUsize::new(0);
+    fn count(_: usize, _: &mut [u8]) -> Result<u64, i32> {
+        HITS.fetch_add(1, Relaxed);
+        Ok(0)
+    }
+    #[inline(never)]
+    extern "C" fn worker(_: Ptr) -> Ptr {
+        let mut pad = [0u8; 2048];
+        std::hint::black_box(&mut pad[0]);
+        for _ in 0..16 {
+            let p = std::hint::black_box(unsafe { malloc(std::hint::black_box(64)) });
+            assert!(!p.is_null());
+            unsafe { free(p) };
+        }
+        null_mut()
+    }
+    let mut m = Manager::new(false);
+    let ids = [6, 7].map(|k| attach(&mut m, malloc as Ptr, k, count, null_mut()).unwrap());
+    // _SC_THREAD_STACK_MIN (75) is 16 KiB on x86_64 and 128 KiB on aarch64 glibc.
+    let stack = usize::try_from(sys::os::sysconf(75))
+        .unwrap_or(0)
+        .max(16 * 1024);
+    let mut attr = [0usize; 8];
+    assert_eq!(unsafe { pthread_attr_init(&mut attr) }, 0);
+    assert_eq!(unsafe { pthread_attr_setstacksize(&mut attr, stack) }, 0);
+    let mut threads = [0usize; 8];
+    for t in &mut threads {
+        assert_eq!(unsafe { pthread_create(t, &attr, worker, null_mut()) }, 0);
+    }
+    assert_eq!(unsafe { pthread_attr_destroy(&mut attr) }, 0);
+    for t in threads {
+        assert_eq!(unsafe { pthread_join(t, null_mut()) }, 0);
+    }
+    ids.into_iter().for_each(|id| m.detach(id).unwrap());
+    assert!(HITS.load(Relaxed) >= 8 * 16 * 2);
 }
 
 #[cfg(target_os = "linux")]

@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 use super::{entry::Handle, *};
-use bpftime_runtime::{maps, Str};
-use core::ffi::CStr;
+use bpftime_runtime::Str;
 
 type Range = [usize; 2]; // GumMemoryRange: base address, size.
 type Visit = extern "C" fn(&&Range, &mut [usize; 3]) -> i32;
