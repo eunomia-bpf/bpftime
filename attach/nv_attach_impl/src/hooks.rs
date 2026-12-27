@@ -217,7 +217,9 @@ mod imp {
                 let s = unsafe { CStr::from_ptr(a(3) as Str) };
                 runtime::write(|r| r.register(a(0), a(1), s, kind == 2));
             }
-            3 => runtime::write(|r| r.end_registration(a(0))),
+            3 => runtime::write(|r| {
+                r.session.registrations.remove(&a(0));
+            }),
             4 | 5 | 18 | 19 => {
                 let w = kind < 18;
                 let (sym, other) = if w { (a(0), a(1)) } else { (a(1), a(0)) };
@@ -292,7 +294,8 @@ mod imp {
                 if kind == 0 {
                     let data = unsafe { ptr.add(1).read_unaligned() };
                     return_if!(result == 0 || data == 0);
-                    return r.begin_registration(result, fatbin(data));
+                    r.session.registrations.entry(result).or_default().0 = Some(fatbin(data));
+                    return;
                 }
                 return_if!(result as i32 != 0);
                 return_if!(kind == 9, r.driver_unload(out));

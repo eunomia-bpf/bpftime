@@ -74,24 +74,17 @@ impl Manager {
     }
 }
 
-pub(super) unsafe extern "C" fn bpftime_uprobe_mapped(_: Ptr, name: Str) -> bool {
-    unsafe { nonempty(name) }.is_none_or(|name| {
-        (0..unsafe { _dyld_image_count() }).any(|i| {
+pub fn is_module_mapped(name: &CStr) -> bool {
+    name.is_empty()
+        || (0..unsafe { _dyld_image_count() }).any(|i| {
             unsafe { nonempty(_dyld_get_image_name(i)) }.is_some_and(|p| same_file(name, p))
         })
-    })
 }
 
-/// # Safety
-/// Supply a valid C string and writable address slot.
-pub unsafe extern "C" fn bpftime_uprobe_parse(_: Ptr, arg: Str, out: *mut Ptr) -> i32 {
-    return_if!(arg.is_null() || out.is_null(), -22);
-    let (arg, out) = unsafe { (CStr::from_ptr(arg), &mut *out) };
-    let result = target::parse(arg, &mut [0; 4096], |module, key| {
+pub fn parse(arg: &CStr) -> Result<usize, i32> {
+    target::parse(arg, &mut [0; 4096], |module, key| {
         let offset = target::decimal(key.to_bytes()).ok_or(-22)?;
         let name = CStr::from_bytes_until_nul(module).map_err(|_| -22)?;
         scan(Some((name, offset))).map(|(pc, _)| pc).ok_or(-2)
-    });
-    *out = result.unwrap_or(0) as Ptr;
-    result.err().unwrap_or(0)
+    })
 }

@@ -76,18 +76,15 @@ pub(crate) struct Code {
 }
 
 impl Code {
-    pub(crate) unsafe fn prepare(
-        addr: usize,
-        old: Option<&'static Self>,
-    ) -> Result<&'static Self, i32> {
+    pub(crate) fn prepare(addr: usize, old: Option<&'static Self>) -> Result<&'static Self, i32> {
         // Repair a failed rollback before reading the instruction again.
         if let Some(code) = old {
             return_if!(code.armed.get(), Ok(code));
             if code.dirty.get() {
-                unsafe { code.write(null_mut()) }?;
+                code.write(null_mut())?;
             }
         }
-        let (insn, prot) = unsafe { decode(addr) }?;
+        let (insn, prot) = decode(addr)?;
         if let Some(code) = old.filter(|code| code.insn == insn) {
             return Ok(code);
         }
@@ -115,7 +112,7 @@ impl Code {
 
     // Track actual instruction and permission state separately. A retry with
     // the right instruction already in place only repairs page permissions.
-    pub(crate) unsafe fn write(&self, calls: *mut Dispatch) -> Result<(), i32> {
+    pub(crate) fn write(&self, calls: *mut Dispatch) -> Result<(), i32> {
         let arm = !calls.is_null();
         // INT3 replaces only the first byte, even when decoding spans two pages.
         let split = (self.addr & (self.size - 1)) + self.insn.len > self.size;
@@ -140,7 +137,7 @@ impl Code {
         if !failed {
             self.calls.store(calls, Release);
         } else if arm && self.armed.get() {
-            let _ = unsafe { self.write(null_mut()) };
+            let _ = self.write(null_mut());
         }
         (!failed).then_some(()).ok_or(-EIO)
     }
@@ -148,7 +145,7 @@ impl Code {
 
 // Keep the permissions from the same scan that bounds the fetch. A split
 // instruction can span distinct mappings, so read each byte independently.
-pub unsafe fn decode(addr: usize) -> Result<(Instruction, [i32; 2]), i32> {
+pub(crate) fn decode(addr: usize) -> Result<(Instruction, [i32; 2]), i32> {
     let (prot, limit) = maps::readable(addr, 4, maps::reader()).ok_or(-EIO)?;
     let valid = addr != 0 && addr.is_multiple_of(arch::ALIGN);
     return_if!(!valid, Err(-EOPNOTSUPP));

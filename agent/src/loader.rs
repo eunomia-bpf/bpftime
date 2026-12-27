@@ -54,14 +54,13 @@ fn dlopen_hook(ctx: Ptr, arm: bool) {
     const MASK: usize = (1usize << SHIFT) - 1;
     static HOOKS: [AtomicI32; 3] = [const { AtomicI32::new(0) }; 3];
     static EPOCH: AtomicUsize = AtomicUsize::new(0);
-    extern "C" fn on_dlopen(phase: Ptr, _: Ptr, _: usize, _: *mut u64) -> i32 {
-        let phase = phase as usize;
+    fn on_dlopen(phase: usize, _: &mut [u8]) -> Result<u64, i32> {
         let fire = phase == 4 || {
-            let state = some_or_return!(unsafe { helper_tls().as_mut() }, 0);
+            let state = some_or_return!(unsafe { helper_tls().as_mut() }, Ok(0));
             let (ep, raw) = (EPOCH.load(Acquire) & MASK, state.dlopen_state);
             let st = if raw >> SHIFT == ep { raw & MASK } else { 0 };
             let steps = [st | 1, (st << 1) & MASK, (st >> 1) & !1];
-            let &next = some_or_return!(steps.get(phase.wrapping_sub(1)), 0);
+            let &next = some_or_return!(steps.get(phase.wrapping_sub(1)), Ok(0));
             state.dlopen_state = (ep << SHIFT) | next;
             phase == 3 && (st & 2) != 0 && next == 0
         };
@@ -72,35 +71,35 @@ fn dlopen_hook(ctx: Ptr, arm: bool) {
                 bpftime_attach_ctx_attach_uninstantiated(CTX.load(Acquire))
             });
         }
-        0
+        Ok(0)
     }
     return_if!(!cfg!(target_os = "linux") || ctx.is_null() || !arm && HOOKS[0].load(Acquire) == 0);
-    with_backend_ops(ctx, 7, |ops, obj| {
-        let disarm = || {
-            let Some(detach) = ops.detach else { return };
-            for raw in HOOKS.iter().map(|s| s.swap(0, AcqRel)).filter(|&r| r > 0) {
-                _ = unsafe { detach(obj, raw - 1) };
-            }
-        };
-        return_if!(arm && HOOKS[0].load(Acquire) != 0);
-        EPOCH.fetch_add(1, Release);
-        return_if!(!arm, disarm());
-        let sym = |h, s: &CStr| NonNull::new(unsafe { dlsym(h, s.as_ptr()) }).map(NonNull::as_ptr);
-        let find = |s| sym(null_mut(), s).or_else(|| sym(usize::MAX as Ptr, s));
-        let open = some_or_return!(find(c"dlopen"));
-        // Hook _dl_catch_exception instead of dlopen return so dlopen sees the real
-        // caller return address ($ORIGIN). Track per-thread nesting to ignore dlsym.
-        let specs: &[_] = match find(c"_dl_catch_exception") {
-            Some(c) => &[(open, 6, 1), (c, 6, 2), (c, 7, 3)],
-            None => &[(open, 7, 4)],
-        };
-        let attach = some_or_return!(ops.attach);
-        for (i, &(target, ty, phase)) in specs.iter().enumerate() {
-            let id = unsafe { attach(obj, on_dlopen, phase as Ptr, target, ty) };
-            return_if!(id < 0, disarm());
-            HOOKS[i].store(id + 1, Release);
+    let disarm = || {
+        for raw in HOOKS.iter().map(|s| s.swap(0, AcqRel)).filter(|&r| r > 0) {
+            _ = detach_callback(ctx, 7, raw - 1);
         }
-    });
+    };
+    return_if!(arm && HOOKS[0].load(Acquire) != 0);
+    EPOCH.fetch_add(1, Release);
+    return_if!(!arm, disarm());
+    let find = |s: &CStr| {
+        [null_mut(), usize::MAX as Ptr]
+            .into_iter()
+            .map(|h| unsafe { dlsym(h, s.as_ptr()) })
+            .find(|p| !p.is_null())
+    };
+    let open = some_or_return!(find(c"dlopen"));
+    // Hook _dl_catch_exception instead of dlopen return so dlopen sees the real
+    // caller return address ($ORIGIN). Track per-thread nesting to ignore dlsym.
+    let specs: &[_] = match find(c"_dl_catch_exception") {
+        Some(c) => &[(open, 6, 1), (c, 6, 2), (c, 7, 3)],
+        None => &[(open, 7, 4)],
+    };
+    for (slot, &(target, ty, phase)) in HOOKS.iter().zip(specs) {
+        let id = attach_callback(ctx, ty, target as usize, Callback::Fn(on_dlopen, phase));
+        return_if!(id < 0, disarm());
+        slot.store(id + 1, Release);
+    }
 }
 
 #[cfg(not(test))]
@@ -113,7 +112,7 @@ static FINI: extern "C" fn() = fini;
 // A publisher overtaken by exit repeats this after its last write.
 pub(super) extern "C" fn fini() {
     return_if!(STATE.swap(EXITING, AcqRel) == IDLE);
-    unsafe { process_attach_callbacks_suppressed.store(true, Release) };
+    process_attach_callbacks_suppressed.store(true, Release);
     let (pid, active) = (getpid(), ACTIVE.swap(0, AcqRel));
     // A fork child owns at most its own slot, never the parent's trace.
     let owner = OWNER.load(Acquire) == pid;
@@ -170,7 +169,7 @@ fn refresh(_data: &[u8]) -> i32 {
         }
     }
     // The last registered backend distinguishes a pinned partial setup.
-    if !ctx.is_null() && (!cfg!(target_os = "linux") || !bpftime_backend(ctx, 2).is_null()) {
+    if !ctx.is_null() && (!cfg!(target_os = "linux") || has_backend(ctx, 2)) {
         let rc = detach(ctx);
         return_if!(rc < 0, rc);
         return arm(ctx);
@@ -192,25 +191,23 @@ fn initialize(ctx: Ptr) -> bool {
     return_if!(ctx.is_null(), false);
     // Registration and initial arming share exclusive access to the new context.
     #[cfg(feature = "bpftime_frida")]
-    return_if!(unsafe { bpftime_frida::register(ctx) } < 0, false);
+    return_if!(bpftime_frida::register(ctx) < 0, false);
     #[cfg(feature = "bpftime_inline_hook")]
-    return_if!(unsafe { bpftime_inline_hook::register(ctx) } < 0, false);
+    return_if!(bpftime_inline_hook::register(ctx) < 0, false);
     #[cfg(feature = "bpftime_trap")]
-    return_if!(unsafe { bpftime_trap::register(ctx) } < 0, false);
+    return_if!(bpftime_trap::register(ctx) < 0, false);
     #[cfg(feature = "cuda")]
-    return_if!(unsafe { bpftime_cuda_factory(ctx) }.is_null(), false);
+    return_if!(bpftime_cuda_factory(ctx) < 0, false);
     #[cfg(feature = "rocm")]
     return_if!(unsafe { bpftime_rocm_register(ctx) } < 0, false);
     #[cfg(target_os = "linux")]
-    return_if!(unsafe { bpftime_trace_register(ctx) } < 0, false);
+    return_if!(bpftime_trace_register(ctx) < 0, false);
     return_if!(arm(ctx) != 0, false);
 
     // A shared PID slot can survive execve. Start the trace once per new context,
     // including a first attach deferred until a refresh finds shared memory.
     #[cfg(target_os = "linux")]
-    unsafe {
-        bpftime_trace_start()
-    };
+    bpftime_trace_start();
     // Only mutate process environment during single-threaded preload startup.
     if !bpftime_agent_injected.load(Acquire) {
         unsafe { setenv(c"BPFTIME_USED".as_ptr(), c"1".as_ptr(), 0) };

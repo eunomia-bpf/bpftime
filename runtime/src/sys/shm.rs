@@ -268,7 +268,8 @@ unsafe extern "C" {
     safe fn fstat(fd: i32, stat: &mut [u64; 18]) -> i32;
     pub fn munmap(addr: Data, len: usize) -> i32;
     pub safe fn close(fd: i32) -> i32;
-    fn mmap(addr: Data, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> Data;
+    pub(crate) fn mmap(addr: Data, len: usize, prot: i32, flags: i32, fd: i32, offset: i64)
+        -> Data;
 }
 struct Fd(i32);
 impl Drop for Fd {

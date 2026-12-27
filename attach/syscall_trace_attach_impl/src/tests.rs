@@ -3,9 +3,9 @@ extern crate std;
 
 use super::*;
 use crate::syscall_table::*;
+use core::cell::Cell;
 use std::{cell::RefCell, ffi::CString, format, string::ToString, thread, vec::Vec};
 
-use bpftime_runtime::bpftime_callback_state as state;
 fn event(name: &str) -> Probe {
     let id = synthetic(name);
     assert!(id > 0);
@@ -53,10 +53,12 @@ fn resolve_tracepoints_and_probes() {
     assert!(bad.into_iter().all(|s| matches!(parse(s), Err(-22))));
 }
 
+static WRITER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 struct Fixture<'a, F> {
     trace: Trace,
     next: Cell<usize>,
     links: std::boxed::Box<[(usize, &'a F)]>,
+    _lock: std::sync::MutexGuard<'static, ()>,
 }
 impl<F> core::ops::Deref for Fixture<'_, F> {
     type Target = Trace;
@@ -66,43 +68,38 @@ impl<F> core::ops::Deref for Fixture<'_, F> {
 }
 impl<F> Drop for Fixture<'_, F> {
     fn drop(&mut self) {
-        unsafe {
-            let _ = self.points.clear(None, |_| {});
-            assert_eq!(self.points.reclaim(|_| 0), 0);
-        }
+        let _ = with_attach_writer(|g| unsafe {
+            let _ = self.points.clear(g, None, |_| {});
+            self.points.reclaim(g);
+        });
     }
 }
 fn trace<R, F: Fn(usize, &[u8]) -> R>(callback: &F) -> Fixture<'_, F> {
+    let _lock = WRITER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     Fixture {
         trace: Trace::new(),
         next: Cell::new(0),
         links: (0..=CAPACITY).map(|i| (i, callback)).collect(),
+        _lock,
     }
 }
 fn attach<R, F: Fn(usize, &[u8]) -> R>(t: &Fixture<'_, F>, kind: i32, p: Probe) -> i32 {
-    unsafe extern "C" fn run<R, F: Fn(usize, &[u8]) -> R>(
-        data: Addr,
-        ctx: Addr,
-        len: usize,
-        _: *mut u64,
-    ) -> i32 {
-        let (index, callback) = unsafe { *data.cast::<(usize, &F)>() };
-        callback(index, unsafe {
-            core::slice::from_raw_parts(ctx.cast(), len)
-        });
-        0
+    fn run<R, F: Fn(usize, &[u8]) -> R>(data: usize, buf: &mut [u8]) -> Result<u64, i32> {
+        let (index, callback) = unsafe { *(data as *const (usize, &F)) };
+        callback(index, buf);
+        Ok(0)
     }
     let index = t.next.get();
     t.next.set(index + 1);
-    let data = core::ptr::from_ref(&t.links[index]).cast_mut().cast();
-    let id = unsafe { t.attach(kind, p, (run::<R, F>, data)) };
+    let data = core::ptr::from_ref(&t.links[index]) as usize;
+    let id = t.attach(kind, p, Callback::Fn(run::<R, F>, data));
     assert!(id > 0);
     id
 }
 
 // Each fixture owns a separate table, as the context writer does in production.
 fn detach(t: &Trace, id: i32) {
-    assert_eq!(t.remove(id), 0);
+    assert_eq!(t.detach(id), 0);
 }
 
 fn words(bytes: &[u8]) -> Vec<i64> {
@@ -231,10 +228,9 @@ fn overrides_and_failed_exit_preserve_errno() {
             calls.borrow_mut().push(index);
             errno.set(5);
             if phase.is_some() {
-                unsafe {
-                    let state = bpftime_runtime::some_or_return!(state().as_ref(), -22);
-                    let cb = &state.override_cb;
-                    cb.set.unwrap()(cb.data, 0, 42);
+                let rc = bpftime_runtime::set_override(42);
+                if rc != 0 {
+                    return rc;
                 }
             } else if index == 0 {
                 return -5;
@@ -257,7 +253,7 @@ fn overrides_and_failed_exit_preserve_errno() {
         assert_eq!(originals, i32::from(phase != Some(true)));
         let expected: &[usize] = if phase.is_some() { &[0] } else { &[0, 1] };
         assert_eq!(calls.take(), expected);
-        assert!(unsafe { state().as_ref().unwrap().override_cb.set.is_none() });
+        assert_eq!(bpftime_runtime::set_override(1), -22);
     }
 }
 
@@ -276,24 +272,21 @@ fn detach_reports_busy_while_callback_is_pinned() {
     thread::scope(|scope| {
         scope.spawn(move || {
             start.recv().unwrap();
-            assert_eq!(slots.remove(id), -linux::EBUSY);
+            assert_eq!(slots.detach(id), -linux::EBUSY);
             checked.send(()).unwrap();
         });
         t.dispatch(&call(11), || 0);
     });
     let ids: Vec<_> = (1..CAPACITY).map(|_| attach(&t, 2, DEFAULT)).collect();
-    assert_eq!(t.remove(id), 0);
-    assert_eq!(t.remove(id), -linux::ENOENT);
+    assert_eq!(t.detach(id), 0);
+    assert_eq!(t.detach(id), -linux::ENOENT);
     let next = attach(&t, 2, DEFAULT);
     assert_eq!((next - id) as usize, CAPACITY);
-    assert_eq!(t.remove(id), -linux::ENOENT);
-    extern "C" fn extra(_: Addr, _: Addr, _: usize, _: *mut u64) -> i32 {
-        0
+    assert_eq!(t.detach(id), -linux::ENOENT);
+    fn extra(_: usize, _: &mut [u8]) -> Result<u64, i32> {
+        Ok(0)
     }
-    assert_eq!(
-        unsafe { t.attach(2, DEFAULT, (extra, null_mut())) },
-        -linux::ENOSPC
-    );
+    assert_eq!(t.attach(2, DEFAULT, Callback::Fn(extra, 0)), -linux::ENOSPC);
     ids.into_iter().for_each(|id| detach(&t, id));
     detach(&t, next);
 }

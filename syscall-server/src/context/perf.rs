@@ -26,7 +26,7 @@ pub(super) fn poll(only_async: bool) {
     let only_async = only_async || !CLOCK.load(Acquire);
     return_if!(only_async && bpftime_async_ring().is_null());
     let s = some_or_return!(sampler(true));
-    unsafe { s.poll_if(only_async, running) };
+    s.poll_if(only_async, running);
     // Exit never waits for a poller. A busy poller completes teardown.
     return_if!(!running(), s.finish());
 }

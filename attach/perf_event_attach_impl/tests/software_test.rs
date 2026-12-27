@@ -387,7 +387,7 @@ fn count_on(child: &Child, rate: u64, main: bool, cpus: i32) -> (i32, Vec<i32>) 
         store(&mut code, fd, 3, 7);
     }
     let program = returning_zero(c"count", 7, code);
-    let subscribe = |cpu| unsafe {
+    let subscribe = |cpu| {
         let event = event(cpu);
         assert_eq!(configure_perf(event, rate, true, child.0, true), 0);
         assert!(bpftime_attach_perf_to_bpf(event, program) >= 0);

@@ -210,8 +210,13 @@ unsafe_shm_test!(gpu_ring_polls_the_published_map, _state, {
     ring.add(4).write(42);
     ring.add(1).write(1);
     let mut sum = 0u64;
-    let poll =
-        |sum: &mut u64| maps::bpftime_gpu_poll_ringbuf(7, std::ptr::from_mut(sum).cast(), emit);
+    let poll = |sum: &mut u64| {
+        maps::poll_ringbuf(7, |rec| {
+            if let Ok(word) = rec.try_into() {
+                *sum += u64::from_ne_bytes(word);
+            }
+        })
+    };
     for _ in 0..2 {
         assert_eq!(poll(&mut sum), 0);
         assert_eq!(sum, 42);

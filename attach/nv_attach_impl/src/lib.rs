@@ -34,7 +34,7 @@ mod passes;
 mod ptx;
 mod runtime;
 
-pub use maps::bpftime_gpu_poll_ringbuf;
+pub use maps::poll_ringbuf;
 pub use ptx::set_late_ptx;
 
 use bpftime_runtime::{install_device_hooks, DeviceHooks, MapOps};
@@ -74,9 +74,6 @@ static HOOKS: DeviceHooks = DeviceHooks {
     threads: maps::thread_count,
     before_unmap: mailbox::before_unmap,
     types: &[8, 9],
-    owns: runtime::owns,
-    attach: runtime::attach,
-    release: mailbox::release,
 };
 
 use bpftime_attach_common::{Addr, Str};
@@ -101,23 +98,18 @@ fn temp() -> Option<PathBuf> {
     Some(OsStr::from_bytes(&template[..template.len() - 1]).into())
 }
 
-/// # Safety
-/// Pass a live attach context that owns the registered backend until teardown.
-#[allow(unsafe_code)]
-pub unsafe fn bpftime_cuda_factory(ctx: Addr) -> Addr {
-    runtime::factory(ctx)
-}
+pub use runtime::factory as bpftime_cuda_factory;
 
-#[allow(unsafe_code)]
 pub fn bpftime_cuda_run(name: &std::ffi::CStr, dims: &[i32; 7]) -> i32 {
     use bpftime_runtime::*;
     let ctx = bpftime_attach_ctx_create();
     return_if!(ctx.is_null(), 1);
-    let _owner = OnDrop(|| bpftime_ctx_destroy(ctx));
+    let _owner = OnDrop(|| {
+        close_context(ctx);
+    });
     // The context owns both the registered backend and its handlers.
-    return_if!(runtime::factory(ctx).is_null(), 1);
-    let rc = unsafe { bpftime_attach_ctx_init_from_handlers(ctx, std::ptr::null_mut()) };
-    return_if!(rc != 0, 1);
+    return_if!(runtime::factory(ctx) < 0, 1);
+    return_if!(ctx_run(ctx, 0, -1) < 0, 1);
     let ran = runtime::read_symbol(0, |r, _| {
         let probe = r
             .pipeline

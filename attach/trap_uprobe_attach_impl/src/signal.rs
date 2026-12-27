@@ -2,8 +2,8 @@
 #![allow(unsafe_code)]
 use super::*;
 use bpftime_attach_common::tls;
-use bpftime_runtime::{bpftime_callback_state, enter_callback, Override};
-use core::{cell::Cell, ptr::NonNull};
+use bpftime_runtime::{bpftime_callback_state, with_callback_context};
+use core::cell::Cell;
 use os::*;
 
 static PREVIOUS: AtomicPtr<SigAction> = AtomicPtr::new(null_mut());
@@ -23,7 +23,6 @@ struct Slot {
     owned: AtomicBool,
     stack: [Cell<Frame>; 128],
     pending: Cell<usize>,
-    regs: Cell<Option<NonNull<(arch::Regs, bool)>>>,
 }
 
 impl Slot {
@@ -43,7 +42,7 @@ impl Slot {
         let stack = self.stack.get(..self.pending.get())?;
         let index = stack.iter().rposition(|f| f.get().sp.wrapping_add(8) >= sp);
         self.pending.set(index.unwrap_or(0));
-        Some(stack[index?].get())
+        Some(stack.get(index?)?.get())
     }
 }
 
@@ -89,7 +88,6 @@ fn reset_slots() {
     for slot in &SLOTS.0 {
         if current.is_none_or(|stack| !core::ptr::eq(stack, slot)) {
             slot.pending.set(0);
-            slot.regs.set(None);
             slot.owned.store(false, Release);
         }
     }
@@ -133,45 +131,19 @@ fn release(tls: &Tls) {
     }
 }
 
-fn value(arg: Option<u32>) -> Option<u64> {
-    // Only the synchronous callback publishes a live snapshot.
-    let (r, returning) = unsafe { tls().get()?.regs.get()?.as_ref() };
-    match arg {
+pub(super) fn value(arg: Option<u32>) -> Option<u64> {
+    with_callback_context::<(arch::Regs, bool), _>(|(r, returning)| match arg {
         Some(i) => arch::arg(r, i as usize),
         None => returning.then(|| arch::retval(r)),
-    }
+    })
+    .flatten()
 }
 
-pub(super) unsafe extern "C" fn helpers(_: Ptr, reg: Register, state: Ptr) -> i32 {
-    unsafe { register_helpers(reg, state, [get_arg, get_ret, retval]) }
-}
-
-#[cfg_attr(trap_fixture, export_name = "bpftime_trap_get_func_arg")]
-pub(crate) unsafe extern "C" fn get_arg(_: u64, n: u64, out: u64, _: u64, _: u64) -> u64 {
-    unsafe { (out as *mut u64).write(some_or_return!(value(Some(n as u32)), -EINVAL as u64)) };
-    0
-}
-
-#[cfg_attr(trap_fixture, export_name = "bpftime_trap_get_func_ret")]
-unsafe extern "C" fn get_ret(_: u64, out: u64, _: u64, _: u64, _: u64) -> u64 {
-    unsafe { (out as *mut u64).write(some_or_return!(value(None), -EOPNOTSUPP as u64)) };
-    0
-}
-
-extern "C" fn retval(_: u64, _: u64, _: u64, _: u64, _: u64) -> u64 {
-    value(None).unwrap_or(-EOPNOTSUPP as u64)
-}
-
-unsafe fn run(code: &'static Code, r: &mut arch::Gprs, s: &Slot, kind: i32) -> bool {
+fn run(code: &'static Code, r: &mut arch::Gprs, s: &Slot, kind: i32) -> bool {
     // Successful trap targets are never reclaimed while a signal can arrive.
     let calls = some_or_return!(unsafe { code.calls.load(Acquire).as_ref() }, false);
-    let state = some_or_return!(enter_callback(), false);
     let snapshot = (arch::snapshot(*r), kind == RETURN);
-    s.regs.set(Some((&snapshot).into()));
-    let mut value = None;
-    let cb = Override::capture(&mut value);
-    let watch = unsafe { calls.invoke(state, || snapshot.0, kind, code.addr, cb) };
-    s.regs.set(None);
+    let (watch, value) = calls.invoke_scoped(&snapshot, |s| s.0, kind, code.addr, true);
     if kind == ENTRY && (watch || value.is_some()) {
         let sp = r[arch::SP];
         // At an x86 function entry the return address is on the caller's stack.
@@ -183,84 +155,79 @@ unsafe fn run(code: &'static Code, r: &mut arch::Gprs, s: &Slot, kind: i32) -> b
             s.watch(code, sp, ra);
         }
         if let Some(value) = value {
-            r[arch::PC] = *ra;
-            r[arch::RESULT] = value;
-            if cfg!(target_arch = "x86_64") {
-                r[arch::SP] += 8;
-            }
+            (r[arch::PC], r[arch::RESULT]) = (*ra, value);
+            r[arch::SP] += u64::from(cfg!(target_arch = "x86_64")) * 8;
         }
     }
-    unsafe { (*state).depth = 0 };
     value.is_some()
 }
 
 unsafe extern "C" fn on_trap(sig: i32, info: *mut SigInfo, ctx: Ptr) {
-    let state = bpftime_callback_state();
-    unsafe {
-        return_if!(state.is_null(), handle(sig, info, ctx, false));
-        let old = (*state).signal_depth;
-        (*state).signal_depth = old.wrapping_add(1);
-        handle(sig, info, ctx, old == 0);
-        // Release while this handler is still counted, so a nested signal
-        // cannot see the slot unset while return frames are pending.
-        if old == 0 {
-            release(tls());
-            core::sync::atomic::compiler_fence(SeqCst);
-        }
-        (*state).signal_depth = old;
+    let Some(state) = (unsafe { bpftime_callback_state().as_mut() }) else {
+        return unsafe { handle(sig, info, ctx, false) };
+    };
+    let old = state.signal_depth;
+    state.signal_depth = old.wrapping_add(1);
+    unsafe { handle(sig, info, ctx, old == 0) };
+    // Release while this handler is still counted, so a nested signal
+    // cannot see the slot unset while return frames are pending.
+    if old == 0 {
+        release(tls());
+        core::sync::atomic::compiler_fence(SeqCst);
     }
+    state.signal_depth = old;
+}
+
+fn dispatch_trap(r: &mut arch::Gprs, outer: bool) -> bool {
+    // INT3 reports the following byte. Other architectures report the trap.
+    let pc = (r[arch::PC] as usize).wrapping_sub(usize::from(cfg!(target_arch = "x86_64")));
+    if pc == trampoline as Ptr as usize {
+        if let Some((slot, frame)) = tls().get().and_then(|s| Some((s, s.pop(r[arch::SP])?))) {
+            r[arch::PC] = frame.ret;
+            // Resume the saved site directly. A detached site has no calls,
+            // even if the same address now holds different instructions.
+            if let Some(code) = frame.site.filter(|_| outer) {
+                run(code, r, slot, RETURN);
+            }
+        }
+        return true;
+    }
+    let code = some_or_return!(code_for(pc), false);
+    if code.addr != pc {
+        r[arch::PC] = (code.addr + code.insn.len) as u64;
+        return true;
+    }
+    // The callback sees the entry PC. An override installs the caller's PC.
+    r[arch::PC] = pc as u64;
+    return_if!(
+        outer && claim(tls()).is_some_and(|s| run(code, r, s, ENTRY)),
+        true
+    );
+    if let Some(slot) = &code.slot {
+        r[arch::PC] = slot.as_ptr() as u64;
+    } else {
+        #[cfg(target_arch = "riscv64")]
+        arch::emulate(r, code.insn, pc);
+    }
+    true
 }
 
 unsafe fn handle(sig: i32, info: *mut SigInfo, ctx: Ptr, outer: bool) {
     let r = unsafe { &mut (*ctx.cast::<UContext>()).regs };
-    // INT3 reports the following byte. Other architectures report the trap.
-    let pc = (r[arch::PC] as usize).wrapping_sub(usize::from(cfg!(target_arch = "x86_64")));
-    unsafe {
-        if info.as_ref().is_none_or(|i| i.si_code > 0) {
-            if pc == trampoline as Ptr as usize {
-                let slot = some_or_return!(tls().get());
-                let frame = some_or_return!(slot.pop(r[arch::SP]));
-                r[arch::PC] = frame.ret;
-
-                // Resume the saved site directly. A detached site has no calls,
-                // even if the same address now holds different instructions.
-                if let Some(code) = frame.site.filter(|_| outer) {
-                    run(code, r, slot, RETURN);
-                }
-                return;
-            }
-            if let Some(code) = code_for(pc) {
-                if code.addr != pc {
-                    r[arch::PC] = (code.addr + code.insn.len) as u64;
-                    return;
-                }
-
-                // The callback sees the entry PC. An override installs the caller's PC.
-                r[arch::PC] = pc as u64;
-                return_if!(outer && claim(tls()).is_some_and(|s| run(code, r, s, ENTRY)));
-                if let Some(slot) = &code.slot {
-                    r[arch::PC] = slot.as_ptr() as u64;
-                } else {
-                    #[cfg(target_arch = "riscv64")]
-                    arch::emulate(r, code.insn, pc);
-                }
-                return;
-            }
-        }
-
-        // Forward the original signal frame for host and non-breakpoint traps.
-        let old = some_or_return!(PREVIOUS.load(Acquire).as_ref());
-        match old.sa_sigaction {
-            SIG_IGN => (),
-            SIG_DFL => {
-                sigaction(sig, (&raw const *old).cast(), null_mut());
-                raise(sig);
-            }
-            p if old.sa_flags & SA_SIGINFO != 0 => {
-                core::mem::transmute::<usize, SigHandler>(p)(sig, info, ctx)
-            }
-            p => core::mem::transmute::<usize, extern "C" fn(i32)>(p)(sig),
-        }
+    let kernel_sig = unsafe { info.as_ref() }.is_none_or(|i| i.si_code > 0);
+    return_if!(kernel_sig && dispatch_trap(r, outer));
+    // Forward the original signal frame for host and non-breakpoint traps.
+    let old = some_or_return!(unsafe { PREVIOUS.load(Acquire).as_ref() });
+    match old.sa_sigaction {
+        SIG_IGN => (),
+        SIG_DFL => unsafe {
+            sigaction(sig, (&raw const *old).cast(), null_mut());
+            raise(sig);
+        },
+        p if old.sa_flags & SA_SIGINFO != 0 => unsafe {
+            core::mem::transmute::<usize, SigHandler>(p)(sig, info, ctx)
+        },
+        p => unsafe { core::mem::transmute::<usize, extern "C" fn(i32)>(p)(sig) },
     }
 }
 

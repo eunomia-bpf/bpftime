@@ -3,25 +3,19 @@
 use super::*;
 use core::ffi::CStr;
 
-pub use crate::raw::{bpftime_uprobe_mapped, bpftime_uprobe_parse};
-
 fn map_file(name: &CStr) -> Option<(u32, u64, u64)> {
     let (pid, rest) = name
         .to_str()
         .ok()?
         .strip_prefix("/proc/")?
         .split_once('/')?;
-    let (lo, hi) = rest.strip_prefix("map_files/")?.split_once('-')?;
-    let hex = |s: &str| {
-        let digits = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X"));
-        u64::from_str_radix(digits.unwrap_or(s), 16).ok()
-    };
+    let (lo, hi) = maps::range(rest.strip_prefix("map_files/")?.as_bytes())?;
     let pid = if cfg!(feature = "inline-hook") && pid == "self" {
         crate::raw::getpid() as u32
     } else {
         pid.parse().ok()?
     };
-    Some((pid, hex(lo)?, hex(hi)?))
+    Some((pid, lo, hi))
 }
 
 #[test]
@@ -38,7 +32,7 @@ pub fn module_base(name: &CStr) -> usize {
     maps::image(name, None)
 }
 
-pub(crate) fn is_module_mapped(name: &CStr) -> bool {
+pub fn is_module_mapped(name: &CStr) -> bool {
     return_if!(name.is_empty(), true);
     let Some((pid, lo, hi)) = map_file(name) else {
         return module_base(name) != 0;
@@ -52,8 +46,16 @@ pub(crate) fn is_module_mapped(name: &CStr) -> bool {
         })
 }
 
-pub fn target(arg: &CStr, path: &mut [u8]) -> Result<usize, i32> {
-    target::parse(arg, path, |path, key| {
+pub fn parse(arg: &CStr) -> Result<usize, i32> {
+    let (mut small, mut large) = ([0; 256], LongPath::default());
+    // A map_files name can expand to a full pathname.
+    let short = arg.count_bytes() < small.len() && !arg.to_bytes().starts_with(b"/proc/");
+    let buf: &mut [u8] = if short {
+        &mut small
+    } else {
+        large.get().ok_or(-12)?
+    };
+    target::parse(arg, buf, |path, key| {
         let mut module = CStr::from_bytes_until_nul(path).map_err(|_| -22)?;
         if let Some((pid, lo, hi)) = map_file(module) {
             let buf: &mut Path = path.try_into().map_err(|_| -22)?;
@@ -64,8 +66,7 @@ pub fn target(arg: &CStr, path: &mut [u8]) -> Result<usize, i32> {
             module = CStr::from_bytes_until_nul(buf).map_err(|_| -2)?;
         }
         if key.to_bytes().first().is_some_and(u8::is_ascii_digit) {
-            let offset = target::decimal(key.to_bytes()).ok_or(-22)?;
-            module_offset(module, offset).ok_or(-2)
+            module_offset(module, target::decimal(key.to_bytes()).ok_or(-22)?).ok_or(-2)
         } else {
             #[cfg(feature = "inline-hook")]
             return Ok(maps::image(module, Some(key)));

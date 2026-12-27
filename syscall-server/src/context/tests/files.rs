@@ -373,22 +373,22 @@ fn tracepoint_ids() {
     use bpftime_syscall_trace::{syscall_ffi::*, Probe};
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     unsafe fn dispatch(probe: &Probe) {
-        unsafe extern "C" fn count(p: Ptr, _: Ptr, _: usize, _: *mut u64) -> i32 {
-            unsafe { *p.cast::<i32>() += 1 };
-            0
+        fn count(p: usize, _: &mut [u8]) -> Result<u64, i32> {
+            unsafe { *(p as *mut i32) += 1 };
+            Ok(0)
         }
         let ctx = bpftime_attach_ctx_create();
         assert!(!ctx.is_null());
-        assert_eq!(unsafe { bpftime_trace_register(ctx) }, 0);
-        let t = unsafe { bpftime_backend(ctx, 2).cast::<Trace>().as_ref() }.unwrap();
+        assert_eq!(bpftime_trace_register(ctx), 0);
+        let t = bpftime_syscall_trace::syscall_ffi::trace();
         let mut calls = 0i32;
-        let id = check(unsafe { t.attach(2, *probe, (count, (&raw mut calls).cast())) });
+        let id = check(t.attach(2, *probe, Callback::Fn(count, (&raw mut calls) as usize)));
         let mut args = [0; 10];
         args[0] = READ;
         t.dispatch(&args, || -38);
         assert_eq!(calls, 1);
         assert_eq!(t.detach(id), 0);
-        bpftime_ctx_destroy(ctx);
+        close_context(ctx);
     }
 
     let base = 0x40000000;
@@ -468,26 +468,26 @@ fn tracepoint_ids() {
 fn trace_callbacks_refresh_snapshots_and_preserve_errno() {
     use bpftime_syscall_trace::{syscall_ffi::*, Probe};
     bpftime_attach_common::syscall_entry! { success(_args) { 0 } }
-    unsafe extern "C" fn probe(data: Ptr, _: Ptr, _: usize, _: *mut u64) -> i32 {
-        let src = data.cast::<u64>();
+    fn probe(data: usize, _: &mut [u8]) -> Result<u64, i32> {
+        let src = data as *mut u64;
         let mut dst = 0u64;
         let addr = (&raw mut dst) as usize;
         let read = |p| unsafe { bpftime_runtime::probe(addr, 8, p) };
         if read(src as usize) == 0 && dst == unsafe { *src } && read(1) == -i64::from(EFAULT) {
             unsafe { *src += 1 };
         }
-        0
+        Ok(0)
     }
     return_if!(option_env!("BPFTIME_CHECK_READ") == Some("0"));
     session(|| unsafe {
         let ctx = bpftime_attach_ctx_create();
         assert_eq!(bpftime_trace_register(ctx), 0);
-        let t = &*bpftime_backend(ctx, 2).cast::<Trace>();
+        let t = bpftime_syscall_trace::syscall_ffi::trace();
         let mut hook: Hook = Some(success);
         install_syscall_hook(&mut hook);
         bpftime_trace_start();
         let mut value = 1u64;
-        let cb = (probe as Run, (&raw mut value).cast());
+        let cb = Callback::Fn(probe, (&raw mut value) as usize);
         for enter in [true, false] {
             // Native syscall probe: number, entry flag, event and ABI.
             let spec = Probe {
@@ -501,6 +501,6 @@ fn trace_callbacks_refresh_snapshots_and_preserve_errno() {
         assert_eq!(*__errno_location(), saved);
         assert_eq!(value, 3);
         bpftime_trace_end();
-        bpftime_ctx_destroy(ctx);
+        close_context(ctx);
     });
 }

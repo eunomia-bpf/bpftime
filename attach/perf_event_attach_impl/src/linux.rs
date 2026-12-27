@@ -4,7 +4,7 @@
 //! Pure-safe scheduling/reconciliation and `/proc`/TLS/unwind helpers live in
 //! `#![forbid(unsafe_code)]` submodules.
 
-pub use bpftime_attach_common::{linux, sys, sys::raw};
+pub(crate) use bpftime_attach_common::{linux, sys};
 use bpftime_runtime::*;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering::*};
 use core::{cell::UnsafeCell, ffi::c_char, marker::PhantomData, ptr};
@@ -20,24 +20,19 @@ const SECOND: u64 = 1_000_000_000;
 const X86: bool = cfg!(target_arch = "x86_64");
 type Comm = [c_char; 16];
 
-fn page() -> usize {
-    sys::getpagesize().max(1) as usize
-}
-
 fn nonzero<T: From<u8> + Eq>(value: T, default: T) -> T {
     return_if!(value == 0.into(), default);
     value
 }
 
-fn comm_ptr(name: &[c_char]) -> *const c_char {
-    return_if!(name[0] == 0, ptr::null());
-    name.as_ptr()
+fn cstr_ptr(c: &Comm) -> *const c_char {
+    match c[0] {
+        0 => ptr::null(),
+        _ => c.as_ptr(),
+    }
 }
 
-// Zero-sized witness proving the runtime session is live under Sampler::busy.
-struct Session(());
-
-fn drain_async(_session: &Session) -> usize {
+fn drain_async() -> usize {
     let raw_ring = bpftime_async_ring();
     let tls = some_or_return!(ptr::NonNull::new(helper_tls()), 0).as_ptr();
     let ring = some_or_return!(unsafe { raw_ring.as_ref() }, 0);
@@ -65,7 +60,7 @@ fn drain_async(_session: &Session) -> usize {
                     stack_rsp: s.stack_rsp,
                     stack_data: stack.unwrap_or_default(),
                     stack_len: s.stack_len as usize,
-                    comm: comm_ptr(&s.comm),
+                    comm: cstr_ptr(&s.comm),
                     ktime_ns: s.ktime_ns,
                     has_cookie: s.has_cookie != 0,
                     attach_cookie: s.attach_cookie,
@@ -129,16 +124,17 @@ impl Sampler {
         unsafe { self.1.get().drop_in_place() };
     }
 
+    #[cfg(all(test, feature = "native-tests"))]
     fn with<T: Default>(&self, f: impl FnOnce(&mut State) -> T) -> T {
-        // Only the thread that acquired busy may borrow the state.
         try_with(&self.0, || f(unsafe { &mut *self.1.get() }))
     }
 
     // Check admission inside the same guard that excludes finish.
-    /// # Safety
-    /// Keep the runtime session live during dispatch and until finish succeeds.
-    pub unsafe fn poll_if(&self, only_async: bool, active: impl FnOnce() -> bool) -> usize {
-        self.with(|v| v.poll(&Session(()), only_async, active))
+    pub fn poll_if(&self, only_async: bool, active: impl FnOnce() -> bool) -> usize {
+        // Only the thread that acquired busy may borrow the state.
+        try_with(&self.0, || {
+            unsafe { &mut *self.1.get() }.poll(only_async, active)
+        })
     }
 }
 
@@ -276,7 +272,7 @@ fn open_entry(mut task: Task, page: usize, mut pages: usize, stack: u32) -> Resu
     })
 }
 
-fn emit(_: &Session, tls: &mut Tls, (task, regs, ktime_ns, stack): Frame, name: &Comm) {
+fn emit(tls: &mut Tls, (task, regs, ktime_ns, stack): Frame, name: &Comm) {
     let Task { pid, tid, .. } = task;
     let mut data = registers(regs, if task.freq { 0 } else { task.rate });
     let sample = PerfSample {
@@ -286,7 +282,7 @@ fn emit(_: &Session, tls: &mut Tls, (task, regs, ktime_ns, stack): Frame, name: 
         stack_rsp: regs[SP] as usize,
         stack_data: stack.first().map_or(ptr::null(), ptr::from_ref),
         stack_len: stack.len(),
-        comm: comm_ptr(name),
+        comm: cstr_ptr(name),
         ktime_ns,
         ..PerfSample::default()
     };
@@ -294,16 +290,11 @@ fn emit(_: &Session, tls: &mut Tls, (task, regs, ktime_ns, stack): Frame, name: 
 }
 
 impl State {
-    fn poll(
-        &mut self,
-        session: &Session,
-        only_async: bool,
-        active: impl FnOnce() -> bool,
-    ) -> usize {
+    fn poll(&mut self, only_async: bool, active: impl FnOnce() -> bool) -> usize {
         return_if!(!active(), 0);
-        let count = drain_async(session);
+        let count = drain_async();
         return_if!(only_async, count);
-        self.drain(session);
+        self.drain();
         let now = clock(1);
         return_if!(now.wrapping_sub(self.times[0]) < 5_000_000, count);
         self.times[0] = now;
@@ -331,17 +322,18 @@ impl State {
             self.reconcile(&specs, slots, now);
         }
         return_if!(empty, count);
-        self.drain(session);
-        self.sample_wall(session);
+        self.drain();
+        self.sample_wall();
         count
     }
 
-    fn drain(&mut self, session: &Session) {
+    fn drain(&mut self) {
         let n = self.entries.len();
         return_if!(n == 0);
         let start = self.cursors[0] % n;
         self.cursors[0] = (start + 1) % n;
-        let (mut left, budget, page) = (256usize, (256 / n).max(4), page());
+        let page = sys::getpagesize().max(1) as usize;
+        let (mut left, budget) = (256usize, (256 / n).max(4));
         self.entries.iter().cycle().skip(start).take(n).any(|e| {
             // The collector owns the mapping. Only copy published bytes before releasing tail.
             // perf_event_mmap_page publishes data_head and data_tail at 1024.
@@ -372,7 +364,7 @@ impl State {
                     let rec = &mut self.scratch[..len];
                     read(tail, rec);
                     if let Some(frame) = sample(e.task, e.clock, rec) {
-                        emit(session, &mut self.tls, frame, &e.name);
+                        emit(&mut self.tls, frame, &e.name);
                     }
                     left -= 1;
                 }
@@ -428,6 +420,11 @@ fn wall_sample_preserves_cancel_frames() {
     assert_eq!(strip_pac(load(cfa + 8)), 0x40300c);
     // Inline svc in the same non-leaf uses its own FDE and no live LR.
     assert_eq!(&sample(0x8295c)[29..33], &[sp, 0, sp, 0x8295c]);
+}
+
+#[cfg(all(test, feature = "native-tests"))]
+fn page() -> usize {
+    sys::getpagesize().max(1) as usize
 }
 
 #[cfg(all(test, feature = "native-tests"))]

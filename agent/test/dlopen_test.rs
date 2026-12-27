@@ -254,7 +254,7 @@ fn pending_main_program_probe() {
     A.create(2);
     let ctx = bpftime_attach_ctx_create();
     assert!(!ctx.is_null());
-    assert!(unsafe { bpftime_frida::register(ctx) } >= 0);
+    assert!(bpftime_frida::register(ctx) >= 0);
     assert_eq!(ctx_run(ctx, 0, -1), 0);
     A.probe(c"", module(target as Ptr).1);
     assert_eq!(bpftime_attach_ctx_attach_uninstantiated(ctx), 0);
@@ -262,7 +262,7 @@ fn pending_main_program_probe() {
     assert_eq!(A.hits(), 1);
     assert_eq!(bpftime_attach_ctx_detach_all(ctx), 0);
     assert_eq!(bpftime_attach_ctx_destroy_all(ctx), 0);
-    bpftime_ctx_destroy(ctx);
+    close_context(ctx);
 }
 
 #[test]

@@ -1,6 +1,29 @@
 // SPDX-License-Identifier: MIT
 use ptxpass::*;
-use std::ffi::c_void;
+use std::ffi::{c_char, c_void};
+
+type EmitFn = unsafe extern "C" fn(*mut c_void, *const u8, usize);
+extern "C" {
+    fn ptx_compile(
+        data: *const u64,
+        n: usize,
+        sm: *const c_char,
+        name: *const c_char,
+        out: *mut c_void,
+        write: EmitFn,
+    ) -> bool;
+    fn ptx_pass(
+        id: usize,
+        ptx: *const u8,
+        ptx_len: usize,
+        target: *const u8,
+        target_len: usize,
+        words: *const u64,
+        words_len: usize,
+        out: *mut c_void,
+        write: EmitFn,
+    ) -> i32;
+}
 
 const PTX: &str = concat!(
     ".version 7.0\n.target sm_60\n.address_size 64\n",
