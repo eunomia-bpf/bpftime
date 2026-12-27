@@ -14,8 +14,7 @@ pub fn mappings<'a>(
     maps::records(move |vma, offset, chunk| {
         let line = chunk.strip_suffix(b"\n");
         let bytes = line.unwrap_or(chunk);
-        let cur = if offset == 0 { Some(excluded) } else { rest };
-        rest = cur.and_then(|path| path.strip_prefix(bytes));
+        rest = if offset == 0 { Some(excluded) } else { rest }.and_then(|p| p.strip_prefix(bytes));
         let skip = offset == 0 && matches!(bytes, b"" | b"[stack]" | b"[vsyscall]");
         let keep = line.is_some() && excluded_id != Some(vma.id) && !matches!(rest, Some([]));
         if keep && vma.lo != 0 && vma.perms[2] == b'x' && !skip {

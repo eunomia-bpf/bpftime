@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: MIT
 #![allow(unsafe_code)]
-pub(crate) const COUNT: usize = 512;
 
 // Keep the syscall ABI and initial-exec recursion guard in one assembly block.
-#[cfg(not(test))]
 core::arch::global_asm!(
     r#"
     .text
@@ -66,13 +64,6 @@ core::arch::global_asm!(
     ret
     .size syscall_hooker_asm, .-syscall_hooker_asm
 
-    # A changed child stack cannot return through a Rust call frame.
-    .globl syscall_addr
-    .hidden syscall_addr
-    syscall_addr:
-    syscall
-    ret
-
     # Remove the inserted call frame before restoring the signal context.
     handle_rt_sigreturn:
     addq $8, %rsp
@@ -100,12 +91,17 @@ core::arch::global_asm!(
     jz syscall_addr
     cmpq $8, 48(%rdi)
     jb syscall_addr
+    subq $8, 48(%rdi)
     addq 48(%rdi), %rcx
     movq (%rsp), %r11
-    subq $8, %rcx
     movq %r11, (%rcx)
-    subq $8, 48(%rdi)
-    jmp syscall_addr
+
+    # A changed child stack cannot return through a Rust call frame.
+    .globl syscall_addr
+    .hidden syscall_addr
+    syscall_addr:
+    syscall
+    ret
     "#,
     options(att_syntax)
 );

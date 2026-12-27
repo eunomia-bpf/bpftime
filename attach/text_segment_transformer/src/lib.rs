@@ -5,7 +5,7 @@
 extern crate bpftime_runtime;
 #[cfg(target_arch = "x86_64")]
 mod executable;
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(test)))]
 mod trampoline;
 #[cfg(not(test))]
 mod transformer;
