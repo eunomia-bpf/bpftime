@@ -2,17 +2,17 @@
 use crate::Result;
 use std::{collections::BTreeMap, fmt::Write, str::FromStr};
 
-pub enum Json {
-    Object(BTreeMap<String, Json>),
-    Array(Vec<Json>),
+pub enum Json<'a> {
+    Object(BTreeMap<String, Json<'a>>),
+    Array(Vec<Json<'a>>),
     Text(String),
-    Number(String),
+    Number(&'a str),
     Bool(bool),
     Null,
 }
 
 use Json::*;
-impl Json {
+impl<'a> Json<'a> {
     pub fn get(&self, key: &str) -> Option<&Self> {
         let Object(map) = self else { return None };
         map.get(key)
@@ -42,44 +42,28 @@ impl Json {
     pub fn optional<T: FromStr + Default>(&self, key: &str) -> Result<T> {
         self.get(key).map_or(Ok(T::default()), Self::integer)
     }
-    pub fn parse(input: &str) -> Result<Self> {
+    pub fn parse(input: &'a str) -> Result<Self> {
         let mut p = Parser(input.trim_start_matches('\u{feff}'));
         let v = p.value(0)?;
         ensure!(p.rest().is_empty(), "trailing JSON input");
         Ok(v)
     }
+}
 
-    // Snapshots contain only objects with fixed ASCII keys and scalar values.
-    pub fn write(&self, out: &mut String, depth: usize) {
-        match self {
-            Object(m) => {
-                out.push('{');
-                for (i, (key, v)) in m.iter().enumerate() {
-                    let sep = if i == 0 { "" } else { "," };
-                    _ = write!(out, "{sep}\n{:w$}\"{key}\": ", "", w = depth + 4);
-                    v.write(out, depth + 4);
-                }
-                _ = write!(out, "\n{:depth$}}}", "");
-            }
-            Array(_) => unreachable!("legacy attachments are exported as links"),
-            Text(s) => {
-                out.push('"');
-                for c in s.chars() {
-                    if let Some(i) = "\"\\\n\r\t\x08\x0c".find(c) {
-                        out.extend(['\\', b"\"\\nrtbf"[i] as char]);
-                    } else if c < ' ' {
-                        _ = write!(out, "\\u{:04x}", c as u32);
-                    } else {
-                        out.push(c);
-                    }
-                }
-                out.push('"');
-            }
-            Number(n) => out.push_str(n),
-            Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-            Null => out.push_str("null"),
+// Snapshots contain only objects with fixed ASCII keys and scalar values.
+pub fn quote(s: &str) -> String {
+    let mut out = String::from('"');
+    for c in s.chars() {
+        if let Some(i) = "\"\\\n\r\t\x08\x0c".find(c) {
+            out.extend(['\\', b"\"\\nrtbf"[i] as char]);
+        } else if c < ' ' {
+            _ = write!(out, "\\u{:04x}", c as u32);
+        } else {
+            out.push(c);
         }
     }
+    out.push('"');
+    out
 }
 
 struct Parser<'a>(&'a str);
@@ -129,7 +113,7 @@ impl<'a> Parser<'a> {
         ensure!(len != self.0.len(), "expected digit");
         Ok(())
     }
-    fn value(&mut self, depth: usize) -> Result<Json> {
+    fn value(&mut self, depth: usize) -> Result<Json<'a>> {
         ensure!(depth <= 64, "JSON nesting is too deep");
         let input = self.rest();
         let object = self.take("{");
@@ -174,6 +158,6 @@ impl<'a> Parser<'a> {
             self.digits()?;
         }
         let n = &input[..input.len() - self.0.len()];
-        Ok(Number(if n == "-0" { "0" } else { n }.into()))
+        Ok(Number(if n == "-0" { "0" } else { n }))
     }
 }

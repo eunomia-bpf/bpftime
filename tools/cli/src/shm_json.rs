@@ -2,8 +2,8 @@
 //! A snapshot describes definitions, not live map contents. The caller
 //! quiesces the registry for the duration of an import.
 
-use crate::json::Json::{self, Array, Bool, Null, Number, Object, Text};
-use crate::{ffi::snapshot, publish, Result};
+use crate::json::Json::{self, Array, Bool, Null, Object};
+use crate::{ffi::snapshot, json::quote, publish, Result};
 use bpftime_runtime::{bpftime_capacity, bpftime_possible_cpus, has_handler, live_fds, MapAttr};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CString, OsStr};
@@ -57,9 +57,8 @@ fn perf_type(ty: i32) -> Option<(&'static str, Option<&'static str>)> {
     })
 }
 
-macro_rules! object {
-    ($($k:expr => $v:expr),*) => { BTreeMap::from([$(($k.into(), Number($v.to_string()))),*]) };
-}
+const I2: &str = ",\n        ";
+const I3: &str = ",\n            ";
 // Optional map fields use their ABI names in both directions.
 macro_rules! map_fields {
     ($($f:ident => $j:literal),*; $($o:ident),*) => {
@@ -70,8 +69,8 @@ macro_rules! map_fields {
                 gpu_thread_count: 1024,
             })
         }
-        fn map_json(a: MapAttr) -> BTreeMap<String, Json> {
-            object![$($j => a.$f,)* $(stringify!($o) => a.$o),*]
+        fn map_json(a: MapAttr) -> String {
+            [$(format!("\"{}\": {}", $j, a.$f),)* $(format!("\"{}\": {}", stringify!($o), a.$o)),*].join(I3)
         }
     };
 }
@@ -170,68 +169,71 @@ pub(crate) fn import(input: &str, single: Option<i32>) -> Result<()> {
     publish(&plan)
 }
 
-fn encode(fd: i32, info: &impl Fn(std::fmt::Arguments)) -> Result<Json> {
+fn encode(fd: i32, info: &impl Fn(std::fmt::Arguments)) -> Result<String> {
     let (h, words, label) = snapshot(fd, 0, "handler disappeared")?;
-    let (ty, id, v, aux, mut rec) = (h.ty, h.id, h.value, h.aux, BTreeMap::new());
-    let (kind, attr) = match h.kind {
+    let (ty, id, v, aux) = (h.ty, h.id, h.value, h.aux);
+    let (kind, ex, attr) = match h.kind {
         1 | 3 => {
             let nm = label.ok_or("null input")?;
-            let out = if h.kind == 1 {
+            let q = format!(r#"{I2}"name": {}"#, quote(&nm));
+            if h.kind == 1 {
                 info(format_args!("bpf_map_handler name={nm} found at {fd}"));
-                ("bpf_map_handler", map_json(h.attr))
+                ("bpf_map_handler", q, map_json(h.attr))
             } else {
                 info(format_args!("find prog fd={fd} name={nm}"));
-                let mut a = object!["type" => ty, "cnt" => aux];
                 let hex = words.iter().map(|w| format!("{:016x}", w.to_be()));
-                a.insert("insns".into(), Text(hex.collect()));
-                ("bpf_prog_handler", a)
-            };
-            rec.insert("name".into(), Text(nm));
-            out
+                let hex: String = hex.collect();
+                let a = format!(r#""cnt": {aux}{I3}"insns": "{hex}"{I3}"type": {ty}"#);
+                ("bpf_prog_handler", q, a)
+            }
         }
         2 => {
-            let a = object!["prog_fd" => ty, "target_fd" => id];
             info(format_args!(
                 "bpf_link_handler found at {fd}, link {ty} -> {id}"
             ));
-            ("bpf_link_handler", a)
+            let a = format!(r#""prog_fd": {ty}{I3}"target_fd": {id}"#);
+            ("bpf_link_handler", String::new(), a)
         }
         4 => {
             info(format_args!("bpf_perf_event_handler found at {fd}"));
-            rec.insert("enabled".into(), Bool(h.enabled.into_inner()));
-            let perf = perf_type(ty);
+            let (vi, ai, perf) = (v as i64, aux as i32, perf_type(ty));
             let mut a = match ty {
-                1 => object!["cpu" => id, "config" => v as i64, "sample_type" => aux as i32],
-                2 => object!["pid" => id, "tracepoint_id" => v],
-                8 | 9 => object!["addr" => v, "ref_ctr_off" => aux],
-                _ if perf.is_some() => object!["pid" => id, "offset" => v, "ref_ctr_off" => aux],
-                _ => BTreeMap::new(),
+                1 => format!(r#""config": {vi}{I3}"cpu": {id}{I3}"sample_type": {ai}{I3}"#),
+                2 => format!(r#""pid": {id}{I3}"tracepoint_id": {v}{I3}"#),
+                8 | 9 => format!(r#""addr": {v}{I3}"ref_ctr_off": {aux}{I3}"#),
+                _ if perf.is_some() => {
+                    format!(r#""offset": {v}{I3}"pid": {id}{I3}"ref_ctr_off": {aux}{I3}"#)
+                }
+                _ => String::new(),
             };
             if let Some((dt, key)) = perf {
                 if let Some(k) = key {
-                    a.insert(k.into(), Text(label.ok_or("null input")?));
+                    let s = quote(&label.ok_or("null input")?);
+                    a += &format!(r#""{k}": {s}{I3}"#);
                 }
-                a.insert("data_type".into(), Text(dt.into()));
+                a += &format!(r#""data_type": "{dt}"{I3}"#);
             }
-            a.insert("type".into(), Number(ty.to_string()));
-            ("bpf_perf_event_handler", a)
+            let en = format!(r#"{I2}"enabled": {}"#, h.enabled.into_inner());
+            ("bpf_perf_event_handler", en, format!(r#"{a}"type": {ty}"#))
         }
         _ => return Err("unsupported handler".into()),
     };
-    rec.insert("type".into(), Text(kind.into()));
-    rec.insert("attr".into(), Object(attr));
-    Ok(Object(rec))
+    let (n2, n3) = (&I2[1..], &I3[1..]);
+    Ok(format!(
+        "{{{n2}\"attr\": {{{n3}{attr}{n2}}}{ex}{I2}\"type\": \"{kind}\"\n    }}"
+    ))
 }
 
 pub(crate) fn export(path: &OsStr, info: impl Fn(std::fmt::Arguments)) -> Result<()> {
     let ok = bpftime_capacity() as i32 > 0 && !path.is_empty();
     ensure!(ok, "invalid export");
-    let mut rec = BTreeMap::new();
+    let mut fs = Vec::new();
     for fd in live_fds() {
-        rec.insert(fd.to_string(), encode(fd, &info)?);
+        fs.push(format!("\"{fd}\": {}", encode(fd, &info)?));
     }
-    let mut out = String::new();
-    if rec.is_empty() { Null } else { Object(rec) }.write(&mut out, 0);
+    fs.sort();
+    let body = format!("{{\n    {}\n}}", fs.join(",\n    "));
+    let out = if fs.is_empty() { "null" } else { &body };
     Ok(write_snapshot(Path::new(path), out.as_bytes())?)
 }
 
@@ -256,15 +258,13 @@ fn write_snapshot(path: &Path, data: &[u8]) -> io::Result<()> {
             Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
             r => r?,
         };
-        let go = || -> io::Result<()> {
-            if let Some(p) = mode {
-                f.set_permissions(p)?;
-            }
+        let r = mode.map_or(Ok(()), |p| f.set_permissions(p));
+        let r = r.and_then(|()| {
             f.write_all(data)?;
             drop(f);
             fs::rename(&tmp, &tgt)
-        };
-        return go().inspect_err(|_| _ = fs::remove_file(&tmp));
+        });
+        return r.inspect_err(|_| _ = fs::remove_file(&tmp));
     }
     Err(io::Error::other("no free export filename"))
 }
@@ -276,12 +276,12 @@ mod tests {
     #[test]
     fn map_import_guards() -> Result<()> {
         let accepts = |ty, key, value, entries| -> Result<bool> {
-            let map = Json::parse(&format!(
+            let src = format!(
                 r#"{{"type":"bpf_map_handler","name":"m","attr":{{
                     "map_type":{ty},"key_size":{key},"value_size":{value},"max_entries":{entries}
                 }}}}"#
-            ))?;
-            Ok(decode(&map, 3, &mut BTreeMap::new()).is_ok())
+            );
+            Ok(decode(&Json::parse(&src)?, 3, &mut BTreeMap::new()).is_ok())
         };
         // HASH and ARRAY require both dimensions. RINGBUF requires neither.
         for ty in [1, 2] {
