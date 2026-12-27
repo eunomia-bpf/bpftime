@@ -14,24 +14,24 @@ pub(super) extern "C" fn trampoline() {
     core::arch::naked_asm!(".long {}", const arch::BREAK);
 }
 
-fn sigtrap(sig: i32, new: Option<&SigAction>, old: Option<&mut SigAction>) -> Result<(), i32> {
+pub(super) fn sigtrap(new: Option<&SigAction>, old: Option<&mut SigAction>) -> Result<(), i32> {
     let n = new.map_or(null(), |a| from_ref(a).cast());
     let o = old.map_or(null_mut(), |a| core::ptr::from_mut(a).cast());
-    return_if!(unsafe { sigaction(sig, n, o) } != 0, Err(-EIO));
+    return_if!(unsafe { sigaction(SIGTRAP, n, o) } != 0, Err(-EIO));
     Ok(())
 }
 
 pub(super) fn install() -> Result<(), i32> {
     // Only a host disposition needs saving. None means our handler is installed.
     let mut old = SigAction::default();
-    sigtrap(SIGTRAP, None, Some(&mut old))?;
+    sigtrap(None, Some(&mut old))?;
     return_if!(old.sa_sigaction == on_trap as Ptr as usize, Ok(()));
-    unsafe { bpftime_runtime::signal_fork_reset(reset_slots) }?;
+    unsafe { bpftime_runtime::signal_fork_reset(|| state::reset_slots(tls().get())) }?;
     let mut act = SigAction::default();
     act.sa_sigaction = on_trap as Ptr as usize;
     act.sa_flags = SA_SIGINFO | SA_NODEFER | SA_RESTART;
     PREVIOUS.store(from_ref(retain(old)?).cast_mut(), Release);
-    sigtrap(SIGTRAP, Some(&act), None)
+    sigtrap(Some(&act), None)
 }
 
 // Only the outermost handler can claim or release a return stack.
@@ -39,10 +39,6 @@ pub(super) struct Slots(pub(super) [Slot; 1024]);
 unsafe impl Sync for Slots {}
 // Zero means unclaimed, no live register snapshot and no pending frames.
 pub(super) static SLOTS: Slots = Slots([const { Slot::new() }; 1024]);
-
-fn reset_slots() {
-    state::reset_slots(tls().get());
-}
 
 core::arch::global_asm!(
     ".pushsection .tbss,\"awT\",%nobits",
@@ -105,7 +101,7 @@ unsafe extern "C" fn on_trap(sig: i32, info: *mut SigInfo, ctx: Ptr) {
         let p = some_or_return!(unsafe { PREVIOUS.load(Acquire).as_ref() });
         match p.sa_sigaction {
             SIG_IGN => {}
-            SIG_DFL => _ = (sigtrap(sig, Some(p), None), unsafe { raise(sig) }),
+            SIG_DFL => _ = (sigtrap(Some(p), None), unsafe { raise(sig) }),
             f if p.sa_flags & SA_SIGINFO != 0 => unsafe {
                 core::mem::transmute::<usize, SigHandler>(f)(sig, info, ctx)
             },

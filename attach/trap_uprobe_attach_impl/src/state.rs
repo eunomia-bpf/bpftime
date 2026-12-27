@@ -84,12 +84,11 @@ pub(crate) fn dispatch(
     // INT3 reports the following byte. Other architectures report the trap.
     let pc = (r[arch::PC] as usize).wrapping_sub(usize::from(cfg!(target_arch = "x86_64")));
     if pc == signal::trampoline as Ptr as usize {
-        if let Some((site, ret, _)) = tls.get().and_then(|s| s.pop(r[arch::SP])) {
-            r[arch::PC] = ret;
-            // Resume the saved site directly. A detached site has no calls,
-            // even if the same address now holds different instructions.
-            _ = site.filter(|_| outer).map(|c| invoke(c, r, RETURN));
-        }
+        let (site, ret, _) = some_or_return!(tls.get().and_then(|s| s.pop(r[arch::SP])), false);
+        r[arch::PC] = ret;
+        // Resume the saved site directly. A detached site has no calls,
+        // even if the same address now holds different instructions.
+        _ = site.filter(|_| outer).map(|c| invoke(c, r, RETURN));
         return true;
     }
     let code = some_or_return!(code_for(pc), false);
