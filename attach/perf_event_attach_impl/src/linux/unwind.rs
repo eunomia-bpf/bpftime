@@ -30,10 +30,8 @@ fn path<'a>(pid: i32, tid: i32, file: &CStr, buf: &'a mut [u8; 64]) -> Option<&'
     let (mut p, mut t) = (core::fmt::NumBuffer::new(), core::fmt::NumBuffer::new());
     let pid = pid.format_into(&mut p).as_bytes();
     let task = (tid > 0).then(|| [b"/task/".as_slice(), tid.format_into(&mut t).as_bytes()]);
-    let (mut out, [dir, tid]) = (buf.as_mut_slice(), task.unwrap_or_default());
-    for part in [b"/proc/", pid, dir, tid, b"/", file.to_bytes_with_nul()] {
-        out.split_off_mut(..part.len())?.copy_from_slice(part);
-    }
+    let [dir, tid] = task.unwrap_or_default();
+    maps::join(buf, &[b"/proc/", pid, dir, tid, b"/", file.to_bytes()])?;
     CStr::from_bytes_until_nul(buf).ok()
 }
 
@@ -62,8 +60,9 @@ pub fn ids<R>(pid: i32, mut visit: impl FnMut(i32) -> R) {
 }
 
 pub fn same_uid(pid: i32, uid: u32) -> bool {
-    let st = path(pid, 0, c"", &mut [0; 64]).and_then(|p| linux::stat(-100, p));
-    st.is_some_and(|s| (s[3] >> if X86 { 32 } else { 0 }) as u32 == uid)
+    let st = path(pid, 0, c"", &mut [0; 64])
+        .and_then(|p| linux::stat(bpftime_runtime::sys::abi::AT_FDCWD as i32, p));
+    st.is_some_and(|s| s[4] as u32 == uid)
 }
 
 fn region(start: u64, end: u64, perms: [u8; 4], line: &[u8]) -> Option<(u64, usize)> {

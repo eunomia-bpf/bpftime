@@ -10,6 +10,22 @@ fn split(s: &[u8], sep: u8) -> Option<(&[u8], &[u8])> {
     Some((&s[..i], &s[i + 1..]))
 }
 
+/// Concatenate byte slices into `buf` with a trailing NUL, returning written length.
+pub fn join(buf: &mut [u8], parts: &[&[u8]]) -> Option<usize> {
+    parts.iter().try_fold(0usize, |at, p| {
+        let end = at.checked_add(p.len())?;
+        *buf.get_mut(end)? = 0;
+        buf.get_mut(at..end)?.copy_from_slice(p);
+        Some(end)
+    })
+}
+
+fn copy_cstr(s: &CStr, out: &mut [u8]) -> Option<()> {
+    let b = s.to_bytes_with_nul();
+    out.get_mut(..b.len())?.copy_from_slice(b);
+    Some(())
+}
+
 // Compact only a partial line, so the complete fixed-width maps header
 // always fits in the first chunk, even after a short read.
 #[inline(never)]
@@ -22,8 +38,7 @@ pub fn lines<const N: usize>(
         let n = fill(&mut buf[used..]);
         return_if!(n == 0 || n > N - used);
         let (end, mut start) = (used + n, 0);
-        // Search only the new bytes. A full window with no newline is
-        // delivered as a fragment, leaving the next read the entire buffer.
+        // Search only new bytes; a full window without '\n' is delivered as a fragment.
         while let Some(i) = buf[used..end].iter().position(|&b| b == b'\n') {
             used += i + 1;
             return_if!(visit(&mut buf[start..used]));
@@ -43,8 +58,8 @@ pub fn lines<const N: usize>(
 pub fn number(s: &[u8], base: u32) -> Option<u64> {
     return_if!(s.is_empty() || !(2..=36).contains(&base), None);
     s.iter().try_fold(0u64, |v, &b| {
-        v.checked_mul(base as u64)?
-            .checked_add((b as char).to_digit(base)? as u64)
+        let d = (b as char).to_digit(base)? as u64;
+        v.checked_mul(base as u64)?.checked_add(d)
     })
 }
 pub fn decimal(bytes: &[u8]) -> Option<usize> {
@@ -56,34 +71,22 @@ pub fn range(s: &[u8]) -> Option<(u64, u64)> {
     (lo < hi).then_some((lo, hi))
 }
 
-// Only the first chunk contains a header. A pathname continuation can
-// itself look like a mapping, even when it starts on a read boundary.
+// Only the first chunk contains a header; pathname continuations can resemble headers.
 pub fn headers<const N: usize>(
     fill: impl FnMut(&mut [u8]) -> usize,
     mut visit: impl FnMut(u64, u64, [u8; 4], &mut [u8]) -> bool,
 ) {
     let mut start = true;
-    lines::<N>(fill, |line| {
-        let first = core::mem::replace(&mut start, line.last() == Some(&b'\n'));
-        let mut cols = line.split(|&b| b == b' ');
-        let hdr = (|| Some((range(cols.next()?)?, cols.next()?.try_into().ok()?)))();
-        first && hdr.is_some_and(|((lo, hi), perms)| visit(lo, hi, perms, line))
-    })
+    lines::<N>(fill, |l| {
+        let first = core::mem::replace(&mut start, l.ends_with(b"\n"));
+        let mut c = l.split(|&b| b == b' ');
+        let r = c.next().and_then(range);
+        let p = c.next().and_then(|s| s.try_into().ok());
+        first && r.zip(p).is_some_and(|((lo, hi), p)| visit(lo, hi, p, l))
+    });
 }
 
-pub struct Vma {
-    pub lo: u64,
-    pub hi: u64,
-    pub offset: u64,
-    pub perms: [u8; 4],
-    pub id: File,
-}
-
-/// Only the first three permission bytes determine the Linux protection flags.
-pub fn prot([r, w, x, _]: [u8; 4]) -> i32 {
-    i32::from(r == b'r') | (i32::from(w == b'w') << 1) | (i32::from(x == b'x') << 2)
-}
-
+record! { Vma { lo: u64, hi: u64, offset: u64, perms: [u8; 4], id: File } }
 impl Vma {
     pub fn has(&self, addr: usize, size: usize) -> bool {
         let a = addr as u64;
@@ -91,18 +94,18 @@ impl Vma {
     }
 }
 
+/// Only the first three permission bytes determine the Linux protection flags.
+pub fn prot([r, w, x, _]: [u8; 4]) -> i32 {
+    i32::from(r == b'r') | (i32::from(w == b'w') << 1) | (i32::from(x == b'x') << 2)
+}
+
 /// Return the mapping and its raw pathname (possibly empty).
 pub fn parse(line: &[u8]) -> Option<(Vma, &[u8])> {
-    let mut cols = line.splitn(6, |&b| b == b' ');
-    let ((lo, hi), perms) = (range(cols.next()?)?, cols.next()?.try_into().ok()?);
-    let offset = number(cols.next()?, 16)?;
-    let (maj, min) = split(cols.next()?, b':')?;
-    let id = [
-        number(cols.next()?, 10)?,
-        number(maj, 16)?,
-        number(min, 16)?,
-    ];
-    let tail = cols.next()?;
+    let mut c = line.splitn(6, |&b| b == b' ');
+    let ((lo, hi), perms) = (range(c.next()?)?, c.next()?.try_into().ok()?);
+    let (offset, (maj, min)) = (number(c.next()?, 16)?, split(c.next()?, b':')?);
+    let id = [number(c.next()?, 10)?, number(maj, 16)?, number(min, 16)?];
+    let tail = c.next()?;
     let pos = tail.iter().position(|&b| b != b' ').unwrap_or(tail.len());
     Some((
         Vma {
@@ -117,24 +120,17 @@ pub fn parse(line: &[u8]) -> Option<(Vma, &[u8])> {
 }
 
 /// Return the contiguous readable length from addr and the first and last
-/// permissions seen. Stop once need bytes are covered or a hole or unreadable
-/// mapping intervenes. A four-byte fetch can touch at most two pages with
-/// different write/execute bits. A one-byte query stays in the original mapping.
-pub fn readable(
-    addr: usize,
-    need: u64,
-    fill: impl FnMut(&mut [u8]) -> usize,
-) -> Option<([i32; 2], usize)> {
-    let (addr, mut first, mut last) = (addr as u64, None, 0);
-    let mut end = addr;
-    headers::<512>(fill, |lo, hi, perms, _| {
+/// permissions seen, stopping at need bytes, a hole, or an unreadable mapping.
+pub fn readable(a: usize, n: u64, f: impl FnMut(&mut [u8]) -> usize) -> Option<([i32; 2], usize)> {
+    let (addr, mut end, mut first, mut last) = (a as u64, a as u64, None, 0);
+    headers::<512>(f, |lo, hi, perms, _| {
         return_if!(hi <= end, false);
         return_if!(lo > end, true);
         last = prot(perms);
         first.get_or_insert(last);
         return_if!(perms[0] != b'r', true);
         end = hi;
-        end - addr >= need
+        end - addr >= n
     });
     Some(([first?, last], (end - addr) as usize))
 }
@@ -146,16 +142,15 @@ pub fn records(
 ) -> impl FnMut(&mut [u8]) -> bool {
     let mut pending = None;
     move |chunk| {
-        let complete = chunk.ends_with(b"\n");
-        // A bad header invalidates the entire record. A later chunk can
-        // look like a valid header even though it is still part of the path.
+        let done = chunk.ends_with(b"\n");
+        // A bad header invalidates the entire record across continuation chunks.
         let (v, used, start) = match pending.take() {
-            Some((v, used)) => (v, used, 0),
+            Some((v, u)) => (v, u, 0),
             None => parse(chunk).map_or((None, 0, 0), |(v, p)| (Some(v), 0, chunk.len() - p.len())),
         };
         let bytes = &mut chunk[start..];
         let stop = v.as_ref().is_some_and(|v| visit(v, used, bytes));
-        pending = (!complete).then_some((v, used + bytes.len()));
+        pending = (!done).then_some((v, used + bytes.len()));
         stop
     }
 }
@@ -169,95 +164,78 @@ pub fn find(data: &[u8], addr: usize) -> Option<(Vma, &[u8])> {
 
 /// Decode an absolute, newline-terminated maps pathname in place.
 pub fn decode(path: &mut [u8]) -> Option<&CStr> {
-    let trimmed = path.strip_suffix(b"\n")?;
-    let len = trimmed.strip_suffix(b"\r").unwrap_or(trimmed).len();
-    let (mut src, mut dst) = (0, 0);
+    let t = path.strip_suffix(b"\n")?;
+    let (len, mut src, mut dst) = (t.strip_suffix(b"\r").unwrap_or(t).len(), 0, 0);
     while src < len {
-        let b = path[src];
+        let mut b = path[src];
         src += 1;
-        path[dst] = if b == b'\\' {
-            path.get(src..src + 3)
-                .and_then(|s| number(s, 8))
-                .map_or(b, |v| {
-                    src += 3;
-                    v as u8
-                })
-        } else {
-            b
-        };
-        dst += 1;
+        if b == b'\\' {
+            if let Some(v) = path.get(src..src + 3).and_then(|s| number(s, 8)) {
+                (b, src) = (v as u8, src + 3);
+            }
+        }
+        (path[dst], dst) = (b, dst + 1);
     }
     path[dst] = 0;
     let s = CStr::from_bytes_until_nul(path).ok()?;
-    (s.to_bytes().starts_with(b"/") && !s.to_bytes().ends_with(b" (deleted)")).then_some(s)
+    let b = s.to_bytes();
+    (b.starts_with(b"/") && !b.ends_with(b" (deleted)")).then_some(s)
 }
+
 // Parse a `module:symbol` or decimal address target into a resolved runtime address.
 pub fn parse_target(
     arg: &CStr,
     path: &mut [u8],
     resolve: impl FnOnce(&mut [u8], &CStr) -> Result<usize, i32>,
 ) -> Result<usize, i32> {
-    let bytes = arg.to_bytes();
-    let Some(i) = bytes.iter().rposition(|&b| b == b':') else {
-        return decimal(bytes).ok_or(-22);
-    };
-    return_if!(i >= 4096 || i + 1 == bytes.len(), Err(-22));
-    let module = path.get_mut(..=i).ok_or(-22)?;
-    module[..i].copy_from_slice(&bytes[..i]);
-    module[i] = 0;
+    let b = arg.to_bytes();
+    let i = some_or_return!(b.iter().rposition(|&c| c == b':'), decimal(b).ok_or(-22));
+    return_if!(i >= 4096 || i + 1 == b.len(), Err(-22));
+    join(path, &[&b[..i]]).ok_or(-22)?;
     let addr = resolve(path, &arg[i + 1..])?;
     (addr != 0).then_some(addr).ok_or(-2)
 }
+
 // Parse `/proc/<pid|self>/map_files/<lo>-<hi>` into `(pid, lo, hi)`.
 pub fn map_file(path: &[u8], self_pid: Option<u32>, hex_prefix: bool) -> Option<(u32, u64, u64)> {
     let (p, rest) = split(path.strip_prefix(b"/proc/")?, b'/')?;
     let pid = if p == b"self" {
-        self_pid?
+        self_pid
     } else {
-        number(p, 10)?.try_into().ok()?
-    };
+        number(p, 10)?.try_into().ok()
+    }?;
     let (a, b) = split(rest.strip_prefix(b"map_files/")?, b'-')?;
     let hex = |s: &[u8]| {
-        let p = hex_prefix
-            .then(|| s.strip_prefix(b"0x").or_else(|| s.strip_prefix(b"0X")))
-            .flatten();
-        number(p.unwrap_or(s), 16)
+        let t = s.strip_prefix(b"0x").or_else(|| s.strip_prefix(b"0X"));
+        number(if hex_prefix { t.unwrap_or(s) } else { s }, 16)
     };
     Some((pid, hex(a)?, hex(b)?))
 }
+
 // Resolve a `/proc/<pid>/map_files/<lo>-<hi>` link target for this process.
 pub fn link(path: &[u8]) -> Option<Link> {
-    let (pid, lo, hi) = map_file(path, u32::try_from(crate::sys::os::getpid()).ok(), false)?;
+    let pid = u32::try_from(crate::sys::os::getpid()).ok();
+    let (pid, lo, hi) = map_file(path, pid, false)?;
     let pid = i32::try_from(pid).ok()?;
     (pid > 0 && lo < hi).then_some((pid, (lo, hi)))
 }
 
 // Keep filenames as bytes, including embedded spaces and non-UTF-8 names.
-pub fn scan_range(
-    want: (u64, u64),
-    out: &mut [u8],
-    read: impl FnMut(&mut [u8]) -> usize,
-) -> Option<File> {
-    let mut res = None;
-    lines::<8192>(
-        read,
-        records(|v, used, bytes| {
-            return_if!(used != 0 || (v.lo, v.hi) != want, false);
-            res = decode(bytes).and_then(|s| {
-                let b = s.to_bytes_with_nul();
-                out.get_mut(..b.len())?.copy_from_slice(b);
-                Some(v.id)
-            });
-            res.is_some()
-        }),
-    );
-    res
+pub fn scan_range(w: (u64, u64), o: &mut [u8], f: impl FnMut(&mut [u8]) -> usize) -> Option<File> {
+    let mut hit = None;
+    let step = records(|v, u, b| {
+        return_if!(u != 0 || (v.lo, v.hi) != w || !b.ends_with(b"\n"), false);
+        hit = decode(b).and_then(|s| copy_cstr(s, o).map(|()| v.id));
+        hit.is_some()
+    });
+    lines::<8192>(f, step);
+    hit
 }
 
 #[cfg(target_os = "linux")]
 mod proc_maps {
     use super::*;
-    use crate::sys::linux::{id, LongPath, OwnedFd, EXE};
+    use crate::sys::linux::{getpid, id, LongPath, OwnedFd, EXE};
     use crate::Path;
 
     /// Keep the descriptor alive for exactly one scan, including early returns.
@@ -265,112 +243,131 @@ mod proc_maps {
         let fd = OwnedFd::open(c"/proc/self/maps", 0);
         move |buf| fd.as_ref().map_or(0, |f| f.read(buf))
     }
-    fn matcher(name: &CStr) -> impl Fn(&CStr) -> bool + '_ {
+    fn target_id(name: &CStr) -> (&CStr, Option<File>) {
         let name = if name.is_empty() { EXE } else { name };
-        let wanted = id(name);
+        (name, id(name))
+    }
+    fn matcher(name: &CStr) -> impl Fn(&CStr) -> bool + '_ {
+        let (name, wanted) = target_id(name);
         move |p| {
-            p == name
-                || p.to_bytes().rsplit(|&b| b == b'/').next() == Some(name.to_bytes())
-                || wanted.is_some_and(|i| id(p) == Some(i))
+            let base = p.to_bytes().rsplit(|&b| b == b'/').next();
+            p == name || base == Some(name.to_bytes()) || wanted.is_some_and(|i| id(p) == Some(i))
         }
     }
-
-    // A full window can end in the pathname. Keep the parsed header and
-    // stream the remaining chunks into the caller's buffer. Range and offset
-    // queries only need extra space for a line larger than the window.
-    fn scan<T>(
-        mut out: Option<(u64, u64, &mut Path)>,
-        mut visit: impl FnMut(&Vma, &mut [u8]) -> Option<T>,
-    ) -> Option<T> {
-        let (mut res, mut large) = (None, LongPath::default());
-        lines::<512>(
-            reader(),
-            records(|v, used, bytes| {
-                let complete = bytes.ends_with(b"\n");
-                let path = if out.is_none() && complete && used == 0 {
-                    bytes
-                } else {
-                    let buf = match &mut out {
-                        Some((lo, hi, _)) if v.hi <= *lo || v.lo >= *hi => return false,
-                        Some((_, _, buf)) => &mut **buf,
-                        None => some_or_return!(large.get(), true),
-                    };
-                    let end = used + bytes.len();
-                    some_or_return!(buf.get_mut(used..end), false).copy_from_slice(bytes);
-                    return_if!(!complete, false);
-                    &mut buf[..end]
-                };
-                res = visit(v, path);
-                res.is_some()
-            }),
-        );
+    fn scan<T>(mut visit: impl FnMut(&Vma, &mut [u8]) -> Option<T>) -> Option<T> {
+        let (mut res, mut lp) = (None, LongPath::default());
+        let step = records(|v, used, b| {
+            let done = b.ends_with(b"\n");
+            let p = if done && used == 0 {
+                b
+            } else {
+                let buf = some_or_return!(lp.get(), false);
+                let end = used + b.len();
+                some_or_return!(buf.get_mut(used..end), false).copy_from_slice(b);
+                return_if!(!done, false);
+                &mut buf[..end]
+            };
+            res = visit(v, p);
+            res.is_some()
+        });
+        lines::<512>(reader(), step);
         res
     }
 
     #[inline(never)]
     // Verify a mapping's device/inode identity against `/proc/self/maps`.
     pub fn resolve(lo: u64, hi: u64, out: &mut Path) -> bool {
-        let m = scan(Some((lo, hi, out)), |v, path| {
-            Some((v.id, decode(path).and_then(id)))
-        });
-        matches!(m, Some((k, Some([ino, a, b]))) if k == [ino, a, b] || k == [0, a, b])
+        scan(|v, p| {
+            return_if!(v.hi <= lo || v.lo >= hi, None);
+            let ok = decode(p).and_then(|s| {
+                copy_cstr(s, out)?;
+                id(s).map(|[i, a, c]| v.id == [i, a, c] || v.id == [0, a, c])
+            });
+            Some(ok == Some(true))
+        }) == Some(true)
     }
+
     // Return the total readable span covering `name`, or check whether `addr` falls inside it.
     pub fn ranges(name: &CStr, addr: Option<usize>) -> usize {
         let (matches, mut lo, mut hi) = (matcher(name), u64::MAX, 0);
-        scan(None, |v, path| {
-            return_if!(
-                v.perms[0] != b'r' || !path.starts_with(b"/") || addr.is_some_and(|a| !v.has(a, 1)),
-                None
-            );
+        scan(|v, p| {
+            let skip = v.perms[0] != b'r' || !p.starts_with(b"/");
+            return_if!(skip || addr.is_some_and(|a| !v.has(a, 1)), None);
             // Range lookup historically consumes only the first pathname token.
-            if let Some(end) = path.iter_mut().find(|b| b.is_ascii_whitespace()) {
+            if let Some(end) = p.iter_mut().find(|b| b.is_ascii_whitespace()) {
                 *end = 0;
             }
-            if CStr::from_bytes_until_nul(path).is_ok_and(&matches) {
-                (lo, hi) = (lo.min(v.lo), hi.max(v.hi));
-                return addr;
-            }
-            None
+            return_if!(!CStr::from_bytes_until_nul(p).is_ok_and(&matches), None);
+            (lo, hi) = (lo.min(v.lo), hi.max(v.hi));
+            addr
         });
         hi.saturating_sub(lo) as usize
     }
+
     pub fn offset(name: &CStr, off: usize) -> Option<usize> {
-        let target = if name.is_empty() { EXE } else { name };
-        let wanted = id(target);
-        scan(None, |v, path| {
-            let delta = (off as u64).checked_sub(v.offset)?;
-            return_if!(v.perms[2] != b'x' || delta >= v.hi - v.lo, None);
-            let path = decode(path)?;
-            let hit = path == target || wanted.is_some_and(|i| i == v.id || Some(i) == id(path));
-            hit.then_some((v.lo + delta) as usize)
-        })
+        let (target, wanted) = target_id(name);
+        if let Some(a) = scan(|v, p| {
+            let d = (off as u64).checked_sub(v.offset)?;
+            return_if!(v.perms[2] != b'x' || d >= v.hi - v.lo, None);
+            let p = decode(p)?;
+            let hit = p == target || wanted.is_some_and(|i| i == v.id || Some(i) == id(p));
+            hit.then_some((v.lo + d) as usize)
+        }) {
+            return Some(a);
+        }
         // Base-relative fallback must reject overflow and holes between VMAs.
-        .or_else(|| {
-            let base = image(target, None);
-            let addr = base.checked_add(off)?;
-            (base != 0 && ranges(target, Some(addr)) != 0).then_some(addr)
-        })
+        let base = image(target, None);
+        let addr = base.checked_add(off)?;
+        (base != 0 && ranges(target, Some(addr)) != 0).then_some(addr)
     }
 
     // An empty module names the executable.
     pub fn image(name: &CStr, sym: Option<&CStr>) -> usize {
         let matches = matcher(name);
-        scan(None, |v, bytes| {
+        scan(|v, b| {
             return_if!(v.offset != 0 || v.perms[0] != b'r', None);
-            let path = decode(bytes)?;
-            return_if!(!matches(path), None);
+            let p = decode(b).filter(|p| matches(p))?;
             let base = v.lo as usize;
-            sym.map_or(Some(base), |k| crate::elf::symbol(path, base, k))
-                .filter(|&pc| pc != 0)
+            let pc = sym.map_or(Some(base), |k| crate::elf::symbol(p, base, k))?;
+            (pc != 0).then_some(pc)
         })
         .unwrap_or(0)
+    }
+
+    fn resolve_mod<'a>(raw: &'a CStr, ok: bool, lp: &'a mut LongPath) -> Result<&'a CStr, i32> {
+        let pid = getpid() as u32;
+        let mf = map_file(raw.to_bytes(), ok.then_some(pid), true);
+        let (mpid, lo, hi) = some_or_return!(mf, Ok(raw));
+        let buf = lp.get().ok_or(-12)?;
+        return_if!(mpid != pid || lo >= hi || !resolve(lo, hi, buf), Err(-2));
+        CStr::from_bytes_until_nul(buf).map_err(|_| -2)
+    }
+    pub fn uprobe_mapped(name: &CStr, allow_self: bool) -> bool {
+        return_if!(name.is_empty(), true);
+        resolve_mod(name, allow_self, &mut LongPath::default()).is_ok_and(|p| image(p, None) != 0)
+    }
+    pub fn uprobe_parse(arg: &CStr, allow_sym: bool) -> Result<usize, i32> {
+        let (mut small, mut tmp, mut lp) = ([0; 256], LongPath::default(), LongPath::default());
+        let buf = if arg.count_bytes() < 256 {
+            &mut small[..]
+        } else {
+            tmp.get().ok_or(-12)?
+        };
+        parse_target(arg, buf, |path, key| {
+            let raw = CStr::from_bytes_until_nul(path).map_err(|_| -22)?;
+            let m = resolve_mod(raw, allow_sym, &mut lp)?;
+            let k = key.to_bytes();
+            if k.first().is_some_and(u8::is_ascii_digit) {
+                return offset(m, decimal(k).ok_or(-22)?).ok_or(-2);
+            }
+            allow_sym.then(|| image(m, Some(key))).ok_or(-22)
+        })
     }
 
     #[test]
     fn text_vma() {
         let (pc, mut found) = (text_vma as *const () as u64, false);
-        scan(None, |v, _| {
+        scan(|v, _| {
             found = (v.lo..v.hi).contains(&pc) && v.perms.get(2) == Some(&b'x');
             found.then_some(())
         });
@@ -412,50 +409,4 @@ fn split_escaped_name() {
     });
     assert_eq!(file, Some([42, 8, 1]));
     assert_eq!(&path, b"/a\nb\xff\0");
-}
-
-#[cfg(target_os = "linux")]
-pub fn uprobe_mapped(name: &CStr, allow_self: bool) -> bool {
-    return_if!(name.is_empty(), true);
-    let pid = crate::linux::getpid() as u32;
-    let Some((mpid, lo, hi)) = map_file(name.to_bytes(), allow_self.then_some(pid), true) else {
-        return image(name, None) != 0;
-    };
-    crate::linux::LongPath::default()
-        .get()
-        .and_then(|p| {
-            (mpid == pid && lo < hi && resolve(lo, hi, p))
-                .then(|| CStr::from_bytes_until_nul(p).ok())
-                .flatten()
-        })
-        .is_some_and(|p| image(p, None) != 0)
-}
-
-#[cfg(target_os = "linux")]
-pub fn uprobe_parse(arg: &CStr, allow_sym: bool) -> Result<usize, i32> {
-    let (mut small, mut large) = ([0; 256], crate::linux::LongPath::default());
-    let short = arg.count_bytes() < small.len() && !arg.to_bytes().starts_with(b"/proc/");
-    let buf: &mut [u8] = if short {
-        &mut small
-    } else {
-        large.get().ok_or(-12)?
-    };
-    let pid = crate::linux::getpid() as u32;
-    parse_target(arg, buf, |path, key| {
-        let mut module = CStr::from_bytes_until_nul(path).map_err(|_| -22)?;
-        if let Some((mpid, lo, hi)) = map_file(module.to_bytes(), allow_sym.then_some(pid), true) {
-            let b: &mut crate::Path = path.try_into().map_err(|_| -22)?;
-            module = (mpid == pid && lo < hi && resolve(lo, hi, b))
-                .then(|| CStr::from_bytes_until_nul(b).ok())
-                .flatten()
-                .ok_or(-2)?;
-        }
-        if key.to_bytes().first().is_some_and(u8::is_ascii_digit) {
-            offset(module, decimal(key.to_bytes()).ok_or(-22)?).ok_or(-2)
-        } else if allow_sym {
-            Ok(image(module, Some(key)))
-        } else {
-            Err(-22)
-        }
-    })
 }

@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 use super::*;
-const EPOLL_WAIT: i64 = if X86 { 232 } else { -1 };
 
 // Delay inspecting the caller's path until emulation or a permission failure.
 fn denied<'a>(failed: bool, file: impl FnOnce() -> Option<&'a CStr>) -> Option<maps::Link> {
@@ -100,7 +99,7 @@ pub(crate) unsafe fn dispatch(n: i64, args: [i64; 6], tid: u32) -> i64 {
             return unsafe { original(n, [AT_FDCWD, out[0].as_ptr() as i64, c, d, e, f]) };
         }
     }
-    let fd_op = matches!(n, CLOSE | DUP | DUP3 | FCNTL) || (X86 && n == 33);
+    let fd_op = matches!(n, CLOSE | DUP | DUP3 | FCNTL) || (n >= 0 && n == DUP2);
     #[cfg(all(test, native_tests, linux_sampler, feature = "notifier"))]
     return_if!(worker && !fd_op && n != BPF, -i64::from(ENOSYS));
     return_if!(!fd_op && !init(), host());
@@ -113,7 +112,7 @@ pub(crate) unsafe fn dispatch(n: i64, args: [i64; 6], tid: u32) -> i64 {
     };
     match n {
         PRLIMIT64 => return limit(a, b, c, d),
-        SETRLIMIT => return limit(0, a, b, 0),
+        SETRLIMIT if n >= 0 => return limit(0, a, b, 0),
         CLOSE => fd::close_handle(fd, worker),
         EPOLL_CREATE1 if active() && !kernel() => {
             let ep = host() as i32;
@@ -122,9 +121,9 @@ pub(crate) unsafe fn dispatch(n: i64, args: [i64; 6], tid: u32) -> i64 {
         }
         DUP => return fd::dup(fd, None).map_or_else(host, i64::from),
         FCNTL => return fd::dup(fd, Some((b as i32, c))).map_or_else(host, i64::from),
-        33 if X86 => fd::dup2(fd, b as i32),
+        DUP2 if n >= 0 => fd::dup2(fd, b as i32),
         DUP3 => fd::dup3(fd, b as i32, c as i32),
-        fd::MEMFD if active() => fd::relocate(host() as i32, 3, b & 1 != 0),
+        MEMFD if active() => fd::relocate(host() as i32, 3, b & 1 != 0),
         // Forward pointer arguments according to the syscall ABI.
         BPF => unsafe { bpf::handle(fd, b as Ptr, c as usize, tid) },
         PERF_EVENT_OPEN => unsafe { perf::event(a as Ptr, b as i32, c as i32, d as i32, e as u64) },

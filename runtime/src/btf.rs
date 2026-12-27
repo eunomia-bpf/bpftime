@@ -5,21 +5,10 @@ use core::mem::offset_of;
 record!(ThreadUw { tp_value: u64 }, Default);
 record! { ThreadStruct { fsbase: u64, uw: ThreadUw }, Default }
 record! { SchedEntity { sum_exec_runtime: u64 }, Default }
-#[repr(C)]
-#[derive(Default)]
-pub struct TaskStruct {
-    pub stack: usize,
-    pub pid: u32,
-    pub tgid: u32,
-    pub thread: ThreadStruct,
-    pub group_leader: usize,
-    pub start_time: u64,
-    pub comm: [u8; 16],
-    pub __state: u32,
-    pub nvcsw: u64,
-    pub nivcsw: u64,
-    pub se: SchedEntity,
-}
+record! { TaskStruct {
+    stack: usize, pid: u32, tgid: u32, thread: ThreadStruct, group_leader: usize,
+    start_time: u64, comm: [u8; 16], __state: u32, nvcsw: u64, nivcsw: u64, se: SchedEntity,
+}, Default }
 pub const FSBASE: usize = offset_of!(TaskStruct, thread.fsbase);
 pub const TP_VALUE: usize = offset_of!(TaskStruct, thread.uw.tp_value);
 pub const ITER_TASK: u32 = 20;

@@ -4,7 +4,7 @@ use super::*;
 use core::sync::atomic::{AtomicBool, Ordering::*};
 
 const CAP: usize = 5 << 20;
-const NONBLOCK: i64 = 0o4000;
+const NONBLOCK: i64 = bpftime_runtime::sys::abi::O_NONBLOCK as i64;
 const PIPE: u32 = 0o010000;
 const TTY: u32 = 0o020000;
 const REG: u32 = 0o100000;
@@ -68,9 +68,10 @@ impl<const N: usize> Output<N> {
         // WRONLY | CREAT | APPEND | NONBLOCK | NOFOLLOW
         let fd = sys::open_cstr(path, 1 | 0o100 | 0o2000 | NONBLOCK | NOFOLLOW, 0o666).ok()?;
         return_if!(io(Io::Lock(fd.0)) != 0, None);
-        let st = Stat::fd(fd.0).filter(|s| s.kind() == REG)?;
-        return_if!(!st.same(&Stat::path(path, 0x100).ok()?), None);
-        self.remaining = CAP.saturating_sub(st.size());
+        let st = stat(fd.0 as i32, c"", 0).ok().filter(|&s| kind(s) == REG)?;
+        let cur = stat(AT_FDCWD as i32, path, 0x100).ok()?;
+        return_if!(st[..2] != cur[..2], None);
+        self.remaining = CAP.saturating_sub(st[5] as usize);
         return_if!(self.remaining < required, None);
         self.file = Some(fd);
         Some(())
@@ -81,7 +82,7 @@ impl<const N: usize> Output<N> {
         if target == b"console" {
             return_if!(N == 0, None);
             return_if!(self.standalone, Some(()));
-            self.kind = Stat::fd(2)?.kind();
+            self.kind = kind(stat(2, c"", 0).ok()?);
             let supported = matches!(self.kind, SOCKET | REG | PIPE);
             return (supported || (self.kind == TTY && terminal(2) != 0)).then_some(());
         }
@@ -92,7 +93,7 @@ impl<const N: usize> Output<N> {
                 env(c"HOME", |h| join(path, &[h?, tail]))?
             }
             [b'~', ..] => return None,
-            _ => append(path, 0, target)?,
+            _ => join(path, &[target])?,
         };
         join(first, &[&path[..n], b".1"])?;
         join(second, &[&path[..n], b".2"])?;
@@ -112,7 +113,7 @@ impl<const N: usize> Output<N> {
         let n = bytes.len();
         return_if!(n > CAP, None);
         if N == 0 {
-            self.remaining = CAP.saturating_sub(Stat::fd(fd)?.size());
+            self.remaining = CAP.saturating_sub(stat(fd as i32, c"", 0).ok()?[5] as usize);
         }
         if n > self.remaining {
             self.open_log(n)?;
@@ -133,7 +134,7 @@ impl<const N: usize> Output<N> {
             let access = if self.kind == PIPE { 2 } else { 1 };
             sys::open_cstr(c"/proc/self/fd/2", access | NONBLOCK | 0o400, 0).ok()?
         };
-        (Stat::fd(fd.0)?.kind() == self.kind).then_some(fd)
+        (kind(stat(fd.0 as i32, c"", 0).ok()?) == self.kind).then_some(fd)
     }
     fn flush(&mut self, count: usize, minimum: i32) {
         return_if!(count == 0);

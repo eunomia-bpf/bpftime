@@ -348,7 +348,7 @@ fn backing_paths() {
                 0x7fff000000000006,
             ];
             let prog = [4, code.as_ptr() as u64];
-            let prctl = if X86 { 157 } else { 167 };
+            let prctl = PRCTL;
             assert_eq!(raw(prctl, 38, 1, 0, 0, 0, 0), 0);
             assert_eq!(raw(prctl, 22, 2, prog.as_ptr() as i64, 0, 0, 0), 0);
             let id = check(uprobe(&path, -1));

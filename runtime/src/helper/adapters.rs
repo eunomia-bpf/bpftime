@@ -66,13 +66,12 @@ fn sample_clock(id: i32) -> u64 {
     clock(id)
 }
 
-vm_helper!(ktime_get_ns => sample_clock(sys::os::MONOTONIC));
+vm_helper!(ktime_get_ns => sample_clock(sys::abi::CLOCK_MONOTONIC));
 // MONOTONIC_COARSE on Linux, MONOTONIC on Darwin.
-vm_helper!(ktime_get_coarse_ns => sample_clock(6));
-vm_helper!(ktime_get_boot_ns =>
-    cfg!(target_os = "linux").then(|| sys::os::clock(7)).flatten()
-        .unwrap_or_else(|| clock(sys::os::MONOTONIC)));
-vm_helper!(ktime_get_tai_ns => clock(if cfg!(target_os = "linux") { 11 } else { 0 }));
+vm_helper!(ktime_get_coarse_ns => sample_clock(sys::abi::CLOCK_MONOTONIC_COARSE));
+vm_helper!(ktime_get_boot_ns => sys::os::clock(sys::abi::CLOCK_BOOTTIME)
+    .unwrap_or_else(|| clock(sys::abi::CLOCK_MONOTONIC)));
+vm_helper!(ktime_get_tai_ns => clock(sys::abi::CLOCK_TAI));
 // Credentials may change even between events on the same thread.
 vm_helper!(get_current_uid_gid => pair(sys::os::getgid(), sys::os::getuid()));
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
