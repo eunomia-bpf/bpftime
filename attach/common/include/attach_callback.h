@@ -2,28 +2,18 @@
 #pragma once
 #include <stdbool.h>
 #include <stdint.h>
-struct frida_link;
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-struct override_return_set_callback {
-	void (*fn)(void *, uint64_t, uint64_t);
-	void *ctx;
-};
-
 // The runtime owns this view for the lifetime of the calling thread.
 struct bpftime_callbacks {
-	struct override_return_set_callback override_cb;
 	uintptr_t ip;
 	unsigned depth;
 	bool suppressed;
 	uint64_t generation;
-	struct signal_callback_context *signal;
 	unsigned signal_depth;
-	void *cpu_context;
-	struct frida_link *next_callback;
 };
 struct bpftime_callbacks *bpftime_callback_state(void);
 

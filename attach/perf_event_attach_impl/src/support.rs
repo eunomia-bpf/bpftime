@@ -83,13 +83,13 @@ impl Default for Collector {
     fn default() -> Self {
         let ctx = bpftime_attach_ctx_create();
         assert!(!ctx.is_null());
-        assert_eq!(bpftime_ctx_run(ctx, 2, -1), 0);
+        assert_eq!(ctx_run(ctx, 2, -1), 0);
         Self(Sampler::empty(), ctx)
     }
 }
 impl Collector {
     pub fn poll(&self, only_async: bool) -> usize {
-        unsafe { self.0.poll_if(only_async, || true) }
+        self.0.poll_if(only_async, || true)
     }
     pub fn program(&self, fd: i32) -> *mut ProgState {
         let prog = bpftime_program(self.1, fd);
@@ -113,7 +113,7 @@ impl Collector {
 impl Drop for Collector {
     fn drop(&mut self) {
         release_samples();
-        bpftime_ctx_destroy(self.1);
+        close_context(self.1);
     }
 }
 

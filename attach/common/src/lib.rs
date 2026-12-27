@@ -30,13 +30,13 @@ macro_rules! some_or_return {
 pub mod raw;
 #[cfg(target_os = "linux")]
 pub use raw as sys;
-pub use raw::{process_attach_callbacks_suppressed, register_helpers, Helper};
+pub use raw::process_attach_callbacks_suppressed;
 pub mod elf;
 #[cfg(target_os = "linux")]
 pub use raw as linux;
 pub mod maps;
 pub mod target;
-#[cfg(all(target_os = "linux", feature = "uprobe"))]
+#[cfg(target_os = "linux")]
 pub mod uprobe;
 pub type Addr = *mut core::ffi::c_void;
 pub type Str = *const core::ffi::c_char;

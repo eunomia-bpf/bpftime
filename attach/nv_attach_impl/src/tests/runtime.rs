@@ -51,12 +51,17 @@ fn backend_can_register_again_after_teardown() {
         for _ in 0..2 {
             let raw = bpftime_attach_ctx_create();
             assert!(!raw.is_null());
-            let ctx = OnDrop(move || bpftime_ctx_destroy(raw));
-            let obj = crate::bpftime_cuda_factory(raw);
-            assert!(owns(obj));
-            assert!((*obj.cast::<Backend>()).read().unwrap().is_some());
+            let ctx = OnDrop(move || {
+                close_context(raw);
+            });
+            assert_eq!(crate::bpftime_cuda_factory(raw), 0);
+            assert!(ACTIVE
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|b| b.read().unwrap().is_some()));
             drop(ctx);
-            assert!(!owns(obj));
+            assert!(ACTIVE.lock().unwrap().is_none());
         }
     }
 }

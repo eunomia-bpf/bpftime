@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT
 #![forbid(unsafe_code)]
 
-use super::syscall_ffi::{self as ffi, Link, Trace};
+use super::syscall_ffi::{self as ffi, Trace};
 use super::syscall_table::*;
 use bpftime_attach_common::linux::{errno_slot, EINVAL, EOPNOTSUPP};
-use bpftime_runtime::{return_if, some_or_return};
+use bpftime_runtime::{return_if, with_callback, with_override, Callback};
 
 const SYSCALLS: usize = 512;
 const GLOBAL: usize = SYSCALLS * 2;
@@ -50,13 +50,13 @@ impl Trace {
         self.visit(key, |i, _| {
             let mut ctx = [0i32; 12];
             [ctx[1], ctx[6], ctx[11]] = [tid, tid, child];
-            i.run(&mut ctx[..if key == FORK_EVENT { 12 } else { 2 }]);
+            let _ = i.call(&mut ctx[..if key == FORK_EVENT { 12 } else { 2 }]);
         });
     }
 
     pub fn lifecycle(&self, key: usize) {
-        if let Some(_guard) = ffi::begin(self.event(key).is_some()) {
-            self.process(key, 0);
+        if self.event(key).is_some() {
+            let _ = with_callback((), |_| self.process(key, 0));
         }
     }
 
@@ -73,10 +73,10 @@ impl Trace {
                     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
                     self.kprobe(i, abi, call, ret);
                 } else if let Some(value) = ret {
-                    i.run(&mut [0, call[0], value]);
+                    let _ = i.call(&mut [0, call[0], value]);
                 } else {
                     let [nr, a, b, c, d, e, f, ..] = *call;
-                    i.run(&mut [0, nr, a, b, c, d, e, f]);
+                    let _ = i.call(&mut [0, nr, a, b, c, d, e, f]);
                 }
             });
         }
@@ -84,7 +84,7 @@ impl Trace {
 
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[inline(never)]
-    fn kprobe(&self, i: Link, abi: u8, call: &[i64; 10], ret: Option<i64>) {
+    fn kprobe(&self, i: Callback, abi: u8, call: &[i64; 10], ret: Option<i64>) {
         let [nr, a, b, c, d, e, f, ip, sp, bp] = *call;
         // bpftime_pt_regs.h word offsets: function arguments, syscall argument
         // four (r10 rather than cx on x86), and the return register.
@@ -119,7 +119,7 @@ impl Trace {
             [r[p1], r[p2], r[p3], r[sys4], r[p5], r[p6]] = [a, b, c, d, e, f];
             regs[p1] = inner.as_mut_ptr() as i64;
         }
-        i.run(&mut regs);
+        let _ = i.call(&mut regs);
     }
 
     pub fn dispatch(&self, call: &[i64; 10], original: impl FnOnce() -> i64) -> i64 {
@@ -132,25 +132,29 @@ impl Trace {
         let exiting = nr == EXIT || nr == EXIT_GROUP;
         let active_call = enter || exit || fork || exiting && active(EXIT_EVENT);
         // Sole host errno boundary, including overrides and returning exit calls (#1452).
-        let _guard = some_or_return!(ffi::begin(active_call), original());
-        preserve_errno(|| {
-            if exiting {
-                if active(EXIT_EVENT) {
-                    self.process(EXIT_EVENT, 0);
+        return_if!(!active_call, original());
+        with_callback(original, |original| {
+            preserve_errno(|| {
+                if exiting {
+                    if active(EXIT_EVENT) {
+                        self.process(EXIT_EVENT, 0);
+                    }
+                    return original();
                 }
-                return original();
-            }
-            let phase = |key, ret| ffi::with_override(|| self.phase(key, call, ret));
-            if let Some(value) = enter.then(|| phase(key, None)).flatten() {
-                return value;
-            }
-            let ret = original();
-            if fork && ret > 0 {
-                self.process(FORK_EVENT, ret as i32);
-            }
-            exit.then(|| phase(key + 1, Some(ret)))
-                .flatten()
-                .unwrap_or(ret)
+                let phase =
+                    |key, ret| with_override(|| self.phase(key, call, ret)).map(|v| v as i64);
+                if let Some(value) = enter.then(|| phase(key, None)).flatten() {
+                    return value;
+                }
+                let ret = original();
+                if fork && ret > 0 {
+                    self.process(FORK_EVENT, ret as i32);
+                }
+                exit.then(|| phase(key + 1, Some(ret)))
+                    .flatten()
+                    .unwrap_or(ret)
+            })
         })
+        .unwrap_or_else(|orig| orig())
     }
 }

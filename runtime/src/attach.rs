@@ -4,12 +4,50 @@
 pub(crate) mod owner;
 use crate::*;
 use core::cell::Cell;
+use core::marker::PhantomData;
 use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering::*};
 use owner::{context, ACTIVE_PRELOAD_PID, CTX};
 use shm::segment;
 use sys::{task::local as thread, ENOTSUP};
 const BUSY: i32 = -sys::EBUSY as i32;
 const NOMEM: i32 = -sys::ENOMEM as i32;
+
+/// Exclusive writer proof constructed only by `with_attach_writer`.
+pub struct AttachGuard(pub(super) PhantomData<*mut ()>);
+
+/// Padding-free integer element types safe to pass across callback byte buffers.
+pub trait Plain: Copy {}
+impl Plain for i32 {}
+impl Plain for i64 {}
+impl Plain for u64 {}
+
+/// Safe callback handle passed to attach backends.
+/// `Link` resolves through `CTX.slots()` under a reader lease, so stale calls fail safely.
+#[derive(Clone, Copy)]
+pub enum Callback {
+    Link(i32, u64),
+    Fn(fn(usize, &mut [u8]) -> Result<u64, i32>, usize),
+}
+impl Callback {
+    #[inline]
+    pub fn call<T: Plain>(&self, data: &mut [T]) -> Result<u64, i32> {
+        let len = size_of_val(data);
+        // SAFETY: `Plain` is implemented only for padding-free primitive integer types.
+        let bytes: &mut [u8] =
+            unsafe { core::slice::from_raw_parts_mut(data.as_mut_ptr().cast(), len) };
+        match *self {
+            Self::Link(fd, t) => {
+                let p = if len == 0 {
+                    null_mut()
+                } else {
+                    bytes.as_mut_ptr().cast()
+                };
+                owner::run_link(fd, t, p, len)
+            }
+            Self::Fn(f, ctx) => f(ctx, bytes),
+        }
+    }
+}
 
 // The high half identifies the process generation. A child can invalidate
 // every inherited count without walking slots another thread was replacing.
@@ -63,12 +101,12 @@ pub struct Points<T> {
     first: Cell<*mut Target<T>>,
     serial: Cell<i32>,
 }
-// The caller serializes access to the writer cells.
+// The writer guard serializes access to the writer cells.
 unsafe impl<T> Sync for Points<T> {}
 #[derive(Default)]
 struct Target<T> {
     next: Cell<*mut Self>,
-    key: (Ptr, i32),
+    key: (usize, i32),
     state: Cell<T>,
     calls: Dispatch,
 }
@@ -87,22 +125,8 @@ pub struct Dispatch {
 }
 // The successor is the only field the writer can change after publication.
 // Fields are successor, link ID, probe type and callback.
-struct Member(AtomicPtr<Self>, i32, i32, (Run, Ptr));
+struct Member(AtomicPtr<Self>, i32, i32, Callback);
 pub const UPROBE_TYPES: [i32; 4] = [6, 7, 1008, 1009];
-impl Override {
-    /// Keep the result slot live through the synchronous invocation.
-    pub fn capture(result: &mut Option<u64>) -> Self {
-        /// # Safety
-        /// `data` must point to the caller's live `Option<u64>` result slot.
-        unsafe extern "C" fn set(data: Ptr, _: u64, value: u64) {
-            unsafe { data.cast::<Option<u64>>().write(Some(value)) };
-        }
-        Self {
-            set: Some(set),
-            data: core::ptr::from_mut(result).cast(),
-        }
-    }
-}
 
 impl Dispatch {
     fn members(&self) -> impl Iterator<Item = (&AtomicPtr<Member>, &Member)> {
@@ -113,61 +137,60 @@ impl Dispatch {
     pub fn with_lease<R>(&self, f: impl FnOnce() -> R) -> R {
         self.active.with_lease(f)
     }
-    pub fn visit(&self, call: impl FnMut(i32, Run, Ptr)) {
+    pub fn visit(&self, call: impl FnMut(i32, Callback)) {
         self.with_lease(|| self.each(call))
     }
     // Copy the successor before calling out. Native address removal may
     // clear the entire list from inside the current callback.
     #[inline(always)]
-    fn each(&self, mut call: impl FnMut(i32, Run, Ptr)) {
+    fn each(&self, mut call: impl FnMut(i32, Callback)) {
         let mut cur = self.head.load(SeqCst);
         while !CTX.frozen.load(Relaxed) && !cur.is_null() {
-            let Member(ref next, _, ty, (run, data)) = *unsafe { &*cur };
+            let Member(ref next, _, ty, cb) = *unsafe { &*cur };
             cur = next.load(SeqCst);
-            call(ty, run, data);
+            call(ty, cb);
             return_if!(cur.is_null() || self.head.load(Acquire).is_null());
         }
     }
-    /// Inline and trap share one entry hook for entry and override.
-    /// # Safety
-    /// `state` must point to the current thread's live `Callbacks` frame for the call duration.
+    /// Inline, Frida and trap share one safe scoped entry/return/override dispatcher.
     #[inline]
-    pub unsafe fn invoke<const N: usize>(
+    pub fn invoke_scoped<C: 'static, const N: usize>(
         &self,
-        state: *mut Callbacks,
-        regs: impl Fn() -> [u64; N],
+        ctx: &C,
+        regs: impl Fn(&C) -> [u64; N],
         kind: i32,
         ip: usize,
-        mut cb: Override,
-    ) -> bool {
-        let [entry, ret, filter, repl] = UPROBE_TYPES;
-        let mut leave = false;
-        // The adapter owns this callback frame until all phases finish.
-        self.with_lease(|| {
-            let set = cb.set.take();
-            // SAFETY: save values, never a borrow spanning a nested callback.
-            let ip0 = unsafe { (&raw mut (*state).ip).replace(ip) };
-            let cb0 = unsafe { (&raw mut (*state).override_cb).replace(cb) };
-            let extra = (kind == entry && set.is_some()).then_some(filter);
-            for phase in core::iter::once(kind).chain(extra) {
-                if phase == filter {
-                    unsafe { (*state).override_cb.set = set };
+        allow_override: bool,
+    ) -> (bool, Option<u64>) {
+        let local = some_or_return!(thread(), (false, None));
+        let (mut result, mut leave) = (None, false);
+        let _ = with_callback((), |()| {
+            let state = local.callbacks.get();
+            let tag = Some(core::any::TypeId::of::<C> as fn() -> core::any::TypeId);
+            let prev = local.ctx.replace((core::ptr::from_ref(ctx).cast(), tag));
+            let [entry, ret, filter, repl] = UPROBE_TYPES;
+            self.with_lease(|| {
+                let ip0 = unsafe { (&raw mut (*state).ip).replace(ip) };
+                let mut run = |phase: i32| {
+                    self.each(|ty, cb| {
+                        leave |= ty == ret;
+                        return_if!(ty != phase && !(phase == filter && ty == repl));
+                        if let Some(out) = cb.call(&mut regs(ctx)).ok().filter(|_| ty == repl) {
+                            let _ = set_override(out);
+                        }
+                    });
+                };
+                if kind != filter {
+                    run(kind);
                 }
-                self.each(|ty, run, data| {
-                    leave |= ty == ret;
-                    return_if!(ty != phase && !(phase == filter && ty == repl));
-                    let mut copy = regs();
-                    let mut out = 0;
-                    let ptr = copy.as_mut_ptr().cast();
-                    let rc = unsafe { run(data, ptr, size_of_val(&copy), &mut out) };
-                    if ty == repl && rc >= 0 {
-                        unsafe { override_value(0, out) };
-                    }
-                });
-            }
-            unsafe { ((*state).ip, (*state).override_cb) = (ip0, cb0) };
+                if allow_override && (kind == entry || kind == filter) {
+                    result = with_override(|| run(filter));
+                }
+                unsafe { (*state).ip = ip0 };
+            });
+            local.ctx.set(prev);
         });
-        leave
+        (leave, result)
     }
 }
 /// # Safety
@@ -187,20 +210,16 @@ impl<T: Default> Points<T> {
     fn targets(&self) -> impl Iterator<Item = &Target<T>> {
         unsafe { core::iter::successors(self.first.get().as_ref(), |t| t.next.get().as_ref()) }
     }
-    /// # Safety
-    /// Caller must serialize writer access to `self`.
-    pub unsafe fn link_count(&self) -> usize {
+    pub fn link_count(&self, _g: &AttachGuard) -> usize {
         self.targets().map(|t| t.calls.members().count()).sum()
     }
-    /// Serialize updates. Keep callback data live until successful removal.
-    /// # Safety
-    /// Caller must serialize writer access and keep `callback` valid until detached.
-    pub unsafe fn attach(
-        &self,
-        key: (Ptr, i32),
+    pub fn attach<'a>(
+        &'a self,
+        _g: &mut AttachGuard,
+        key: (usize, i32),
         ty: i32,
-        callback: (Run, Ptr),
-        arm: impl FnOnce(&mut T, &Dispatch, Option<i32>) -> (i32, bool),
+        callback: Callback,
+        arm: impl FnOnce(&mut T, &'a Dispatch, Option<i32>) -> (i32, bool),
     ) -> Result<i32, i32> {
         let id = self.serial.get().checked_add(1).ok_or(NOMEM)?;
         let existing = self.targets().find(|t| t.key == key);
@@ -213,7 +232,7 @@ impl<T: Default> Points<T> {
             })
             .inspect_err(|_| unsafe { discard(mem) })?,
         };
-        let node = unsafe { ptr.as_ref() };
+        let node: &'a Target<T> = unsafe { ptr.as_ref() };
         let calls = &node.calls;
         let last = calls.members().last().map(|(_, m)| m);
         let (rc, kept) = if last.is_none() && calls.active.busy() {
@@ -236,9 +255,12 @@ impl<T: Default> Points<T> {
         self.serial.set(id);
         Ok(id)
     }
-    /// # Safety
-    /// Caller must serialize writer access to `self`.
-    pub unsafe fn detach(&self, id: i32, disarm: impl FnOnce(&mut T, i32, bool) -> i32) -> i32 {
+    pub fn detach(
+        &self,
+        _g: &mut AttachGuard,
+        id: i32,
+        disarm: impl FnOnce(&mut T, i32, bool) -> i32,
+    ) -> i32 {
         let hit = self.targets().find_map(|node| {
             let entry = node.calls.members().find(|(_, m)| m.1 == id)?;
             Some((node, entry.0, entry.1))
@@ -262,10 +284,26 @@ impl<T: Default> Points<T> {
         }
         rc
     }
+    /// Release empty target states while keeping `Target` / `Dispatch` nodes permanently addressable.
+    pub fn reclaim_states(
+        &self,
+        _g: &mut AttachGuard,
+        mut release: impl FnMut(&mut T) -> i32,
+    ) -> i32 {
+        self.targets().fold(0i32, |rc, n| {
+            let ok = n.calls.head.load(Acquire).is_null() && !n.calls.active.busy();
+            rc.min(if ok { n.with(&mut release) } else { BUSY })
+        })
+    }
     /// Exclude other readers. A callback may clear its own target.
     /// # Safety
-    /// Caller must serialize writer access and exclude concurrent readers.
-    pub unsafe fn clear(&self, addr: Option<Ptr>, disarm: impl Fn(&mut T)) -> Result<(), i32> {
+    /// Caller must exclude concurrent readers before discarding members.
+    pub unsafe fn clear(
+        &self,
+        _g: &mut AttachGuard,
+        addr: Option<usize>,
+        disarm: impl Fn(&mut T),
+    ) -> Result<(), i32> {
         let mut found = false;
         for node in self.targets().filter(|t| addr.is_none_or(|a| a == t.key.0)) {
             let mut cur = node.calls.head.swap(null_mut(), SeqCst);
@@ -280,21 +318,16 @@ impl<T: Default> Points<T> {
         found.then_some(()).ok_or(MISSING)
     }
     /// # Safety
-    /// Caller must serialize writer access after excluding all native entries.
-    pub unsafe fn reclaim(&self, mut release: impl FnMut(&mut T) -> i32) -> i32 {
-        let mut rc = 0i32;
+    /// Caller must exclude all native entries referencing any `&Dispatch` in `self`.
+    pub unsafe fn reclaim(&self, _g: &mut AttachGuard) {
         let mut slot = &self.first;
         while let Some(node) = unsafe { slot.get().as_ref() } {
-            let empty = node.calls.head.load(Acquire).is_null();
-            match if empty { node.with(&mut release) } else { BUSY } {
-                0 => unsafe { discard(slot.replace(node.next.get())) },
-                err => {
-                    rc = rc.min(err);
-                    slot = &node.next;
-                }
+            if node.calls.head.load(Acquire).is_null() {
+                unsafe { discard(slot.replace(node.next.get())) };
+            } else {
+                slot = &node.next;
             }
         }
-        rc
     }
 }
 
@@ -362,12 +395,15 @@ pub(crate) unsafe extern "C" fn after_fork() {
 
 #[test]
 fn failed_arm_discards_target() {
-    extern "C" fn callback(_: Ptr, _: Ptr, _: usize, _: *mut u64) -> i32 {
-        0
-    }
     let points = Points::<i32>::new();
-    let key = (null_mut(), 6);
-    let rc = unsafe { points.attach(key, 6, (callback, null_mut()), |_, _, _| (INVALID, false)) };
+    let mut g = AttachGuard(PhantomData);
+    let rc = points.attach(
+        &mut g,
+        (0, 6),
+        6,
+        Callback::Fn(|_, _| Ok(0), 0),
+        |_, _, _| (INVALID, false),
+    );
     assert_eq!(rc, Err(INVALID));
     assert!(points.first.get().is_null());
 }

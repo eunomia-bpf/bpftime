@@ -85,7 +85,7 @@ impl State {
         self.times[1] = if specs.is_empty() { 0 } else { now };
         return_if!(specs.is_empty(), self.cursors = [0; 2]);
         refresh_samples();
-        let (page, stack) = (page(), stack_bytes());
+        let (page, stack) = (sys::getpagesize().max(1) as usize, stack_bytes());
         let min = (2 * (stack as usize + 4096)).div_ceil(page);
         let raw = bpftime_runtime::env(c"BPFTIME_PERF_RING_PAGES", |v| os::number(v?, 10));
         let want = nonzero(raw.unwrap_or(0), 65536usize.div_ceil(page) as u64);
@@ -105,7 +105,7 @@ impl State {
         wall.for_each(|&t| _ = self.wall.push(t));
     }
 
-    pub(super) fn sample_wall(&mut self, session: &Session) {
+    pub(super) fn sample_wall(&mut self) {
         let now = clock(1);
         return_if!(self.wall.is_empty() || now == 0);
         let stack = &mut self.scratch[..stack_bytes().min(8192) as usize];
@@ -124,7 +124,7 @@ impl State {
             let period = if t.freq { SECOND / rate } else { rate };
             t.due = now.wrapping_add(period.max(min).max(1_000_000));
             if let Some(frame) = wall(*t, now, stack, &mut exec_maps) {
-                emit(session, &mut self.tls, frame, &comm(t.pid, t.tid));
+                emit(&mut self.tls, frame, &comm(t.pid, t.tid));
             }
         }
     }

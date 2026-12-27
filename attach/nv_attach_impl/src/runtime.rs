@@ -9,7 +9,7 @@ use crate::maps::{self, Info};
 use crate::module::{handle, Module};
 use crate::passes::{self, Pipeline, Probes};
 use crate::ptx::{self, Sources};
-use crate::{log, Addr, OnDrop, Str};
+use crate::{log, Addr, OnDrop};
 use bpftime_attach_common::tls;
 use bpftime_runtime::*;
 use std::cell::Cell;
@@ -17,7 +17,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString};
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 // CPU tests use synthetic handles and do not link the driver.
@@ -28,7 +28,7 @@ pub(crate) struct Session {
     functions: HashMap<Vec<u8>, usize>,
     registered: HashMap<usize, usize>,
     globals: HashMap<usize, (u64, usize)>,
-    registrations: HashMap<usize, (Option<Sources>, Vec<usize>)>,
+    pub(crate) registrations: HashMap<usize, (Option<Sources>, Vec<usize>)>,
     changed: HashSet<String>,
     events: Mutex<HashMap<usize, Event>>,
     driver_modules: HashMap<usize, Vec<Module>>,
@@ -36,7 +36,6 @@ pub(crate) struct Session {
     images: Images,
     pub(crate) loaded: bool,
 }
-
 impl Session {
     fn add_probe(&mut self, probes: &mut Probes, id: i32, probe: passes::Probe) {
         if self.loaded {
@@ -58,6 +57,7 @@ pub(crate) struct Runtime {
     hooks: Hooks,
     pub(crate) pipeline: Pipeline,
     next_id: i32,
+    mailbox_ctx: Option<Box<Context>>,
     pub(crate) mailbox: usize,
     pub(crate) maps: Vec<Info>,
     pub(crate) session: Session,
@@ -76,12 +76,12 @@ fn enter() -> Option<impl Drop> {
     (slot.replace(1) == 0).then(|| OnDrop(move || slot.set(0)))
 }
 type Backend = RwLock<Option<Runtime>>;
-static ACTIVE: Mutex<Weak<Backend>> = Mutex::new(Weak::new());
+static ACTIVE: Mutex<Option<Arc<Backend>>> = Mutex::new(None);
 static HAS_PROBES: AtomicBool = AtomicBool::new(false);
 
 fn active() -> Option<(impl Drop, Arc<Backend>)> {
     return_if!(!HAS_PROBES.load(Ordering::Acquire), None);
-    Some((enter()?, ACTIVE.lock().ok()?.upgrade()?))
+    Some((enter()?, ACTIVE.lock().ok()?.clone()?))
 }
 
 pub fn read_symbol<T>(
@@ -102,12 +102,11 @@ pub fn write(f: impl FnOnce(&mut Runtime)) {
     let r = some_or_return!(rt.as_mut().filter(|r| !r.pipeline.probes.is_empty()));
     f(r);
 }
-
 fn missing<'a>(
-    probes: &'a Probes,
+    p: &'a Probes,
     changed: &'a HashSet<String>,
 ) -> impl Iterator<Item = (&'a CStr, &'a str)> {
-    probes.values().flat_map(|p| {
+    p.values().flat_map(move |p| {
         p.kernels
             .iter()
             .filter(|k| !changed.contains(*k))
@@ -147,8 +146,8 @@ impl Runtime {
     }
 
     fn load_modules(&mut self, sources: Sources) -> Option<Vec<Module>> {
-        let cubins = self.pipeline.compile(sources, &mut self.session.changed)?;
-        cubins
+        self.pipeline
+            .compile(sources, &mut self.session.changed)?
             .into_iter()
             .map(|b| Module::load(&b, self.mailbox, &self.maps))
             .collect()
@@ -198,14 +197,6 @@ impl Runtime {
             let name = prog.to_string_lossy();
             log(3, &format!("No PTX pass instrumented kernel {kern} (program {name}) in loaded CUDA modules"));
         }
-    }
-
-    // Stash extracted PTX until the first registered symbol materializes the module.
-    pub fn begin_registration(&mut self, handle: usize, sources: Sources) {
-        self.session.registrations.entry(handle).or_default().0 = Some(sources);
-    }
-    pub fn end_registration(&mut self, handle: usize) {
-        self.session.registrations.remove(&handle);
     }
 
     pub fn register(&mut self, handle: usize, addr: usize, name: &CStr, variable: bool) {
@@ -299,141 +290,121 @@ impl Runtime {
     }
 }
 
-extern "C" fn unavailable(_: Addr, _: Str, _: *mut Addr) -> i32 {
-    -19
-}
-extern "C" fn arm(_: Addr, _: Run, _: Addr, _: Addr, _: i32) -> i32 {
-    -22
-}
+struct CudaAttach;
+static BACKEND: CudaAttach = CudaAttach;
 
-extern "C" fn parse(_: Addr, arg: Str, out: *mut Addr) -> i32 {
-    return_if!(arg.is_null() || out.is_null(), -22);
-    let input = some_or_return!(unsafe { CStr::from_ptr(arg) }.to_str().ok(), -22);
-    let names: Vec<_> = input
-        .split(',')
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .collect();
-    // Ops transfers one pointer-sized owner to the event's free callback.
-    unsafe { *out = Box::into_raw(Box::new(names)).cast() };
-    0
-}
-
-extern "C" fn free_event(event: Addr) {
-    if !event.is_null() {
-        unsafe { drop(Box::from_raw(event.cast::<Vec<String>>())) };
+impl Attach for CudaAttach {
+    fn flags(&self) -> u8 {
+        ATTACH_DEVICE
     }
-}
-
-extern "C" fn detach(obj: Addr, id: i32) -> i32 {
-    let _guard = some_or_return!(enter(), -16);
-    let mut backend = unsafe { &*obj.cast::<Backend>() }.write().unwrap();
-    let r = some_or_return!(backend.as_mut(), -19);
-    return_if!(r.pipeline.probes.remove(&id).is_none(), -2);
-    if r.pipeline.probes.is_empty() {
-        publish_probes(obj, false, false);
-        r.clear();
+    fn parse(&self, arg: &CStr) -> Result<usize, i32> {
+        let owner = ACTIVE.lock().unwrap().clone().ok_or(-19)?;
+        return_if!(owner.read().unwrap().is_none(), Err(-19));
+        let names: Vec<_> = arg
+            .to_str()
+            .map_err(|_| -22)?
+            .split(',')
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+        Ok(Box::into_raw(Box::new(names)) as usize)
     }
-    0
-}
-
-extern "C" fn destroy(obj: Addr) {
-    let owner = unsafe { Arc::from_raw(obj.cast::<Backend>()) };
-    publish_probes(obj, false, true);
-    some_or_return!(owner.write().unwrap().as_mut()).clear();
-}
-
-fn publish_probes(obj: Addr, present: bool, clear: bool) {
-    let mut cur = ACTIVE.lock().unwrap();
-    if cur.as_ptr() == obj.cast() {
-        HAS_PROBES.store(present, Ordering::Release);
-        if clear {
-            *cur = Weak::new();
+    fn free_event(&self, event: usize) {
+        if event != 0 {
+            unsafe { drop(Box::from_raw(event as *mut Vec<String>)) };
+        }
+    }
+    fn attach_device(
+        &self,
+        _: &mut AttachGuard,
+        event: usize,
+        name: &CStr,
+        code: &[[u8; 8]],
+        ty: i32,
+    ) -> Result<i32, i32> {
+        let owner = ACTIVE.lock().unwrap().clone().ok_or(-22)?;
+        return_if!(code.is_empty(), Err(-22));
+        let _guard = enter().ok_or(-16)?;
+        let kernels = unsafe { (event as *const Vec<String>).as_ref() }.ok_or(-22)?;
+        let (maps, images) = (maps::descriptors(), Images::scan());
+        let mut backend = owner.write().unwrap();
+        let r = backend.as_mut().ok_or(-19)?;
+        if r.mailbox_ctx.is_none() {
+            let ctx = mailbox::create().ok_or(-12)?;
+            (r.mailbox, r.mailbox_ctx) = (ctx.device, Some(ctx));
+        }
+        let pass = passes::select(ty, kernels.first().map_or("", String::as_str)).ok_or(-1)?;
+        let id = r.next_id;
+        r.next_id += 1;
+        if r.session.loaded {
+            r.drain();
+        }
+        let probe = passes::Probe {
+            program: name.to_owned(),
+            kernels: kernels.clone(),
+            words: code.iter().copied().map(u64::from_ne_bytes).collect(),
+            pass,
+        };
+        r.session.add_probe(&mut r.pipeline.probes, id, probe);
+        HAS_PROBES.store(true, Ordering::Release);
+        r.maps = maps;
+        r.bootstrap(images);
+        Ok(id)
+    }
+    fn detach(&self, _: &mut AttachGuard, id: i32) -> i32 {
+        let _guard = some_or_return!(enter(), -16);
+        let owner = some_or_return!(ACTIVE.lock().unwrap().clone(), -19);
+        let mut backend = owner.write().unwrap();
+        let r = some_or_return!(backend.as_mut(), -19);
+        return_if!(r.pipeline.probes.remove(&id).is_none(), -2);
+        if r.pipeline.probes.is_empty() {
+            HAS_PROBES.store(false, Ordering::Release);
+            r.clear();
+        }
+        0
+    }
+    fn destroy(&self, _: &mut AttachGuard, close: bool) {
+        let mut guard = ACTIVE.lock().unwrap();
+        let owner = if close {
+            HAS_PROBES.store(false, Ordering::Release);
+            guard.take()
+        } else {
+            guard.clone()
+        };
+        drop(guard);
+        if let Some(owner) = owner {
+            if let Some(r) = owner.write().unwrap().as_mut() {
+                if close {
+                    r.clear();
+                }
+                (r.mailbox_ctx, r.mailbox) = (None, 0);
+            }
         }
     }
 }
 
-pub(crate) fn owns(obj: Addr) -> bool {
-    !obj.is_null() && ACTIVE.lock().unwrap().as_ptr() == obj.cast()
-}
-
-// The runtime owns this state through detach and releases it on context reset.
-pub(crate) fn attach(state: &Cell<Addr>, event: Addr, obj: Addr, p: &ProgState, ty: i32) -> i32 {
-    if state.get().is_null() {
-        let ctx = some_or_return!(mailbox::create(), -12);
-        state.set(Box::into_raw(ctx).cast());
-    }
-    return_if!(!owns(obj) || p.data.is_null() || p.name.is_null(), -22);
-    return_if!(p.count == 0 || p.count > isize::MAX as usize / 8, -22);
-    let _guard = some_or_return!(enter(), -16);
-    // The live program supplies possibly unaligned instructions and a C name.
-    let code = unsafe { std::slice::from_raw_parts(p.data.cast::<[u8; 8]>(), p.count) };
-    let ctx = unsafe { &*state.get().cast::<Context>() };
-    let owner = unsafe { &*obj.cast::<Backend>() };
-    let kernels = some_or_return!(unsafe { event.cast::<Vec<String>>().as_ref() }, -22);
-    let program = unsafe { CStr::from_ptr(p.name) }.to_owned();
-    let (maps, images) = (maps::descriptors(), Images::scan());
-    let mut backend = owner.write().unwrap();
-    let r = some_or_return!(backend.as_mut(), -19);
-    let pass = some_or_return!(
-        passes::select(ty, kernels.first().map_or("", String::as_str)),
-        -1
-    );
-    let words = code.iter().copied().map(u64::from_ne_bytes).collect();
-    let id = r.next_id;
-    r.next_id += 1;
-    if r.session.loaded {
-        r.drain();
-    }
-    r.session.add_probe(
-        &mut r.pipeline.probes,
-        id,
-        passes::Probe {
-            program,
-            kernels: kernels.clone(),
-            words,
-            pass,
-        },
-    );
-    publish_probes(obj, true, false);
-    (r.maps, r.mailbox) = (maps, ctx.device);
-    r.bootstrap(images);
-    id
-}
-
-pub(crate) fn factory(ctx: Addr) -> Addr {
-    return_if!(!crate::register(), null_mut());
+pub fn factory(ctx: Addr) -> i32 {
+    return_if!(!crate::register(), -22);
     let ready = Hooks::install().map(|hooks| Runtime {
         hooks,
         pipeline: Pipeline::default(),
         next_id: 1,
+        mailbox_ctx: None,
         mailbox: 0,
         maps: vec![],
         session: Session::default(),
     });
-    let parse_fn = if ready.is_some() {
-        parse
-    } else {
+    if ready.is_none() {
         log(4, "CUDA backend unavailable");
-        unavailable
-    };
-    let rt = Arc::new(RwLock::new(ready));
-    let ops = Ops {
-        attach: Some(arm),
-        detach: Some(detach),
-        parse: Some(parse_fn),
-        free: Some(free_event),
-        destroy: Some(destroy),
-        ..Ops::default()
-    };
-    let obj = Arc::as_ptr(&rt).cast_mut().cast();
-    return_if!(
-        unsafe { ops.register(ctx, crate::HOOKS.types, obj) } != 0,
-        null_mut()
-    );
+    }
+    let prev = ACTIVE.lock().unwrap().replace(Arc::new(RwLock::new(ready)));
+    let rc = register_attach(ctx, crate::HOOKS.types, &BACKEND);
+    if rc < 0 {
+        *ACTIVE.lock().unwrap() = prev;
+        return rc;
+    }
     HAS_PROBES.store(false, Ordering::Release);
-    *ACTIVE.lock().unwrap() = Arc::downgrade(&rt);
-    Arc::into_raw(rt).cast_mut().cast()
+    0
 }
 
 #[cfg(test)]

@@ -12,8 +12,11 @@ test = false
 doctest = false
 
 [dependencies]
-bpftime_perf_event = { path = "../../attach/perf_event_attach_impl" }
+bpftime_attach_common = { path = "../../attach/common" }
 bpftime_runtime = { path = "../../runtime", features = ["std"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+bpftime_perf_event = { path = "../../attach/perf_event_attach_impl" }
 
 [lints]
 workspace = true

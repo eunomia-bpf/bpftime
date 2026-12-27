@@ -3,7 +3,7 @@
 //! between GPU kernels and the host watcher; stop the watcher before unmapping.
 #[cfg(all(test, native))]
 pub(crate) use crate::ffi::cuPointerGetAttribute;
-use crate::{device::output, ffi::*, log, Addr};
+use crate::{device::output, ffi::*, log};
 use bpftime_runtime::*;
 use std::ffi::CStr;
 use std::sync::atomic::{fence, AtomicBool, AtomicI32, AtomicUsize, Ordering::*};
@@ -39,6 +39,9 @@ pub(crate) struct Context {
     host: Pinned,
     pub device: usize,
 }
+// SAFETY: `Context` is accessed exclusively under `Runtime`'s RwLock and Drop joins the watcher.
+unsafe impl Send for Context {}
+unsafe impl Sync for Context {}
 #[cfg(all(test, native))]
 impl Context {
     pub(crate) fn host(&self) -> *mut Mailbox {
@@ -81,11 +84,6 @@ pub(crate) fn register() -> bool {
     DEVICE_BASE.store(device, Release);
     REGISTERED.store(true, Release);
     true
-}
-
-// Reclaim the boxed mailbox context owned by the runtime slot.
-pub(crate) unsafe fn release(state: Addr) {
-    drop(unsafe { Box::from_raw(state.cast::<Context>()) });
 }
 
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -135,7 +133,9 @@ fn serve(mailbox: &mut Mailbox) {
             let arg = |index: usize| u64::from_ne_bytes(args[index]);
             unsafe { trace_printk(key as u64, len.min(1000).into(), arg(0), arg(1), arg(2)) }
         }
-        14 => ((std::process::id() as u64) << 32) | gettid() as u32 as u64,
+        14 => {
+            ((std::process::id() as u64) << 32) | bpftime_attach_common::linux::tid() as u32 as u64
+        }
         501 => {
             if let Ok(text) = CStr::from_bytes_until_nul(&mailbox.key[..10000]) {
                 log(2, &text.to_string_lossy());

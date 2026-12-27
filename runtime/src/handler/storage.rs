@@ -30,10 +30,6 @@ pub struct DeviceHooks {
     pub threads: unsafe fn(i32) -> u64,
     pub before_unmap: unsafe fn(Data),
     pub types: &'static [i32],
-    pub owns: fn(crate::Ptr) -> bool,
-    pub attach:
-        unsafe fn(&core::cell::Cell<crate::Ptr>, crate::Ptr, crate::Ptr, &ProgState, i32) -> i32,
-    pub release: unsafe fn(crate::Ptr),
 }
 
 #[cfg(test)]
