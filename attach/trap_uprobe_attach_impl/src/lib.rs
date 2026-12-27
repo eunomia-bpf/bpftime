@@ -1,21 +1,20 @@
 // SPDX-License-Identifier: MIT
 #![no_std]
-use bpftime_attach_common::linux::MappedRegion;
-use bpftime_attach_common::Addr as Ptr;
 #[cfg(any(test, trap_fixture))]
 use bpftime_runtime::with_attach_writer;
 use bpftime_runtime::{
-    register_attach, return_if, some_or_return, Attach, AttachGuard, Callback, Dispatch, Points,
-    ATTACH_SIGNAL, ATTACH_UPROBE, UPROBE_TYPES,
+    linux::MappedRegion, register_attach, return_if, some_or_return, Addr as Ptr, Attach,
+    AttachGuard, Callback, Dispatch, Points, ATTACH_SIGNAL, ATTACH_UPROBE, UPROBE_TYPES,
 };
 use core::ptr::{from_ref, null, null_mut};
 use core::sync::atomic::{Ordering::*, *};
-use patch::{code_for, Code};
+use patch::{code_for, retain, Code};
 
 mod arch;
 mod os;
 mod patch;
 mod signal;
+mod state;
 
 const ENTRY: i32 = UPROBE_TYPES[0];
 const RETURN: i32 = UPROBE_TYPES[1];
@@ -29,12 +28,6 @@ static SPLITS: AtomicU64 = AtomicU64::new(0);
 static EXHAUSTED: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
 static FAILURES: AtomicU64 = AtomicU64::new(0);
-
-// Signal dispositions and continuation records outlive detach.
-#[allow(unsafe_code)]
-fn retain<T: 'static>(value: T) -> Result<&'static T, i32> {
-    Ok(unsafe { bpftime_runtime::local(value)?.as_ref() })
-}
 
 static POINTS: Points<Option<&'static Code>> = Points::new();
 
@@ -61,33 +54,22 @@ impl Attach for Trap {
         // A failed permission restore can leave only a retryable removal.
         // Check before Points can share the site, even for the same probe type.
         let old = code_for(addr);
-        return_if!(
-            old.is_some_and(|c| !c.armed.get() && !c.calls.load(Relaxed).is_null()),
-            Err(-os::EIO)
-        );
-        let install =
-            |slot: &mut Option<&'static Code>, calls: &Dispatch, previous: Option<i32>| {
-                if let Some(kind) = previous {
-                    return (
-                        if ty.max(kind) >= OVERRIDE {
-                            -os::EEXIST
-                        } else {
-                            0
-                        },
-                        false,
-                    );
-                }
-                let rc = Code::prepare(addr, old)
-                    .and_then(|c| slot.insert(c).write(from_ref(calls).cast_mut()));
-                (rc.err().unwrap_or(0), false)
+        let busy = old.is_some_and(|c| !c.armed.get() && c.calls().is_some());
+        return_if!(busy, Err(-os::EIO));
+        POINTS.attach(g, (addr, 0), ty, cb, |slot, calls, prev| {
+            let rc = match prev {
+                Some(k) if ty.max(k) >= OVERRIDE => -os::EEXIST,
+                Some(_) => 0,
+                None => Code::prepare(addr, old)
+                    .map_or_else(|e| e, |c| slot.insert(c).write(Some(calls))),
             };
-        POINTS.attach(g, (addr, 0), ty, cb, install)
+            (rc, false)
+        })
     }
     fn detach(&self, g: &mut AttachGuard, id: i32) -> i32 {
         POINTS.detach(g, id, |slot, _, last| {
             return_if!(!last, 0);
-            let code = some_or_return!(*slot, -os::ENOENT);
-            code.write(null_mut()).err().unwrap_or(0)
+            some_or_return!(*slot, -os::ENOENT).write(None)
         })
     }
     fn flags(&self) -> u8 {
@@ -207,7 +189,7 @@ mod tests {
     }
 
     pub(super) fn calls(addr: usize) -> &'static Dispatch {
-        unsafe { code_for(addr).unwrap().calls.load(Acquire).as_ref() }.unwrap()
+        code_for(addr).unwrap().calls().unwrap()
     }
 
     #[test]
