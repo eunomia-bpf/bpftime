@@ -43,9 +43,17 @@ unsafe fn refill(w: &mut ProbeWindow, dst: usize, n: usize, behind: usize, fetch
 }
 
 // Copy from `src` in the current process into a caller-owned mutable byte slice.
-pub(super) fn copy_into(dst: &mut [u8], src: usize) -> i64 {
+pub fn copy_into(dst: &mut [u8], src: usize) -> i64 {
     // SAFETY: `dst` is a valid exclusively borrowed writable slice of `dst.len()` bytes.
     unsafe { probe_copy(0, dst.as_mut_ptr() as usize, src, dst.len(), false) }
+}
+
+/// Read `len` bytes from task `pid` at `src` into `dst`, zeroing `dst` via checked writes on fault.
+/// # Safety
+/// `dst` must point to writable memory for `len` bytes that does not alias live Rust references.
+pub unsafe fn probe_read_task(pid: i32, dst: usize, src: usize, len: usize) -> i64 {
+    return_if!(unsafe { probe_copy(pid, dst, src, len, false) } == 0, 0);
+    unsafe { clear_fault(dst, len, true) }
 }
 
 // Unchecked transfers require live spans and may overlap.
@@ -249,7 +257,7 @@ vm_helper!(pub bpf_probe_read_str(d: usize, n: usize, s: u64, _: u64, _: u64) ->
 
 // BPF supplies readable format/argument storage and a writable destination.
 // Never borrow potentially shared, unaligned argument words as a Rust slice.
-pub(super) fn valid_args(len: u64) -> bool {
+pub fn valid_args(len: u64) -> bool {
     len <= 96 && len.is_multiple_of(8)
 }
 
@@ -326,7 +334,7 @@ unsafe fn format_output(dst: u64, size: u64, fmt: u64, data: u64, len: u64, trac
 
 vm_helper!(pub trace_printk(fmt, sz, a, b, c) => unsafe { format_output(0, sz, fmt, [a, b, c].as_ptr() as u64, 24, true) } as u64);
 vm_helper!(pub(crate) trace_vprintk(fmt: u64, sz: u64, data: u64, len: u64) -> u64 => unsafe { format_output(0, sz, fmt, data, len, true) } as u64);
-vm_helper!(pub(crate) snprintf(dst, sz, fmt, data, len) => unsafe { format_output(dst, sz, fmt, data, len, false) } as u64);
+vm_helper!(pub snprintf(dst, sz, fmt, data, len) => unsafe { format_output(dst, sz, fmt, data, len, false) } as u64);
 
 vm_helper!(pub get_stackid(_: u64, map: u64, flags: u64, _: u64, _: u64) -> i64 => {
     return_if!(flags & 256 == 0, -sys::ENOTSUP);

@@ -13,6 +13,8 @@ pub use bpftime_runtime::{
 pub mod raw;
 #[cfg(target_os = "linux")]
 pub use raw as linux;
+#[cfg(feature = "uprobe")]
+pub use raw::UprobeRead;
 
 pub mod elf {
     #[cfg(target_os = "linux")]

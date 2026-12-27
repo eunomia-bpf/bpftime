@@ -1,14 +1,13 @@
 // SPDX-License-Identifier: MIT
 #![allow(unsafe_code)]
 //! VM register adapters. Pointers encoded in registers require verified spans.
-#[cfg(target_os = "linux")]
-pub(crate) use super::iter::{copy_from_user_task, seq_printf, seq_write};
 #[cfg(test)]
 pub(crate) use super::probe::overlaps;
 pub use super::probe::{
-    bpf_probe_read_str, bpftime_get_stack, get_stackid, probe, probe_read_words, trace_printk,
+    bpf_probe_read_str, bpftime_get_stack, copy_into, get_stackid, probe, probe_read_task,
+    probe_read_words, snprintf, trace_printk, valid_args,
 };
-pub(crate) use super::probe::{probe_read, probe_write_user, snprintf, trace_vprintk, with_window};
+pub(crate) use super::probe::{probe_read, probe_write_user, trace_vprintk, with_window};
 use super::{algorithms::map_fd, pair, probe::copy_padded, valid_buffer};
 use crate::*;
 use core::sync::atomic::{AtomicI32, Ordering::*};
@@ -29,9 +28,6 @@ macro_rules! vm_helper {
     };
 }
 pub(crate) use vm_helper;
-
-#[cfg(not(target_os = "linux"))]
-vm_helper!(seq_write => -sys::EOPNOTSUPP as u64);
 
 vm_helper!(pub(crate) get_ns_current_pid_tgid(_dev, _ino, dst, size, _) => {
     // Clear the verified output on invalid size or namespace.

@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: MIT
 #![no_std]
+use bpftime_attach_common::UprobeRead;
 #[cfg(any(test, trap_fixture))]
 use bpftime_runtime::with_attach_writer;
 use bpftime_runtime::{
     linux::MappedRegion, register_attach, return_if, some_or_return, Addr as Ptr, Attach,
-    AttachGuard, Callback, Dispatch, Points, ATTACH_SIGNAL, ATTACH_UPROBE, UPROBE_TYPES,
+    AttachGuard, Callback, Dispatch, HelperList, Points, ATTACH_SIGNAL, ATTACH_UPROBE,
+    UPROBE_TYPES,
 };
 use core::ptr::{from_ref, null, null_mut};
 use core::sync::atomic::{Ordering::*, *};
@@ -45,7 +47,12 @@ extern "C" fn set_result(value: u64) -> u64 {
 }
 
 struct Trap;
-static BACKEND: Trap = Trap;
+
+impl UprobeRead for Trap {
+    fn read_uprobe(arg: Option<u32>) -> Option<u64> {
+        signal::value(arg)
+    }
+}
 
 impl Attach for Trap {
     fn attach(&self, g: &mut AttachGuard, cb: Callback, addr: usize, ty: i32) -> Result<i32, i32> {
@@ -75,13 +82,13 @@ impl Attach for Trap {
     fn flags(&self) -> u8 {
         ATTACH_SIGNAL | ATTACH_UPROBE
     }
-    fn uprobe(&self, arg: Option<u32>) -> Option<u64> {
-        signal::value(arg)
+    fn helpers(&self) -> HelperList {
+        Self::HELPERS
     }
 }
 
 pub fn register(ctx: Ptr) -> i32 {
-    register_attach(ctx, &UPROBE_TYPES, &BACKEND)
+    register_attach(ctx, &UPROBE_TYPES, &Trap)
 }
 
 // The contention checks deliberately hold the process-wide writer.

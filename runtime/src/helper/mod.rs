@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 pub(crate) mod adapters;
-#[cfg(target_os = "linux")]
-pub(crate) mod iter;
 pub(crate) mod probe;
 
 use crate::sys::{EINVAL, ENOSPC};
@@ -209,7 +207,7 @@ pub(crate) fn render(
 // Rationale: helper IDs stay aligned with upstream UAPI across Linux and Darwin builds.
 include!(concat!(env!("OUT_DIR"), "/bpf_func_id.rs"));
 
-pub(crate) fn valid_buffer(addr: u64, len: u64) -> bool {
+pub fn valid_buffer(addr: u64, len: u64) -> bool {
     len == 0 || (addr != 0 && len <= isize::MAX as u64 && addr.checked_add(len).is_some())
 }
 

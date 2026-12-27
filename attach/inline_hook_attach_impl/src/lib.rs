@@ -6,7 +6,7 @@
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 //! Linux userspace probes. Zero `pub unsafe` exports; only upstream verihook calls need `unsafe`.
-use bpftime_attach_common::Addr;
+use bpftime_attach_common::{Addr, UprobeRead};
 use bpftime_runtime::{UPROBE_TYPES as TYPES, *};
 use verihook::{self as vh, engine::patch, strip_pac, Context, Hook, HookConfig};
 const ENTRY: i32 = 6;
@@ -76,6 +76,14 @@ fn arm(p: &mut Patch, calls: &Dispatch, first: bool, pc: usize, leave: bool) -> 
 
 struct InlineHook;
 
+impl UprobeRead for InlineHook {
+    fn read_uprobe(arg: Option<u32>) -> Option<u64> {
+        let get =
+            |ctx: &Context| arg.map_or(Some(ctx.retval), |idx| ctx.args.get(idx as usize).copied());
+        with_callback_context(get).flatten()
+    }
+}
+
 impl Attach for InlineHook {
     fn attach(&self, g: &mut AttachGuard, cb: Callback, pc: usize, kind: i32) -> Result<i32, i32> {
         return_if!(pc == 0 || !TYPES.contains(&kind), Err(-22));
@@ -98,9 +106,8 @@ impl Attach for InlineHook {
     fn flags(&self) -> u8 {
         ATTACH_UPROBE | ATTACH_UPROBE_SYM
     }
-    fn uprobe(&self, arg: Option<u32>) -> Option<u64> {
-        let get = |c: &Context| arg.map_or(Some(c.retval), |n| c.args.get(n as usize).copied());
-        with_callback_context(get).flatten()
+    fn helpers(&self) -> HelperList {
+        Self::HELPERS
     }
     fn stack(&self, frames: &mut [u64]) -> Option<i32> {
         Some(with_callback_context(|c| walk_stack(c, frames, probe_read_words)).unwrap_or(0))
