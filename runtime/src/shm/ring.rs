@@ -155,8 +155,9 @@ impl RingView {
         let parts = self.parts().ok_or(-EINVAL)?;
         let (ref ring, tail, _, claims) = parts;
         #[cfg(target_os = "linux")]
-        let ns = crate::sys::os::procfs::pid_namespace() << 32;
-        let owner = ns | ((crate::local_identity() as u32 as u64) << 1) | 1;
+        let owner = (crate::sys::os::procfs::pid_namespace() << 32)
+            | ((crate::local_identity() as u32 as u64) << 1)
+            | 1;
         #[cfg(not(target_os = "linux"))]
         let owner = 1;
         let n = record_size(size)?;
