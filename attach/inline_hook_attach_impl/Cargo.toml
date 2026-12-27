@@ -1,8 +1,8 @@
 [package]
 name = "bpftime_inline_hook"
-version = "0.1.0"
-edition = "2021"
-publish = false
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
 autotests = false
 
 [lib]
@@ -17,26 +17,6 @@ verihook = { path = "../../third_party/bpftime-inline-hook" }
 
 [features]
 native-tests = []
-bpftime_inline_hook = []
 
-# Keep this cdylib here: even an optional path dependency in the root workspace
-# would require the verihook submodule before the default build.
-[[example]]
-name = "bpftime_agent"
-path = "../../agent/src/lib.rs"
-crate-type = ["cdylib"]
-required-features = ["bpftime_inline_hook"]
-
-[dev-dependencies]
-bpftime_syscall_trace = { path = "../syscall_trace_attach_impl" }
-
-[lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("bpftime_frida", "bpftime_trap", "bpftime_kernel_user_map", "cuda", "rocm"))'] }
-
-[profile.dev]
-panic = "abort"
-
-[profile.release]
-panic = "abort"
-lto = true
-codegen-units = 1
+[lints]
+workspace = true

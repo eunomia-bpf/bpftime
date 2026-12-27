@@ -20,9 +20,8 @@ use loader::*;
 static CTX: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 
 fn uninstantiated(buf: &mut [u8; 64], n: i32) -> &[u8] {
-    let mut d = core::fmt::NumBuffer::new();
+    let (mut d, mut len) = (core::fmt::NumBuffer::new(), 0);
     let (a, b) = ("Attach finished with ", " handler(s) not instantiated");
-    let mut len = 0;
     for s in [a, n.format_into(&mut d), b] {
         some_or_return!(buf.get_mut(len..len + s.len()), &[]).copy_from_slice(s.as_bytes());
         len += s.len();
@@ -79,23 +78,19 @@ fn child() -> bool {
 // Both entry points publish through the same claim. Exit always wins the release.
 fn run(owner: u8, apply: impl FnOnce() -> i32) -> i32 {
     let cas = |from, to| STATE.compare_exchange(from, to, AcqRel, Acquire);
-    let from = if owner == STARTING { IDLE } else { READY };
     let mut old = 0;
     // PTHREAD_CANCEL_DISABLE is 1 on Linux and 0 on Darwin.
     pthread_setcancelstate(cfg!(target_os = "linux") as i32, &mut old);
-    let result = match cas(from, owner) {
+    let result = match cas(if owner == STARTING { IDLE } else { READY }, owner) {
         Ok(prev) => {
-            if prev == IDLE {
-                OWNER.store(getpid(), Release);
-            }
+            (prev == IDLE).then(|| OWNER.store(getpid(), Release));
             // Exit can take the session between the claim and publication.
             let ok = STATE.load(Acquire) == owner;
             let rc = if ok { apply() } else { INVALID };
-            if cas(owner, if rc == 0 { READY } else { prev }).is_err() {
-                // Exit cannot wait on a partially initialized context. Finish
-                // any publication that raced shutdown on the owning thread.
-                fini();
-            }
+            // Exit cannot wait on a partially initialized context. Finish
+            // any publication that raced shutdown on the owning thread.
+            let next = if rc == 0 { READY } else { prev };
+            cas(owner, next).is_err().then(fini);
             rc
         }
         Err(IDLE | STARTING | EXITING) => INVALID,

@@ -239,9 +239,9 @@ return `ENAMETOOLONG` rather than being truncated.
 
 ### Use fuzzy stack unwinding
 
-User stack collection uses Frida's accurate backtracer by default. For stripped
-binaries where accurate unwinding cannot recover enough frames, select the fuzzy
-backtracer when starting the loader:
+The [Frida backend](attach/README.md#linux-inline-probes) uses its accurate
+backtracer by default. For stripped binaries where accurate unwinding cannot
+recover enough frames, select the fuzzy backtracer when starting the loader.
 
 ```sh
 bpftime load --fuzzy-backtracer bpftrace simple.bt
