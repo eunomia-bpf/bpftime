@@ -215,7 +215,7 @@ pub(super) fn execute(fd: i32, mem: Option<&mut [u8]>, repeat: u32) -> RunResult
         ok.then_some((retval as u32, elapsed.min(u32::MAX.into()) as u32))
             .ok_or(-EINVAL)
     };
-    unsafe { rs_prog_unload(&mut prog, true) };
+    rs_prog_unload(&mut prog, true);
     result
 }
 

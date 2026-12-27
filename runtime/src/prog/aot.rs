@@ -1,41 +1,39 @@
 // SPDX-License-Identifier: MIT
 #![allow(unsafe_code)]
-use super::vm::{program_error, Native, ProgState};
+use super::vm::{program_error, ProgState};
 use crate::{map::Key, *};
 use bpftime_vm::Vm;
 
+/// Owned AOT code mapping with the exact `(void *, size_t)` C layout; all-zero is empty.
+#[repr(C)]
+pub struct AotMap(Ptr, #[allow(dead_code)] usize);
+
 #[cfg(target_os = "linux")]
-fn take_map(p: &mut ProgState) -> Option<crate::linux::MappedRegion> {
-    p.aot_mask = 0;
-    unsafe { crate::linux::MappedRegion::take(&mut p.aot_map, &mut p.aot_len) }
+impl Drop for AotMap {
+    fn drop(&mut self) {
+        let _ = unsafe { crate::linux::MappedRegion::take(&mut self.0, &mut self.1) };
+    }
 }
 
 pub(crate) fn unload(p: &mut ProgState) {
-    #[cfg(target_os = "linux")]
-    let _ = take_map(p);
-    #[cfg(not(target_os = "linux"))]
-    {
-        p.aot_mask = 0;
-    }
+    (p.aot_mask, p.aot_map) = (0, AotMap(null_mut(), 0));
 }
 
 // Slots are never reused. Replacing a helper invalidates its old slot.
 pub(crate) fn signal_safe(p: &ProgState, vm: &Vm, ok: fn(u32, *const c_void) -> bool) -> bool {
     // The bit above the slots marks the map-value callback, unsafe in a signal handler.
     let slots = vm.helper_slots();
-    !p.aot_map.is_null()
-        && p.aot_mask >> slots.len() == 0
-        && slots
-            .iter()
-            .enumerate()
-            .all(|(i, &(id, a))| p.aot_mask & (1 << i) == 0 || id.is_some_and(|n| ok(n, a as Ptr)))
+    let good = |(i, &(id, a)): (usize, &(Option<u32>, usize))| {
+        p.aot_mask & (1 << i) == 0 || id.is_some_and(|n| ok(n, a as Ptr))
+    };
+    !p.aot_map.0.is_null() && p.aot_mask >> slots.len() == 0 && slots.iter().enumerate().all(good)
 }
 
 #[cfg(target_os = "linux")]
-fn load(p: &mut ProgState, non_null: bool, len: usize, fill: impl FnOnce(&mut [u8])) -> Native {
+fn load(p: &mut ProgState, src: &[u8]) -> Option<usize> {
     use crate::elf::Object;
     use crate::linux::{flush_icache, mprotect, MappedRegion as Map};
-    use core::{mem::transmute, slice};
+    use core::slice;
     const RISCV: bool = cfg!(target_arch = "riscv64");
     const VENEER: usize = if RISCV { 24 } else { 16 };
     fn at<const N: usize>(b: &mut [u8], o: usize) -> Option<&mut [u8; N]> {
@@ -44,16 +42,14 @@ fn load(p: &mut ProgState, non_null: bool, len: usize, fill: impl FnOnce(&mut [u
     let slice = |m: &mut Map, n| unsafe { slice::from_raw_parts_mut(m.as_ptr(), n) };
 
     // Invalidate the entry on failure, but keep the old mapping alive through the copy.
-    let _prev = take_map(p);
-    let vm = unsafe { p.vm.cast::<Vm>().as_ref() }?;
-    return_if!(
-        !non_null || !(64..=isize::MAX as usize).contains(&len),
-        None
-    );
+    p.aot_mask = 0;
+    let _prev = core::mem::replace(&mut p.aot_map, AotMap(null_mut(), 0));
+    let vm = p.vm.as_deref()?;
+    return_if!(src.len() < 64, None);
     // Never re-read shared bytes after checking their structure.
-    let mut copy_map = Map::writable(len).ok()?;
-    let input = slice(&mut copy_map, len);
-    fill(input);
+    let mut copy_map = Map::writable(src.len()).ok()?;
+    let input = slice(&mut copy_map, src.len());
+    input.copy_from_slice(src);
     let obj = Object::parse(input)?;
 
     let mut next = obj.text.len().checked_next_multiple_of(8)?;
@@ -95,27 +91,25 @@ fn load(p: &mut ProgState, non_null: bool, len: usize, fill: impl FnOnce(&mut [u
     // Flush icache and drop write access (PROT_READ | PROT_EXEC) before publication.
     unsafe { flush_icache(start as usize, size) };
     return_if!(unsafe { mprotect(start.cast(), size, 5) } != 0, None);
-    let entry = unsafe { transmute::<*mut u8, bpftime_vm::Entry>(start.add(offset)) };
-    (p.aot_map, p.aot_len, p.aot_mask) = (region.leak() as Ptr, size, mask);
-    Some(entry)
+    (p.aot_map, p.aot_mask) = (AotMap(region.leak() as Ptr, size), mask);
+    Some(start.wrapping_add(offset) as usize)
 }
 
-fn finish(p: &mut ProgState, entry: Native) -> i32 {
+pub unsafe fn bpftime_rs_prog_aot(p: &mut ProgState, data: Key, len: usize) -> i32 {
+    let src = if !data.is_null() && len <= isize::MAX as usize {
+        unsafe { core::slice::from_raw_parts(data, len) }
+    } else {
+        &[]
+    };
+    p.reset(true);
+    #[cfg(target_os = "linux")]
+    let entry = load(p, src);
+    #[cfg(not(target_os = "linux"))]
+    let entry: Option<usize> = (src, None).1;
     p.set_native(entry);
     p.loaded = entry.is_some();
     return_if!(p.loaded, 0);
     program_error(p, c"Program %s AOT load failed", -1, false)
-}
-
-pub unsafe fn bpftime_rs_prog_aot(p: &mut ProgState, data: Key, len: usize) -> i32 {
-    p.reset(true);
-    #[cfg(target_os = "linux")]
-    let entry = load(p, !data.is_null(), len, |dst| unsafe {
-        core::ptr::copy_nonoverlapping(data, dst.as_mut_ptr(), len);
-    });
-    #[cfg(not(target_os = "linux"))]
-    let entry: Native = (data, len, None).2;
-    finish(p, entry)
 }
 
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
@@ -168,16 +162,14 @@ fn load_text_and_large_text() {
             0
         );
         assert_eq!(bpftime_rs_prog_aot(&mut p, bytes.as_ptr(), bytes.len()), 0);
-        let Some(vm) = p.vm.cast::<Vm>().as_ref() else {
-            panic!()
-        };
+        let Some(vm) = p.vm.as_deref() else { panic!() };
         assert!(signal_safe(&p, vm, |id, f| id == 14 && f == helper as Ptr));
         assert!(!signal_safe(&p, vm, |_, _| false));
-        let entry: bpftime_vm::Entry =
+        let entry: unsafe extern "C" fn(Ptr, usize) -> u64 =
             core::mem::transmute(p.native.load(core::sync::atomic::Ordering::Acquire));
         assert_eq!(entry(null_mut(), 41), 42);
         assert!(bpftime_rs_prog_aot(&mut p, bytes.as_ptr(), 1) < 0);
-        assert!(p.aot_map.is_null());
+        assert!(p.aot_map.0.is_null());
         rs_prog_unload(&mut p, true);
     };
     run(&elf);

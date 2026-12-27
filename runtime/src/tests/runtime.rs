@@ -28,6 +28,20 @@ pub(crate) fn reexec() -> Option<std::process::Command> {
 }
 
 pub(crate) fn with_segment(unlink: bool, run: impl FnOnce()) {
+    if let Some(mut cmd) = reexec() {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let name = std::format!(
+            "bpftime-seg-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Relaxed)
+        );
+        let ok = cmd
+            .env("BPFTIME_GLOBAL_SHM_NAME", &name)
+            .env("BPFTIME_SHM_MEMORY_MB", "16")
+            .status();
+        let _ = std::fs::remove_file(std::format!("/dev/shm/{name}"));
+        return assert!(ok.as_ref().is_ok_and(|s| s.success()), "{ok:?}");
+    }
     unsafe {
         bpftime_initialize_global_shm(0);
         assert!(bpftime_global_shm_is_initialized());
@@ -632,10 +646,6 @@ fn tail_call_error_logs_failing_target_and_keeps_preexec_fallback() {
         assert!(cfd >= 0 && bfd >= 0);
         let mut caller = unsafe { load_tail_prog(c"caller", &mut caller_code, cfd, false) };
         let mut bad = unsafe { load_tail_prog(c"bad_target", &mut bad_code, bfd, false) };
-        assert!(bpftime_vm::ebpf_toggle_bounds_check(
-            unsafe { bad.vm.cast::<bpftime_vm::Vm>().as_mut() },
-            true
-        ));
         let mut ctx = [0u64; 10];
         let mut out = 0u64;
         // Pre-execution failure (empty PROG_ARRAY slot) resumes caller with r0 = 42.

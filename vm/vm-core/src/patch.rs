@@ -40,12 +40,10 @@ impl Insn {
         let [code, regs] = op.to_ne_bytes();
         insn(code, regs, i16::from_ne_bytes([jt, jf]), k as i32)
     }
-
     pub(crate) const fn from_bytes([code, regs, o0, o1, i0, i1, i2, i3]: [u8; 8]) -> Self {
         let off = i16::from_ne_bytes([o0, o1]);
         insn(code, regs, off, i32::from_ne_bytes([i0, i1, i2, i3]))
     }
-
     pub fn src(&self) -> u8 {
         (self.regs >> SRC_SHIFT) & 15
     }
@@ -60,35 +58,30 @@ pub struct Helpers {
 }
 
 impl Helpers {
-    pub(crate) fn new() -> Self {
-        Self {
-            slots: [(None, 0); 63],
-            count: 0,
-            lddw: Lddw::default(),
-        }
-    }
-
+    pub(crate) const EMPTY: Self = Self {
+        slots: [(None, 0); 63],
+        count: 0,
+        lddw: (None, None, None, None, None),
+    };
     pub fn register(&mut self, id: u32) -> Option<(u32, &mut usize)> {
         // A failed re-registration at capacity must not reuse the old slot.
-        if let Some(old) = self.slots.iter().position(|&(key, _)| key == Some(id)) {
-            self.slots.get_mut(old)?.0 = None;
+        if let Some(old) = self.slots.iter_mut().find(|(key, _)| *key == Some(id)) {
+            old.0 = None;
         }
         let (key, target) = self.slots.get_mut(self.count)?;
         *key = Some(id);
         self.count += 1;
         Some((self.count as u32, target))
     }
-
     pub(crate) fn target(&self, id: Option<u32>) -> Option<(usize, usize)> {
         let Some(id) = id else {
-            return Some((63, self.lddw.val? as usize));
+            return Some((63, self.lddw.2? as usize));
         };
-        let slot = self.slots.iter().position(|&(key, _)| key == Some(id))?;
-        Some((slot, self.slots.get(slot)?.1)).filter(|&(_, addr)| addr != 0)
+        let f = |(i, &(k, a))| (k == Some(id) && a != 0).then_some((i, a));
+        self.slots.iter().enumerate().find_map(f)
     }
-
     pub fn patch(&self, code: &mut [Insn]) -> Result<(), PatchError> {
-        let lddw = &self.lddw;
+        let (fd, idx, val, var, addr) = self.lddw;
         let mut words = code.iter_mut().enumerate();
         while let Some((pc, insn)) = words.next() {
             let (src, id, invalid) = (insn.src(), insn.imm as u32, |msg| Invalid(pc, msg));
@@ -100,17 +93,17 @@ impl Helpers {
                 }
                 (0x18, _) => {
                     let (_, hi) = words.next().ok_or(invalid("truncated lddw"))?;
-                    let map = if src <= 2 { lddw.fd } else { lddw.idx };
                     let (resolve, msg) = match src {
                         0 => continue, // Both immediate halves are already in place.
-                        1 | 2 | 5 | 6 => (map, "missing lddw map resolver"),
-                        3 => (lddw.var, "missing lddw var_addr"),
-                        4 => (lddw.code, "missing lddw code_addr"),
+                        1 | 2 => (fd, "missing lddw map resolver"),
+                        5 | 6 => (idx, "missing lddw map resolver"),
+                        3 => (var, "missing lddw var_addr"),
+                        4 => (addr, "missing lddw code_addr"),
                         _ => return Err(invalid("unsupported lddw src_reg")),
                     };
                     let mut value = resolve.ok_or(invalid(msg))?(id);
                     if matches!(src, 2 | 6) {
-                        let val = lddw.val.ok_or(invalid("missing lddw map_val"))?;
+                        let val = val.ok_or(invalid("missing lddw map_val"))?;
                         value = val(value).wrapping_add_signed(hi.imm as i64);
                     }
                     insn.regs &= !(15 << SRC_SHIFT);
@@ -139,7 +132,7 @@ mod tests {
 
     #[test]
     fn negative_call_does_not_alias_max_id() {
-        let mut h = Helpers::new();
+        let mut h = Helpers::EMPTY;
         assert_eq!(h.register(u32::MAX).map(|(slot, _)| slot), Some(1));
         let mut call = [insn(0x85, 0, 0, -1)];
         assert_eq!(
@@ -154,14 +147,8 @@ mod tests {
 
     #[test]
     fn lddw_forms() {
-        let mut h = Helpers::new();
-        h.lddw = Lddw {
-            fd: Some(addr),
-            idx: Some(idx),
-            val: Some(value),
-            var: Some(idx),
-            code: Some(addr),
-        };
+        let mut h = Helpers::EMPTY;
+        h.lddw = (Some(addr), Some(idx), Some(value), Some(idx), Some(addr));
         let a = addr(7);
         for (src, expected) in [0xffff_fffe_0000_0007, a, a + 8, 2 * a, a, 2 * a, 2 * a + 8]
             .into_iter()
