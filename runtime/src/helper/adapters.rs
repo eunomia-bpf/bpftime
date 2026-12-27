@@ -8,15 +8,12 @@ pub(crate) use super::probe::overlaps;
 pub use super::probe::{
     bpf_probe_read_str, bpftime_get_stack, get_stackid, probe, probe_read_words, trace_printk,
 };
-#[cfg(target_os = "linux")]
-pub(super) use super::probe::{clear_fault, valid_args};
-use super::probe::{copy_padded, copy_string};
 pub(crate) use super::probe::{probe_read, probe_write_user, snprintf, trace_vprintk, with_window};
-use super::{algorithms::map_fd, pair, valid_buffer};
+use super::{algorithms::map_fd, pair, probe::copy_padded, valid_buffer};
 use crate::*;
-use core::{ptr::copy, sync::atomic::Ordering::*};
+use core::sync::atomic::{AtomicI32, Ordering::*};
 use map::{ringbuf::HEADER, Data, Key};
-use sys::{platform, EFAULT, EINVAL};
+use sys::{abi::*, platform, EFAULT, EINVAL};
 
 // Helpers that ignore all five registers need no verified inputs.
 macro_rules! vm_helper {
@@ -44,12 +41,10 @@ vm_helper!(pub(crate) get_ns_current_pid_tgid(_dev, _ino, dst, size, _) => {
         && _dev == PROCESS.dev.load(Relaxed);
     #[cfg(not(target_os = "linux"))]
     let ok = false;
-    let id = if ok { local_identity() } else { 0 };
-    let out = [id as u32, (id >> 32) as u32];
+    let out = if ok { let id = local_identity(); [id as u32, (id >> 32) as u32] } else { [0; 2] };
     unsafe { copy_padded(dst as Data, size as usize, out.as_ptr().cast(), usize::from(ok) * 8) };
     return_if!(ok, 0);
-    return_if!(cfg!(target_os = "macos") && size == 8, -sys::EOPNOTSUPP as u64);
-    INVALID as u64
+    (if cfg!(target_os = "macos") && size == 8 { -sys::EOPNOTSUPP } else { -EINVAL }) as u64
 });
 
 pub fn clock(id: i32) -> u64 {
@@ -60,18 +55,22 @@ pub(crate) unsafe fn sample() -> Option<&'static PerfSample> {
     unsafe { tls().as_ref()?.sample.as_ref() }
 }
 
+// Read fields of the active replay sample without escaping a lifetime.
+pub(super) fn with_sample<R>(f: impl FnOnce(&PerfSample) -> R) -> Option<R> {
+    unsafe { sample() }.map(f)
+}
+
 fn sample_clock(id: i32) -> u64 {
-    let ns = unsafe { sample() }.map_or(0, |s| s.ktime_ns);
+    let ns = with_sample(|s| s.ktime_ns).unwrap_or(0);
     return_if!(ns != 0, ns);
     clock(id)
 }
 
-vm_helper!(ktime_get_ns => sample_clock(sys::abi::CLOCK_MONOTONIC));
+vm_helper!(ktime_get_ns => sample_clock(CLOCK_MONOTONIC));
 // MONOTONIC_COARSE on Linux, MONOTONIC on Darwin.
-vm_helper!(ktime_get_coarse_ns => sample_clock(sys::abi::CLOCK_MONOTONIC_COARSE));
-vm_helper!(ktime_get_boot_ns => sys::os::clock(sys::abi::CLOCK_BOOTTIME)
-    .unwrap_or_else(|| clock(sys::abi::CLOCK_MONOTONIC)));
-vm_helper!(ktime_get_tai_ns => clock(sys::abi::CLOCK_TAI));
+vm_helper!(ktime_get_coarse_ns => sample_clock(CLOCK_MONOTONIC_COARSE));
+vm_helper!(ktime_get_boot_ns => sys::os::clock(CLOCK_BOOTTIME).unwrap_or_else(|| clock(CLOCK_MONOTONIC)));
+vm_helper!(ktime_get_tai_ns => clock(CLOCK_TAI));
 // Credentials may change even between events on the same thread.
 vm_helper!(get_current_uid_gid => pair(sys::os::getgid(), sys::os::getuid()));
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -111,17 +110,12 @@ pub(crate) unsafe fn words<T: Copy>(p: Key, n: usize) -> impl ExactSizeIterator<
     (0..n).map(move |i| unsafe { p.cast::<T>().add(i).read_unaligned() })
 }
 
-vm_helper!(pub(crate) csum_diff(
-    from: Key, from_size: i32, to: Key, to_size: i32, seed: i32
-) -> i64 => {
+vm_helper!(pub(crate) csum_diff(from: Key, from_size: i32, to: Key, to_size: i32, seed: i32) -> i64 => {
     return_if!((from_size | to_size) & 3 != 0, -EINVAL);
-    let halves = |p: Key, n: i32| unsafe {
-        words::<u16>(p, if p.is_null() { 0 } else { n.max(0) as usize / 2 })
-    };
+    let halves = |p: Key, n: i32| unsafe { words::<u16>(p, if p.is_null() { 0 } else { n.max(0) as usize / 2 }) };
     let sum = halves(from, from_size).map(|v| !v).chain(halves(to, to_size));
     let r = sum.fold(seed, |s, w| s.wrapping_add(w as i32));
-    return_if!(r < 0, -EINVAL);
-    r as i64
+    if r < 0 { -EINVAL } else { r as i64 }
 });
 
 vm_helper!(pub(crate) strncmp(a: Key, size: u64, b: Key) -> i64 => {
@@ -175,10 +169,12 @@ vm_helper!(get_current_task => current_task());
 
 // Publish a basename inside BSS once per image. The base itself means
 // "initializing": concurrent callers use their own stack without waiting.
-fn resolve_comm(buf: &mut [u8; 31]) -> Option<(Key, Option<usize>)> {
+fn with_comm(dst: u64, size: usize, write: impl FnOnce(&[u8])) -> i64 {
+    return_if!(dst == 0 || !valid_buffer(dst, size as u64), -EFAULT);
+    return_if!(size == 0, -EINVAL);
     let cache = &PROCESS.comm;
-    let replay = unsafe { sample() }.filter(|s| !s.comm.is_null());
-    let mut name = replay.map_or_else(|| cache.load(Acquire), |s| s.comm.cast_mut());
+    let replay = with_sample(|s| s.comm).filter(|p| !p.is_null());
+    let mut name = replay.map_or_else(|| cache.load(Acquire), |p| p.cast_mut());
     #[cfg(target_os = "macos")]
     if name.is_null() {
         name = sys::os::getprogname().cast_mut();
@@ -198,30 +194,22 @@ fn resolve_comm(buf: &mut [u8; 31]) -> Option<(Key, Option<usize>)> {
             }
         }
         if name == path {
-            let r = sys::os::procfs::proc_reader(c"/proc/self/comm").map_or(0, |mut f| f(buf));
-            return_if!(r == 0, None);
-            let n = r - usize::from(buf.get(r.wrapping_sub(1)) == Some(&b'\n'));
-            return Some((buf.as_ptr(), Some(n)));
+            let mut buf = [0u8; 31];
+            let r = sys::os::procfs::proc_reader(c"/proc/self/comm").map_or(0, |mut f| f(&mut buf));
+            let s = buf.get(..r).unwrap_or(&[]);
+            write(s.strip_suffix(b"\n").unwrap_or(s));
+            return if r == 0 { -sys::ENOENT } else { 0 };
         }
     }
-    return_if!(name.is_null(), None);
-    Some((name.cast(), None))
+    let bytes = (!name.is_null()).then(|| unsafe { CStr::from_ptr(name) }.to_bytes());
+    write(bytes.unwrap_or(&[]));
+    return_if!(bytes.is_some(), 0);
+    -sys::ENOENT
 }
 
-pub(crate) unsafe fn comm(dst: *mut c_char, size: usize) -> i64 {
-    let d = dst as Data;
-    return_if!(d.is_null() || !valid_buffer(d as u64, size as u64), -EFAULT);
-    return_if!(size == 0, -EINVAL);
-    let mut buf = [0u8; 31];
-    let Some((src, len)) = resolve_comm(&mut buf) else {
-        unsafe { copy_padded(d, size, core::ptr::null(), 0) };
-        return -sys::ENOENT;
-    };
-    match len {
-        Some(n) => unsafe { copy_padded(d, size, src, n.min(size - 1)) },
-        None => _ = unsafe { copy_string(d, src, size, true) },
-    }
-    0
+pub(crate) unsafe fn comm(d: *mut c_char, n: usize) -> i64 {
+    let put = |b: &[u8]| unsafe { copy_padded(d.cast(), n, b.as_ptr(), b.len().min(n - 1)) };
+    with_comm(d as u64, n, put)
 }
 
 vm_helper!(pub(crate) get_current_comm(d, n, _, _, _) => unsafe { comm(d as _, n as _) } as u64);
@@ -236,41 +224,39 @@ type Packet = *mut [u64; 6];
 vm_helper!(pub(crate) xdp_adjust_head(p: Packet, d: i32) -> i64 => unsafe { adjust(p, d, false) });
 vm_helper!(pub(crate) xdp_adjust_tail(p: Packet, d: i32) -> i64 => unsafe { adjust(p, d, true) });
 
-unsafe fn adjust(p: Packet, delta: i32, tail: bool) -> i64 {
-    return_if!(p.is_null(), -EINVAL);
-    let [data, end, _, _, lo, hi] = unsafe { p.read_unaligned() };
-    let old = if tail { end } else { data };
-    let next = some_or_return!(old.checked_add_signed(delta.into()), -EINVAL);
-    if tail {
-        return_if!(!(data.max(lo)..=hi).contains(&next), -EINVAL);
-        if delta > 0 {
-            return_if!(end == 0, -EINVAL);
-            unsafe { (end as Data).write_bytes(0, delta as usize) };
-        }
+fn xdp_plan(w: [u64; 6], delta: i32, tail: bool) -> Option<(u64, [usize; 4])> {
+    let [data, end, _, _, lo, hi] = w;
+    let next = if tail { end } else { data }.checked_add_signed(delta.into())?;
+    let op = if tail {
+        let bad = !(data.max(lo)..=hi).contains(&next) || (delta > 0 && end == 0);
+        return_if!(bad, None);
+        [end as usize, delta.max(0) as usize, 0, 0]
     } else {
         // A head before buffer_start relocates the whole packet there. Keep the
         // Ethernet header and the entire source and destination inside the buffer.
-        return_if!(!(lo..=end).contains(&data) || end > hi, -EINVAL);
-        return_if!(end.saturating_sub(next) < 14, -EINVAL);
-        if next < lo {
-            unsafe { copy(data as Key, lo as Data, (end - data) as usize) };
-        }
-    }
-    let field = p.cast::<u64>().wrapping_add(tail as usize);
-    unsafe { field.write_unaligned(next.max(lo)) };
+        let bad = !(lo..=end).contains(&data) || end > hi || end.saturating_sub(next) < 14;
+        return_if!(bad, None);
+        let n = if next < lo { (end - data) as usize } else { 0 };
+        [lo as usize, n, data as usize, n]
+    };
+    Some((next.max(lo), op))
+}
+
+unsafe fn adjust(p: Packet, d: i32, tail: bool) -> i64 {
+    return_if!(p.is_null(), -EINVAL);
+    let (v, a) = some_or_return!(xdp_plan(unsafe { p.read_unaligned() }, d, tail), -EINVAL);
+    unsafe { copy_padded(a[0] as Data, a[1], a[2] as Key, a[3]) };
+    unsafe { p.cast::<u64>().add(tail as usize).write_unaligned(v) };
     0
 }
 
 record! { HelperEntry { id: u32, name: Name, func: *const () } }
 
-#[inline]
-unsafe fn map_op(op: u32, map: u64, k: u64, v: u64, flags: u64) -> u64 {
+fn map_status(rc: i64) -> u64 {
     // Only legacy backends signal an error via -1 and host errno.
-    let rc = unsafe { apply(map_fd(map), op, k as _, v as _, flags, false) };
     return_if!(rc != -1, rc.min(0) as u64);
-    let error = crate::host_errno() as i64;
-    return_if!(error == 0, -EINVAL as u64);
-    -error as u64
+    let err = crate::host_errno() as i64;
+    (if err == 0 { -EINVAL } else { -err }) as u64
 }
 
 vm_helper!(pub(crate) map_lookup_elem(m, k, _, _, _) => unsafe { lookup(map_fd(m), k as Key, false) } as u64);
@@ -280,11 +266,11 @@ vm_helper!(pub(crate) map_lookup_percpu_elem(m, k, c, _, _) => {
     return_if!(c >= u64::from(slab.plan.ncpu), 0);
     unsafe { slab.lookup(fd, k as Key, c as i32, &mut 0) as u64 }
 });
-vm_helper!(pub(crate) map_update_elem(m, k, v, f, _) => unsafe { map_op(1, m, k, v, f) });
-vm_helper!(pub(crate) map_delete_elem(m, k, _, _, _) => unsafe { map_op(2, m, k, 0, 0) });
-vm_helper!(pub(crate) map_push_elem(m, v, f, _, _) => unsafe { map_op(5, m, v, v, f) });
-vm_helper!(pub(crate) map_pop_elem(m, v, _, _, _) => unsafe { map_op(7, m, v, v, 0) });
-vm_helper!(pub(crate) map_peek_elem(m, v, _, _, _) => unsafe { map_op(6, m, v, v, 0) });
+vm_helper!(pub(crate) map_update_elem(m, k, v, f, _) => map_status(unsafe { apply(map_fd(m), 1, k as _, v as _, f, false) }));
+vm_helper!(pub(crate) map_delete_elem(m, k, _, _, _) => map_status(unsafe { apply(map_fd(m), 2, k as _, null_mut(), 0, false) }));
+vm_helper!(pub(crate) map_push_elem(m, v, f, _, _) => map_status(unsafe { apply(map_fd(m), 5, v as _, v as _, f, false) }));
+vm_helper!(pub(crate) map_pop_elem(m, v, _, _, _) => map_status(unsafe { apply(map_fd(m), 7, v as _, v as _, 0, false) }));
+vm_helper!(pub(crate) map_peek_elem(m, v, _, _, _) => map_status(unsafe { apply(map_fd(m), 6, v as _, v as _, 0, false) }));
 
 // Consumers poll every slot, so migration after the CPU lookup is harmless.
 // Never pin the caller or change its affinity to emulate per-CPU delivery.
@@ -304,27 +290,32 @@ vm_helper!(pub bpf_perf_event_output(_, m, _, d, sz) => {
     result(unsafe { bpftime_perf_event_output(event, data, size) })
 });
 
+fn reserve(rb: u64, sz: u64) -> Result<Data, i64> {
+    let fd = map_fd(rb);
+    ring_view(fd).reserve(fd, sz as usize)
+}
+
 vm_helper!(pub(crate) ringbuf_output(rb, data, size, flags, _) => {
     return_if!(flags & !3 != 0 || !valid_buffer(data, size), INVALID as u64);
-    let Ok(buf) = (unsafe { ring_reserve(map_fd(rb), size) }) else { return u64::MAX };
+    let Ok(buf) = reserve(rb, size) else { return u64::MAX };
     unsafe { copy_padded(buf, size as usize, data as Key, size as usize); publish_record(buf.sub(HEADER).cast(), 0); }
     0
 });
-vm_helper!(pub(crate) ringbuf_reserve(rb, sz, _, _, _) => unsafe { ring_reserve(map_fd(rb), sz) }.unwrap_or(null_mut()) as u64);
+vm_helper!(pub(crate) ringbuf_reserve(rb, sz, _, _, _) => reserve(rb, sz).unwrap_or(null_mut()) as u64);
 
 // The verifier supplies a live reservation. Its last header word is the fd.
 // Wakeup flags are advisory since the consumer polls both kinds of record.
-unsafe fn commit(data: u64, discard: i32) -> u64 {
+fn commit(data: u64, discard: i32) -> u64 {
     let hdr = data.wrapping_sub(HEADER as u64);
-    return_if!(!hdr.is_multiple_of(8), INVALID as u64);
-    return_if!(!shm::segment::bounds(hdr, HEADER as u64), INVALID as u64);
-    let p = (hdr as Key).cast::<i32>();
-    unsafe { bpftime_ringbuf_submit(p.add(1).read_unaligned(), data as Data, discard) };
+    let ok = hdr.is_multiple_of(8) && shm::segment::bounds(hdr, HEADER as u64);
+    return_if!(!ok, INVALID as u64);
+    let p = (hdr as *mut i32).wrapping_add(1);
+    unsafe { bpftime_ringbuf_submit(AtomicI32::from_ptr(p).load(Relaxed), data as Data, discard) };
     0
 }
 
-vm_helper!(pub(crate) ringbuf_submit(data, _, _, _, _) => unsafe { commit(data, 0) });
-vm_helper!(pub(crate) ringbuf_discard(data, _, _, _, _) => unsafe { commit(data, 1) });
+vm_helper!(pub(crate) ringbuf_submit(data, _, _, _, _) => commit(data, 0));
+vm_helper!(pub(crate) ringbuf_discard(data, _, _, _, _) => commit(data, 1));
 vm_helper!(pub(crate) ringbuf_query(rb, flags, _, _, _) => {
     let r = ring_view(map_fd(rb));
     return_if!(r.data.is_null(), 0);
@@ -332,8 +323,7 @@ vm_helper!(pub(crate) ringbuf_query(rb, flags, _, _, _) => {
 });
 
 pub fn bpftime_get_perf_output_cpu() -> i32 {
-    let n = bpftime_possible_cpus();
-    let t = some_or_return!(platform::tls(), 0);
+    let (n, t) = (bpftime_possible_cpus(), some_or_return!(platform::tls(), 0));
     let b = t.cpu.get();
     return_if!((0..n).contains(&b), b);
     let cpu = platform::current_cpu(t);

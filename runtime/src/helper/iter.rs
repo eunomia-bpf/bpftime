@@ -11,15 +11,12 @@ pub struct Seq {
     pub tid: i32,
 }
 
-use super::adapters::{clear_fault, snprintf, valid_args};
-use super::valid_buffer;
-use crate::sys::linux::with_anon;
-use crate::sys::{self, os::probe_copy, task::tls, EFAULT, EINVAL, ENOSPC};
-use crate::{bpftime_publish_prog, destroy_program, iter_prepare, pid_slots, rs_exec};
-use crate::{Program, TaskStruct};
+use super::{probe::*, valid_buffer};
+use crate::*;
 use core::mem::{offset_of, replace};
 use core::ptr::{null, null_mut};
 use core::{ffi::CStr, sync::atomic::Ordering::Acquire};
+use sys::{linux::with_anon, os::probe_copy, EFAULT, EINVAL, ENOSPC};
 pub(crate) const EOVERFLOW: i64 = 75;
 
 const CTX: u64 = 1;
@@ -33,12 +30,6 @@ fn with_seq(f: impl FnOnce(&mut Seq) -> i64) -> i64 {
     // SAFETY: `tls().iter` points to the active sweep's stack-local `Seq` on this thread.
     let s = unsafe { tls().as_ref().and_then(|t| t.iter.cast::<Seq>().as_mut()) };
     s.map_or(-sys::EOPNOTSUPP, f)
-}
-
-// Copy from `src` in `tid` into a caller-owned mutable byte slice.
-fn copy_into(tid: i32, dst: &mut [u8], src: usize) -> i64 {
-    // SAFETY: `dst` is a valid exclusively borrowed writable slice of `dst.len()` bytes.
-    unsafe { probe_copy(tid, dst.as_mut_ptr() as usize, src, dst.len(), false) }
 }
 
 // The sweep owns the cursor. Only advance it after a complete transfer.
@@ -67,31 +58,24 @@ pub(crate) extern "C" fn seq_write(seq: u64, data: u64, len: u64, _: u64, _: u64
 }
 
 pub(crate) extern "C" fn seq_printf(seq: u64, fmt: u64, size: u64, data: u64, len: u64) -> i64 {
-    #[repr(align(8))]
-    struct Args([u8; 96]);
     append(seq, |out, remaining| {
         let bad = size == 0 || !valid_buffer(fmt, size) || !valid_args(len);
         return_if!(bad, -EINVAL);
         // Snapshot format and arguments before parsing, even for a mutable source.
-        let mut args = Args([0; 96]);
-        let arg_dst = some_or_return!(args.0.get_mut(..len as usize), -EINVAL);
-        return_if!(
-            len != 0 && copy_into(0, arg_dst, data as usize) != 0,
-            -EFAULT
-        );
-        let words = args.0.as_ptr() as u64;
+        let mut args = [0u8; 96];
+        let dst = some_or_return!(args.get_mut(..len as usize), -EINVAL);
+        return_if!(len != 0 && copy_into(dst, data as usize) != 0, -EFAULT);
+        let words = args.as_ptr() as u64;
         let run = |buf: &mut [u8]| {
-            return_if!(copy_into(0, buf, fmt as usize) != 0, -EFAULT);
+            return_if!(copy_into(buf, fmt as usize) != 0, -EFAULT);
             return_if!(buf.last() != Some(&0), -EINVAL);
             let (cap, p) = (remaining as u64 + 1, buf.as_ptr() as u64);
             let n = unsafe { snprintf(out as u64, cap, p, words, len) } as i64;
             n - i64::from(n > 0)
         };
         let mut short = [0u8; 1024];
-        match short.get_mut(..size as usize) {
-            Some(buf) => run(buf),
-            None => status!(with_anon(size as usize, run)),
-        }
+        let buf = short.get_mut(..size as usize);
+        buf.map_or_else(|| status!(with_anon(size as usize, run)), run)
     })
 }
 
@@ -101,11 +85,8 @@ fn task_copy_tid(dst: usize, n: u32, task: usize, flags: u64) -> i64 {
         return_if!(!valid_buffer(dst as u64, n as u64), -EINVAL);
         let pid = unsafe { (*s.task).pid };
         return_if!(s.tid <= 0 || pid != s.tid as u32, -EINVAL);
-        if n == 0 {
-            0
-        } else {
-            s.tid as i64
-        }
+        return_if!(n == 0, 0);
+        s.tid as i64
     })
 }
 
@@ -226,11 +207,8 @@ pub fn publish_prog(fd: i32, code: &[u8], name: &CStr) -> i32 {
 
 pub fn visit_clients(mut f: impl FnMut(i32)) -> bool {
     let slots = some_or_return!(unsafe { pid_slots(false) }, false);
-    let mut seen = false;
-    for p in slots.iter().map(|s| s.load(Acquire)).filter(|&p| p > 0) {
-        (seen, ()) = (true, f(p));
-    }
-    seen
+    let live = slots.iter().map(|s| s.load(Acquire)).filter(|&p| p > 0);
+    live.inspect(|&p| f(p)).count() > 0
 }
 
 // An iterator runs in the collector. Only copy_from_user_task reads the target.
