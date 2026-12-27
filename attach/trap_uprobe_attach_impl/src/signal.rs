@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 #![allow(unsafe_code)]
 use super::*;
-use bpftime_attach_common::tls;
+use bpftime_runtime::tls;
 use bpftime_runtime::{bpftime_callback_state, with_callback_context};
 use core::cell::Cell;
 use os::*;

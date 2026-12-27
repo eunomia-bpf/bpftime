@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 //! Linux LP64 interfaces used by the trap backend.
 use super::Ptr;
-pub use bpftime_attach_common::linux::{
+pub use bpftime_runtime::linux::{
     flush_icache, getpagesize, mprotect, raise, EEXIST, EINVAL, EIO, ENOENT, EOPNOTSUPP,
 };
 pub const PROT_READ: i32 = 1;
@@ -46,7 +46,7 @@ pub(crate) struct UContext {
     pub regs: super::arch::Gprs,
 }
 
-pub use bpftime_attach_common::linux::sigaction;
+pub use bpftime_runtime::linux::sigaction;
 
 #[cfg(test)]
-pub(crate) use bpftime_attach_common::linux::EBUSY;
+pub(crate) use bpftime_runtime::linux::EBUSY;

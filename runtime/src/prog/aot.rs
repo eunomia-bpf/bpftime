@@ -5,9 +5,9 @@ use crate::{map::Key, *};
 use bpftime_vm::Vm;
 
 #[cfg(target_os = "linux")]
-fn take_map(p: &mut ProgState) -> Option<bpftime_attach_common::linux::MappedRegion> {
+fn take_map(p: &mut ProgState) -> Option<crate::linux::MappedRegion> {
     p.aot_mask = 0;
-    unsafe { bpftime_attach_common::linux::MappedRegion::take(&mut p.aot_map, &mut p.aot_len) }
+    unsafe { crate::linux::MappedRegion::take(&mut p.aot_map, &mut p.aot_len) }
 }
 
 pub(crate) fn unload(p: &mut ProgState) {
@@ -33,8 +33,8 @@ pub(crate) fn signal_safe(p: &ProgState, vm: &Vm, ok: fn(u32, *const c_void) -> 
 
 #[cfg(target_os = "linux")]
 fn load(p: &mut ProgState, non_null: bool, len: usize, fill: impl FnOnce(&mut [u8])) -> Native {
-    use bpftime_attach_common::elf::Object;
-    use bpftime_attach_common::linux::{flush_icache, mprotect, MappedRegion as Map};
+    use crate::elf::Object;
+    use crate::linux::{flush_icache, mprotect, MappedRegion as Map};
     use core::{mem::transmute, slice};
     const RISCV: bool = cfg!(target_arch = "riscv64");
     const VENEER: usize = if RISCV { 24 } else { 16 };
@@ -122,7 +122,7 @@ pub unsafe fn bpftime_rs_prog_aot(p: &mut ProgState, data: Key, len: usize) -> i
 #[test]
 fn load_text_and_large_text() {
     use super::vm::{register_helper, rs_prog_init, rs_prog_unload};
-    use bpftime_attach_common::elf::Object;
+    use crate::elf::Object;
     // ELF64 with one string table shared by sections and symbols.
     let mut elf = [0u8; 240 + 6 * 64];
     elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");

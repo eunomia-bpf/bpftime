@@ -1,7 +1,7 @@
 #![allow(unsafe_code)]
 //! Integration tests linked to the configured runtime and bundled plugins.
 use crate::{device, mailbox::*, maps, passes};
-use bpftime_attach_common::elf::MAGIC;
+use bpftime_runtime::elf::MAGIC;
 use bpftime_runtime::{
     bpftime_close, bpftime_destroy_global_shm, bpftime_global_shm_is_initialized,
     bpftime_initialize_global_shm, bpftime_map_delete_elem_with_origin as delete_elem,

@@ -4,14 +4,12 @@ use super::CStr;
 
 #[cfg(native_tests)]
 pub(super) use crate::context::tests::probe_syscall as raw;
-#[cfg(target_os = "macos")]
-use bpftime_perf_event as _;
-#[cfg(all(not(target_os = "macos"), not(native_tests)))]
-pub(super) unsafe fn raw(nr: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64 {
-    unsafe {
-        bpftime_attach_common::sys::raw(nr as usize, [a, b, c, d, e, f].map(|v| v as usize)) as i64
-    }
+#[cfg(not(target_os = "macos"))]
+pub(super) unsafe fn raw_syscall(nr: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64 {
+    unsafe { bpftime_runtime::sys::raw(nr as usize, [a, b, c, d, e, f].map(|v| v as usize)) as i64 }
 }
+#[cfg(all(not(target_os = "macos"), not(native_tests)))]
+pub(super) use raw_syscall as raw;
 
 pub(super) const DARWIN: bool = cfg!(target_os = "macos");
 pub(super) const X86: bool = cfg!(target_arch = "x86_64");

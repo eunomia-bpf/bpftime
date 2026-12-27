@@ -3,7 +3,7 @@
 
 use super::syscall_ffi::{self as ffi, Trace};
 use super::syscall_table::*;
-use bpftime_attach_common::linux::{errno_slot, EINVAL, EOPNOTSUPP};
+use bpftime_runtime::linux::{errno_slot, EINVAL, EOPNOTSUPP};
 use bpftime_runtime::{return_if, with_callback, with_override, Callback};
 
 const SYSCALLS: usize = 512;

@@ -4,7 +4,7 @@
 //! locks the slab; only offsets and CUDA IPC bytes survive a reopen.
 use crate::device::{self, Buf, Handle};
 use crate::mailbox;
-use bpftime_attach_common::sys::{EEXIST, EINVAL, ENOENT, ENOMEM, EOPNOTSUPP as ENOTSUP};
+use bpftime_runtime::linux::{EEXIST, EINVAL, ENOENT, ENOMEM, EOPNOTSUPP as ENOTSUP};
 use bpftime_runtime::*;
 use std::ptr::null_mut;
 use std::slice::{from_raw_parts, from_raw_parts_mut};

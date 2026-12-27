@@ -4,8 +4,8 @@
 //! Pure-safe scheduling/reconciliation and `/proc`/TLS/unwind helpers live in
 //! `#![forbid(unsafe_code)]` submodules.
 
-pub(crate) use bpftime_attach_common::{linux, sys};
 use bpftime_runtime::*;
+pub use bpftime_runtime::{linux, linux as sys, sys::raw};
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering::*};
 use core::{cell::UnsafeCell, ffi::c_char, marker::PhantomData, ptr};
 use linux::{MappedRegion, OwnedFd};
@@ -140,7 +140,7 @@ impl Sampler {
 
 pub mod os {
     pub use super::unwind::{ids, proc_file, read, same_uid};
-    pub use bpftime_attach_common::{number, sys::vm_read as copy};
+    pub use bpftime_runtime::{linux::vm_read as copy, maps::number};
 }
 
 // glibc tcbhead_t has two self pointers. Verify the tid offset on

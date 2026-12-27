@@ -139,10 +139,7 @@ fn open_segment(mode: i32, name: &[u8], cfg: RuntimeConfig) -> Result<Mapped, i3
         let region = map(Fd(fd), size, size_of::<Header>() + 8).ok()?;
         let Mapping { ptr: p, len, .. } = region;
         let raw = p.cast::<Header>();
-        #[cfg(target_os = "linux")]
-        let page = linux::getpagesize() as usize;
-        #[cfg(target_os = "macos")]
-        let page = super::os::sysconf(29) as usize;
+        let page = super::os::getpagesize() as usize;
         // Openers may already read magic. Never borrow the whole header mutably.
         let h = unsafe {
             if created {
@@ -256,7 +253,7 @@ pub(crate) unsafe fn release_vcpu(cpu: i32) {
     }
 }
 #[cfg(target_os = "linux")]
-use bpftime_attach_common::linux;
+use super::linux;
 #[cfg(target_os = "macos")]
 unsafe extern "C" {
     safe fn kill(pid: i32, sig: i32) -> i32;
@@ -314,7 +311,7 @@ fn map(file: Fd, create: usize, min: usize) -> Result<Mapping, i32> {
     if create != 0 {
         return_if!(create < min, Err(MAP_FAILED));
         #[cfg(target_os = "linux")]
-        let rc = unsafe { linux!(77, 46, fd, create, 0, 0, 0, 0) };
+        let rc = unsafe { crate::linux!(77, 46, fd, create, 0, 0, 0, 0) };
         #[cfg(target_os = "macos")]
         let rc = ftruncate(fd, create as i64);
         return_if!(rc != 0, Err(MAP_FAILED));
@@ -324,7 +321,7 @@ fn map(file: Fd, create: usize, min: usize) -> Result<Mapping, i32> {
     #[cfg(target_os = "macos")]
     let ptr = unsafe { mmap(ptr::null_mut(), len, 3, 1, fd, 0) };
     #[cfg(target_os = "linux")]
-    let ptr = (unsafe { linux!(9, 222, 0, len, 3, 1, fd, 0) }) as Data;
+    let ptr = (unsafe { crate::linux!(9, 222, 0, len, 3, 1, fd, 0) }) as Data;
     let failed = ptr.is_null() || ptr.addr() >= (-4095isize) as usize;
     return_if!(failed, Err(MAP_FAILED));
     Ok(Mapping { ptr, len, identity })
@@ -360,12 +357,12 @@ fn reject_unsized_shm_before_mapping() -> Result<(), i32> {
         {
             // A writable shared mapping must fail on a read-only descriptor.
             // Avoid immediate reuse of the closed fd by parallel tests.
-            let high = linux!(72, 25, ro, 1030, 128, 0, 0, 0) as i32; // F_DUPFD_CLOEXEC
+            let high = crate::linux!(72, 25, ro, 1030, 128, 0, 0, 0) as i32; // F_DUPFD_CLOEXEC
             drop(Fd(ro));
             let file = Fd(high);
             assert_eq!(file.info().map(|m| m.0), Some(len));
             assert_eq!(map(file, 0, 1), Err(MAP_FAILED));
-            let flags = linux!(72, 25, high, 1, 0, 0, 0, 0); // F_GETFD
+            let flags = crate::linux!(72, 25, high, 1, 0, 0, 0, 0); // F_GETFD
             assert_eq!(flags, -(super::EBADF as isize));
         }
         assert_eq!(map(Fd(fd), 0, len + 1), Err(BAD_SIZE));
@@ -385,20 +382,20 @@ mod posix {
             0o400000
         };
         let flags = (if create { 0o302 } else { 2 * i32::from(!ro) }) | linux::O_CLOEXEC | nofollow;
-        unsafe { linux!(257, 56, -100isize, path.as_ptr(), flags, 0o600, 0, 0) as i32 }
+        unsafe { crate::linux!(257, 56, -100isize, path.as_ptr(), flags, 0o600, 0, 0) as i32 }
     }
     pub fn unlink(path: &CStr) -> i32 {
-        unsafe { linux!(263, 35, -100isize, path.as_ptr(), 0, 0, 0, 0) as i32 }
+        unsafe { crate::linux!(263, 35, -100isize, path.as_ptr(), 0, 0, 0, 0) as i32 }
     }
     pub unsafe fn munmap(p: Data, len: usize) {
-        unsafe { linux!(11, 215, p, len, 0, 0, 0, 0) };
+        unsafe { crate::linux!(11, 215, p, len, 0, 0, 0, 0) };
     }
     pub fn close(fd: i32) -> i32 {
-        unsafe { linux!(3, 57, fd, 0, 0, 0, 0, 0) as i32 }
+        unsafe { crate::linux!(3, 57, fd, 0, 0, 0, 0, 0) as i32 }
     }
     // EPERM still denotes a live PID. Only ESRCH permits reclamation.
     pub fn dead(pid: i32) -> bool {
-        unsafe { linux!(62, 129, pid, 0, 0, 0, 0, 0) == -3 }
+        unsafe { crate::linux!(62, 129, pid, 0, 0, 0, 0, 0) == -3 }
     }
 }
 #[cfg(target_os = "linux")]

@@ -70,7 +70,7 @@ pub(super) unsafe fn raw(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64)
             if trace {
                 let &mode = some_or_return!([0, 1, 2, 0o1000, 0o100].get(i), -9);
                 r.id = i as u64;
-                r.pid = bpftime_attach_common::sys::tid() as u32;
+                r.pid = bpftime_runtime::linux::tid() as u32;
                 let path = c"/sys/kernel/tracing/kprobe_events";
                 r.args = [AT_FDCWD, path.as_ptr() as i64, mode, 0, 0, 0];
             } else if i == 0 {

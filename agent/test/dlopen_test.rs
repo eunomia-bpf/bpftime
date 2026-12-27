@@ -16,7 +16,7 @@ const TARGET: &str = env!("agent_dlopen_target");
 // from its file offset, in particular for the test executable itself.
 fn module(addr: Ptr) -> (CString, u64) {
     let maps = fs::read("/proc/self/maps").unwrap();
-    let (v, path) = bpftime_attach_common::maps::find(&maps, addr as usize).unwrap();
+    let (v, path) = bpftime_runtime::maps::find(&maps, addr as usize).unwrap();
     (CString::new(path).unwrap(), v.offset + (addr as u64 - v.lo))
 }
 

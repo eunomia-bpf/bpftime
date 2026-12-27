@@ -4,7 +4,7 @@
 //! register conversion, and blocked-thread wall-clock frame recovery.
 
 use super::*;
-use bpftime_attach_common::{maps, number, sys::vm_read as copy};
+use bpftime_runtime::{linux::vm_read as copy, maps, maps::number};
 use core::ffi::CStr;
 
 pub(super) const MASK: u64 = if X86 { 0xff0fff } else { (1 << 33) - 1 };
@@ -317,7 +317,7 @@ fn named_thread_mapping() {
 #[test]
 fn wall_sample_uses_linked_frame_records() {
     static DATA: u64 = 0;
-    let me = bpftime_attach_common::sys::tid();
+    let me = bpftime_runtime::linux::tid();
     let stack_var = 0u64;
     let (stack_addr, data_addr) = ((&raw const stack_var) as u64, (&raw const DATA) as u64);
     let heap = linux::MappedRegion::writable(4096).unwrap();

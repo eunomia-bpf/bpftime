@@ -13,10 +13,10 @@ pub struct Seq {
 
 use super::adapters::{clear_fault, snprintf, valid_args};
 use super::valid_buffer;
+use crate::sys::linux::with_anon;
 use crate::sys::{self, os::probe_copy, task::tls, EFAULT, EINVAL, ENOSPC};
 use crate::{bpftime_publish_prog, destroy_program, iter_prepare, pid_slots, rs_exec};
 use crate::{Program, TaskStruct};
-use bpftime_attach_common::linux::with_anon;
 use core::mem::{offset_of, replace};
 use core::ptr::{null, null_mut};
 use core::{ffi::CStr, sync::atomic::Ordering::Acquire};

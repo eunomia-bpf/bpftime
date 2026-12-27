@@ -258,7 +258,7 @@ pub extern "C" fn bpftime_callback_state() -> *mut Callbacks {
 }
 /// Run `f` inside the outermost callback guard, returning `Err(arg)` if already active.
 pub fn with_callback<A, R>(arg: A, f: impl FnOnce(A) -> R) -> Result<R, A> {
-    let off = bpftime_attach_common::process_attach_callbacks_suppressed.load(Acquire);
+    let off = super::process_attach_callbacks_suppressed.load(Acquire);
     let Some(t) = (!off).then(local).flatten() else {
         return Err(arg);
     };

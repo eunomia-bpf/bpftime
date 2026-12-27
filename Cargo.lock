@@ -8,7 +8,6 @@ version = "1.0.0"
 dependencies = [
  "bpftime-nv-attach-impl",
  "bpftime-verifier",
- "bpftime_attach_common",
  "bpftime_build",
  "bpftime_frida",
  "bpftime_kernel_user_map",
@@ -59,7 +58,6 @@ dependencies = [
 name = "bpftime_bpf_iter"
 version = "0.1.0"
 dependencies = [
- "bpftime_attach_common",
  "bpftime_perf_event",
  "bpftime_runtime",
 ]
@@ -81,7 +79,6 @@ dependencies = [
 name = "bpftime_kernel_user_map"
 version = "0.1.0"
 dependencies = [
- "bpftime_attach_common",
  "bpftime_build",
  "bpftime_runtime",
  "bpftime_vm",
@@ -91,7 +88,6 @@ dependencies = [
 name = "bpftime_perf_event"
 version = "0.1.0"
 dependencies = [
- "bpftime_attach_common",
  "bpftime_kernel_user_map",
  "bpftime_runtime",
 ]
@@ -100,7 +96,6 @@ dependencies = [
 name = "bpftime_runtime"
 version = "0.1.0"
 dependencies = [
- "bpftime_attach_common",
  "bpftime_vm",
 ]
 
@@ -108,8 +103,6 @@ dependencies = [
 name = "bpftime_standalone"
 version = "0.1.0"
 dependencies = [
- "bpftime_attach_common",
- "bpftime_perf_event",
  "bpftime_runtime",
 ]
 

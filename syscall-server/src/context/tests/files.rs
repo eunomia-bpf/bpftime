@@ -325,7 +325,7 @@ fn backing_paths() {
             }
             let path = CString::new(path).unwrap();
             let mut out = [[0; 4096]; 2];
-            let link = maps::parse(path.as_bytes()).unwrap();
+            let link = maps::link(path.as_bytes()).unwrap();
             let (logical, accessible) = rootless_map_files::resolve(link, &mut out).unwrap();
             assert_eq!(logical.to_bytes(), name.as_bytes());
             let a = fs::metadata(accessible.to_str().unwrap()).unwrap();
@@ -359,7 +359,7 @@ fn backing_paths() {
             release(id);
         }
         for bad in [c"/etc/hostname", c"/proc/999999/map_files/1-2"] {
-            assert!(maps::parse(bad.to_bytes())
+            assert!(maps::link(bad.to_bytes())
                 .is_none_or(|link| rootless_map_files::open_backing(link, 0, 0) < 0))
         }
         assert_eq!(munmap::call(p, page), 0);

@@ -351,8 +351,8 @@ mod synthetic_tests {
     fn stub_reads_are_bounded_and_leave_errno_unchanged() {
         unsafe {
             let off = crate::btf::FSBASE as u32;
-            let err = sys::errno();
-            let before = err.read();
+            let err = sys::errno_slot();
+            let before = err.get();
             let mut buf = [0xab_u8; 129];
             let dst = buf.as_mut_ptr() as usize;
             let read = |n: isize, addr| probe(dst, n as usize, addr);
@@ -391,7 +391,7 @@ mod synthetic_tests {
                 );
                 assert_eq!(read(1, 1), -EFAULT);
             }
-            assert_eq!(err.read(), before);
+            assert_eq!(err.get(), before);
         }
     }
 }

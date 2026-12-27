@@ -19,11 +19,11 @@
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-use bpftime_attach_common::linux::{
+use bpftime_perf_event::os::{copy, ids, number, proc_file, read, same_uid};
+use bpftime_runtime::linux::{
     self, dup_cloexec, fcntl, getrandom, memfd_create, pidfd_send_signal, ppoll, pwrite, with_anon,
     with_sealed_map, OwnedFd,
 };
-use bpftime_perf_event::os::{copy, ids, number, proc_file, read, same_uid};
 use bpftime_runtime::{
     btf::ITER_TASK, publish_prog, return_if, verify_iter, visit_clients, IterProg, TaskStruct, CAP,
 };
@@ -166,7 +166,7 @@ fn field(line: &[u8], key: &[u8]) -> Option<u64> {
 // Skip long records, including continuations that resemble field names.
 fn scan(read: impl FnMut(&mut [u8]) -> usize, mut visit: impl FnMut(&[u8]) -> bool) {
     let mut start = true;
-    bpftime_attach_common::lines::<1024>(read, |chunk| {
+    bpftime_runtime::maps::lines::<1024>(read, |chunk| {
         let line = chunk.strip_suffix(b"\n");
         core::mem::replace(&mut start, line.is_some())
             && line.is_some_and(|s| s.len() <= 80 && visit(s))
