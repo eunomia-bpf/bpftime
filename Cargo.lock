@@ -108,6 +108,7 @@ dependencies = [
 name = "bpftime_standalone"
 version = "0.1.0"
 dependencies = [
+ "bpftime_attach_common",
  "bpftime_perf_event",
  "bpftime_runtime",
 ]

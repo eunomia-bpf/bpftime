@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: MIT
 #![no_std]
 use bpftime_attach_common::linux::MappedRegion;
-use bpftime_attach_common::{register_helpers, Addr as Ptr};
-#[cfg(test)]
+use bpftime_attach_common::Addr as Ptr;
+#[cfg(any(test, trap_fixture))]
 use bpftime_runtime::with_attach_writer;
 use bpftime_runtime::{
-    return_if, some_or_return, Dispatch, Ops, Points, Register, Run, UPROBE_TYPES,
+    register_attach, return_if, some_or_return, Attach, AttachGuard, Callback, Dispatch, Points,
+    ATTACH_SIGNAL, ATTACH_UPROBE, UPROBE_TYPES,
 };
 use core::ptr::{from_ref, null, null_mut};
 use core::sync::atomic::{Ordering::*, *};
@@ -46,80 +47,59 @@ mod audit;
 
 #[cfg(any(test, trap_fixture))]
 #[cfg_attr(trap_fixture, no_mangle)]
-#[allow(unsafe_code)]
 extern "C" fn set_result(value: u64) -> u64 {
-    unsafe {
-        use bpftime_runtime::bpftime_callback_state;
-        let state = some_or_return!(bpftime_callback_state().as_ref(), -os::EINVAL as u64);
-        let cb = &state.override_cb;
-        some_or_return!(cb.set, -os::EINVAL as u64)(cb.data, 0, value);
-    }
-    0
+    bpftime_runtime::set_override(value) as i64 as u64
 }
 
-/// # Safety
-/// Register once with a live, exclusive attachment context.
-#[allow(unsafe_code)]
-pub unsafe fn register(ctx: Ptr) -> i32 {
-    use bpftime_attach_common::uprobe::bpftime_uprobe_parse;
-    unsafe {
-        Ops {
-            attach: Some(bpftime_trap_arm),
-            detach: Some(bpftime_trap_remove),
-            parse: Some(bpftime_uprobe_parse),
-            signal: true,
-            helpers: Some(signal::helpers),
-            ..Ops::default()
-        }
-        .install(ctx, &UPROBE_TYPES, ctx, Some(|| {}))
-    }
-}
+struct Trap;
+static BACKEND: Trap = Trap;
 
-#[cfg_attr(trap_fixture, no_mangle)]
-#[allow(unsafe_code)]
-unsafe extern "C" fn bpftime_trap_arm(_: Ptr, run: Run, data: Ptr, addr: Ptr, ty: i32) -> i32 {
-    return_if!(
-        addr.is_null() || data.is_null() || !UPROBE_TYPES.contains(&ty),
-        -os::EINVAL
-    );
-    if let Err(e) = signal::install() {
-        return e;
+impl Attach for Trap {
+    fn attach(&self, g: &mut AttachGuard, cb: Callback, addr: usize, ty: i32) -> Result<i32, i32> {
+        return_if!(addr == 0 || !UPROBE_TYPES.contains(&ty), Err(-os::EINVAL));
+        signal::install()?;
+        // A failed permission restore can leave only a retryable removal.
+        // Check before Points can share the site, even for the same probe type.
+        let old = code_for(addr);
+        return_if!(
+            old.is_some_and(|c| !c.armed.get() && !c.calls.load(Relaxed).is_null()),
+            Err(-os::EIO)
+        );
+        let install =
+            |slot: &mut Option<&'static Code>, calls: &Dispatch, previous: Option<i32>| {
+                if let Some(kind) = previous {
+                    return (
+                        if ty.max(kind) >= OVERRIDE {
+                            -os::EEXIST
+                        } else {
+                            0
+                        },
+                        false,
+                    );
+                }
+                let rc = Code::prepare(addr, old)
+                    .and_then(|c| slot.insert(c).write(from_ref(calls).cast_mut()));
+                (rc.err().unwrap_or(0), false)
+            };
+        POINTS.attach(g, (addr, 0), ty, cb, install)
     }
-    // A failed permission restore can leave only a retryable removal.
-    // Check before Points can share the site, even for the same probe type.
-    let old = code_for(addr as usize);
-    return_if!(
-        old.is_some_and(|c| !c.armed.get() && !c.calls.load(Relaxed).is_null()),
-        -os::EIO
-    );
-    let install = |slot: &mut Option<&'static Code>, calls: &Dispatch, previous: Option<i32>| {
-        if let Some(kind) = previous {
-            return (
-                if ty.max(kind) >= OVERRIDE {
-                    -os::EEXIST
-                } else {
-                    0
-                },
-                false,
-            );
-        }
-        let rc = unsafe { Code::prepare(addr as usize, old) }
-            .and_then(|c| unsafe { slot.insert(c).write(from_ref(calls).cast_mut()) });
-        (rc.err().unwrap_or(0), false)
-    };
-    unsafe { POINTS.attach((addr, 0), ty, (run, data), install) }.unwrap_or_else(|e| e)
-}
-
-#[cfg_attr(trap_fixture, no_mangle)]
-#[allow(unsafe_code)]
-extern "C" fn bpftime_trap_remove(_: Ptr, id: i32) -> i32 {
-    unsafe {
-        POINTS.detach(id, |slot, _, last| {
+    fn detach(&self, g: &mut AttachGuard, id: i32) -> i32 {
+        POINTS.detach(g, id, |slot, _, last| {
             return_if!(!last, 0);
             let code = some_or_return!(*slot, -os::ENOENT);
             code.write(null_mut()).err().unwrap_or(0)
         })
     }
+    fn flags(&self) -> u8 {
+        ATTACH_SIGNAL | ATTACH_UPROBE
+    }
+    fn uprobe(&self, arg: Option<u32>) -> Option<u64> {
+        signal::value(arg)
+    }
+}
+
+pub fn register(ctx: Ptr) -> i32 {
+    register_attach(ctx, &UPROBE_TYPES, &BACKEND)
 }
 
 // The contention checks deliberately hold the process-wide writer.
@@ -236,14 +216,14 @@ mod tests {
         let addr = add_two as Ptr as usize;
         let id = probes::arm(addr, ENTRY, probes::count);
         calls(addr).with_lease(|| {
-            with_attach_writer(|| {
+            with_attach_writer(|_| {
                 in_forked_child(|| {
                     let b = HITS.load(Relaxed);
                     add_two(40) == 42
                         && HITS.load(Relaxed) == b
-                        && with_attach_writer(|| ()).is_none()
+                        && with_attach_writer(|_| ()).is_none()
                 });
-                assert!(with_attach_writer(|| ()).is_none());
+                assert!(with_attach_writer(|_| ()).is_none());
             })
             .unwrap();
             assert_eq!(remove(id), -os::EBUSY);
@@ -343,7 +323,7 @@ mod tests {
         let hits = HITS.load(Relaxed);
         let entry = attach(ENTRY);
         assert!(entry > 0);
-        with_attach_writer(|| {
+        with_attach_writer(|_| {
             assert_eq!((attach(RETURN), remove(entry)), (-os::EBUSY, -os::EBUSY))
         })
         .unwrap();

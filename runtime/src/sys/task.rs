@@ -33,24 +33,14 @@ pub(crate) const SIZE: usize = 65536;
 // Callers also load register words directly at stack + 4096.
 pub static ZERO_STACK: [u64; SIZE / 8] = [0; SIZE / 8];
 
-// C layout in attach_callback.h. Pointers are owned by the active callback.
-#[repr(C)]
-#[derive(Default)]
-pub struct Override {
-    pub set: Option<unsafe extern "C" fn(*mut c_void, u64, u64)>,
-    pub data: *mut c_void,
-}
+// C layout in attach_callback.h.
 #[repr(C)]
 pub struct Callbacks {
-    pub override_cb: Override,
     pub ip: usize,
     pub depth: u32,
     pub suppressed: bool,
     pub generation: u64,
-    pub signal: *mut c_void,
     pub signal_depth: u32,
-    pub cpu_context: *const u64,
-    pub next_callback: *mut c_void,
 }
 
 pub(crate) struct Process {
@@ -98,11 +88,14 @@ pub struct ThreadState {
     pub(crate) iter: *mut u8,
     pub dlopen_state: usize,
 }
+pub(crate) type CallbackCtx = (*const (), Option<fn() -> core::any::TypeId>);
 pub(crate) struct Local {
     pub(crate) helpers: UnsafeCell<ThreadState>,
     scratch: UnsafeCell<i32>,
     execution: platform::Tls,
-    callbacks: UnsafeCell<Callbacks>,
+    pub(crate) callbacks: UnsafeCell<Callbacks>,
+    pub(crate) ctx: core::cell::Cell<CallbackCtx>,
+    override_val: core::cell::Cell<(u8, u64)>,
     pub(crate) leases: AtomicPtr<c_void>,
     pub(crate) fork: core::cell::Cell<(bool, bool)>,
 }
@@ -263,20 +256,39 @@ pub(crate) fn active() -> bool {
 pub extern "C" fn bpftime_callback_state() -> *mut Callbacks {
     local().map_or(null_mut(), |t| t.callbacks.get())
 }
-/// The outermost callback resets depth when it returns.
-#[inline]
-pub fn enter_callback() -> Option<*mut Callbacks> {
+/// Run `f` inside the outermost callback guard, returning `Err(arg)` if already active.
+pub fn with_callback<A, R>(arg: A, f: impl FnOnce(A) -> R) -> Result<R, A> {
+    let off = bpftime_attach_common::process_attach_callbacks_suppressed.load(Acquire);
+    let Some(t) = (!off).then(local).flatten() else {
+        return Err(arg);
+    };
+    let state = t.callbacks.get();
     unsafe {
-        return_if!(
-            bpftime_attach_common::process_attach_callbacks_suppressed.load(Acquire),
-            None
-        );
-        let state = local()?.callbacks.get();
-        return_if!((*state).suppressed || (*state).depth != 0, None);
-        (*state).depth = 1;
-        (*state).generation = (*state).generation.wrapping_add(1);
-        Some(state)
+        return_if!((*state).suppressed || (*state).depth != 0, Err(arg));
+        ((*state).depth, (*state).generation) = (1, (*state).generation.wrapping_add(1));
     }
+    let out = f(arg);
+    unsafe { (*state).depth = 0 };
+    Ok(out)
+}
+pub fn with_callback_context<C: 'static, R>(f: impl FnOnce(&C) -> R) -> Option<R> {
+    let (ptr, tag) = local()?.ctx.get();
+    // SAFETY: `invoke_scoped` installs `(ptr, TypeId::of::<C>)` only for the live borrow of `&C`.
+    (tag?() == core::any::TypeId::of::<C>()).then(|| f(unsafe { &*ptr.cast::<C>() }))
+}
+pub fn set_override(value: u64) -> i32 {
+    let Some(t) = local().filter(|t| t.override_val.get().0 != 0) else {
+        return -super::EINVAL as i32;
+    };
+    t.override_val.set((2, value));
+    0
+}
+pub fn with_override(run: impl FnOnce()) -> Option<u64> {
+    let t = local()?;
+    let prev = t.override_val.replace((1, 0));
+    run();
+    let (tag, val) = t.override_val.replace(prev);
+    (tag == 2).then_some(val)
 }
 /// Return the previous suppression flag for restoration after loading.
 pub fn suppress_callbacks(value: bool) -> bool {

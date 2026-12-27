@@ -3,8 +3,6 @@
 
 use crate::{Addr, Str};
 
-pub type Helper = unsafe extern "C" fn(u64, u64, u64, u64, u64) -> u64;
-
 // Rust stable has no extern thread_local. Match attach_callback.h's initial-exec
 // accesses so the first callback never needs a dynamic TLS allocation.
 #[macro_export]
@@ -44,32 +42,12 @@ core::arch::global_asm!(
     ".zerofill __DATA,__bss,_process_attach_callbacks_suppressed,1,0",
     ".globl _process_attach_callbacks_suppressed"
 );
-extern "C" {
-    pub static process_attach_callbacks_suppressed: core::sync::atomic::AtomicBool;
-}
-
-/// # Safety
-/// The registration callback must accept the supplied context and helper addresses.
-pub unsafe fn register_helpers(
-    reg: unsafe extern "C" fn(Addr, u32, Str, Addr) -> i32,
-    ctx: Addr,
-    [arg, ret, value]: [Helper; 3],
-) -> i32 {
-    for (id, name, f) in [
-        (183, c"bpf_get_func_arg", arg),
-        (184, c"bpf_get_func_ret_id", ret),
-        (186, c"bpf_get_retval", value),
-    ] {
-        let rc = unsafe { reg(ctx, id, name.as_ptr(), f as Addr) };
-        return_if!(rc != 0, rc);
-    }
-    0
+unsafe extern "C" {
+    pub safe static process_attach_callbacks_suppressed: core::sync::atomic::AtomicBool;
 }
 #[cfg(target_os = "linux")]
 mod linux_raw {
     use super::*;
-    #[cfg(feature = "uprobe")]
-    use crate::uprobe;
     use crate::{elf, Id, Path};
     use core::ffi::CStr;
     pub const O_CLOEXEC: i32 = 0x80000;
@@ -198,7 +176,6 @@ mod linux_raw {
         pub fn dlsym(handle: Addr, name: Str) -> Addr;
         fn dlclose(handle: Addr) -> i32;
         pub fn getenv(name: Str) -> Str;
-        pub fn realpath(path: Str, buf: &mut [u8; 4096]) -> Str;
         fn __errno_location() -> *mut core::cell::Cell<i32>;
         pub fn dladdr(addr: Addr, info: &mut elf::DlInfo) -> i32;
         pub fn dl_iterate_phdr(v: PhdrCb, data: Addr) -> i32;
@@ -277,13 +254,8 @@ mod linux_raw {
         /// # Safety
         /// The library must be safe to initialize here and unload on any thread.
         pub unsafe fn open(path: &CStr, flags: i32) -> Option<Self> {
-            unsafe { Self::from_raw(dlopen(path.as_ptr(), flags)) }
-        }
-        /// # Safety
-        /// Transfer one successful dlopen reference, or pass null on failure.
-        /// The library must be safe to unload on any thread.
-        pub unsafe fn from_raw(handle: Addr) -> Option<Self> {
-            (!handle.is_null()).then(|| Self(handle))
+            let h = unsafe { dlopen(path.as_ptr(), flags) };
+            (!h.is_null()).then_some(Self(h))
         }
         pub fn as_raw(&self) -> Addr {
             self.0
@@ -327,7 +299,7 @@ mod linux_raw {
             }
         }
         pub fn read(&self, buf: &mut [u8]) -> usize {
-            read(self.0, buf)
+            unsafe { linux!(0, 63, self.0, buf.as_mut_ptr(), buf.len(), 0, 0, 0) }.max(0) as usize
         }
     }
     impl Drop for OwnedFd {
@@ -336,6 +308,10 @@ mod linux_raw {
         }
     }
     pub struct MappedRegion(*mut u8, usize);
+    // SAFETY: MappedRegion owns a mapping whose pointer dereferences remain
+    // caller-synchronized; munmap is thread-safe.
+    unsafe impl Send for MappedRegion {}
+    unsafe impl Sync for MappedRegion {}
     impl MappedRegion {
         /// # Safety
         /// Fixed mappings must not replace live storage. Page zero is a valid trampoline.
@@ -378,12 +354,6 @@ mod linux_raw {
         fn drop(&mut self) {
             unsafe { linux!(11, 215, self.0, self.1, 0, 0, 0, 0) };
         }
-    }
-    pub fn with_file<T>(path: &CStr, flags: i32, visit: impl FnOnce(i32) -> T) -> Option<T> {
-        OwnedFd::open(path, flags).map(|fd| visit(fd.as_raw()))
-    }
-    pub fn read(fd: i32, buf: &mut [u8]) -> usize {
-        unsafe { linux!(0, 63, fd, buf.as_mut_ptr(), buf.len(), 0, 0, 0) }.max(0) as usize
     }
     /// Allocate a private zero-filled anonymous page-aligned buffer for the scope of `f`.
     pub fn with_anon<R>(len: usize, f: impl FnOnce(&mut [u8]) -> R) -> Result<R, i32> {
@@ -448,34 +418,10 @@ mod linux_raw {
         return_if!(!(64..=isize::MAX as usize).contains(&len), None);
         let map = unsafe { MappedRegion::map(0, len, 1, 2, fd.as_raw()) }?;
         drop(fd);
-        let bytes = unsafe {
-            core::slice::from_raw_parts(core::ptr::NonNull::new(map.as_ptr())?.as_ptr(), len)
-        };
+        let ptr = core::ptr::NonNull::new(map.as_ptr())?;
+        let bytes = unsafe { core::slice::from_raw_parts(ptr.as_ptr(), len) };
         let bias = if bytes.get(16) == Some(&2) { 0 } else { base };
         bias.checked_add(elf::lookup(bytes, name.to_bytes_with_nul(), false)?)
-    }
-    /// # Safety
-    /// A non-null name must be a valid C string.
-    #[cfg(feature = "uprobe")]
-    pub unsafe extern "C" fn bpftime_uprobe_mapped(_: Addr, name: Str) -> bool {
-        name.is_null() || uprobe::is_module_mapped(unsafe { CStr::from_ptr(name) })
-    }
-    /// # Safety
-    /// Supply a valid C string and writable address slot.
-    #[cfg(feature = "uprobe")]
-    pub unsafe extern "C" fn bpftime_uprobe_parse(_: Addr, arg: Str, out: *mut Addr) -> i32 {
-        return_if!(arg.is_null() || out.is_null(), -22);
-        let arg = unsafe { CStr::from_ptr(arg) };
-        let mut small = [0; 256];
-        let mut large = LongPath::default();
-        // A map_files name can expand to a full pathname.
-        let result = if arg.count_bytes() < small.len() && !arg.to_bytes().starts_with(b"/proc/") {
-            uprobe::target(arg, &mut small)
-        } else {
-            large.get().ok_or(-12).and_then(|p| uprobe::target(arg, p))
-        };
-        unsafe { *out = result.unwrap_or(0) as Addr };
-        result.err().unwrap_or(0)
     }
     pub type Argv = *mut Str;
     pub type Main = unsafe extern "C" fn(i32, Argv, Argv) -> i32;
@@ -530,7 +476,7 @@ mod linux_raw {
         errno_slot().set(123);
         assert_eq!(id(missing), None);
         assert_eq!(symbol(missing, 0, c"missing"), None);
-        assert_eq!(errno(), 123);
+        assert_eq!(errno_slot().get(), 123);
     }
 }
 #[cfg(target_os = "linux")]

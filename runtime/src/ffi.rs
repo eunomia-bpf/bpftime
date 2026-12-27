@@ -2,9 +2,76 @@
 //! Native ABI. Rust callers use the owning modules directly.
 use crate::map::Key;
 use crate::shm::session;
-use crate::sys::{ENOMEM, ENOTSUP};
+use crate::sys::{EEXIST, ENOMEM, ENOTSUP};
 use crate::*;
 use core::sync::atomic::Ordering::Acquire;
+
+type CRun = unsafe extern "C" fn(Ptr, Ptr, usize, *mut u64) -> i32;
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct COps {
+    attach: Option<unsafe extern "C" fn(Ptr, CRun, Ptr, Ptr, i32) -> i32>,
+    detach: Option<unsafe extern "C" fn(Ptr, i32) -> i32>,
+    parse: Option<unsafe extern "C" fn(Ptr, Name, *mut Ptr) -> i32>,
+    free: Option<unsafe extern "C" fn(Ptr)>,
+    mapped: Option<unsafe extern "C" fn(Ptr, Name) -> bool>,
+    destroy: Option<unsafe extern "C" fn(Ptr)>,
+    signal: bool,
+    helpers: Ptr,
+    stack: Option<unsafe extern "C" fn(Ptr, *mut u64, usize) -> i32>,
+}
+struct CAttach(COps, Ptr);
+unsafe impl Sync for CAttach {}
+// All C_POOL mutations are serialized under CTX.writer (`AttachGuard`).
+static C_POOL: Bss<[Option<CAttach>; 64]> = Bss::new([const { None }; 64]);
+
+impl Attach for CAttach {
+    fn parse(&self, arg: &CStr) -> Result<usize, i32> {
+        let mut data = null_mut();
+        let rc = unsafe { self.0.parse.ok_or(MISSING)?(self.1, arg.as_ptr(), &mut data) };
+        (rc >= 0).then_some(data as usize).ok_or(rc)
+    }
+    fn free_event(&self, event: usize) {
+        if let Some(f) = self.0.free {
+            unsafe { f(event as Ptr) };
+        }
+    }
+    fn is_mapped(&self, module: &CStr) -> bool {
+        self.0
+            .mapped
+            .is_none_or(|f| unsafe { f(self.1, module.as_ptr()) })
+    }
+    fn attach(&self, _: &mut AttachGuard, cb: Callback, event: usize, ty: i32) -> Result<i32, i32> {
+        unsafe extern "C" fn dispatch(data: Ptr, mem: Ptr, len: usize, out: *mut u64) -> i32 {
+            let out = some_or_return!(unsafe { out.as_mut() }, INVALID);
+            let raw = data as usize as u64;
+            attach::owner::run_link((raw & 0xffff) as i32, raw >> 16, mem, len)
+                .map_or_else(|e| e, |v| (*out = v, 0).1)
+        }
+        let Callback::Link(fd, t) = cb else {
+            return Err(-ENOTSUP as i32);
+        };
+        return_if!(fd as u32 > u16::MAX as u32 || t >= (1 << 48), Err(INVALID));
+        let data = ((t << 16) | fd as u64) as usize as Ptr;
+        let rc = unsafe { self.0.attach.ok_or(MISSING)?(self.1, dispatch, data, event as Ptr, ty) };
+        (rc >= 0).then_some(rc).ok_or(rc)
+    }
+    fn detach(&self, _: &mut AttachGuard, id: i32) -> i32 {
+        self.0.detach.map_or(INVALID, |f| unsafe { f(self.1, id) })
+    }
+    fn destroy(&self, _: &mut AttachGuard, close: bool) {
+        return_if!(!close);
+        if let Some(f) = self.0.destroy {
+            unsafe { f(self.1) };
+        }
+        unsafe { &mut *C_POOL.0.get() }.iter_mut().for_each(|s| {
+            s.take_if(|c| core::ptr::eq(c, self));
+        });
+    }
+    fn stack(&self, frames: &mut [u64]) -> Option<i32> {
+        Some(unsafe { self.0.stack?(self.1, frames.as_mut_ptr(), frames.len()) })
+    }
+}
 export!(unsafe fn bpftime_rs_config_defaults(vm: Name, log: Name) -> RuntimeConfig =>
     crate::config::defaults(unsafe { name_bytes(vm) }, unsafe { name_bytes(log) }));
 export!(unsafe fn bpftime_rs_shm_remove(name: Name) -> bool =>
@@ -61,12 +128,21 @@ export!(unsafe fn bpftime_rs_exec(p: *const ProgState, ctx: Ptr, len: usize, out
     unsafe { rs_exec(p, ctx, len, out, signal, link) }
 });
 export!(unsafe fn bpftime_attach_ctx_register_ops(ctx: Ptr, types: *const i32, n: usize, ops: Ptr, obj: Ptr) -> i32 => {
-    let ops = some_or_return!(unsafe { ops.cast::<Ops>().as_ref() }, INVALID);
-    return_if!(ops.signal, -ENOTSUP as i32);
-    return_if!(types.is_null() || n == 0, INVALID);
+    let ops = some_or_return!(unsafe { ops.cast::<COps>().as_ref() }, INVALID);
+    return_if!(ops.signal || !ops.helpers.is_null(), -ENOTSUP as i32);
+    return_if!(ops.attach.is_none() || ops.detach.is_none() || ops.parse.is_none() || types.is_null() || n == 0, INVALID);
     return_if!(n > 64, -ENOMEM as i32);
     let types = unsafe { core::slice::from_raw_parts(types, n) };
-    unsafe { ops.register(ctx, types, obj) }
+    with_attach_writer(|g| {
+        let slots = unsafe { &mut *C_POOL.0.get() };
+        return_if!(!obj.is_null() && slots.iter().flatten().any(|c| c.1 == obj), -EEXIST as i32);
+        let slot = some_or_return!(slots.iter_mut().find(|s| s.is_none()), -ENOMEM as i32);
+        let ptr: *const CAttach = slot.insert(CAttach(*ops, obj));
+        let rc = register_attach_locked(g, ctx, types, unsafe { &*ptr });
+        if rc < 0 { *slot = None; }
+        rc
+    })
+    .unwrap_or(-sys::EBUSY as i32)
 });
 export!(unsafe fn bpftime_attach_ctx_init_from_handlers(ctx: Ptr, failed: *mut i32) -> i32 => {
     let r = ctx_run(ctx, 0, -1);
@@ -79,10 +155,7 @@ export!(fn bpftime_attach_ctx_attach_uninstantiated(ctx: Ptr) -> i32 => ctx_run(
 export!(fn bpftime_attach_ctx_detach_all(ctx: Ptr) -> i32 => ctx_run(ctx, 4, -1));
 export!(fn bpftime_attach_ctx_destroy_all(ctx: Ptr) -> i32 => ctx_run(ctx, 5, -1));
 export!(fn bpftime_attach_ctx_destroy(ctx: Ptr) -> i32 => close_context(ctx));
-export!(fn bpftime_ctx_destroy(ctx: Ptr) => { close_context(ctx); });
-
 export!(fn bpftime_attach_ctx_create() -> Ptr => create_context());
-export!(fn bpftime_ctx_run(ctx: Ptr, action: i32, fd: i32) -> i32 => ctx_run(ctx, action, fd));
 export!(unsafe fn bpftime_maps_create(fd: i32, name: Name, attr: MapAttr) -> i32 => {
     let name = unsafe { name_bytes(name) };
     return_if!(name.len() >= 40, -sys::ENAMETOOLONG);

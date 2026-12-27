@@ -39,3 +39,53 @@ unsafe extern "C" fn audit_calls(control: bool) -> u32 {
     }
     CALLS.swap(0, SeqCst)
 }
+
+#[no_mangle]
+unsafe extern "C" fn bpftime_trap_arm(
+    _: Ptr,
+    run: unsafe extern "C" fn(Ptr, Ptr, usize, *mut u64) -> i32,
+    data: Ptr,
+    addr: Ptr,
+    ty: i32,
+) -> i32 {
+    return_if!(data.is_null(), -os::EINVAL);
+    static mut FIXTURE: Option<(unsafe extern "C" fn(Ptr, Ptr, usize, *mut u64) -> i32, Ptr)> =
+        None;
+    FIXTURE = Some((run, data));
+    fn call(_: usize, buf: &mut [u8]) -> Result<u64, i32> {
+        let (f, d) = some_or_return!(unsafe { FIXTURE }, Err(-os::EINVAL));
+        let mut out = 0;
+        let rc = unsafe { f(d, buf.as_mut_ptr().cast(), buf.len(), &mut out) };
+        (rc >= 0).then_some(out).ok_or(rc)
+    }
+    with_attach_writer(|g| {
+        BACKEND
+            .attach(g, Callback::Fn(call, 0), addr as usize, ty)
+            .unwrap_or_else(|e| e)
+    })
+    .unwrap_or(-os::EBUSY)
+}
+
+#[no_mangle]
+extern "C" fn bpftime_trap_remove(_: Ptr, id: i32) -> i32 {
+    with_attach_writer(|g| BACKEND.detach(g, id)).unwrap_or(-os::EBUSY)
+}
+
+#[export_name = "bpftime_trap_get_func_arg"]
+unsafe extern "C" fn get_arg(_: u64, n: u64, out: u64, _: u64, _: u64) -> u64 {
+    unsafe {
+        (out as *mut u64).write(some_or_return!(
+            signal::value(Some(n as u32)),
+            -os::EINVAL as u64
+        ))
+    };
+    0
+}
+
+#[export_name = "bpftime_trap_get_func_ret"]
+unsafe extern "C" fn get_ret(_: u64, out: u64, _: u64, _: u64, _: u64) -> u64 {
+    unsafe {
+        (out as *mut u64).write(some_or_return!(signal::value(None), -os::EOPNOTSUPP as u64))
+    };
+    0
+}

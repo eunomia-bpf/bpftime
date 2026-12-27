@@ -167,6 +167,11 @@ pub unsafe fn probe(dst: usize, n: usize, src: usize) -> i64 {
     read(src, checked)
 }
 
+pub fn probe_read_words(addr: u64, out: &mut [u64]) -> bool {
+    checked_read()
+        && unsafe { probe(out.as_mut_ptr() as usize, size_of_val(out), addr as usize) } == 0
+}
+
 vm_helper!(pub(crate) probe_read(d, n, s, _, _) => unsafe { probe(d as _, n as _, s as _) } as u64);
 
 pub(crate) fn overlaps<T>(dst: usize, len: usize, table: &T) -> bool {

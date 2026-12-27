@@ -72,7 +72,7 @@ pub(crate) fn emit(ir: &CStr, sm: &CStr, name: &CStr, sites: &str) -> Option<Str
 /// and `write` must accept `out`.
 #[allow(unsafe_code)]
 #[no_mangle]
-pub unsafe extern "C" fn ptx_compile(
+unsafe extern "C" fn ptx_compile(
     data: *const u64,
     n: usize,
     sm: *const c_char,
@@ -110,7 +110,7 @@ fn pass_bytes(id: usize, ptx: &[u8], target: &[u8], words: &[u64]) -> Result<Opt
 /// `ptx`/`target`/`words` must be readable for their lengths and `write` must accept `out`.
 #[allow(unsafe_code)]
 #[no_mangle]
-pub unsafe extern "C" fn ptx_pass(
+unsafe extern "C" fn ptx_pass(
     id: usize,
     ptx: *const u8,
     ptx_len: usize,

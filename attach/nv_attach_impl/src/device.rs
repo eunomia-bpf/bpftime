@@ -13,9 +13,9 @@ use crate::{
     maps::{Data, Map, Op, PER_THREAD},
     OnDrop,
 };
+use bpftime_attach_common::linux::{getpagesize, MappedRegion};
 use bpftime_runtime::{return_if, some_or_return};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::ptr::null_mut;
 use std::sync::atomic::{fence, AtomicU8, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Mutex};
 
@@ -167,20 +167,19 @@ impl View {
 pub(crate) struct KernelView {
     #[cfg_attr(all(test, not(native)), expect(dead_code))]
     fd: OwnedFd,
-    base: usize,
+    region: Option<MappedRegion>,
     bytes: usize,
     registered: AtomicU8,
 }
 
-// Unregister host mapping from CUDA before munmap so no stale device pointer survives.
+// Unregister host mapping from CUDA before MappedRegion unmaps it so no stale device pointer survives.
 impl Drop for KernelView {
     fn drop(&mut self) {
         #[cfg(any(not(test), native))]
         if *self.registered.get_mut() == 2 {
-            unsafe { cuMemHostUnregister(self.base) };
-        }
-        if self.base != 0 {
-            unsafe { munmap(self.base as _, self.bytes) };
+            if let Some(region) = &self.region {
+                unsafe { cuMemHostUnregister(region.as_ptr() as usize) };
+            }
         }
     }
 }
@@ -205,10 +204,10 @@ impl KernelView {
             .checked_mul(count)
             .and_then(|n| n.checked_next_multiple_of(page))
             .ok_or(-7)?;
-        let addr = unsafe { mmap(null_mut(), bytes, 3, 1, fd.as_raw_fd(), 0) } as usize;
+        let region = unsafe { MappedRegion::map(0, bytes, 3, 1, fd.as_raw_fd()) };
         Ok(Self {
             fd,
-            base: if addr == usize::MAX { 0 } else { addr },
+            region,
             bytes,
             registered: AtomicU8::new(0),
         })
@@ -216,24 +215,24 @@ impl KernelView {
 
     // Register the mapping once; failed registrations stop retrying without spinning.
     pub(crate) fn device_address(&self) -> u64 {
-        return_if!(self.base == 0, 0);
+        let base = some_or_return!(self.region.as_ref(), 0).as_ptr() as usize;
         if self
             .registered
             .compare_exchange(0, 1, AcqRel, Acquire)
             .is_ok()
         {
-            let ok = unsafe { cuMemHostRegister_v2(self.base, self.bytes, 3) == 0 };
+            let ok = unsafe { cuMemHostRegister_v2(base, self.bytes, 3) == 0 };
             self.registered.store(if ok { 2 } else { 3 }, Release);
         }
         return_if!(self.registered.load(Acquire) != 2, 0);
-        device_pointer(self.base as Data)
+        device_pointer(base as Data)
     }
 
     // Read or mutate one external kernel-map entry via mmap when mapped, or via bpf() syscalls.
     pub(crate) fn access(&self, data: &mut [u8], index: u32, op: Op<'_>) -> Result<Data, i32> {
         let size = data.len();
-        if self.base != 0 {
-            let ptr = (self.base as Data).wrapping_add(index as usize * size);
+        if let Some(region) = &self.region {
+            let ptr = region.as_ptr().wrapping_add(index as usize * size);
             let slot = unsafe { std::slice::from_raw_parts_mut(ptr, size) };
             match op {
                 Op::Update(src, _) => slot.copy_from_slice(src),
@@ -272,14 +271,6 @@ enum SlotState {
     Busy(u64),
     Device(u64, Arc<View>),
     Kernel(u64, Arc<KernelView>),
-}
-impl SlotState {
-    fn token(&self) -> u64 {
-        match *self {
-            Self::Empty => 0,
-            Self::Busy(t) | Self::Device(t, _) | Self::Kernel(t, _) => t,
-        }
-    }
 }
 
 // Fixed per-slot `.bss` table indexed by `map.slot`: zero heap allocation and zero cross-map lock
@@ -329,11 +320,9 @@ pub(crate) fn with_view<T>(map: &Map, import: bool, action: impl FnOnce(&View) -
         let mut v = View::default();
         let ok = v.import(map);
         let mut entry = slot.lock().unwrap();
-        let ours = matches!(*entry, SlotState::Busy(t) if t == token);
-        if !ok || !ours {
-            if ours {
-                *entry = SlotState::Empty;
-            }
+        return_if!(!matches!(*entry, SlotState::Busy(t) if t == token), None);
+        if !ok {
+            *entry = SlotState::Empty;
             return None;
         }
         let arc = Arc::new(v);
@@ -361,10 +350,11 @@ pub(crate) fn with_kernel<T>(map: &Map, action: impl FnOnce(&KernelView) -> T) -
 
 // Remove a slot entry only when its generation token matches; drop the view outside the lock.
 pub(crate) fn release(slot: usize, token: u64) {
-    let slot = some_or_return!(VIEWS.get(slot));
+    let slot = some_or_return!(VIEWS.get(slot).filter(|_| token != 0));
     let old = {
         let mut e = slot.lock().unwrap();
-        (e.token() == token && token != 0).then(|| std::mem::replace(&mut *e, SlotState::Empty))
+        let hit = matches!(*e, SlotState::Busy(t) | SlotState::Device(t, _) | SlotState::Kernel(t, _) if t == token);
+        hit.then(|| std::mem::replace(&mut *e, SlotState::Empty))
     };
     drop(old);
 }

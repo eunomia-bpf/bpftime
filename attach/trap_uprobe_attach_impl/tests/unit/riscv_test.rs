@@ -78,16 +78,14 @@ fn emulation() {
     assert_eq!(HITS.load(Relaxed), 13);
     ids.into_iter().for_each(detach);
     let bad = [0, ebreak as Ptr as usize, cebreak as Ptr as usize];
-    assert!(bad
-        .into_iter()
-        .all(|p| unsafe { patch::decode(p) }.is_err()));
-    assert!(unsafe { patch::decode(to as usize) }.is_ok());
+    assert!(bad.into_iter().all(|p| patch::decode(p).is_err()));
+    assert!(patch::decode(to as usize).is_ok());
 }
 
 pub(crate) fn split(addr: usize) -> usize {
     let p = addr + 2;
     assert_eq!(p % 4, 2);
-    let (insn, _) = unsafe { patch::decode(p) }.unwrap();
+    let (insn, _) = patch::decode(p).unwrap();
     assert_eq!((insn.orig & 3, insn.len), (3, 4));
     p
 }
@@ -115,13 +113,10 @@ fn concurrent_three_phase_patch() {
     let before = SPLITS.load(Relaxed);
     static SEEN: AtomicU64 = AtomicU64::new(0);
     fn record(_: &Regs) -> i32 {
-        let mut arg = 0u64;
-        let rc = unsafe { crate::signal::get_arg(0, 0, &raw mut arg as u64, 0, 0) };
         // Reserve bit four for any unexpected argument or helper failure.
-        let bit = if rc == 0 && (42..46).contains(&arg) {
-            arg - 42
-        } else {
-            4
+        let bit = match crate::signal::value(Some(0)) {
+            Some(arg @ 42..46) => arg - 42,
+            _ => 4,
         };
         SEEN.fetch_or(1 << bit, Relaxed);
         0

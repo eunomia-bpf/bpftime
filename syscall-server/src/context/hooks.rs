@@ -240,7 +240,9 @@ mod exports {
         [bpftime_syscall_server__poll_gpu_ringbuf_map](fd: i32, ctx: Ptr,
             cb: unsafe extern "C" fn(*const u8, u64, *mut ())) -> i32 = {
             if !init() { return posix(-ENOSYS); }
-            posix(unsafe { bpftime_nv_attach_impl::bpftime_gpu_poll_ringbuf(fd, ctx, cb) })
+            posix(bpftime_nv_attach_impl::poll_ringbuf(fd, |rec| unsafe {
+                cb(rec.as_ptr(), rec.len() as u64, ctx.cast())
+            }))
         };
     }
 }

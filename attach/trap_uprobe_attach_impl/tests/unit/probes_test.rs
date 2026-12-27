@@ -4,25 +4,33 @@
 pub(super) mod common;
 use super::*;
 use arch::Regs;
-use bpftime_attach_common::Helper;
 use std::thread;
 use std::time::{Duration, Instant};
 
-pub(super) type Callback = fn(&Regs) -> i32;
+type Helper = unsafe extern "C" fn(u64, u64, u64, u64, u64) -> u64;
+pub(super) type CallbackFn = fn(&Regs) -> i32;
 
-pub(super) fn try_attach(addr: usize, kind: i32, cb: Callback) -> i32 {
-    unsafe extern "C" fn run(data: Ptr, regs: Ptr, _: usize, _: *mut u64) -> i32 {
-        return_if!(data.is_null() || regs.is_null(), -os::EINVAL);
+pub(super) fn try_attach(addr: usize, kind: i32, cb: CallbackFn) -> i32 {
+    fn run(data: usize, regs: &mut [u8]) -> Result<u64, i32> {
+        return_if!(data == 0 || regs.is_empty(), Err(-os::EINVAL));
         set_result(123);
-        unsafe { core::mem::transmute::<Ptr, Callback>(data)(&*regs.cast()) }
+        let rc = unsafe { core::mem::transmute::<usize, CallbackFn>(data)(&*regs.as_ptr().cast()) };
+        (rc >= 0).then_some(0).ok_or(rc)
     }
-    with_attach_writer(|| unsafe {
-        bpftime_trap_arm(null_mut(), run, cb as Ptr, addr as Ptr, kind)
+    with_attach_writer(|g| {
+        BACKEND
+            .attach(
+                g,
+                bpftime_runtime::Callback::Fn(run, cb as usize),
+                addr,
+                kind,
+            )
+            .unwrap_or_else(|e| e)
     })
     .unwrap_or(-os::EBUSY)
 }
 pub(super) fn remove(id: i32) -> i32 {
-    with_attach_writer(|| bpftime_trap_remove(null_mut(), id)).unwrap_or(-os::EBUSY)
+    with_attach_writer(|g| BACKEND.detach(g, id)).unwrap_or(-os::EBUSY)
 }
 
 fn retry(mut op: impl FnMut() -> i32) -> i32 {
@@ -36,7 +44,7 @@ fn retry(mut op: impl FnMut() -> i32) -> i32 {
         thread::yield_now();
     }
 }
-pub(super) fn arm(addr: usize, kind: i32, cb: Callback) -> i32 {
+pub(super) fn arm(addr: usize, kind: i32, cb: CallbackFn) -> i32 {
     let id = retry(|| try_attach(addr, kind, cb));
     assert!(id > 0, "arm returned {id}");
     id
@@ -72,7 +80,7 @@ pub(super) fn workers(n: u64, work: impl Fn(u64) + Sync) {
 
 use common::under_load;
 
-fn cycles(addr: usize, cb: Callback, both: bool) {
+fn cycles(addr: usize, cb: CallbackFn, both: bool) {
     for _ in 0..200 {
         let entry = arm(addr, ENTRY, cb);
         let leave = both.then(|| arm(addr, RETURN, count));
@@ -230,7 +238,7 @@ fn recursive_malloc() {
         unsafe { bpftime_attach_common::linux::dlsym(null_mut(), c"malloc".as_ptr()) } as usize;
     assert_ne!(addr, 0);
     // Some libc entry instructions cannot be relocated.
-    if unsafe { patch::decode(addr) }.is_err() {
+    if patch::decode(addr).is_err() {
         return;
     }
     reset_counts();

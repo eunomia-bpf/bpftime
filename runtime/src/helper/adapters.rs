@@ -5,7 +5,9 @@
 pub(crate) use super::iter::{copy_from_user_task, seq_printf, seq_write};
 #[cfg(test)]
 pub(crate) use super::probe::overlaps;
-pub use super::probe::{bpf_probe_read_str, bpftime_get_stack, get_stackid, probe, trace_printk};
+pub use super::probe::{
+    bpf_probe_read_str, bpftime_get_stack, get_stackid, probe, probe_read_words, trace_printk,
+};
 #[cfg(target_os = "linux")]
 pub(super) use super::probe::{clear_fault, valid_args};
 use super::probe::{copy_padded, copy_string};
@@ -227,7 +229,7 @@ vm_helper!(pub(crate) get_current_comm(d, n, _, _, _) => unsafe { comm(d as _, n
 
 vm_helper!(get_func_ip => callback(true).unwrap_or(0));
 vm_helper!(get_attach_cookie => callback(false).unwrap_or(0));
-vm_helper!(pub(crate) set_retval(v, _, _, _, _) => unsafe { override_value(0, v) });
+vm_helper!(pub(crate) set_retval(v, _, _, _, _) => set_override(v) as i64 as u64);
 
 // Six words as in example/xdp-counter/userspace_xdp.h, including metadata.
 type Packet = *mut [u64; 6];

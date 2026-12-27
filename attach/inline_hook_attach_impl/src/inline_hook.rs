@@ -1,29 +1,18 @@
 // SPDX-License-Identifier: MIT
-#![allow(unsafe_code)]
-//! Linux userspace probes. The runtime borrows the callback until detach succeeds.
-use bpftime_attach_common::{register_helpers, uprobe, Addr};
+#![deny(unsafe_code)]
+//! Linux userspace probes. Zero `pub unsafe` exports; only two upstream verihook calls need `unsafe`.
+use bpftime_attach_common::Addr;
 use bpftime_runtime::{
-    bpftime_callback_state, enter_callback, return_if, some_or_return, Dispatch, Ops, Override,
-    Points, Register, Run, UPROBE_TYPES as TYPES,
+    probe_read_words, register_attach, return_if, some_or_return, with_attach_writer,
+    with_callback_context, Attach, AttachGuard, Callback, Dispatch, Points, ATTACH_UPROBE,
+    UPROBE_TYPES as TYPES,
 };
-use core::{mem::replace, mem::size_of_val, ptr};
 use verihook::{AttachResult, Context, Handler, Hook, HookConfig, IH_LIVE, IH_QUIESCENT};
 const ENTRY: i32 = 6;
 const LEAVE: i32 = 7;
 
-/// # Safety
-/// Register once with a live attachment context.
-pub unsafe fn register(ctx: Addr) -> i32 {
-    Ops {
-        attach: Some(attach),
-        detach: Some(detach),
-        parse: Some(uprobe::bpftime_uprobe_parse),
-        mapped: Some(uprobe::bpftime_uprobe_mapped),
-        helpers: Some(helpers),
-        stack: Some(stack),
-        ..Ops::default()
-    }
-    .install(ctx, &TYPES, ctx, Some(|| {}))
+pub fn register(ctx: Addr) -> i32 {
+    register_attach(ctx, &TYPES, &BACKEND)
 }
 
 // Only the context writer updates patches. A disabled patch and its
@@ -62,36 +51,59 @@ fn arm(p: &mut Patch, first: bool, leave: bool, open: impl Fn(HookConfig) -> Res
     (p.0, p.1) = res.map_or_else(|(h, rc)| (h, rc), |h| (Some(h), 0));
     (p.1, p.0.is_some())
 }
-unsafe extern "C" fn attach(_: Addr, run: Run, ctx: Addr, pc: Addr, kind: i32) -> i32 {
-    return_if!(pc.is_null() || !TYPES.contains(&kind), -22);
-    PATCHES
-        .attach((pc, 0), kind, (run, ctx), |p, calls, prev| {
-            // `calls` stays pinned in `PATCHES` until `reclaim_quiescent` succeeds.
-            arm(p, prev.is_none(), kind == LEAVE, |cfg| {
-                Hook::attach(pc as usize, &*ptr::from_ref(calls), cfg)
+
+struct InlineHook;
+static BACKEND: InlineHook = InlineHook;
+
+impl Attach for InlineHook {
+    #[allow(unsafe_code)]
+    fn attach(&self, g: &mut AttachGuard, cb: Callback, pc: usize, kind: i32) -> Result<i32, i32> {
+        return_if!(pc == 0 || !TYPES.contains(&kind), Err(-22));
+        PATCHES.attach(g, (pc, 0), kind, cb, |p, calls, prev| {
+            arm(p, prev.is_none(), kind == LEAVE, |cfg| unsafe {
+                // SAFETY: `PATCHES` keeps `calls` pinned in a private mapping until process exit.
+                Hook::attach(pc, &*core::ptr::from_ref(calls), cfg)
             })
         })
-        .unwrap_or_else(|e| e)
+    }
+    fn detach(&self, g: &mut AttachGuard, id: i32) -> i32 {
+        PATCHES.detach(g, id, |p, kind, last| {
+            let h = some_or_return!(&p.0, 0);
+            return_if!(last, h.detach().err().unwrap_or(0));
+            return_if!(kind == LEAVE, h.set_leave(false).err().unwrap_or(0));
+            0
+        })
+    }
+    fn flags(&self) -> u8 {
+        ATTACH_UPROBE
+    }
+    fn uprobe(&self, arg: Option<u32>) -> Option<u64> {
+        with_callback_context::<Context, _>(|c| match arg {
+            Some(n) => c.args.get(n as usize).copied(),
+            None => Some(c.retval),
+        })
+        .flatten()
+    }
+    fn stack(&self, frames: &mut [u64]) -> Option<i32> {
+        let f = |c: &Context| if c.ip == 0 { 0 } else { walk_stack(c, frames, probe_read_words) };
+        Some(with_callback_context(f).unwrap_or(0))
+    }
 }
-extern "C" fn detach(_: Addr, id: i32) -> i32 {
-    let off = |p: &mut Patch, kind, last| {
-        let h = some_or_return!(&p.0, 0);
-        return_if!(last, h.detach().err().unwrap_or(0));
-        return_if!(kind == LEAVE, h.set_leave(false).err().unwrap_or(0));
-        0
-    };
-    unsafe { PATCHES.detach(id, off) }
-}
-/// # Safety
-/// Exclude control operations and all affected execution, including pending returns.
-pub unsafe fn reclaim_quiescent() -> i32 {
-    PATCHES.reclaim(|p| {
-        if let Err((h, rc)) = some_or_return!(p.0.take(), 0).reclaim_quiescent() {
-            p.0 = Some(h);
-            return rc;
-        }
-        0
+
+#[allow(unsafe_code)]
+pub fn reclaim_quiescent() -> i32 {
+    with_attach_writer(|g| {
+        PATCHES.reclaim_states(g, |p| {
+            // SAFETY: `reclaim_states` only calls this when the site has no links or active readers.
+            if let Err((h, rc)) = unsafe { some_or_return!(p.0.take(), 0).reclaim_quiescent() } {
+                p.0 = Some(h);
+                return rc;
+            }
+            p.1 = 0;
+            0
+        })
     })
+    .unwrap_or(-16)
 }
 
 // bpftime_pt_regs.h. Synthesize Linux user selectors and EL0t mode.
@@ -114,22 +126,10 @@ fn registers(c: &Context, leave: bool) -> [u64; 34] {
 }
 
 fn dispatch<const KIND: i32>(c: &mut Context, site: &Dispatch) {
-    let state = some_or_return!(enter_callback());
-    let (ip, ctx, mut result) = (c.ip as usize, ptr::from_ref(c).cast(), None);
-    let cb = Override::capture(&mut result);
-    unsafe {
-        let saved = replace(&mut (*state).cpu_context, ctx);
-        site.invoke(state, || registers(c, KIND == LEAVE), KIND, ip, cb);
-        ((*state).cpu_context, (*state).depth) = (saved, 0);
-    }
-    if let Some(value) = result {
+    let (_, res) = site.invoke_scoped(c, |c| registers(c, KIND == LEAVE), KIND, c.ip as _, true);
+    if let Some(value) = res {
         c.set_override(value);
     }
-}
-
-unsafe fn current<'a>() -> Option<&'a Context> {
-    let p = bpftime_callback_state();
-    p.as_ref()?.cpu_context.cast::<Context>().as_ref()
 }
 
 // At entry and after the callee's epilogue, rbp/x29 is the caller's FP.
@@ -164,37 +164,7 @@ fn walk_stack(c: &Context, frames: &mut [u64], read: impl Fn(u64, &mut [u64]) ->
     n as i32
 }
 
-unsafe extern "C" fn stack(_: Addr, frames: *mut u64, cap: usize) -> i32 {
-    let c = some_or_return!(current(), 0);
-    return_if!(frames.is_null() || c.ip == 0, 0);
-    // In unchecked benchmark builds probe() can be a plain memcpy. Never
-    // feed it a host address derived from a potentially omitted frame pointer.
-    let read = |addr: u64, w: &mut [u64]| {
-        !matches!(option_env!("BPFTIME_CHECK_READ"), Some("0"))
-            && bpftime_runtime::probe(w.as_mut_ptr() as usize, size_of_val(w), addr as usize) == 0
-    };
-    let out = core::slice::from_raw_parts_mut(frames, cap.min(127));
-    walk_stack(c, out, read)
-}
-
-unsafe extern "C" fn helper<const ID: u32>(_: u64, a: u64, b: u64, _: u64, _: u64) -> u64 {
-    const INVALID: u64 = -22i64 as u64;
-    let c = some_or_return!(current(), INVALID);
-    const ARGS: u64 = if cfg!(target_arch = "x86_64") { 6 } else { 8 };
-    let (out, value) = match ID {
-        186 => return c.retval,
-        183 if a < ARGS && b != 0 => (b, c.args[a as usize]),
-        184 if a != 0 => (a, c.retval),
-        _ => return INVALID,
-    };
-    (out as *mut u64).write_unaligned(value);
-    0
-}
-
-unsafe extern "C" fn helpers(_: Addr, reg: Register, ctx: Addr) -> i32 {
-    register_helpers(reg, ctx, [helper::<183>, helper::<184>, helper::<186>])
-}
-
 #[cfg(all(test, feature = "native-tests"))]
+#[allow(unsafe_code)]
 #[path = "../tests/live_test.rs"]
 mod live;

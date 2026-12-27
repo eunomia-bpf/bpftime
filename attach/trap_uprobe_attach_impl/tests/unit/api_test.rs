@@ -3,13 +3,13 @@
 use super::probes::common;
 use super::*;
 use bpftime_attach_common::{elf, linux::symbol, uprobe};
-use bpftime_runtime::bpftime_callback_state;
 use std::cell::{Cell, RefCell};
 use std::ffi::{CStr, CString};
 use std::{format, prelude::v1::*, rc::Rc};
 
+std::thread_local! { static ACTIVE: Cell<Ptr> = const { Cell::new(null_mut()) }; }
 fn active() -> Ptr {
-    unsafe { bpftime_callback_state().as_ref() }.map_or(null_mut(), |s| s.signal)
+    ACTIVE.with(Cell::get)
 }
 type Hook = dyn Fn(u64, u64, u64, usize, Option<&mut u64>) -> i32;
 struct Probe {
@@ -20,20 +20,26 @@ struct Probe {
 
 // These API cases invoke probes on their registering thread. Keep the active
 // callback alive even if it drops the last manager reference during dispatch.
-unsafe extern "C" fn run(data: Ptr, regs: Ptr, n: usize, out: *mut u64) -> i32 {
+fn run(data: usize, buf: &mut [u8]) -> Result<u64, i32> {
     unsafe {
-        let state = some_or_return!(bpftime_callback_state().as_mut(), -os::EINVAL);
-        let probe = some_or_return!(data.cast::<Probe>().as_ref(), -os::EINVAL);
-        let regs = some_or_return!(regs.cast::<arch::Regs>().as_ref(), -os::EINVAL);
-        let hook = some_or_return!(probe.hook.borrow().clone(), -os::ENOENT);
-        state.signal = data;
+        let probe = some_or_return!((data as *const Probe).as_ref(), Err(-os::EINVAL));
+        let regs = some_or_return!(buf.as_ptr().cast::<arch::Regs>().as_ref(), Err(-os::EINVAL));
+        let hook = some_or_return!(probe.hook.borrow().clone(), Err(-os::ENOENT));
+        ACTIVE.with(|s| s.set(data as Ptr));
         let arg = |i| arch::arg(regs, i).unwrap();
-        let rc = hook(arg(0), arg(1), arch::retval(regs), n, out.as_mut());
+        let mut out = 0u64;
+        let rc = hook(
+            arg(0),
+            arg(1),
+            arch::retval(regs),
+            buf.len(),
+            Some(&mut out),
+        );
         if rc < 0 {
             FAILURES.fetch_add(1, Relaxed);
         }
-        state.signal = null_mut();
-        rc
+        ACTIVE.with(|s| s.set(null_mut()));
+        (rc >= 0).then_some(out).ok_or(rc)
     }
 }
 
@@ -78,7 +84,7 @@ impl Manager {
     ) -> i32 {
         return_if!(!active().is_null(), -os::EOPNOTSUPP);
         if let Some(s) = spec.filter(|_| addr.is_null()) {
-            let (pc, _) = match parse(s) {
+            let pc = match parse(s) {
                 Ok(v) => v,
                 Err(rc) => return rc,
             };
@@ -90,8 +96,18 @@ impl Manager {
             id: Cell::new(0),
             hook: RefCell::new(Some(Rc::new(hook))),
         });
-        let data = Rc::as_ptr(&p).cast_mut().cast();
-        let rc = unsafe { bpftime_trap_arm(null_mut(), run, data, addr, kind) };
+        let data = Rc::as_ptr(&p) as usize;
+        let rc = with_attach_writer(|g| {
+            BACKEND
+                .attach(
+                    g,
+                    bpftime_runtime::Callback::Fn(run, data),
+                    addr as usize,
+                    kind,
+                )
+                .unwrap_or_else(|e| e)
+        })
+        .unwrap_or(-os::EBUSY);
         if rc >= 0 {
             p.id.set(rc);
             self.probes.borrow_mut().push(p);
@@ -290,17 +306,8 @@ fn override_and_conflicts() {
     assert_eq!(trap_filter(7, 9), 7 << 32 | 9);
 }
 
-fn parse(spec: &CStr) -> Result<(usize, String), i32> {
-    let mut path = [0; 4096];
-    let pc = uprobe::target(spec, &mut path)?;
-    Ok((
-        pc,
-        CStr::from_bytes_until_nul(&path)
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .into(),
-    ))
+fn parse(spec: &CStr) -> Result<usize, i32> {
+    uprobe::parse(spec)
 }
 
 #[test]
@@ -309,7 +316,7 @@ fn unified_interface() {
     let m = Manager::default();
     let p = sum as Ptr;
     let spec = CString::new((p as usize).to_string()).unwrap();
-    assert_eq!(parse(&spec).unwrap().0, p as usize);
+    assert_eq!(parse(&spec).unwrap(), p as usize);
     for kind in [ENTRY, RETURN, REPLACE] {
         let seen = Rc::new(Cell::new(0));
         let hits = seen.clone();
@@ -348,9 +355,13 @@ fn manager_lifetime() {
     let _guard = REGISTRY.lock().unwrap();
     let p = sum as Ptr;
     let m = Rc::<Manager>::default();
-    assert!([ENTRY, RETURN, OVERRIDE]
-        .into_iter()
-        .all(|k| unsafe { bpftime_trap_arm(null_mut(), run, null_mut(), p, k) } == -22));
+    assert!([ENTRY, RETURN, OVERRIDE].into_iter().all(|k| {
+        with_attach_writer(|g| {
+            BACKEND
+                .attach(g, bpftime_runtime::Callback::Fn(run, 0), 0, k)
+                .unwrap_or_else(|e| e)
+        }) == Some(-22)
+    }));
     assert_eq!(sum(41, 1), 42);
     let owner = Rc::downgrade(&m);
     let result = Rc::new(Cell::new(0));
@@ -412,7 +423,7 @@ fn targets_and_symbols() {
     let exe = std::env::current_exe().unwrap();
     let path = exe.to_str().unwrap();
     let name = CString::new(path).unwrap();
-    assert_eq!(parse(c"123456").unwrap(), (123456, String::new()));
+    assert_eq!(parse(c"123456").unwrap(), 123456);
     for (spec, err) in [
         (c"/bin/ls:", -22),
         (c"not-a-number", -22),
@@ -426,8 +437,7 @@ fn targets_and_symbols() {
     assert_eq!(uprobe::module_base(&name), base);
     let addr = trap_add as Ptr as usize;
     let spec = CString::new(format!("{path}:{}", addr - base)).unwrap();
-    let (pc, module) = parse(&spec).unwrap();
-    assert_eq!((pc, module.as_str()), (addr, path));
+    assert_eq!(parse(&spec).unwrap(), addr);
     assert_eq!(symbol(&name, base, c"trap_add"), Some(addr));
     assert_eq!(symbol(&name, base, c"__trap_does_not_exist"), None);
     let alloc = c"malloc";

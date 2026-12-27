@@ -55,7 +55,7 @@ fn address_during_transfer_and_retirement() {
         id: 0,
     };
     device::publish_test_view(map.slot, map.token, 0x1000);
-    let address = || map.device_address(true);
+    let address = || map.view(true, |v| v.base).unwrap_or(0);
     let result = map.view(false, |v| {
         std::thread::scope(|s| assert_eq!(s.spawn(address).join().unwrap(), 0x1000));
         release(&map, true);
@@ -104,16 +104,17 @@ fn kernel_map_next_key_and_create_validation() {
     };
     assert_eq!(
         (
-            check_create(1, &short),
-            check_create(1, &overflow),
+            check_create(1, &short).map(|_| ()),
+            check_create(1, &overflow).map(|_| ()),
             check_create(
                 1,
                 &MapAttr {
                     ty: HASH as i32,
                     ..short
                 }
-            ),
-            check_create(-1, &short)
+            )
+            .map(|_| ()),
+            check_create(-1, &short).map(|_| ()),
         ),
         (Err(-EINVAL), Err(E2BIG), Ok(()), Err(EBADF))
     );

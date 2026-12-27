@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: MIT
 use super::*;
-use bpftime_attach_common::register_helpers;
-use bpftime_runtime::{bpftime_callback_state, enter_callback, some_or_return, Override, Register};
-use core::{mem::transmute, ptr::null};
+use bpftime_runtime::{some_or_return, with_callback_context};
+use core::mem::transmute;
 
 const ENTRY: i32 = UPROBE_TYPES[0];
 const LEAVE: i32 = UPROBE_TYPES[1];
@@ -51,29 +50,13 @@ unsafe extern "C" {
     pub(super) fn gum_module_registry_obtain() -> Ptr;
 }
 
-unsafe extern "C" fn helper<const ID: u32>(_: u64, arg: u64, out: u64, _: u64, _: u64) -> u64 {
-    let Some(ctx) = gum_interceptor_get_current_invocation() else {
-        let unsupported = if cfg!(target_os = "macos") { -102 } else { -95 };
-        return if ID == 183 { -22 } else { unsupported } as u64;
+pub(super) fn uprobe(arg: Option<u32>) -> Option<u64> {
+    let ctx = gum_interceptor_get_current_invocation()?;
+    let ptr = match arg {
+        Some(n) => unsafe { nth(ctx, n) },
+        None => unsafe { gum_invocation_context_get_return_value(ctx) },
     };
-    // The caller supplies the output slot.
-    let value = if ID == 183 {
-        unsafe { nth(ctx, arg as u32) }
-    } else {
-        unsafe { gum_invocation_context_get_return_value(ctx) }
-    };
-    return_if!(ID == 186, value as u64);
-    unsafe { ((if ID == 183 { out } else { arg }) as *mut u64).write_unaligned(value as u64) };
-    0
-}
-
-pub(super) unsafe extern "C" fn helpers(_: Ptr, reg: Register, ctx: Ptr) -> i32 {
-    unsafe { register_helpers(reg, ctx, [helper::<183>, helper::<184>, helper::<186>]) }
-}
-
-pub(super) unsafe extern "C" fn stack(m: Ptr, frames: *mut u64, cap: usize) -> i32 {
-    return_if!(frames.is_null() || cap == 0, 0);
-    unsafe { (*m.cast::<Manager>()).stack(core::slice::from_raw_parts_mut(frames, cap)) as i32 }
+    Some(ptr as u64)
 }
 
 impl Manager {
@@ -88,13 +71,15 @@ impl Manager {
 
     pub fn stack(&self, frames: &mut [u64]) -> usize {
         let tracer = some_or_return!(&self.tracer, 0);
-        let cpu = some_or_return!(unsafe { bpftime_callback_state().as_ref() }, 0).cpu_context;
-        return_if!(frames.is_empty() || cpu.is_null(), 0);
-        let mut out = ReturnAddresses(0, [0; 16]);
-        unsafe { gum_backtracer_generate(tracer.0, cpu, &mut out) };
-        let n = frames.len().min(out.0 as usize).min(out.1.len());
-        frames[..n].copy_from_slice(&out.1[..n]);
-        n
+        return_if!(frames.is_empty(), 0);
+        with_callback_context::<Cpu, _>(|cpu| {
+            let mut out = ReturnAddresses(0, [0; 16]);
+            unsafe { gum_backtracer_generate(tracer.0, cpu.as_ptr(), &mut out) };
+            let n = frames.len().min(out.0 as usize).min(out.1.len());
+            frames[..n].copy_from_slice(&out.1[..n]);
+            n
+        })
+        .unwrap_or(0)
     }
 }
 
@@ -122,18 +107,13 @@ extern "C" fn dispatch<const KIND: i32>(ctx: &Invocation<'_>, d: &Dispatch) {
 }
 
 fn invoke(&Invocation(addr, cpu): &Invocation<'_>, d: &Dispatch, phase: i32) -> Option<u64> {
-    let state = some_or_return!(enter_callback(), None);
-    let mut out = None;
-    let (ip, cb) = match phase {
-        OVERRIDE => (0, Override::capture(&mut out)),
-        _ => (addr, Override::default()),
-    };
-    unsafe {
-        (*state).cpu_context = if phase == LEAVE { null() } else { cpu.as_ptr() };
-        d.invoke(state, || registers(cpu), phase, ip, cb);
-        ((*state).cpu_context, (*state).depth) = (null(), 0);
+    let ip = if phase == OVERRIDE { 0 } else { addr };
+    if phase == LEAVE {
+        d.invoke_scoped(&(), |_| registers(cpu), phase, ip, false).1
+    } else {
+        d.invoke_scoped(cpu, registers, phase, ip, phase == OVERRIDE)
+            .1
     }
-    out
 }
 
 unsafe extern "C" fn override_handler() -> Ptr {

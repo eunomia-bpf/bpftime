@@ -6,7 +6,8 @@ use bpftime_attach_common::{
     linux::{getpagesize, mprotect, symbol},
     maps, uprobe,
 };
-use bpftime_attach_common::{process_attach_callbacks_suppressed, Addr as Ptr, Helper as Set, Str};
+use bpftime_attach_common::{process_attach_callbacks_suppressed, Addr as Ptr, Str};
+type Set = unsafe extern "C" fn(u64, u64, u64, u64, u64) -> u64;
 use bpftime_frida::Manager;
 use bpftime_runtime::*;
 use std::ffi::{CStr, CString};
@@ -66,26 +67,33 @@ struct Capture {
     stack: bool,
 }
 
-unsafe extern "C" fn capture(p: Ptr, regs: Ptr, _: usize, _: *mut u64) -> i32 {
+fn capture(p: usize, regs: &mut [u8]) -> Result<u64, i32> {
     unsafe {
-        let c = some_or_return!(p.cast::<Capture>().as_mut(), -22);
-        return_if!(regs.is_null(), -22);
+        let c = some_or_return!((p as *mut Capture).as_mut(), Err(-22));
+        return_if!(regs.is_empty(), Err(-22));
         let tls = bpftime_callback_state().as_ref().unwrap();
         assert_ne!(tls.ip, 0);
-        c.stack = !tls.cpu_context.is_null();
+        type Cpu = [u64; if cfg!(target_arch = "x86_64") { 17 } else { 34 }];
+        c.stack = with_callback_context::<Cpu, _>(|_| true).unwrap_or(false);
         c.hits += 1;
-        c.regs = ARGS.map(|i| *regs.cast::<u64>().add(i));
+        c.regs = ARGS.map(|i| *regs.as_ptr().cast::<u64>().add(i));
     }
-    0
+    Ok(0)
 }
 
-unsafe extern "C" fn detach(p: Ptr, _: Ptr, _: usize, _: *mut u64) -> i32 {
-    let owner = some_or_return!(unsafe { p.cast::<Manager>().as_mut() }, -22);
-    owner.detach_address(TARGET).err().unwrap_or(0)
+fn detach(p: usize, _: &mut [u8]) -> Result<u64, i32> {
+    let owner = some_or_return!(unsafe { (p as *mut Manager).as_mut() }, Err(-22));
+    owner.detach_address(TARGET).map(|()| 0)
 }
 
-fn attach(m: &mut Manager, target: Ptr, kind: i32, cb: Run, data: Ptr) -> Result<i32, i32> {
-    unsafe { m.attach(target, kind, cb, data) }
+fn attach(
+    m: &mut Manager,
+    target: Ptr,
+    kind: i32,
+    cb: fn(usize, &mut [u8]) -> Result<u64, i32>,
+    data: Ptr,
+) -> Result<i32, i32> {
+    m.attach(target, kind, Callback::Fn(cb, data as usize))
 }
 fn watch(m: &mut Manager, kind: i32, data: &mut Capture) -> Result<i32, i32> {
     attach(m, TARGET, kind, capture, (&raw mut *data).cast())
@@ -128,13 +136,10 @@ fn observe() {
         assert_eq!((call(i, j), b.regs[2]), (2 * i + j, 2 * i + j));
         assert_eq!(a.regs[..2], [i, j]);
     }
-    assert!(gen() == before + 200 && enter_callback().is_some() && call(1, 2) == 4);
-    unsafe {
-        state.as_mut().unwrap().depth = 0;
-        suppress();
-        assert!(enter_callback().is_none() && call(3, 4) == 10);
-        process_attach_callbacks_suppressed.store(false, Relaxed);
-    }
+    assert!(gen() == before + 200 && with_callback((), |()| assert_eq!(call(1, 2), 4)).is_ok());
+    suppress();
+    assert!(with_callback((), |()| ()).is_err() && call(3, 4) == 10);
+    process_attach_callbacks_suppressed.store(false, Relaxed);
     assert_eq!((a.hits, b.hits), (100, 100));
     m.detach(leave).unwrap();
     let before = gen();
@@ -151,14 +156,14 @@ fn observe() {
 }
 
 extern "C" fn suppress() {
-    unsafe { process_attach_callbacks_suppressed.store(true, Release) }
+    process_attach_callbacks_suppressed.store(true, Release);
 }
 
 fn exit_with_workers() {
     static HITS: AtomicUsize = AtomicUsize::new(0);
-    extern "C" fn count(_: Ptr, _: Ptr, _: usize, _: *mut u64) -> i32 {
+    fn count(_: usize, _: &mut [u8]) -> Result<u64, i32> {
         HITS.fetch_add(1, Relaxed);
-        0
+        Ok(0)
     }
     let (pid, mut status) = (unsafe { fork() }, 0);
     assert!(pid >= 0);
@@ -200,19 +205,19 @@ fn overrides() {
     thread_local! {
         static TIMES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     }
-    unsafe extern "C" fn filter(p: Ptr, regs: Ptr, _: usize, _: *mut u64) -> i32 {
-        return_if!(p.is_null() || regs.is_null(), -22);
+    fn filter(p: usize, regs: &mut [u8]) -> Result<u64, i32> {
+        return_if!(p == 0 || regs.is_empty(), Err(-22));
         unsafe {
-            let [a, b, _] = ARGS.map(|i| *regs.cast::<u64>().add(i));
+            let [a, b, _] = ARGS.map(|i| *regs.as_ptr().cast::<u64>().add(i));
             TIMES.set(TIMES.get() + 1);
-            return_if!(a == 1 && b == 2, 0);
-            let h = (*p.cast::<[Set; 2]>())[usize::from(b == 3)];
+            return_if!(a == 1 && b == 2, Ok(0));
+            let h = (*(p as *const [Set; 2]))[usize::from(b == 3)];
             assert_eq!(h(a + b, 0, 0, 0, 0), 0);
             if b == 3 {
                 *__errno_location() = 14;
             }
         }
-        0
+        Ok(0)
     }
     let invoke = |a, b, want| {
         assert_eq!(
@@ -220,12 +225,15 @@ fn overrides() {
             (want, 1, -22)
         );
     };
-    unsafe extern "C" fn replacement(p: Ptr, _: Ptr, _: usize, out: *mut u64) -> i32 {
+    fn replacement(p: usize, _: &mut [u8]) -> Result<u64, i32> {
         unsafe {
             assert_eq!(bpftime_callback_state().as_ref().unwrap().ip, 0);
-            *out = 42;
         }
-        -i32::from(p.is_null())
+        if p == 0 {
+            Err(-1)
+        } else {
+            Ok(42)
+        }
     }
     let mut m = Manager::new(false);
     for (p, want) in [(null_mut(), 4), (TARGET, 42)] {
@@ -301,9 +309,11 @@ fn short_target(m: &mut Manager) {
 }
 
 fn parse(spec: impl Into<Vec<u8>>) -> (i32, usize) {
-    let (spec, mut addr) = (CString::new(spec).unwrap(), null_mut());
-    let rc = unsafe { bpftime_frida::bpftime_uprobe_parse(null_mut(), spec.as_ptr(), &mut addr) };
-    (rc, addr as usize)
+    let spec = CString::new(spec).unwrap();
+    match bpftime_frida::parse(&spec) {
+        Ok(addr) => (0, addr),
+        Err(rc) => (rc, 0),
+    }
 }
 
 fn resolve() {
@@ -407,10 +417,10 @@ fn trace(target: Ptr, chain: Chain, fuzzy: bool) -> usize {
         frames: [u64; 16],
         n: usize,
     }
-    unsafe extern "C" fn walk(p: Ptr, _: Ptr, _: usize, _: *mut u64) -> i32 {
-        let w = some_or_return!(unsafe { p.cast::<Walk>().as_mut() }, -22);
+    fn walk(p: usize, _: &mut [u8]) -> Result<u64, i32> {
+        let w = some_or_return!(unsafe { (p as *mut Walk).as_mut() }, Err(-22));
         w.n = w.manager.stack(&mut w.frames);
-        0
+        Ok(0)
     }
     let mut w = Walk {
         manager: Manager::new(fuzzy),
@@ -519,13 +529,13 @@ fn failures() {
                 for fd in [ev, 2] {
                     bpftime_close(fd);
                 }
-                assert_eq!(bpftime_ctx_run(ctx, 5, -1), 0);
+                assert_eq!(ctx_run(ctx, 5, -1), 0);
                 scan(ctx, 0);
                 assert_eq!(bpftime_attach_ctx_init_from_handlers(ctx, null_mut()), 0);
                 assert_eq!(warnings(), 0);
                 bpftime_close(0);
             }
-            bpftime_ctx_destroy(ctx);
+            close_context(ctx);
             bpftime_destroy_global_shm();
             assert!(bpftime_rs_shm_remove(name.as_ptr()));
         }
