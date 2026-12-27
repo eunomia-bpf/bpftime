@@ -3,7 +3,6 @@
 // No Rust reference into a callback survives its invocation.
 use super::syscall_table::Probe;
 pub use super::syscall_table::{parse, read_id, synthetic, tracefs_available};
-pub use super::syscall_trace::preserve_errno;
 use super::syscall_trace::{EXEC_EVENT, EXIT_EVENT};
 pub use bpftime_attach_common::linux::{tid, Hook};
 use bpftime_attach_common::{linux, syscall_entry, Addr};
@@ -38,25 +37,49 @@ impl Attach for Trace {
     fn parse(&self, arg: &CStr) -> Result<usize, i32> {
         parse(arg.to_str().unwrap_or("")).map(Probe::word)
     }
-    fn attach(&self, g: &mut AttachGuard, cb: Callback, event: usize, ty: i32) -> Result<i32, i32> {
-        self.attach_with_guard(g, ty, Probe::from_word(event), cb)
+    fn attach(
+        &self,
+        guard: &mut AttachGuard,
+        cb: Callback,
+        ev: usize,
+        ty: i32,
+    ) -> Result<i32, i32> {
+        let (key, abi) = Probe::from_word(ev).channel(ty)?;
+        return_if!(
+            self.points.link_count(guard) >= CAPACITY,
+            Err(-linux::ENOSPC)
+        );
+        self.points
+            .attach(guard, (0, key as i32), abi.into(), cb, |slot, disp, _| {
+                *slot = key;
+                self.route(key, abi.into(), core::ptr::from_ref(disp).cast_mut(), true);
+                (0, false)
+            })
     }
-    fn detach(&self, g: &mut AttachGuard, id: i32) -> i32 {
-        self.remove(g, id)
+    fn detach(&self, guard: &mut AttachGuard, id: i32) -> i32 {
+        self.points.detach(guard, id, |key, abi, last| {
+            self.route(*key, abi, null_mut(), last);
+            0
+        })
+    }
+    fn notify(&self, args: Option<&[u8]>, start: bool) {
+        return_if!(args.is_some());
+        if start {
+            bpftime_trace_start();
+        } else {
+            bpftime_trace_end();
+        }
     }
 }
 
 pub fn bpftime_trace_register(ctx: Addr) -> i32 {
     // A linked device factory can already own kprobe and kretprobe.
-    register_attach(
-        ctx,
-        if has_backend(ctx, 8) {
-            &[2]
-        } else {
-            &[2, 8, 9]
-        },
-        &INSTANCE,
-    )
+    let types: &[i32] = if has_backend(ctx, 8) {
+        &[2]
+    } else {
+        &[2, 8, 9]
+    };
+    register_attach(ctx, types, &INSTANCE)
 }
 
 impl Trace {
@@ -74,37 +97,15 @@ impl Trace {
             self.events[EXIT_EVENT + 1 + (key & 1)].store(ptr, Release);
         }
     }
-    fn attach_with_guard(
-        &self,
-        g: &mut AttachGuard,
-        kind: i32,
-        probe: Probe,
-        cb: Callback,
-    ) -> Result<i32, i32> {
-        let (key, abi) = probe.channel(kind)?;
-        return_if!(self.points.link_count(g) >= CAPACITY, Err(-linux::ENOSPC));
-        let arm = |slot: &mut usize, d: &Dispatch, _: Option<i32>| {
-            *slot = key;
-            self.route(key, abi.into(), core::ptr::from_ref(d).cast_mut(), true);
-            (0, false)
-        };
-        self.points.attach(g, (0, key as i32), abi.into(), cb, arm)
-    }
     pub fn attach(&self, kind: i32, probe: Probe, cb: Callback) -> i32 {
-        with_attach_writer(|g| {
-            self.attach_with_guard(g, kind, probe, cb)
-                .unwrap_or_else(|e| e)
+        with_attach_writer(|guard| {
+            <Self as Attach>::attach(self, guard, cb, probe.word(), kind).unwrap_or_else(|err| err)
         })
         .unwrap_or(-linux::EBUSY)
     }
     pub fn detach(&self, id: i32) -> i32 {
-        with_attach_writer(|g| self.remove(g, id)).unwrap_or(-linux::EBUSY)
-    }
-    fn remove(&self, g: &mut AttachGuard, id: i32) -> i32 {
-        self.points.detach(g, id, |key, abi, last| {
-            self.route(*key, abi, null_mut(), last);
-            0
-        })
+        with_attach_writer(|guard| <Self as Attach>::detach(self, guard, id))
+            .unwrap_or(-linux::EBUSY)
     }
     pub(super) fn event(&self, key: usize) -> Option<&Dispatch> {
         unsafe { self.events[key].load(Acquire).as_ref() }

@@ -2,6 +2,8 @@
 #![allow(unsafe_code)]
 use super::*;
 pub(super) use bpftime_runtime::sys::os::getpid;
+#[cfg(target_os = "linux")]
+use bpftime_syscall_trace::{bpftime_trace_register, install_syscall_hook, syscall_ffi::Hook};
 
 #[cfg(all(target_os = "linux", not(test)))]
 bpftime_attach_common::preload_main!(dlsym, main = MAIN, skip_agent, start_preload());
@@ -39,10 +41,9 @@ fn skip_agent(argv: Option<&CStr>) -> bool {
     #[cfg(target_os = "linux")]
     let (mut buf, fallback) = ([0u8; 4096], unsafe { program_invocation_short_name });
     #[cfg(target_os = "linux")]
-    let exe = {
-        let n = bpftime_runtime::linux::readlink_exe(&mut buf);
-        &buf[..n]
-    };
+    let exe_len = bpftime_runtime::linux::readlink_exe(&mut buf);
+    #[cfg(target_os = "linux")]
+    let exe = &buf[..exe_len];
     #[cfg(target_os = "macos")]
     let (fallback, exe) = (bpftime_runtime::sys::os::getprogname(), &[][..]);
     let name = argv.map_or_else(|| bytes(fallback), CStr::to_bytes);
@@ -110,9 +111,8 @@ pub(super) extern "C" fn fini() {
     // A fork child owns at most its own slot, never the parent's trace.
     let owner = OWNER.load(Acquire) == pid;
     return_if!(!owner && active != pid);
-    #[cfg(target_os = "linux")]
     if owner {
-        bpftime_trace_end();
+        notify_backends(None, false);
     }
     leave_shm(pid, false);
 }
@@ -146,28 +146,20 @@ fn update_session(data: Option<&[u8]>, retry: bool) -> i32 {
     }
 }
 
-fn refresh(_data: &[u8]) -> i32 {
+fn refresh(args: &[u8]) -> i32 {
     let ok = |rc| (rc >= 0).then_some(()).ok_or(rc);
     let ctx = CTX.load(Acquire);
     if ctx.is_null() {
         status!(unsafe { open_shm() });
-    }
-    #[cfg(feature = "cuda")]
-    {
-        let dir = values(_data, b"cuda_late_ptx_dir=").last();
-        let off = values(_data, b"cuda_disable_cuobjdump=").last();
-        let off = off.is_some_and(|v| v.starts_with(b"1"));
-        (dir.is_some() || off).then(|| set_late_ptx(dir, off));
-    }
-    // The last registered backend distinguishes a pinned partial setup.
-    if !ctx.is_null() && (!cfg!(target_os = "linux") || has_backend(ctx, 2)) {
+    } else if !cfg!(target_os = "linux") || has_backend(ctx, 2) {
+        // The last registered backend distinguishes a pinned partial setup.
         status!(ok(detach(ctx)));
-        return arm(ctx);
+        return arm(ctx, args);
     }
     status!(ok(bpftime_attach_ctx_destroy(ctx)));
     let ctx = bpftime_attach_ctx_create();
     CTX.store(ctx, Release);
-    return_if!(initialize(ctx), 0);
+    return_if!(initialize(ctx, args), 0);
     // Busy callbacks pin both the mapping and the context for a retry.
     status!(ok(bpftime_attach_ctx_destroy(ctx)));
     CTX.store(null_mut(), Release);
@@ -175,7 +167,7 @@ fn refresh(_data: &[u8]) -> i32 {
     INVALID
 }
 
-fn initialize(ctx: Ptr) -> bool {
+fn initialize(ctx: Ptr, args: &[u8]) -> bool {
     return_if!(ctx.is_null(), false);
     // Registration and initial arming share exclusive access to the new context.
     #[cfg(uprobe = "frida")]
@@ -185,25 +177,26 @@ fn initialize(ctx: Ptr) -> bool {
     #[cfg(uprobe = "trap")]
     return_if!(bpftime_trap::register(ctx) < 0, false);
     #[cfg(feature = "cuda")]
-    return_if!(bpftime_cuda_factory(ctx) < 0, false);
+    return_if!(bpftime_nv_attach_impl::bpftime_cuda_factory(ctx) < 0, false);
     #[cfg(feature = "rocm")]
     return_if!(unsafe { bpftime_rocm_register(ctx) } < 0, false);
     #[cfg(target_os = "linux")]
     return_if!(bpftime_trace_register(ctx) < 0, false);
-    return_if!(arm(ctx) != 0, false);
+    return_if!(arm(ctx, args) != 0, false);
 
-    // A shared PID slot can survive execve. Start the trace once per new context,
+    // A shared PID slot can survive execve. Notify backends once per new context,
     // including a first attach deferred until a refresh finds shared memory.
-    #[cfg(target_os = "linux")]
-    bpftime_trace_start();
+    notify_backends(None, true);
     // Only mutate process environment during single-threaded preload startup.
-    let set = || unsafe { setenv(c"BPFTIME_USED".as_ptr(), c"1".as_ptr(), 0) };
-    (!bpftime_agent_injected.load(Acquire)).then(set);
+    if !bpftime_agent_injected.load(Acquire) {
+        unsafe { setenv(c"BPFTIME_USED".as_ptr(), c"1".as_ptr(), 0) };
+    }
     true
 }
 
-fn arm(ctx: Ptr) -> i32 {
+fn arm(ctx: Ptr, args: &[u8]) -> i32 {
     return_if!(STATE.load(Acquire) == EXITING, INVALID);
+    notify_backends(Some(args), false);
     let old = suppress_callbacks(true);
     let failed = ctx_run(ctx, 0, -1);
     suppress_callbacks(old);
@@ -215,14 +208,16 @@ fn arm(ctx: Ptr) -> i32 {
 
     ACTIVE.store(pid, Release);
     // Hook native dlopen return only when uninstantiated handlers remain.
-    let mut buf = [0; 64];
-    let (level, msg) = if failed == 0 {
-        (2, &b"Attach successfully"[..])
-    } else {
+    let (mut buf, mut num) = ([0u8; 64], core::fmt::NumBuffer::new());
+    let mut msg: &[u8] = b"Attach successfully";
+    if failed != 0 {
         dlopen_hook(ctx, true);
-        (3, uninstantiated(&mut buf, failed))
-    };
-    unsafe { log_emit(level, msg) };
+        let digits = failed.format_into(&mut num).as_bytes();
+        let tail = b" handler(s) not instantiated";
+        let len = maps::join(&mut buf, &[b"Attach finished with ", digits, tail]).unwrap_or(0);
+        msg = &buf[..len];
+    }
+    unsafe { log_emit(if failed == 0 { 2 } else { 3 }, msg) };
     0
 }
 
@@ -267,8 +262,12 @@ fn start_agent(data: Option<&CStr>) -> bool {
         rc
     });
     return_if!(rc != BUSY, rc == 0);
-    let force = values(args, b"force_reinit=").next();
-    matches!(force, Some(b"1" | b"true" | b"yes")).then(|| update_session(Some(args), true));
+    // The first force_reinit wins. Apply overrides only after admission.
+    let mut parts = args.split(|byte| matches!(byte, b';' | b' ' | b'\t'));
+    let reinit = parts.find_map(|tok| tok.strip_prefix(b"force_reinit="));
+    if matches!(reinit, Some(b"1" | b"true" | b"yes")) {
+        update_session(Some(args), true);
+    }
     true
 }
 
@@ -294,7 +293,7 @@ extern "C" fn start_preload() {
 
 #[cfg(target_os = "linux")]
 #[no_mangle]
-extern "C" fn _bpftime__setup_syscall_trace_callback(hook: Option<&mut syscall_ffi::Hook>) {
+extern "C" fn _bpftime__setup_syscall_trace_callback(hook: Option<&mut Hook>) {
     if let Some(hook) = hook.filter(|_| !skip_agent(None)) {
         install_syscall_hook(hook);
         start_agent(Some(c""));
@@ -357,7 +356,7 @@ fn exit_during_update() {
             std::thread::spawn(|| -> () { fini() }).join().unwrap();
             assert!(!registered());
             let ctx = CTX.load(Acquire);
-            assert_eq!(arm(ctx), INVALID);
+            assert_eq!(arm(ctx, b""), INVALID);
             assert!(!registered());
             assert!(bpftime_agent_pid(pid, true));
             assert!(registered());

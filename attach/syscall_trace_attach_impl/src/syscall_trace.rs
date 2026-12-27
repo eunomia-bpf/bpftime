@@ -19,14 +19,6 @@ const KPROBE: i32 = 8;
 const KRETPROBE: i32 = 9;
 const TRACE: u8 = 5;
 
-pub fn preserve_errno(run: impl FnOnce() -> i64) -> i64 {
-    let slot = errno_slot();
-    let saved = slot.get();
-    let ret = run();
-    slot.set(saved);
-    ret
-}
-
 impl Probe {
     pub(super) fn channel(self, kind: i32) -> Result<(usize, u8), i32> {
         let nr = self.nr;
@@ -134,18 +126,18 @@ impl Trace {
         // Sole host errno boundary, including overrides and returning exit calls (#1452).
         return_if!(!active_call, original());
         with_callback(original, |original| {
-            preserve_errno(|| {
-                if exiting {
-                    if active(EXIT_EVENT) {
-                        self.process(EXIT_EVENT, 0);
-                    }
-                    return original();
+            let slot = errno_slot();
+            let saved = slot.get();
+            let phase =
+                |key, ret| with_override(|| self.phase(key, call, ret)).map(|val| val as i64);
+            let ret = if exiting {
+                if active(EXIT_EVENT) {
+                    self.process(EXIT_EVENT, 0);
                 }
-                let phase =
-                    |key, ret| with_override(|| self.phase(key, call, ret)).map(|v| v as i64);
-                if let Some(value) = enter.then(|| phase(key, None)).flatten() {
-                    return value;
-                }
+                original()
+            } else if let Some(value) = enter.then(|| phase(key, None)).flatten() {
+                value
+            } else {
                 let ret = original();
                 if fork && ret > 0 {
                     self.process(FORK_EVENT, ret as i32);
@@ -153,7 +145,9 @@ impl Trace {
                 exit.then(|| phase(key + 1, Some(ret)))
                     .flatten()
                     .unwrap_or(ret)
-            })
+            };
+            slot.set(saved);
+            ret
         })
         .unwrap_or_else(|orig| orig())
     }

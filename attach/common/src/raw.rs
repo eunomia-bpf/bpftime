@@ -132,3 +132,34 @@ mod linux_raw {
 }
 #[cfg(target_os = "linux")]
 pub use linux_raw::*;
+
+#[cfg(feature = "uprobe")]
+pub trait UprobeRead: Sized {
+    fn read_uprobe(arg: Option<u32>) -> Option<u64>;
+    const HELPERS: bpftime_runtime::HelperList = &[
+        (183, c"bpf_get_func_arg", uprobe_helper::<Self, 183>),
+        (184, c"bpf_get_func_ret_id", uprobe_helper::<Self, 184>),
+        (186, c"bpf_get_retval", uprobe_helper::<Self, 186>),
+    ];
+}
+
+#[cfg(feature = "uprobe")]
+extern "C" fn uprobe_helper<Reader: UprobeRead, const ID: u32>(
+    _: u64,
+    arg0: u64,
+    arg1: u64,
+    _: u64,
+    _: u64,
+) -> u64 {
+    use bpftime_runtime::sys::{EINVAL, ENOTSUP};
+    let req = (ID == 183).then_some(arg0 as u32);
+    let out = if ID == 183 { arg1 } else { arg0 };
+    let invalid = ID == 183 || (ID == 184 && out == 0);
+    let miss = if invalid { -EINVAL } else { -ENOTSUP };
+    let value = crate::some_or_return!(Reader::read_uprobe(req), miss as u64);
+    crate::return_if!(ID == 186, value);
+    crate::return_if!(!bpftime_runtime::valid_buffer(out, 8), -EINVAL as u64);
+    // SAFETY: `valid_buffer` verified a non-null 8-byte output range supplied by the eBPF caller.
+    unsafe { (out as *mut u64).write_unaligned(value) };
+    0
+}

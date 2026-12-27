@@ -348,20 +348,16 @@ fixture!(shared, fork_excludes_writers, || unsafe {
 fixture!(shared, signal_backend_helper_admission, || {
     struct SignalBackend;
     impl Attach for SignalBackend {
-        fn detach(&self, _: &mut AttachGuard, _: i32) -> i32 {
-            0
-        }
         fn flags(&self) -> u8 {
             ATTACH_SIGNAL
         }
-        fn signal_helper(&self, id: u32, addr: usize) -> bool {
-            [
-                (183, get_func_ip as *const () as usize),
-                (184, get_attach_cookie as *const () as usize),
-                (186, get_current_pid_tgid as *const () as usize),
-                (205, get_func_ip as *const () as usize),
+        fn helpers(&self) -> &'static [(u32, &'static CStr, Helper)] {
+            &[
+                (183, c"a", get_func_ip),
+                (184, c"b", get_attach_cookie),
+                (186, c"c", get_current_pid_tgid),
+                (205, c"d", get_func_ip),
             ]
-            .contains(&(id, addr))
         }
     }
     static BACKEND: SignalBackend = SignalBackend;

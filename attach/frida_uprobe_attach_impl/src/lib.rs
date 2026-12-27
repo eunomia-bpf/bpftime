@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MIT
 #![no_std]
+use bpftime_attach_common::UprobeRead;
 use bpftime_runtime::{
-    bpftime_config, maps, register_attach, return_if, some_or_return, with_attach_writer,
-    with_callback_context, Addr as Ptr, Attach, AttachGuard, Bss, Callback, Dispatch, Points,
-    ATTACH_UPROBE, UPROBE_TYPES,
+    bpftime_config, maps, register_attach_locked, return_if, some_or_return, with_attach_writer,
+    with_callback_context, Addr as Ptr, Attach, AttachGuard, Bss, Callback, Dispatch, HelperList,
+    Points, ATTACH_UPROBE, UPROBE_TYPES,
 };
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
@@ -39,7 +40,12 @@ fn manager() -> Option<&'static Manager> {
     unsafe { (*MANAGER.0 .0.get()).as_ref() }
 }
 
-#[allow(unsafe_code)]
+impl UprobeRead for Frida {
+    fn read_uprobe(arg: Option<u32>) -> Option<u64> {
+        entry::uprobe(arg)
+    }
+}
+
 impl Attach for Frida {
     #[cfg(target_os = "macos")]
     fn parse(&self, arg: &CStr) -> Result<usize, i32> {
@@ -55,6 +61,7 @@ impl Attach for Frida {
     fn detach(&self, g: &mut AttachGuard, id: i32) -> i32 {
         manager().map_or(-2, |m| m.disarm(g, id))
     }
+    #[allow(unsafe_code)]
     fn destroy(&self, g: &mut AttachGuard, close: bool) {
         return_if!(!close);
         let _ = unsafe { (*self.0 .0.get()).take() }.map(|m| m.clear(g, None));
@@ -62,8 +69,8 @@ impl Attach for Frida {
     fn flags(&self) -> u8 {
         ATTACH_UPROBE
     }
-    fn uprobe(&self, arg: Option<u32>) -> Option<u64> {
-        entry::uprobe(arg)
+    fn helpers(&self) -> HelperList {
+        Self::HELPERS
     }
     fn stack(&self, frames: &mut [u64]) -> Option<i32> {
         manager().map(|m| m.stack(frames) as i32)
@@ -73,13 +80,16 @@ impl Attach for Frida {
 #[export_name = "bpftime_frida_uprobe_register"]
 #[allow(unsafe_code)]
 pub extern "C" fn register(ctx: Ptr) -> i32 {
-    let slot = unsafe { &mut *MANAGER.0 .0.get() };
-    return_if!(slot.is_some(), -17);
     let fuzzy = unsafe { (*bpftime_config()).enable_frida_fuzzy_backtracer };
-    *slot = Some(Manager::new(fuzzy));
-    let rc = register_attach(ctx, &UPROBE_TYPES, &MANAGER);
-    let _ = (rc < 0).then(|| *slot = None);
-    rc
+    let (status, _rollback) = with_attach_writer(|guard| {
+        let slot = unsafe { &mut *MANAGER.0 .0.get() };
+        return_if!(slot.is_some(), (-17, None));
+        *slot = Some(Manager::new(fuzzy));
+        let rc = register_attach_locked(guard, ctx, &UPROBE_TYPES, &MANAGER);
+        (rc, if rc < 0 { slot.take() } else { None })
+    })
+    .unwrap_or((-16, None));
+    status
 }
 
 impl Manager {

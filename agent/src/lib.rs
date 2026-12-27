@@ -4,12 +4,8 @@
 #[cfg(feature = "bpftime_kernel_user_map")]
 use bpftime_kernel_user_map as _;
 
-#[cfg(feature = "cuda")]
-use bpftime_nv_attach_impl::{bpftime_cuda_factory, set_late_ptx};
 use bpftime_runtime::{Addr as Ptr, Str as Args};
 use bpftime_runtime::{ACTIVE_PRELOAD_PID as ACTIVE, *};
-#[cfg(target_os = "linux")]
-use bpftime_syscall_trace::*;
 use core::ffi::{c_void, CStr};
 use core::ptr::{null_mut, NonNull};
 use core::sync::atomic::{Ordering::*, *};
@@ -18,16 +14,6 @@ mod loader;
 use loader::*;
 
 static CTX: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
-
-fn uninstantiated(buf: &mut [u8; 64], n: i32) -> &[u8] {
-    let (mut d, mut len) = (core::fmt::NumBuffer::new(), 0);
-    let (a, b) = ("Attach finished with ", " handler(s) not instantiated");
-    for s in [a, n.format_into(&mut d), b] {
-        some_or_return!(buf.get_mut(len..len + s.len()), &[]).copy_from_slice(s.as_bytes());
-        len += s.len();
-    }
-    &buf[..len]
-}
 
 fn filtered(deny: &[u8], allow: &[u8], argv: &[u8], exe: &[u8]) -> bool {
     let exe = exe.strip_suffix(b" (deleted)").unwrap_or(exe);
@@ -38,12 +24,6 @@ fn filtered(deny: &[u8], allow: &[u8], argv: &[u8], exe: &[u8]) -> bool {
             .any(|t| !t.is_empty() && names.contains(&t))
     };
     matches(deny) || !allow.is_empty() && !matches(allow)
-}
-
-// The first force_reinit wins. Apply overrides only after admission.
-fn values<'a>(args: &'a [u8], key: &'static [u8]) -> impl Iterator<Item = &'a [u8]> {
-    args.split(|b| matches!(b, b';' | b' ' | b'\t'))
-        .filter_map(|s| s.strip_prefix(key))
 }
 
 #[test]
