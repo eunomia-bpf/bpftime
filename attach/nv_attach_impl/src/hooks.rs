@@ -159,8 +159,8 @@ mod imp {
                 let cfg = HookConfig {
                     entry: true,
                     leave: spec.2,
-                    replace: false,
                     flags: IH_LIVE,
+                    ..HookConfig::default()
                 };
                 match unsafe { Hook::attach(addr, spec, cfg) } {
                     Ok(h) => hooks.hooks.push(h),
@@ -233,16 +233,8 @@ mod imp {
                 ARGS.with(|s| s.borrow_mut().push([a(0), img, nm]));
             }
             10 => {
-                let (func, g, b, st) = (a(0), a(1) as u64, a(3) as u64, a(7));
-                let d = [
-                    g as u32,
-                    (g >> 32) as u32,
-                    a(2) as u32,
-                    b as u32,
-                    (b >> 32) as u32,
-                    a(4) as u32,
-                    a(6) as u32,
-                ];
+                let (func, g, b, st) = (a(0), a(1), a(3), a(7));
+                let d = [g, g >> 32, a(2), b, b >> 32, a(4), a(6)].map(|v| v as u32);
                 return runtime::read_symbol(func, |r, sym| {
                     let cap = device::output(|p| unsafe { cudaStreamIsCapturing(st, p) });
                     return_if!(cap.is_some_and(|s| s != 0), None);
