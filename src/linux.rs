@@ -147,12 +147,12 @@ fn with_proc<T>(path: &CStr, read: impl FnOnce(usize) -> Result<T>) -> Result<T>
 /// Stream `/proc/*` lines through bounded 512B+512B stack buffers,
 /// retrying `EINTR` and skipping overlong path tails past the prefix buffer.
 fn each_line(path: &CStr, visit: impl FnMut(&[u8], bool) -> Result<bool>) -> Result<()> {
-    let read = |fd| {
-        move |b: &mut [u8; 512]| unsafe {
-            sys(Sys::Read, [fd, b.as_mut_ptr() as usize, 512, 0, 0, 0])
-        }
-    };
-    with_proc(path, |fd| each_line_read(read(fd), visit))
+    with_proc(path, |fd| {
+        each_line_read(
+            |b| unsafe { sys(Sys::Read, [fd, b.as_mut_ptr() as usize, 512, 0, 0, 0]) },
+            visit,
+        )
+    })
 }
 
 fn each_line_read(
@@ -228,19 +228,22 @@ pub unsafe fn perms(addr: usize, len: usize) -> Result<usize> {
     found.ok_or(abi::EOPNOTSUPP)
 }
 
-pub unsafe fn candidates(target: usize, len: usize, page: usize) -> Result<([usize; 64], usize)> {
-    let (mut out, mut n, mut low, mut cov) = ([0; 64], 0, 0, target);
+pub unsafe fn candidates(target: usize, len: usize, page: usize) -> Result<super::Cands> {
+    let (mut out, mut n, mut low, mut cov, mut rx) = ([0; 64], 0, 0, target, (target, target));
     let end = target.checked_add(len).ok_or(abi::EOPNOTSUPP)?;
     each_line(c"/proc/self/maps", |line, _| {
         if let Some((a, z, p)) = maps::parse_line(line) {
             cov = maps::cover(cov, end, a, z, p, abi::RX);
+            if p == abi::RX && a <= target && target < z {
+                rx = (a, z);
+            }
             n = layout::candidate(&mut out, n, target, page, ARM, low, a);
             low = layout::larger(low, z);
         }
         Ok(false)
     })?;
     ensure!(target < end && cov == end, abi::EOPNOTSUPP);
-    Ok((out, n))
+    Ok((out, n, rx))
 }
 
 unsafe fn aux_value(key: usize) -> Result<usize> {

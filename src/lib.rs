@@ -226,12 +226,8 @@ impl<H: Handler<T>, T: Sync + 'static> Hook<H, T> {
     /// - `Handler` callbacks, [`Context::set_override`] values, ABI flags
     ///   (`IH_FAST_ABI`, `IH_INT_ONLY`), `leave` usage, and non-reentrant control-plane
     ///   requirements follow the same contract as [`Hook::attach`].
-    pub unsafe fn attach_got(
-        slot: GotSlot,
-        state: &'static T,
-        cfg: HookConfig,
-    ) -> AttachResult<H, T> {
-        unsafe { Self::open(0, slot.0.get(), state, cfg) }
+    pub unsafe fn attach_got(s: GotSlot, st: &'static T, c: HookConfig) -> AttachResult<H, T> {
+        unsafe { Self::open(0, s.0.get(), st, c) }
     }
     pub fn detach(&self) -> Result<()> {
         checked(unsafe { ih_detach(self.0.get() as Handle) })
@@ -272,22 +268,17 @@ static RETURN_SITES: [AtomicPtr<Site>; registry::CAPACITY] =
 struct Control(AtomicBool, UnsafeCell<registry::Registry>);
 unsafe impl Sync for Control {}
 static CONTROL: Control = Control(AtomicBool::new(false), UnsafeCell::new(registry::INITIAL));
-struct SlotGuard(());
-impl SlotGuard {
-    fn get(&mut self) -> &mut registry::Registry {
-        unsafe { &mut *CONTROL.1.get() }
-    }
-}
+struct SlotGuard;
 impl Drop for SlotGuard {
     fn drop(&mut self) {
         CONTROL.0.store(false, Release);
     }
 }
-fn slots() -> SlotGuard {
+fn slots() -> (SlotGuard, &'static mut registry::Registry) {
     while CONTROL.0.swap(true, Acquire) {
         core::hint::spin_loop();
     }
-    SlotGuard(())
+    (SlotGuard, unsafe { &mut *CONTROL.1.get() })
 }
 fn set_return(index: usize, site: *mut Site) {
     if let Some(slot) = RETURN_SITES.get(index) {
@@ -307,11 +298,11 @@ unsafe fn attach(target: usize, got: usize, opts: *const Options, out: *mut Hand
     // SAFETY: `out` and `opts` are validated non-null and owned by the caller.
     let o = unsafe { (*out = ptr::null_mut(), &*opts).1 };
     let plan = lifecycle::plan(target, o.flags, got != 0, ARM).map_err(errno)?;
-    let mut slots = slots();
-    let (index, _) = slots.get().plan(target, got).map_err(errno)?;
+    let (_g, reg) = slots();
+    let (index, _) = reg.plan(target, got).map_err(errno)?;
     let site = unsafe { prepare(target, o, got, plan)? };
     let drop = |_: &_| unsafe { release(site) };
-    let id = slots.get().reserve(site as usize, target, got);
+    let id = reg.reserve(site as usize, target, got);
     let id = id.inspect_err(drop).map_err(errno)?;
     // Serialized reserve repeats the same plan. A pending return pins this slot.
     // SAFETY: `site` is exclusively owned before publication.
@@ -325,7 +316,7 @@ unsafe fn attach(target: usize, got: usize, opts: *const Options, out: *mut Hand
         s.enabled.store(state as usize, Release);
         unsafe { *out = id as Handle };
     } else {
-        slots.get().take(id).map_err(errno)?;
+        reg.take(id).map_err(errno)?;
         set_return(index, ptr::null_mut());
         unsafe { release(site) };
     }
@@ -333,14 +324,14 @@ unsafe fn attach(target: usize, got: usize, opts: *const Options, out: *mut Hand
 }
 
 unsafe fn toggle(handle: Handle, event: Option<Event>) -> Result<i32> {
-    let mut slots = slots();
-    let (_, e) = slots.get().find(handle as usize).map_err(errno)?;
+    let (_g, reg) = slots();
+    let (_, e) = reg.find(handle as usize).map_err(errno)?;
     // SAFETY: `slots` lock serializes reclamation against concurrent control calls.
     let s = unsafe { &*(e.site as *const Site) };
     let next = lifecycle::toggle(s.enabled.load(Acquire), event, s.active.load(Acquire))?;
     if next == State::Reclaimed {
         checked(unsafe { change(s, true)? })?;
-        let site = slots.get().take(handle as usize).map_err(errno)?;
+        let site = reg.take(handle as usize).map_err(errno)?;
         s.enabled.store(next as usize, Release);
         set_return(s.index as usize, ptr::null_mut());
         unsafe { release(site as *mut Site) };
@@ -468,10 +459,7 @@ unsafe fn commit_text(
             unsafe { (*(s.target as *const AtomicU16)).store(engine::hotpatch::JUMP, SeqCst) };
         }
     }
-    unsafe {
-        vm.flush(p.at, p.at + p.len);
-        Ok(vm.protect(rx))
-    }
+    unsafe { (vm.flush(p.at, p.at + p.len), Ok(vm.protect(rx))).1 }
 }
 
 #[no_mangle]
@@ -562,9 +550,9 @@ pub unsafe extern "C" fn ih_resolve_return_pc(pc: usize, min_sp: usize, c: *mut 
 
 #[no_mangle]
 pub unsafe extern "C" fn ih_set_leave(handle: Handle, leave: Option<Callback>) -> i32 {
+    let (_g, reg) = slots();
     let go = || {
-        let mut slots = slots();
-        let (_, e) = slots.get().find(handle as usize).map_err(errno)?;
+        let (_, e) = reg.find(handle as usize).map_err(errno)?;
         unsafe { check_leave(leave)? };
         let f = leave.map_or(ptr::null_mut(), |f| f as *mut ());
         unsafe { (*(e.site as *const Site)).leave.store(f, Release) };
@@ -586,16 +574,28 @@ unsafe fn page_size() -> Result<usize> {
     layout::valid_page(p).then_some(p).ok_or(abi::EOPNOTSUPP)
 }
 
-unsafe fn alloc_site_pages(plan: &Plan, page: usize) -> Result<(usize, *mut Site)> {
-    let (cand, n) = unsafe { os::candidates(plan.start, plan.window, page)? };
+type Cands = ([usize; 64], usize, (usize, usize));
+unsafe fn alloc_site_pages(plan: &Plan, page: usize) -> Result<(usize, *mut Site, (usize, usize))> {
+    let (cand, n, rx) = unsafe { os::candidates(plan.start, plan.window, page)? };
     let ok = |a| unsafe { os::map(a, page, true) }.ok();
     let code = cand.into_iter().take(n).find_map(ok).ok_or(abi::ENOMEM)?;
     let drop = |_: &_| unsafe { os::unmap(code, page) };
     let data = unsafe { os::map(0, page, false) }.inspect_err(drop)?;
-    Ok((code, data as *mut Site))
+    Ok((code, data as *mut Site, rx))
 }
 
-unsafe fn prepare(target: usize, o: &Options, got_slot: usize, plan: Plan) -> Result<*mut Site> {
+fn auto_frame(t: usize, rx: (usize, usize), p: &mut Plan) {
+    let lo = t.saturating_sub(65536).max(rx.0);
+    let b = unsafe { from_raw_parts(lo as *const u8, t.saturating_add(65536).min(rx.1) - lo) };
+    p.stack_frame = engine::stack_args::register_only(b, t - lo, ARM);
+}
+
+unsafe fn prepare(
+    target: usize,
+    o: &Options,
+    got_slot: usize,
+    mut plan: Plan,
+) -> Result<*mut Site> {
     #[cfg(target_arch = "x86_64")]
     {
         let c = core::arch::x86_64::__cpuid(1);
@@ -603,27 +603,27 @@ unsafe fn prepare(target: usize, o: &Options, got_slot: usize, plan: Plan) -> Re
         IH_XSAVE_MASK.store(abi::xsave_mask(c.ecx, xcr0.unwrap_or(0)), Release);
     }
     unsafe { check_leave(o.leave)? };
+    let relro = got_slot != 0 && unsafe { pointer_perms(got_slot)? };
+    let page = unsafe { page_size()? };
+    if got_slot == 0 {
+        protection(target, 1, abi::RW, page)?;
+    }
+    let (vm, (code, s, rx)) = (os::vm()?, unsafe { alloc_site_pages(&plan, page)? });
+    if !plan.stack_frame && got_slot == 0 {
+        auto_frame(target, rx, &mut plan);
+    }
+    let mut off = abi::RETURN_PC;
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    let off = if plan.stack_frame {
-        abi::RETURN_PC
-    } else {
-        unsafe { ih_return_offset() }
-    };
-    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-    let off = abi::RETURN_PC;
+    if !plan.stack_frame {
+        off = unsafe { ih_return_offset() };
+    }
     let (a, b, c) = (ih_stack_return, ih_stack_fast_return, ih_stack_int_return);
     let base = if plan.stack_frame {
         dispatcher!(plan.mode, a, b, c)
     } else {
         dispatcher!(plan.mode, ih_return, ih_fast_return, ih_int_return)
     };
-    let bias = if plan.stack_frame { 0 } else { bias(off) };
-    let relro = got_slot != 0 && unsafe { pointer_perms(got_slot)? };
-    let page = unsafe { page_size()? };
-    if got_slot == 0 {
-        protection(target, 1, abi::RW, page)?;
-    }
-    let (vm, (code, s)) = (os::vm()?, unsafe { alloc_site_pages(&plan, page)? });
+    let bias = usize::from(!plan.stack_frame) * bias(off);
     // SAFETY: `s` points to a fresh page-aligned anonymous RW allocation.
     unsafe {
         s.write(Site {
@@ -691,13 +691,13 @@ unsafe extern "C" fn ih_dispatch(site: *mut Site, r: *mut [u64; 16]) -> usize {
     abi::intel_context(c, *regs, sp as u64, site.is_null());
     let carrier = &mut regs[abi::X86_CARRIER];
     let dest = unsafe { route(site, c, sp as *mut usize, carrier, &mut sf) };
-    let Some(dest) = dest else {
+    let ov = ih_override as *const () as usize;
+    if dest.is_none() {
         regs[abi::X86_RESULT] = c.override_value;
-        return ih_override as *const () as usize;
-    };
-    if abi::is_stack_return(site as usize) {
-        return ih_override as *const () as usize;
     }
+    let Some(dest) = dest.filter(|_| !abi::is_stack_return(site as usize)) else {
+        return ov;
+    };
     if sf[0] != 0 {
         // SAFETY: `[sp - 24..sp)` lies inside the 128-byte SysV red zone reserved by `ih_entry`.
         unsafe { ((sp - 8) as *mut u64).write(regs[9]) };
@@ -725,8 +725,10 @@ unsafe extern "C" fn ih_dispatch_fast(
     #[cfg(target_arch = "aarch64")] out: *mut [usize; 2],
 ) -> abi::Transfer {
     let (mut storage, mut sf) = (MaybeUninit::uninit(), [0usize; 2]);
-    let c = unsafe { context(&mut storage) };
-    let e = !abi::is_return(s as usize);
+    let (c, e) = (
+        unsafe { context(&mut storage) },
+        !abi::is_return(s as usize),
+    );
     let sr = abi::is_stack_return(s as usize);
     let vec = ARM && e && unsafe { (*s).plan.mode } == IH_FAST_ABI;
     let (n, index, _) = abi::fast_frame(ARM, e, vec);
@@ -891,14 +893,8 @@ unsafe extern "C" fn ih_dispatch(site: *mut Site, r: *mut abi::Registers) -> abi
     }
     let (ov, mut carrier) = (ih_override as *const () as usize, 0);
     let dest = match dest {
-        None => {
-            regs.x[0] = c.override_value;
-            ov
-        }
-        Some(d) if abi::is_return(site as usize) => {
-            regs.x[30] = d as u64;
-            ov
-        }
+        None => (regs.x[0] = c.override_value, ov).1,
+        Some(d) if abi::is_return(site as usize) => (regs.x[30] = d as u64, ov).1,
         Some(_) if sf[0] != 0 => {
             // SAFETY: `[sp - 16]` is the unused stub x30 spill slot above `ih_entry`'s frame.
             unsafe { ((sp - 16) as *mut usize).write(sf[0]) };

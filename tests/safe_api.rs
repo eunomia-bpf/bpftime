@@ -398,3 +398,77 @@ fn safe_concurrent_control_plane() {
         w.join().unwrap();
     }
 }
+
+#[inline(never)]
+extern "C" fn stack_args_target(
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+    e: u64,
+    f: u64,
+    g: u64,
+    h: u64,
+    i: u64,
+    j: u64,
+) -> u64 {
+    std::hint::black_box(
+        a.wrapping_add(b)
+            .wrapping_add(c)
+            .wrapping_add(d)
+            .wrapping_add(e)
+            .wrapping_add(f)
+            .wrapping_add(g.wrapping_mul(10))
+            .wrapping_add(h.wrapping_mul(100))
+            .wrapping_add(i.wrapping_mul(1000))
+            .wrapping_add(j.wrapping_mul(10000)),
+    )
+}
+
+#[test]
+fn auto_stack_frame_preserves_stack_args_and_unwind() {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let reg_fn = [
+            0x55, 0x48, 0x89, 0xe5, 0x48, 0x89, 0xf8, 0x48, 0x01, 0xf0, 0x5d, 0xc3,
+        ];
+        assert!(verihook::engine::stack_args::register_only(
+            &reg_fn, 0, false
+        ));
+        let stack_fn = [0x48, 0x8b, 0x44, 0x24, 0x08, 0xc3];
+        assert!(!verihook::engine::stack_args::register_only(
+            &stack_fn, 0, false
+        ));
+        let fp_stack_fn = [0x55, 0x48, 0x89, 0xe5, 0x48, 0x8b, 0x45, 0x10, 0x5d, 0xc3];
+        assert!(!verihook::engine::stack_args::register_only(
+            &fp_stack_fn,
+            0,
+            false
+        ));
+    }
+    static STACK_STATE: ProbeState = ProbeState::new(u64::MAX);
+    let cfg = HookConfig {
+        entry: true,
+        leave: true,
+        flags: ATTACH_FLAGS,
+        ..HookConfig::default()
+    };
+    let hook = unsafe {
+        Hook::<FullHandler, ProbeState>::attach(
+            stack_args_target as *const () as usize,
+            &STACK_STATE,
+            cfg,
+        )
+    }
+    .unwrap_or_else(|(_, e)| panic!("stack_args_target attach failed: {e}"));
+    let expected = 1 + 2 + 3 + 4 + 5 + 6 + 70 + 800 + 9000 + 100000;
+    let out = black_box(stack_args_target(1, 2, 3, 4, 5, 6, 7, 8, 9, 10));
+    assert_eq!(out, expected);
+    assert_eq!(STACK_STATE.entries.load(Relaxed), 1);
+    assert_eq!(STACK_STATE.leaves.load(Relaxed), 1);
+    assert_eq!(STACK_STATE.last_retval.load(Relaxed), expected);
+    safe_ops::detach(&hook).unwrap();
+    if let Err((_, rc)) = unsafe { hook.reclaim_quiescent() } {
+        panic!("stack_args_target reclaim failed: {rc}");
+    }
+}

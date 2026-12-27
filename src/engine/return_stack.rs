@@ -117,12 +117,19 @@ impl Frames {
     }
 
     #[inline(always)]
-    pub fn peek_top(&self, depth: usize) -> Option<(u16, usize)> {
-        if depth == 0 || depth > CAPACITY {
-            return None;
+    fn record(&self, i: usize) -> Record {
+        Record {
+            site: self.indices[i],
+            pc: self.returns[i],
+            carrier: self.previous[i],
+            sp: self.stack[i],
         }
-        let i = depth - 1;
-        Some((self.indices[i], self.stack[i]))
+    }
+    #[inline(always)]
+    pub fn peek_top(&self, depth: usize) -> Option<(u16, usize)> {
+        (1..=CAPACITY)
+            .contains(&depth)
+            .then(|| (self.indices[depth - 1], self.stack[depth - 1]))
     }
 
     #[inline(always)]
@@ -143,13 +150,7 @@ impl Frames {
             Action::Return => true,
             Action::Prune => false,
         };
-        let record = Record {
-            site: self.indices[i],
-            pc: self.returns[i],
-            carrier: self.previous[i],
-            sp: saved,
-        };
-        Some((record, resume))
+        Some((self.record(i), resume))
     }
 
     /// Inspect pending frame `index` below `limit` if its saved SP satisfies
@@ -163,28 +164,15 @@ impl Frames {
         min_sp: usize,
         matched_sp: Option<usize>,
     ) -> Peek {
-        if index >= limit || limit > CAPACITY {
+        if index >= limit || index >= CAPACITY || limit > CAPACITY {
             return Peek::Stop;
         }
         let sp = self.stack[index];
         match matched_sp {
-            Some(exact) => {
-                if sp != exact {
-                    return Peek::Stop;
-                }
-            }
-            None => {
-                if sp < min_sp {
-                    return Peek::Skip;
-                }
-            }
+            Some(exact) if sp != exact => Peek::Stop,
+            None if sp < min_sp => Peek::Skip,
+            _ => Peek::Frame(self.record(index)),
         }
-        Peek::Frame(Record {
-            site: self.indices[index],
-            pc: self.returns[index],
-            carrier: self.previous[index],
-            sp,
-        })
     }
 }
 
@@ -199,21 +187,15 @@ pub const ENTRY_GUARD: usize = usize::MAX;
 /// and `depth - 1` during `leave` (`2 <= guard < ENTRY_GUARD`).
 #[inline(always)]
 pub fn pending_depth(guard: usize, depth: usize) -> usize {
-    if guard <= 1 || depth == 0 || depth > CAPACITY {
+    if guard <= 1 || !(1..=CAPACITY).contains(&depth) {
         0
-    } else if guard == ENTRY_GUARD {
-        depth
     } else {
-        depth - 1
+        depth - usize::from(guard != ENTRY_GUARD)
     }
 }
 
 /// Zero offset places the return on the boundary immediately after the
 /// ordinary FDE. Otherwise the signal FDE needs the exact call-site PC.
 pub fn bias(offset: usize) -> usize {
-    if offset == 0 {
-        0
-    } else {
-        1
-    }
+    usize::from(offset != 0)
 }

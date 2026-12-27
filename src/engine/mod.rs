@@ -3,6 +3,7 @@
 
 pub mod aarch64;
 pub mod return_stack;
+pub mod stack_args;
 pub mod x86;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

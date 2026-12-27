@@ -91,6 +91,7 @@ static void resolve_entry(ih_context *c, void *user) {
     if (res_entered == 3) {
         uintptr_t fp1 = frame_pointer(c);
         uintptr_t fp0 = ((uintptr_t *)fp1)[0];
+        if (((uintptr_t *)fp0)[1] == res_callers[1]) fp0 = ((uintptr_t *)fp0)[0];
         uintptr_t raw1 = ((uintptr_t *)fp1)[1];
         uintptr_t raw0 = ((uintptr_t *)fp0)[1];
         assert(raw1 != res_callers[1] && raw0 != res_callers[0]);
@@ -126,6 +127,7 @@ static void resolve_leave(ih_context *c, void *user) {
     if (res_left == 0) {
         uintptr_t fp1 = frame_pointer(c);
         uintptr_t fp0 = ((uintptr_t *)fp1)[0];
+        if (((uintptr_t *)fp0)[1] == res_callers[1]) fp0 = ((uintptr_t *)fp0)[0];
         uintptr_t raw1 = ((uintptr_t *)fp1)[1];
         uintptr_t raw0 = ((uintptr_t *)fp0)[1];
         assert(raw1 != res_callers[1] && raw0 != res_callers[0]);
