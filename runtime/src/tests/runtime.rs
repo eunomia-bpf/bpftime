@@ -687,6 +687,14 @@ fn tail_call_error_logs_failing_target_and_keeps_preexec_fallback() {
         assert!(rc < 0, "expected runtime fault from target, got rc={rc}");
         assert_eq!(caller.exec_error_logged.load(Relaxed), 0);
         assert_eq!(bad.exec_error_logged.load(Relaxed), 1);
+        let mut logs = [LogRecord::EMPTY; 16];
+        let n = drain_logs(&mut logs);
+        assert!(
+            logs[..n]
+                .iter()
+                .any(|r| { r.level == 4 && r.data[..r.len as usize].starts_with(b"uBPF error:") }),
+            "expected uBPF runtime diagnostic to be routed into LogRing"
+        );
         unsafe {
             bpftime_rs_prog_unload(&mut caller, true);
             bpftime_rs_prog_unload(&mut bad, true);

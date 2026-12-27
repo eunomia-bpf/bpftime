@@ -30,12 +30,10 @@ pub(crate) unsafe fn poll_ringbuf(fd: i32, ctx: Ptr, cb: Option<RingbufFetchCb>)
     ring_view(fd).consume(ctx, cb)
 }
 pub fn bpftime_ready(fd: i32) -> bool {
-    if let Some(sw) = unsafe { bpftime_perf_data(fd).as_ref() } {
-        return sw
-            .ring()
-            .is_some_and(|r| r.head.load(Acquire) != r.tail.load(Acquire));
+    match unsafe { bpftime_perf_data(fd).as_ref() }.and_then(PerfData::ring) {
+        Some(r) => r.head.load(Acquire) != r.tail.load(Acquire),
+        None => ring_view(fd).consume(core::ptr::null_mut(), None) > 0,
     }
-    ring_view(fd).consume(core::ptr::null_mut(), None) > 0
 }
 
 pub use crate::shm::perf::{perf_mapping, PerfData, PerfMapping};
@@ -43,9 +41,7 @@ pub fn bpftime_perf_data(fd: i32) -> *mut PerfData {
     get(fd, 4).and_then(Handler::perf).unwrap_or_default()
 }
 pub(crate) fn perf_set_enabled(enabled: Option<&AtomicBool>, value: bool) -> i32 {
-    let flag = some_or_return!(enabled, INVALID);
-    flag.store(value, Release);
-    0
+    enabled.map_or(INVALID, |flag| (flag.store(value, Release), 0).1)
 }
 pub fn configure_perf(fd: i32, period: u64, freq: bool, pid: i32, on: bool) -> i32 {
     let h = some_or_return!(get(fd, 4), INVALID);
@@ -69,6 +65,7 @@ pub(crate) static LOG_RING: AtomicPtr<LogRing> = AtomicPtr::new(core::ptr::null_
 // Pair unbind and the reader/writer check with active ring access in one total order.
 static DRAINS: AtomicU64 = AtomicU64::new(0);
 pub(crate) fn bind_log_ring(ring: *mut LogRing) -> bool {
+    bpftime_vm::set_error_log(|msg| with_log_ring(|r| _ = r.push(4, msg)));
     LOG_RING.store(ring, Ordering::SeqCst);
     DRAINS.load(Ordering::SeqCst) == 0
 }
