@@ -29,7 +29,8 @@ fn main() {
         let mut cmd = std::process::Command::new(&cc);
         bpftime_build::native::run(cmd.arg(src).args(flags).arg("-o").arg(path));
     };
-    build("agent_dlopen_helper", &["-ldl", "-Wl,-rpath,$ORIGIN"]);
+    let helper = ["-ldl", "-pthread", "-Wl,-rpath,$ORIGIN"];
+    build("agent_dlopen_helper", &helper);
     build("agent_dlopen_target", &["-shared", "-fPIC"]);
     build("transformer_pthread_key_helper", &["-pthread"]);
 }

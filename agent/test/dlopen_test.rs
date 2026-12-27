@@ -204,6 +204,36 @@ fn unmapped_probe_preserves_active_links() {
 }
 
 #[test]
+fn pid_scoped_probes() {
+    let _session = session();
+    let mut first = Helper::launch();
+    let mut second = Helper::launch();
+    first.step(b'l');
+    second.step(b'l');
+    for (counter, pid) in [(A, first.0.id()), (B, second.0.id())] {
+        counter.create(2);
+        with_symbol(TARGET, c"bpftime_dlopen_target_func", |addr| {
+            let (path, offset) = module(addr);
+            counter.link(unsafe {
+                bpftime_uprobe_create(-1, pid as i32, path.as_ptr(), offset, false, 0)
+            });
+        });
+    }
+    first.step(b'r');
+    second.step(b'r');
+    first.step(b'c');
+    assert_eq!((A.hits(), B.hits()), (1, 0));
+    second.step(b'c');
+    assert_eq!((A.hits(), B.hits()), (1, 1));
+    first.step(b't');
+    assert_eq!((A.hits(), B.hits()), (2, 1));
+    second.step(b't');
+    assert_eq!((A.hits(), B.hits()), (2, 2));
+    first.finish();
+    second.finish();
+}
+
+#[test]
 fn link_registered_after_startup() {
     let _session = session();
     A.attach("libc.so.6", c"getpgid");
