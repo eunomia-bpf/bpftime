@@ -126,24 +126,17 @@ fn log_rotation_locks_the_new_generation() {
     fs::remove_dir_all(dir).unwrap();
 }
 
-fn configured(v: Option<OsString>, d: impl Into<OsString>) -> OsString {
-    v.filter(|t| !t.is_empty()).unwrap_or_else(|| d.into())
-}
-
 #[test]
 fn default_log_output() {
     let path = env::temp_dir().join(format!("bpftime-default-log-{}", std::process::id()));
     // A concurrent fork can keep the lock alive until exec.
     let mut file = LogFile::EMPTY;
     file.setup(path.as_os_str().as_bytes()).unwrap();
-    for value in [None, Some(OsString::new())] {
-        assert_eq!(configured(value.clone(), "console"), "console");
-        assert_eq!(configured(value, path.to_str().unwrap()), path);
+    for _ in 0..2 {
         file.write_file(b"fallback\n").unwrap();
     }
     assert_eq!(fs::read(&path).unwrap(), b"fallback\nfallback\n");
     fs::remove_file(&path).unwrap();
-    assert_eq!(configured(Some(path.clone().into()), "console"), path);
 }
 
 #[cfg(all(target_os = "linux", frida))]
@@ -174,4 +167,21 @@ fn bootstrap_has_no_stdio_imports() {
             s
         );
     }
+}
+
+#[test]
+fn rocm_feature_gate() {
+    let dir = env::temp_dir().join(format!("bpftime-rocm-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let lib = dir.join(format!("libbpftime-agent{}", env::consts::DLL_SUFFIX));
+    fs::write(lib, b"").unwrap();
+    let d = dir.to_str().unwrap();
+    let sh = r#"test "$BPFTIME_ROCM_ATTACH" = 1 && case "$ROCP_TOOL_LIBRARIES" in *libbpftime-agent*) ;; *) exit 2;; esac"#;
+    let raw = ["-i", d, "start", "--rocm", "/bin/sh", "-c", sh];
+    let res = run(parse(&raw.map(OsString::from)).unwrap(), true);
+    fs::remove_dir_all(&dir).unwrap();
+    let want = cfg!(feature = "rocm")
+        .then_some(0)
+        .ok_or_else(|| "--rocm needs BPFTIME_ENABLE_ROCM_ATTACH=ON".into());
+    assert_eq!(res, want);
 }

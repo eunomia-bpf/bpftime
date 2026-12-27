@@ -33,8 +33,6 @@ mod frida;
 mod trace;
 #[cfg(frida)]
 use frida::attach;
-#[cfg(all(frida, target_os = "linux", target_arch = "x86_64"))]
-use frida::static_loader;
 
 type CliResult<T> = Result<T, String>;
 type Exit = CliResult<i32>;
@@ -92,11 +90,8 @@ fn resolve_lib(install: &Path, name: &str) -> CliResult<PathBuf> {
         "agent/libbpftime-agent",
         "syscall-server/libbpftime-syscall-server",
     ];
-    if cfg!(target_os = "linux") {
-        for b in env::current_exe()
-            .iter()
-            .flat_map(|e| e.ancestors().skip(1).take(6))
-        {
+    if let Some(Ok(exe)) = cfg!(target_os = "linux").then(env::current_exe) {
+        for b in exe.ancestors().skip(1).take(6) {
             let p = b.join(dir).join(&file);
             if p.exists() && pair.iter().all(|r| b.join(format!("{r}{suf}")).exists()) {
                 log!(LOG_INFO, "Using {name} from build tree: {}", p.display());
@@ -261,8 +256,7 @@ fn parse(input: &[OsString]) -> CliResult<Options<'_>> {
                 };
                 o.vars.push((k, v));
             }
-            ("", "--install-location") if no_home => o.install = Some(req()?.into()),
-            ("", "--install-location") if end => return Err(format!("Too few arguments: {key}")),
+            ("", "--install-location") if no_home || end => o.install = Some(req()?.into()),
             ("", "--install-location") => o.install = val().map(Into::into),
             ("start" | "attach", "--enable-syscall-trace") => o.syscall = true,
             ("start", "--rocm") => o.rocm = true,
@@ -287,11 +281,14 @@ fn run(mut o: Options<'_>, had_input: bool) -> Exit {
         _ = io::stdout().write_all(t.as_bytes());
         return Ok(0);
     }
-    match (sub, o.pid, o.args.is_empty()) {
-        ("attach", None, _) => return Err("PID: missing argument".into()),
-        ("detach", _, false) => return Err("Extra arguments".into()),
-        _ => {}
-    }
+    let err = match (sub, o.pid, o.args.is_empty()) {
+        ("attach", None, _) => "PID: missing argument",
+        ("detach", _, false) => "Extra arguments",
+        _ if o.rocm && o.syscall => "--rocm and --enable-syscall-trace conflict",
+        _ if o.rocm && !cfg!(feature = "rocm") => "--rocm needs BPFTIME_ENABLE_ROCM_ATTACH=ON",
+        _ => "",
+    };
+    return_if!(!err.is_empty(), Err(err.into()));
     let home = var_os("HOME").map(default_install);
     let install = o.install.or(home).ok_or("-i: required")?;
     let lib = |n| resolve_lib(&install, n);
@@ -304,10 +301,6 @@ fn run(mut o: Options<'_>, had_input: bool) -> Exit {
         "trace" => {
             pid = trace::target(pid, o.comm)?;
             (lib("syscall-server")?, lib("agent")?)
-        }
-        _ if o.rocm && o.syscall => return Err("--rocm and --enable-syscall-trace conflict".into()),
-        _ if o.rocm && !cfg!(rocm) => {
-            return Err("--rocm needs BPFTIME_ENABLE_ROCM_ATTACH=ON".into())
         }
         _ if o.syscall => (lib("agent-transformer")?, lib("agent")?),
         _ => (lib("agent")?, PathBuf::new()),
@@ -323,8 +316,8 @@ fn run(mut o: Options<'_>, had_input: bool) -> Exit {
     return_if!(sub == "trace", trace::run(pid, keep, &arg, path, cmd));
     #[cfg(all(frida, target_os = "linux", target_arch = "x86_64"))]
     if sub == "load" {
-        if let Some(srv) = static_loader::images(&cmd, &path) {
-            return Ok(static_loader::run(cmd, keep, srv, o.vars));
+        if let Some(srv) = frida::static_loader::images(&cmd, &path) {
+            return Ok(frida::static_loader::run(cmd, keep, srv, o.vars));
         }
     }
     if o.rocm {
