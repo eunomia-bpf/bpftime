@@ -249,7 +249,7 @@ pub(crate) unsafe fn destroy_program(owner: map::Key) {
     let ptr = owner.cast_mut();
     let prog = unsafe { &mut *ptr.cast::<ProgState>() };
     let len = size_of::<ProgState>() + 40 + prog.count * 8;
-    unsafe { rs_prog_unload(prog, true) };
+    rs_prog_unload(prog, true);
     unsafe { sys::shm::munmap(ptr, len) };
 }
 // Snapshot the handler before callbacks can release or reuse its descriptor.
