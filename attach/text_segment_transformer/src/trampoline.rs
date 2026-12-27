@@ -78,23 +78,35 @@ core::arch::global_asm!(
     movq bpftime_vfork_return_ip@gottpoff(%rip), %rcx
     jmp *%fs:(%rcx)
     # Seed a fresh child stack with the original continuation.
+    handle_clone3:
+    testq %rdi, %rdi
+    jz syscall_addr
+    cmpq $56, %rsi
+    jb syscall_addr
+    movq 40(%rdi), %rcx
+    testq %rcx, %rcx
+    jz syscall_addr
+    movq 48(%rdi), %r11
+    subq $8, %r11
+    jb syscall_addr
+    addq %r11, %rcx
+    jb syscall_addr
+    movq %r11, 48(%rdi)
+    testq %r11, %r11
+    jz 2f
+    movq (%rsp), %r11
+    movq %r11, (%rcx)
+    2: syscall
+    testq %rax, %rax
+    jz 1f
+    addq $8, 48(%rdi)
+    1: ret
     handle_clone:
     testq %rsi, %rsi
     jz syscall_addr
     movq (%rsp), %r11
     subq $8, %rsi
     movq %r11, (%rsi)
-    jmp syscall_addr
-    handle_clone3:
-    movq 40(%rdi), %rcx
-    testq %rcx, %rcx
-    jz syscall_addr
-    cmpq $8, 48(%rdi)
-    jb syscall_addr
-    subq $8, 48(%rdi)
-    addq 48(%rdi), %rcx
-    movq (%rsp), %r11
-    movq %r11, (%rcx)
 
     # A changed child stack cannot return through a Rust call frame.
     .globl syscall_addr
