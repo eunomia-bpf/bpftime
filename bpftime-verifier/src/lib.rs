@@ -3,7 +3,7 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 use std::cell::RefCell;
 use std::collections::{BTreeMap, TryReserveError};
-use std::ffi::{c_char, c_void, CStr, CString};
+use std::ffi::{c_char, CStr, CString};
 use std::{mem::MaybeUninit, ptr, slice};
 
 #[repr(C)]
@@ -106,17 +106,6 @@ extern "C" fn bpftime_helper_proto(
     })
 }
 
-#[no_mangle]
-#[allow(unsafe_code)]
-unsafe extern "C" fn bpftime_verifier_error(out: &mut String, data: *const u8, len: usize) -> bool {
-    if data.is_null() || len == 0 {
-        out.clear();
-        return false;
-    }
-    *out = String::from_utf8_lossy(unsafe { slice::from_raw_parts(data, len) }).into_owned();
-    false
-}
-
 type MapLookup = unsafe extern "C" fn(i32, *mut [u32; 4]) -> bool;
 
 extern "C" {
@@ -127,20 +116,17 @@ extern "C" {
         maps: *const MapDescriptor,
         count: usize,
         lookup: Option<MapLookup>,
-        error: *mut c_void,
-    ) -> bool;
+    ) -> *const c_char;
 }
 
-#[allow(unsafe_code)]
 pub fn verify(code: &[u64], section: &CStr) -> Result<(), String> {
-    let bytes =
-        unsafe { slice::from_raw_parts(code.as_ptr().cast(), core::mem::size_of_val(code)) };
-    verify_with(bytes, section, None)
+    let bytes: Vec<u8> = code.iter().flat_map(|w| w.to_ne_bytes()).collect();
+    verify_with(&bytes, section, None)
 }
 
 #[allow(unsafe_code)]
 fn verify_with(code: &[u8], section: &CStr, lookup: Option<MapLookup>) -> Result<(), String> {
-    if code.is_empty() || code.len() % 8 != 0 {
+    if code.is_empty() {
         return Err("Empty program".into());
     }
     let prefixes = ["uprobe", "uretprobe", "kprobe/", "kretprobe/", "tracepoint"];
@@ -149,14 +135,35 @@ fn verify_with(code: &[u8], section: &CStr, lookup: Option<MapLookup>) -> Result
         let name = section.to_string_lossy();
         return Err(format!("Unsupported section by bpftime: {name}"));
     }
-    let mut error = String::new();
-    let out = ptr::from_mut(&mut error).cast();
     let (ptr, len, sec) = (code.as_ptr(), code.len() / 8, section.as_ptr());
-    let ok = MAPS.with_borrow(|m| {
+    let err = MAPS.with_borrow(|m| {
         // Native bpftime policy; `lookup` resolves decoded map fds when supplied.
-        unsafe { bpftime_prevail(ptr, len, sec, m.as_ptr(), m.len(), lookup, out) }
+        unsafe { bpftime_prevail(ptr, len, sec, m.as_ptr(), m.len(), lookup) }
     });
-    ok.then_some(()).ok_or(error)
+    if err.is_null() {
+        return Ok(());
+    }
+    let msg = unsafe { CStr::from_ptr(err) };
+    Err(msg.to_string_lossy().into_owned())
+}
+
+fn load_helpers(next: impl Fn(u32, usize, bool, &mut i32) -> Option<Option<CString>>) {
+    use Argument::{Anything, ReadableOrNull, Unused};
+    set_helpers((1..=3).flat_map(|group| {
+        let next = &next;
+        (0..).map_while(move |i| {
+            let mut id = 0;
+            let prototype = next(group, i, group == 3, &mut id)?.map(|name| Prototype {
+                name,
+                result: Return::Integer,
+                args: match id {
+                    1000 => [Anything, ReadableOrNull, Unused, Unused, Unused],
+                    _ => [ReadableOrNull, Unused, Unused, Unused, Unused],
+                },
+            });
+            Some((id, prototype))
+        })
+    }));
 }
 
 // Preload callbacks and instruction bytes are borrowed for this call only.
@@ -170,30 +177,16 @@ unsafe extern "C" fn bpftime_verify_program(
     map: MapLookup,
     report: unsafe extern "C" fn(*const u8, usize),
 ) -> bool {
-    use Argument::{Anything, ReadableOrNull, Unused};
     if code.is_null() || section.is_null() || n > isize::MAX as usize / 8 {
         return false;
     }
-    set_helpers((1..=3).flat_map(|group| {
-        (0..).map_while(move |i| {
-            let mut id = 0;
-            let name = unsafe { helper(group, i, &mut id) };
-            (!name.is_null()).then_some(())?;
-            let prototype = (group == 3).then(|| Prototype {
-                name: unsafe { CStr::from_ptr(name) }.to_owned(),
-                result: Return::Integer,
-                args: match id {
-                    1000 => [Anything, ReadableOrNull, Unused, Unused, Unused],
-                    _ => [ReadableOrNull, Unused, Unused, Unused, Unused],
-                },
-            });
-            Some((id, prototype))
-        })
-    }));
+    load_helpers(|g, i, named, id| {
+        let p = unsafe { helper(g, i, id) };
+        (!p.is_null()).then(|| named.then(|| unsafe { CStr::from_ptr(p) }.to_owned()))
+    });
     let code = unsafe { slice::from_raw_parts(code, n * 8) };
-    let section = unsafe { CStr::from_ptr(section) };
-    verify_with(code, section, Some(map))
-        .inspect_err(|err| unsafe { report(err.as_ptr(), err.len()) })
+    verify_with(code, unsafe { CStr::from_ptr(section) }, Some(map))
+        .inspect_err(|e| unsafe { report(e.as_ptr(), e.len()) })
         .is_ok()
 }
 
