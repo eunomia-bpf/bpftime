@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT
 #![no_std]
 use bpftime_runtime::{
-    bpftime_config, register_attach, return_if, with_attach_writer, Attach, AttachGuard, Bss,
-    Callback, Dispatch, Points, ATTACH_UPROBE, UPROBE_TYPES,
+    bpftime_config, maps, register_attach, return_if, some_or_return, with_attach_writer,
+    with_callback_context, Addr as Ptr, Attach, AttachGuard, Bss, Callback, Dispatch, Points,
+    ATTACH_UPROBE, UPROBE_TYPES,
 };
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
@@ -13,18 +14,14 @@ use bpftime_attach_common::uprobe as platform;
 pub use platform::{is_module_mapped, parse};
 #[allow(unsafe_code)]
 mod entry;
-use bpftime_runtime::Addr as Ptr;
 #[cfg(target_os = "macos")]
 use core::ffi::CStr;
 use core::ptr::{null_mut, NonNull};
-use entry::Object;
+use entry::{Hooks, Object};
+const ENTRY: i32 = UPROBE_TYPES[0];
+const LEAVE: i32 = UPROBE_TYPES[1];
 const OVERRIDE: i32 = UPROBE_TYPES[2];
 
-#[derive(Default)]
-struct Hooks {
-    listeners: [Option<Object>; 2],
-    replacement: Option<entry::Handle>,
-}
 pub struct Manager {
     tracer: Option<Object>,
     gum: Object,
@@ -38,10 +35,8 @@ struct Frida(Bss<Option<Manager>>);
 static MANAGER: Frida = Frida(Bss::new(None));
 
 #[allow(unsafe_code)]
-impl Frida {
-    fn get(&self) -> Option<&Manager> {
-        unsafe { (*self.0 .0.get()).as_ref() }
-    }
+fn manager() -> Option<&'static Manager> {
+    unsafe { (*MANAGER.0 .0.get()).as_ref() }
 }
 
 #[allow(unsafe_code)]
@@ -55,15 +50,15 @@ impl Attach for Frida {
         platform::is_module_mapped(module)
     }
     fn attach(&self, g: &mut AttachGuard, cb: Callback, pc: usize, ty: i32) -> Result<i32, i32> {
-        self.get().ok_or(-22)?.arm(g, pc as Ptr, ty, cb)
+        manager().ok_or(-22)?.arm(g, pc as Ptr, ty, cb)
     }
     fn detach(&self, g: &mut AttachGuard, id: i32) -> i32 {
-        self.get().map_or(-2, |m| m.disarm(g, id))
+        manager().map_or(-2, |m| m.disarm(g, id))
     }
     fn destroy(&self, g: &mut AttachGuard, close: bool) {
         return_if!(!close);
-        if let Some(mut m) = unsafe { (*self.0 .0.get()).take() } {
-            m.clear_all(g);
+        if let Some(m) = unsafe { (*self.0 .0.get()).take() } {
+            let _ = m.clear(g, None);
         }
     }
     fn flags(&self) -> u8 {
@@ -73,7 +68,7 @@ impl Attach for Frida {
         entry::uprobe(arg)
     }
     fn stack(&self, frames: &mut [u64]) -> Option<i32> {
-        self.get().map(|m| m.stack(frames) as i32)
+        manager().map(|m| m.stack(frames) as i32)
     }
 }
 
@@ -82,15 +77,8 @@ impl Attach for Frida {
 pub extern "C" fn register(ctx: Ptr) -> i32 {
     let slot = unsafe { &mut *MANAGER.0 .0.get() };
     return_if!(slot.is_some(), -17);
-    let manager = Manager::new(unsafe { (*bpftime_config()).enable_frida_fuzzy_backtracer });
-    // Probe PROCMAP_QUERY before late attachment can leak ENOTTY.
-    #[cfg(target_os = "linux")]
-    unsafe {
-        entry::gum_memory_query_protection(register as *const () as Ptr, &mut 0);
-        #[cfg(target_arch = "aarch64")]
-        entry::gum_module_registry_obtain();
-    }
-    *slot = Some(manager);
+    let fuzzy = unsafe { (*bpftime_config()).enable_frida_fuzzy_backtracer };
+    *slot = Some(Manager::new(fuzzy));
     let rc = register_attach(ctx, &UPROBE_TYPES, &MANAGER);
     if rc < 0 {
         *slot = None;
@@ -98,14 +86,11 @@ pub extern "C" fn register(ctx: Ptr) -> i32 {
     rc
 }
 
-#[allow(unsafe_code)]
 impl Manager {
     fn arm(&self, g: &mut AttachGuard, addr: Ptr, ty: i32, cb: Callback) -> Result<i32, i32> {
         return_if!(addr.is_null(), Err(-22));
-        return_if!(
-            !UPROBE_TYPES.contains(&ty),
-            Err(if cfg!(target_os = "macos") { -45 } else { -95 })
-        );
+        let unsup = if cfg!(target_os = "macos") { -45 } else { -95 };
+        return_if!(!UPROBE_TYPES.contains(&ty), Err(unsup));
         self.points
             .attach(g, (addr as usize, 0), ty, cb, |h, d, prev| {
                 if let Some(p) = prev {
@@ -117,8 +102,7 @@ impl Manager {
     }
     fn disarm(&self, g: &mut AttachGuard, id: i32) -> i32 {
         self.points.detach(g, id, |h, ty, last| {
-            h.disarm(self.gum.0, (!last).then_some(ty));
-            0
+            h.disarm(self.gum.0, (!last).then_some(ty))
         })
     }
     pub fn attach(&mut self, addr: Ptr, ty: i32, cb: Callback) -> Result<i32, i32> {
@@ -129,22 +113,11 @@ impl Manager {
         (rc == 0).then_some(()).ok_or(rc)
     }
     pub fn detach_address(&mut self, addr: Ptr) -> Result<(), i32> {
-        with_attach_writer(|g| unsafe {
-            self.points
-                .clear(g, Some(addr as usize), |h| h.disarm(self.gum.0, None))
-        })
-        .unwrap_or(Err(-16))
-    }
-    fn clear_all(&mut self, g: &mut AttachGuard) {
-        let _ = unsafe { self.points.clear(g, None, |h| h.disarm(self.gum.0, None)) };
-        if unsafe { entry::gum_interceptor_flush(self.gum.0) } != 0 {
-            unsafe { self.points.reclaim(g) };
-        }
+        with_attach_writer(|g| self.clear(g, Some(addr as usize))).unwrap_or(Err(-16))
     }
 }
-#[allow(unsafe_code)]
 impl Drop for Manager {
     fn drop(&mut self) {
-        let _ = with_attach_writer(|g| self.clear_all(g));
+        let _ = with_attach_writer(|g| self.clear(g, None));
     }
 }
