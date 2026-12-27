@@ -52,16 +52,13 @@ fn dlopen_hook(ctx: Ptr, arm: bool) {
     static HOOKS: [AtomicI32; 3] = [const { AtomicI32::new(0) }; 3];
     static EPOCH: AtomicUsize = AtomicUsize::new(0);
     fn on_dlopen(phase: usize, _: &mut [u8]) -> Result<u64, i32> {
-        let fire = phase == 4 || {
-            let state = some_or_return!(unsafe { helper_tls().as_mut() }, Ok(0));
-            let (ep, raw) = (EPOCH.load(Acquire) & MASK, state.dlopen_state);
-            let st = if raw >> SHIFT == ep { raw & MASK } else { 0 };
-            let steps = [st | 1, (st << 1) & MASK, (st >> 1) & !1];
-            let &next = some_or_return!(steps.get(phase.wrapping_sub(1)), Ok(0));
-            state.dlopen_state = (ep << SHIFT) | next;
-            phase == 3 && (st & 2) != 0 && next == 0
-        };
-        if fire && ACTIVE.load(Acquire) == getpid() {
+        let state = some_or_return!(unsafe { helper_tls().as_mut() }, Ok(0));
+        let (ep, raw) = (EPOCH.load(Acquire) & MASK, state.dlopen_state);
+        let st = if raw >> SHIFT == ep { raw & MASK } else { 0 };
+        let steps = [st | 1, (st << 1) & MASK, (st >> 1) & !1];
+        let &next = some_or_return!(steps.get(phase.wrapping_sub(1)), Ok(0));
+        state.dlopen_state = (ep << SHIFT) | next;
+        if phase == 3 && (st & 2) != 0 && next == 0 && ACTIVE.load(Acquire) == getpid() {
             // Nested dlopen calls hit STATE == UPDATING and return BUSY immediately.
             run(UPDATING, || {
                 return_if!(ACTIVE.load(Acquire) != getpid(), 0);
@@ -85,14 +82,12 @@ fn dlopen_hook(ctx: Ptr, arm: bool) {
             .map(|h| unsafe { dlsym(h, s.as_ptr()) })
             .find(|p| !p.is_null())
     };
-    let open = some_or_return!(find(c"dlopen"));
     // Hook _dl_catch_exception instead of dlopen return so dlopen sees the real
-    // caller return address ($ORIGIN). Track per-thread nesting to ignore dlsym.
-    let specs: &[_] = match find(c"_dl_catch_exception") {
-        Some(c) => &[(open, 6, 1), (c, 6, 2), (c, 7, 3)],
-        None => &[(open, 7, 4)],
-    };
-    for (slot, &(target, ty, phase)) in HOOKS.iter().zip(specs) {
+    // caller return address ($ORIGIN). Track per-thread nesting to ignore dlsym,
+    // and fail closed when _dl_catch_exception is unavailable.
+    let (open, catch) = some_or_return!(find(c"dlopen").zip(find(c"_dl_catch_exception")));
+    let specs = [(open, 6, 1), (catch, 6, 2), (catch, 7, 3)];
+    for (slot, (target, ty, phase)) in HOOKS.iter().zip(specs) {
         let id = attach_callback(ctx, ty, target as usize, Callback::Fn(on_dlopen, phase));
         return_if!(id < 0, disarm());
         slot.store(id + 1, Release);
