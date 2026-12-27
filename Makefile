@@ -2,7 +2,7 @@ PREFIX ?= $(HOME)/.bpftime
 OUT := $(abspath $(or $(CARGO_TARGET_DIR),target))
 TARGET := $(OUT)/release
 FLAGS := --locked --offline $(if $(FEATURES),--features $(FEATURES))
-PROGRAMS := bpftime bpftimetool libbpftime-agent.so libbpftime-syscall-server.so libbpftime-agent-transformer.so
+PROGRAMS := bpftime libbpftime-agent.so libbpftime-syscall-server.so libbpftime-agent-transformer.so
 comma := ,
 features := $(subst $(comma), ,$(FEATURES))
 backends := $(filter verifier llvm-aot,$(features))
@@ -18,6 +18,7 @@ ifneq ($(filter cuda,$(features)),)
 else
 	+cargo build $(mode) $(FLAGS)
 endif
+	ln -sf bpftime $(OUT)/$(if $(mode),release,debug)/bpftimetool
 ifneq ($(backends),)
 	+cargo build $(mode) --manifest-path syscall-server/aot/Cargo.toml --target-dir $(OUT) --locked --offline --features "$(backends)"
 endif
@@ -26,6 +27,7 @@ test: deps
 install: release
 	install -d $(DESTDIR)$(PREFIX)
 	install -m755 $(addprefix $(TARGET)/,$(PROGRAMS)) $(DESTDIR)$(PREFIX)/
+	ln -sf bpftime $(DESTDIR)$(PREFIX)/bpftimetool
 clean:
 	cargo clean
 deps:

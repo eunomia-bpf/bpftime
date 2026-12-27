@@ -13,11 +13,6 @@ name = "bpftime"
 path = "src/main.rs"
 required-features = ["cli"]
 
-[[bin]]
-name = "bpftimetool"
-path = "src/bin/bpftimetool.rs"
-required-features = ["cli"]
-
 [[test]]
 name = "cli"
 path = "tests/cli_test.rs"

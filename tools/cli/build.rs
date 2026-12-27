@@ -4,8 +4,7 @@ use std::env::{var, var_os};
 use std::process::Command;
 
 fn main() {
-    // Keep CUDA/frida-gum linking isolated to bpftimetool so bpftime never clashes with frida-core.
-    bpftime_build::cuda::link_bin("bpftimetool");
+    bpftime_build::cuda::link_bin("bpftime");
     let arch = var("CARGO_CFG_TARGET_ARCH").unwrap();
     if arch == "riscv64" {
         return;

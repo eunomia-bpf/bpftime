@@ -10,11 +10,9 @@ cargo := cargo build --locked --offline --release
 CXXFLAGS += -O2 -std=c++20 -fPIC
 
 .PHONY: all test
-all: $(core) $(obj)/libfrida-gum.a
+all: $(core)
 $(obj):
 	mkdir -p $@
-$(obj)/libfrida-gum.a: $(wildcard $(root)/third_party/frida/frida-gum-devkit-*-linux-$(shell uname -m | sed s/aarch64/arm64/).tar.xz) | $(obj)
-	tar xmf $< -C $(obj)
 
 $(obj)/compiler.o: pass/compiler.cpp | $(obj)
 	$(CXX) $(CXXFLAGS) -I$(shell $(LLVM_CONFIG) --includedir) -c $< -o $@
@@ -42,5 +40,5 @@ native-build: all
 	# CUDA 12.1's static PTX compiler crashes when linked with the bundled LLD.
 	+NV_GDRCOPY=$(BPFTIME_ENABLE_GDRCOPY) cargo rustc --locked --offline -p bpftime-nv-attach-impl --profile test --lib -- \
 		--cfg native --emit=link=$(obj)/nv_tests -C linker-features=-lld \
-		$(foreach file,$(core) $(obj)/libfrida-gum.a $(out)/libbpftime_kernel_user_map.a,-C link-arg=$(file)) \
+		$(foreach file,$(core) $(out)/libbpftime_kernel_user_map.a,-C link-arg=$(file)) \
 		$(foreach flag,$(llvm) $(cuda) -l:libnvptxcompiler_static.a -lcuda -lcudart -lstdc++ -lelf -lz -lm -lrt -lgcc_s -lgcc -lc,-C link-arg=$(flag))

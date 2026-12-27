@@ -1,277 +1,28 @@
-//! CUDA registration notifications and process-wide replacement trampolines.
-use crate::{device, elf, gdr::symbol, ptx, runtime, Addr, OnDrop, Str};
-use bpftime_attach_common::{elf::MAGIC, linux::DlHandle};
+//! CUDA registration notifications and process-wide launch/graph hooks via verihook.
+use crate::{device, elf, gdr::symbol, ptx, runtime, Addr, Str};
+use bpftime_attach_common::elf::MAGIC;
 use bpftime_runtime::return_if;
 use std::ffi::CStr;
-use std::ptr::null_mut;
-use std::sync::atomic::{AtomicUsize, Ordering::*};
-
-type Callback = unsafe extern "C" fn(usize, usize);
-extern "C" {
-    fn gum_init_embedded();
-    fn gum_interceptor_obtain() -> usize;
-    fn gum_interceptor_begin_transaction(gum: usize);
-    fn gum_interceptor_end_transaction(gum: usize);
-    fn gum_module_find_global_export_by_name(name: Str) -> usize;
-    fn gum_make_call_listener(
-        on: Callback,
-        off: Option<Callback>,
-        data: usize,
-        destroy: Addr,
-    ) -> usize;
-    fn gum_interceptor_attach(gum: usize, target: usize, listener: usize, options: Addr) -> i32;
-    fn gum_interceptor_detach(gum: usize, listener: usize);
-    fn gum_interceptor_replace(
-        gum: usize,
-        target: usize,
-        hook: usize,
-        orig: &mut usize,
-        opts: Addr,
-    ) -> i32;
-    fn gum_invocation_context_get_nth_argument(ic: usize, n: u32) -> usize;
-    fn gum_invocation_context_get_return_value(ic: usize) -> usize;
-    fn gum_invocation_context_get_listener_invocation_data(ic: usize, len: usize)
-        -> *mut Arguments;
-    fn _frida_g_object_unref(object: usize);
-    fn cudaStreamIsCapturing(stream: usize, status: &mut i32) -> i32;
-}
 
 const UNKNOWN: i32 = 999;
-static ORIGINAL: [AtomicUsize; 11] = [const { AtomicUsize::new(0) }; 11];
-// Derive the original ABI from the replacement, including the argument
-// prefixes that differ between graph operations.
-macro_rules! replacement {
-    ($api:ident => $name:ident $args:tt, $($rest:tt)*) => {
-        extern "C" { pub fn $api $args -> i32; }
-        replacement!($name $args, $($rest)*);
-    };
-    ($name:ident $(<$($i:ident),+>)? ($($arg:ident: $ty:ty),* $(,)?), $call:ident = $slot:expr, $body:block) => {
-        #[allow(unsafe_code)]
-        extern "C" fn $name $(<$(const $i: usize),+>)? ($($arg: $ty),*) -> i32 {
-            let p = ORIGINAL[$slot].load(Acquire);
-            return_if!(p == 0, UNKNOWN);
-            let $call: extern "C" fn($($ty),*) -> i32 = unsafe { std::mem::transmute(p) };
-            $body
-        }
-    };
-}
-
 type GetName = unsafe extern "C" fn(&mut Str, usize) -> i32;
-pub(crate) struct Hooks {
-    pub function_name: Option<GetName>,
-    pub kernel_name: Option<GetName>,
-    gum: usize,
-    listeners: Vec<usize>,
-    _cuda: Option<DlHandle>,
+
+extern "C" {
+    fn cudaStreamIsCapturing(stream: usize, status: &mut i32) -> i32;
+    pub fn cuLaunchKernel(
+        f: usize,
+        gx: u32,
+        gy: u32,
+        gz: u32,
+        bx: u32,
+        by: u32,
+        bz: u32,
+        shared: u32,
+        stream: usize,
+        args: usize,
+        extra: usize,
+    ) -> i32;
 }
-
-#[allow(unsafe_code)]
-impl Hooks {
-    pub(crate) fn install() -> Option<Self> {
-        let notifications = [
-            c"__cudaRegisterFatBinary",
-            c"__cudaRegisterFunction",
-            c"__cudaRegisterVar",
-            c"__cudaRegisterFatBinaryEnd",
-            c"cudaMemcpyToSymbol",
-            c"cudaMemcpyToSymbolAsync",
-            c"cuModuleLoadData",
-            c"cuModuleLoadDataEx",
-            c"cuModuleGetFunction",
-            c"cuModuleUnload",
-        ];
-        let replacements = [
-            (c"cudaLaunchKernel", launch::<0> as *const ()),
-            (c"cudaLaunchKernel_ptsz", launch::<1> as _),
-            (c"cuLaunchKernel", driver as _),
-            (c"cuGraphAddKernelNode", add::<3, 0> as _),
-            (c"cuGraphAddKernelNode_v2", add::<4, 1> as _),
-            (c"cuGraphExecKernelNodeSetParams", exec::<5, 0> as _),
-            (c"cuGraphExecKernelNodeSetParams_v2", exec::<6, 1> as _),
-            (c"cuGraphKernelNodeSetParams", set::<7, 0> as _),
-            (c"cuGraphKernelNodeSetParams_v2", set::<8, 1> as _),
-            (c"cudaMemcpyFromSymbol", from_symbol as _),
-            (c"cudaMemcpyFromSymbolAsync", from_async as _),
-        ];
-        // The interceptor owns each listener until detach. Resolve exports
-        // and install replacements in one transaction on this same handle.
-        // Keep global exports available through detach, including rollback.
-        let cuda = unsafe { DlHandle::open(c"libcuda.so.1", 0x102) };
-        unsafe { gum_init_embedded() };
-        let gum = unsafe { gum_interceptor_obtain() };
-        return_if!(gum == 0, None);
-        let get = |name| unsafe { symbol(null_mut(), name) };
-        let mut hooks = Self {
-            function_name: get(c"cuFuncGetName"),
-            kernel_name: get(c"cuKernelGetName"),
-            gum,
-            listeners: vec![],
-            _cuda: cuda,
-        };
-        let export = |n: &CStr| unsafe { gum_module_find_global_export_by_name(n.as_ptr()) };
-        unsafe { gum_interceptor_begin_transaction(gum) };
-        let _tx = OnDrop(|| unsafe { gum_interceptor_end_transaction(gum) });
-        for (i, name) in notifications.iter().enumerate() {
-            let addr = if i == 0 {
-                unsafe { symbol(-1isize as Addr, name) }.unwrap_or(0)
-            } else {
-                export(name)
-            };
-            if addr == 0 {
-                continue;
-            }
-            let on_leave: Option<Callback> = (i == 0 || i >= 6).then_some(leave);
-            let l = unsafe { gum_make_call_listener(enter, on_leave, i, null_mut()) };
-            return_if!(l == 0, None);
-            hooks.listeners.push(l);
-            return_if!(
-                unsafe { gum_interceptor_attach(gum, addr, l, null_mut()) } != 0,
-                None
-            );
-        }
-        for ((name, func), slot) in replacements.into_iter().zip(&ORIGINAL) {
-            let (addr, mut orig) = (export(name), 0);
-            if slot.load(Acquire) == 0 && addr != 0 {
-                let f = func as usize;
-                if unsafe { gum_interceptor_replace(gum, addr, f, &mut orig, null_mut()) } == 0 {
-                    slot.store(orig, Release);
-                }
-            }
-        }
-        Some(hooks)
-    }
-}
-
-#[allow(unsafe_code)]
-impl Drop for Hooks {
-    fn drop(&mut self) {
-        unsafe { gum_interceptor_begin_transaction(self.gum) };
-        for &l in &self.listeners {
-            unsafe { gum_interceptor_detach(self.gum, l) };
-        }
-        unsafe { gum_interceptor_end_transaction(self.gum) };
-        for &l in &self.listeners {
-            unsafe { _frida_g_object_unref(l) };
-        }
-        unsafe { _frida_g_object_unref(self.gum) };
-    }
-}
-
-type Arguments = [usize; 3];
-
-#[allow(unsafe_code)]
-fn invocation(ic: usize) -> *mut Arguments {
-    unsafe { gum_invocation_context_get_listener_invocation_data(ic, size_of::<Arguments>()) }
-}
-
-#[allow(unsafe_code)]
-extern "C" fn enter(ic: usize, kind: usize) {
-    let arg = |i| unsafe { gum_invocation_context_get_nth_argument(ic, i) };
-    match kind {
-        1 | 2 if arg(3) != 0 => runtime::write(|r| {
-            r.register(
-                arg(0),
-                arg(1),
-                unsafe { CStr::from_ptr(arg(3) as Str) },
-                kind == 2,
-            );
-        }),
-        3 => runtime::write(|r| r.end_registration(arg(0))),
-        4 | 5 => {
-            let stream = (kind == 5).then(|| arg(5));
-            copy_symbol(
-                arg(0),
-                (arg(1) as u64, true),
-                arg(2),
-                arg(3),
-                arg(4) as i32,
-                stream,
-            );
-        }
-        _ => {
-            let p = invocation(ic);
-            return_if!(p.is_null());
-            let image = if matches!(kind, 0 | 9) { 0 } else { arg(1) };
-            let name = if kind == 8 { arg(2) } else { 0 };
-            unsafe { p.write([arg(0), image, name]) };
-        }
-    }
-}
-
-#[allow(unsafe_code)]
-extern "C" fn leave(ic: usize, kind: usize) {
-    // Frida keeps the three words from enter alive through this callback.
-    let (result, p) = (
-        unsafe { gum_invocation_context_get_return_value(ic) },
-        invocation(ic),
-    );
-    return_if!(p.is_null());
-    let [out, image, name] = unsafe { p.read() };
-    return_if!(out == 0);
-    // CUDA owns the image until return. Never read past its mapping.
-    // CUDA may concatenate multiple fat binaries. Bound the walk to the
-    // readable mapping containing the wrapper's data.
-    runtime::write(|r| {
-        let fatbin = |addr| {
-            // SAFETY: `need = 1` bounds the slice to the image's own VMA, kept live by CUDA until return.
-            unsafe { elf::with_mapped(addr, 1, elf::MAX_FATBIN, |b| ptx::extract(elf::fatbin(b))) }
-                .unwrap_or_default()
-        };
-        let ptr = out as *const usize;
-        if kind == 0 {
-            let data = unsafe { ptr.add(1).read_unaligned() };
-            return_if!(result == 0 || data == 0);
-            return r.begin_registration(result, fatbin(data));
-        }
-        return_if!(result as i32 != 0);
-        return_if!(kind == 9, r.driver_unload(out));
-        return_if!(image == 0 || (kind == 8 && name == 0));
-        let handle = unsafe { ptr.read_unaligned() };
-        if kind == 8 {
-            return r.driver_function(image, handle, unsafe { CStr::from_ptr(name as Str) });
-        }
-        const CUBIN: u32 = u32::from_le_bytes(*MAGIC);
-        let sources = match unsafe { (image as *const u32).read_unaligned() } {
-            elf::FATBIN_MAGIC => fatbin(image),
-            CUBIN => ptx::Sources::new(),
-            _ => {
-                let text = unsafe { CStr::from_ptr(image as Str) }.to_bytes();
-                return_if!(ptx::find(text, b".version").is_none());
-                ptx::Sources::from([("module.ptx".into(), text.into())])
-            }
-        };
-        r.driver_load(handle, sources);
-    });
-}
-
-#[derive(Clone, Copy)]
-#[repr(C)]
-struct Dim {
-    x: u32,
-    y: u32,
-    z: u32,
-}
-
-replacement!(launch<I>(func: usize, g: Dim, b: Dim, args: usize, shared: usize, stream: usize), original = I, {
-    runtime::read_symbol(func, |r, symbol| {
-        let capture = device::output(|p| unsafe { cudaStreamIsCapturing(stream, p) });
-        return_if!(capture.is_some_and(|s| s != 0), None);
-        let f = r.host(func, symbol)?;
-        device::ensure_context();
-        let rc = unsafe { cuLaunchKernel(f, g.x, g.y, g.z, b.x, b.y, b.z, shared as u32, stream, args, 0) };
-        (rc == 0).then(|| r.launched(stream, rc))
-    }).unwrap_or_else(|| original(func, g, b, args, shared, stream))
-});
-replacement!(cuLaunchKernel => driver(
-    function: usize, gx: u32, gy: u32, gz: u32, bx: u32, by: u32, bz: u32,
-    shared: u32, stream: usize, args: usize, extra: usize,
-), original = 2, {
-    let call = |p| original(p, gx, gy, gz, bx, by, bz, shared, stream, args, extra);
-    runtime::read_symbol(0, |r, _| {
-        let target = r.driver(function, 0)?;
-        (target != function).then(|| r.launched(stream, call(target)))
-    }).unwrap_or_else(|| call(function))
-});
 
 // The two node layouts share an identical prefix. Only v2 has kern and ctx.
 #[repr(C)]
@@ -285,22 +36,289 @@ struct Node<const E: usize> {
     ctx: [usize; E],
 }
 
-macro_rules! graph_hook {
-    ($name:ident, $($arg:ident),+) => {
-        replacement!($name<I, N>($($arg: usize,)+ p: *const Node<N>), f = I, {
-            let call = |q| f($($arg,)+ q);
-            return_if!(p.is_null(), call(p));
-            runtime::read_symbol(0, |r, _| {
-                let mut node = unsafe { *p };
-                node.func = r.driver(node.func, node.kern.first_mut().map_or(0, std::mem::take))?;
-                Some(call(&node))
-            }).unwrap_or_else(|| call(p))
-        });
-    };
+#[cfg(not(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
+mod imp {
+    use super::GetName;
+    pub(crate) struct Hooks {
+        pub function_name: Option<GetName>,
+        pub kernel_name: Option<GetName>,
+    }
+    impl Hooks {
+        pub(crate) fn install() -> Option<Self> {
+            None
+        }
+    }
 }
-graph_hook!(add, out, g, deps, n);
-graph_hook!(exec, g, node);
-graph_hook!(set, node);
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[allow(unsafe_code)]
+mod imp {
+    use super::*;
+    use bpftime_attach_common::{elf as host, linux::DlHandle};
+    use std::{cell::RefCell, ptr::null_mut};
+    use verihook::{Context, Handler, Hook, HookConfig, IH_LIVE};
+
+    type Spec = (&'static CStr, u8, bool);
+    // Kinds 0..10 are required registration/copy notifications; 10..20 are optional launch/graph hooks.
+    const SPECS: [Spec; 21] = [
+        (c"__cudaRegisterFatBinary", 0, true),
+        (c"__cudaRegisterFunction", 1, false),
+        (c"__cudaRegisterVar", 2, false),
+        (c"__cudaRegisterFatBinaryEnd", 3, false),
+        (c"cudaMemcpyToSymbol", 4, false),
+        (c"cudaMemcpyToSymbolAsync", 5, false),
+        (c"cuModuleLoadData", 6, true),
+        (c"cuModuleLoadDataEx", 7, true),
+        (c"cuModuleGetFunction", 8, true),
+        (c"cuModuleUnload", 9, true),
+        (c"cudaLaunchKernel", 10, false),
+        (c"cudaLaunchKernel_ptsz", 10, false),
+        (c"cuLaunchKernel", 11, false),
+        (c"cuGraphAddKernelNode", 12, false),
+        (c"cuGraphAddKernelNode_v2", 13, false),
+        (c"cuGraphExecKernelNodeSetParams", 14, false),
+        (c"cuGraphExecKernelNodeSetParams_v2", 15, false),
+        (c"cuGraphKernelNodeSetParams", 16, false),
+        (c"cuGraphKernelNodeSetParams_v2", 17, false),
+        (c"cudaMemcpyFromSymbol", 18, false),
+        (c"cudaMemcpyFromSymbolAsync", 19, false),
+    ];
+
+    thread_local! {
+        static ARGS: RefCell<Vec<[usize; 3]>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(crate) struct Hooks {
+        pub function_name: Option<GetName>,
+        pub kernel_name: Option<GetName>,
+        hooks: Vec<Hook<NvHook, Spec>>,
+        _cuda: Option<DlHandle>,
+    }
+
+    struct NvHook;
+
+    // Read the i-th integer/pointer ABI argument across register and stack slots.
+    // On x86-64 [rsp] holds the return address so stack args start at sp+8; on aarch64 at sp+0.
+    pub(super) fn arg(c: &Context, i: usize) -> usize {
+        const REGS: usize = if cfg!(target_arch = "x86_64") { 6 } else { 8 };
+        const BASE: usize = if cfg!(target_arch = "x86_64") { 8 } else { 0 };
+        if i < REGS {
+            return c.args[i] as usize;
+        }
+        unsafe { ((c.sp as usize + BASE + (i - REGS) * 8) as *const usize).read() }
+    }
+
+    fn export(name: &CStr) -> usize {
+        if let Some(addr) = unsafe { symbol::<usize>(null_mut(), name) } {
+            return addr;
+        }
+        // Fall back to already-loaded RTLD_LOCAL objects (e.g. Python CUDA extensions).
+        extern "C" fn scan(m: &host::Module, _: usize, data: Addr) -> i32 {
+            let (name, found) = unsafe { &mut *data.cast::<(&CStr, usize)>() };
+            let p = unsafe { m.name.as_ref().map(|_| CStr::from_ptr(m.name)) }
+                .filter(|p| !p.is_empty());
+            // RTLD_LAZY (1) | RTLD_NOLOAD (4) borrows an already-loaded object.
+            let lib = p.and_then(|p| unsafe { DlHandle::open(p, 5) });
+            let Some(addr) = lib.and_then(|l| unsafe { symbol::<usize>(l.as_raw(), name) }) else {
+                return 0;
+            };
+            *found = addr;
+            1
+        }
+        let mut state = (name, 0usize);
+        unsafe { host::dl_iterate_phdr(scan, (&raw mut state).cast()) };
+        state.1
+    }
+
+    impl Hooks {
+        pub(crate) fn install() -> Option<Self> {
+            // Keep global exports available through detach, including rollback.
+            let cuda = unsafe { DlHandle::open(c"libcuda.so.1", 0x102) };
+            let get = |name| unsafe { symbol(null_mut(), name) };
+            let mut hooks = Self {
+                function_name: get(c"cuFuncGetName"),
+                kernel_name: get(c"cuKernelGetName"),
+                hooks: Vec::new(),
+                _cuda: cuda,
+            };
+            for spec in &SPECS {
+                let addr = if spec.1 == 0 {
+                    unsafe { symbol(-1isize as Addr, spec.0) }.unwrap_or(0)
+                } else {
+                    export(spec.0)
+                };
+                if addr == 0 {
+                    continue;
+                }
+                let cfg = HookConfig {
+                    entry: true,
+                    leave: spec.2,
+                    replace: false,
+                    flags: IH_LIVE,
+                };
+                match unsafe { Hook::attach(addr, spec, cfg) } {
+                    Ok(h) => hooks.hooks.push(h),
+                    Err((partial, rc)) => {
+                        hooks.hooks.extend(partial);
+                        // Duplicate target aliases (e.g. _ptsz) return -EEXIST (-17).
+                        return_if!(spec.1 < 10 && rc != -17, None);
+                    }
+                }
+            }
+            Some(hooks)
+        }
+    }
+
+    impl Drop for Hooks {
+        fn drop(&mut self) {
+            for h in self.hooks.drain(..) {
+                // Leave trampolines mapped: CUDA threads may still hold an active entry/return frame.
+                let _ = h.detach();
+            }
+        }
+    }
+
+    fn launch_driver(f: usize, d: [u32; 7], st: usize, a: usize, ex: usize) -> i32 {
+        // Under verihook ENTRY_GUARD, calling cuLaunchKernel skips on_entry and runs the original.
+        unsafe { cuLaunchKernel(f, d[0], d[1], d[2], d[3], d[4], d[5], d[6], st, a, ex) }
+    }
+
+    fn redirect_graph<const E: usize>(c: &Context, p_arg: usize) -> Option<i32> {
+        type F4<const N: usize> = extern "C" fn(usize, usize, usize, usize, *const Node<N>) -> i32;
+        type F2<const N: usize> = extern "C" fn(usize, usize, *const Node<N>) -> i32;
+        type F1<const N: usize> = extern "C" fn(usize, *const Node<N>) -> i32;
+        let p = arg(c, p_arg) as *const Node<E>;
+        return_if!(p.is_null(), None);
+        runtime::read_symbol(0, |r, _| {
+            let mut node = unsafe { *p };
+            node.func = r.driver(node.func, node.kern.first_mut().map_or(0, std::mem::take))?;
+            let (ip, q, a) = (c.ip as usize, &node as *const Node<E>, |i| arg(c, i));
+            // Under verihook ENTRY_GUARD, calling `c.ip` jumps straight to the original function.
+            Some(match p_arg {
+                4 => {
+                    (unsafe { std::mem::transmute::<usize, F4<E>>(ip) })(a(0), a(1), a(2), a(3), q)
+                }
+                2 => (unsafe { std::mem::transmute::<usize, F2<E>>(ip) })(a(0), a(1), q),
+                _ => (unsafe { std::mem::transmute::<usize, F1<E>>(ip) })(a(0), q),
+            })
+        })
+    }
+
+    fn dispatch_entry(c: &Context, kind: u8) -> Option<i32> {
+        let a = |i| arg(c, i);
+        match kind {
+            1 | 2 if a(3) != 0 => {
+                let s = unsafe { CStr::from_ptr(a(3) as Str) };
+                runtime::write(|r| r.register(a(0), a(1), s, kind == 2));
+            }
+            3 => runtime::write(|r| r.end_registration(a(0))),
+            4 | 5 | 18 | 19 => {
+                let w = kind < 18;
+                let (sym, other) = if w { (a(0), a(1)) } else { (a(1), a(0)) };
+                let s = (kind & 1 == 1).then(|| a(5));
+                let rc = copy_symbol(sym, (other as u64, w), a(2), a(3), a(4) as i32, s);
+                return_if!(!w, rc);
+            }
+            0 | 6..=9 => {
+                let img = if matches!(kind, 0 | 9) { 0 } else { a(1) };
+                let nm = if kind == 8 { a(2) } else { 0 };
+                ARGS.with(|s| s.borrow_mut().push([a(0), img, nm]));
+            }
+            10 => {
+                let (func, g, b, st) = (a(0), a(1) as u64, a(3) as u64, a(7));
+                let d = [
+                    g as u32,
+                    (g >> 32) as u32,
+                    a(2) as u32,
+                    b as u32,
+                    (b >> 32) as u32,
+                    a(4) as u32,
+                    a(6) as u32,
+                ];
+                return runtime::read_symbol(func, |r, sym| {
+                    let cap = device::output(|p| unsafe { cudaStreamIsCapturing(st, p) });
+                    return_if!(cap.is_some_and(|s| s != 0), None);
+                    let f = r.host(func, sym)?;
+                    device::ensure_context();
+                    let rc = launch_driver(f, d, st, a(5), 0);
+                    (rc == 0).then(|| r.launched(st, rc))
+                });
+            }
+            11 => {
+                let (func, st, d) = (a(0), a(8), core::array::from_fn(|i| a(i + 1) as u32));
+                return runtime::read_symbol(0, |r, _| {
+                    let t = r.driver(func, 0)?;
+                    (t != func).then(|| r.launched(st, launch_driver(t, d, st, a(9), a(10))))
+                });
+            }
+            12 | 14 | 16 => return redirect_graph::<0>(c, [4, 2, 1][(kind - 12) as usize / 2]),
+            13 | 15 | 17 => return redirect_graph::<1>(c, [4, 2, 1][(kind - 13) as usize / 2]),
+            _ => {}
+        }
+        None
+    }
+
+    impl Handler<Spec> for NvHook {
+        fn on_entry(c: &mut Context, spec: &'static Spec) {
+            if let Some(rc) = dispatch_entry(c, spec.1) {
+                c.set_override(rc as u64);
+            }
+        }
+
+        fn on_leave(c: &mut Context, spec: &'static Spec) {
+            let Some([out, image, name]) = ARGS.with(|s| s.borrow_mut().pop()) else {
+                return;
+            };
+            return_if!(out == 0);
+            let (kind, result) = (spec.1, c.retval as usize);
+            // CUDA owns the image until return. Never read past its mapping.
+            // CUDA may concatenate multiple fat binaries. Bound the walk to the
+            // readable mapping containing the wrapper's data.
+            runtime::write(|r| {
+                let fatbin = |addr| {
+                    // SAFETY: `need = 1` bounds the slice to the image's own VMA, kept live by CUDA until return.
+                    unsafe {
+                        elf::with_mapped(addr, 1, elf::MAX_FATBIN, |b| ptx::extract(elf::fatbin(b)))
+                    }
+                    .unwrap_or_default()
+                };
+                let ptr = out as *const usize;
+                if kind == 0 {
+                    let data = unsafe { ptr.add(1).read_unaligned() };
+                    return_if!(result == 0 || data == 0);
+                    return r.begin_registration(result, fatbin(data));
+                }
+                return_if!(result as i32 != 0);
+                return_if!(kind == 9, r.driver_unload(out));
+                return_if!(image == 0 || (kind == 8 && name == 0));
+                let handle = unsafe { ptr.read_unaligned() };
+                if kind == 8 {
+                    return r
+                        .driver_function(image, handle, unsafe { CStr::from_ptr(name as Str) });
+                }
+                const CUBIN: u32 = u32::from_le_bytes(*MAGIC);
+                let sources = match unsafe { (image as *const u32).read_unaligned() } {
+                    elf::FATBIN_MAGIC => fatbin(image),
+                    CUBIN => ptx::Sources::new(),
+                    _ => {
+                        let text = unsafe { CStr::from_ptr(image as Str) }.to_bytes();
+                        return_if!(ptx::find(text, b".version").is_none());
+                        ptx::Sources::from([("module.ptx".into(), text.into())])
+                    }
+                };
+                r.driver_load(handle, sources);
+            });
+        }
+    }
+}
+
+pub(crate) use imp::Hooks;
 
 #[allow(unsafe_code)]
 fn copy_symbol(
@@ -325,19 +343,6 @@ fn copy_symbol(
     })
 }
 
-replacement!(
-    from_symbol(dst: usize, sym: usize, n: usize, off: usize, kind: i32),
-    f = 9,
-    {
-        copy_symbol(sym, (dst as u64, false), n, off, kind, None)
-            .unwrap_or_else(|| f(dst, sym, n, off, kind))
-    }
-);
-replacement!(
-    from_async(dst: usize, sym: usize, n: usize, off: usize, kind: i32, stream: usize),
-    f = 10,
-    {
-        copy_symbol(sym, (dst as u64, false), n, off, kind, Some(stream))
-            .unwrap_or_else(|| f(dst, sym, n, off, kind, stream))
-    }
-);
+#[cfg(test)]
+#[path = "tests/hooks.rs"]
+mod tests;

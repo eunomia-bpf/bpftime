@@ -5,7 +5,7 @@ pub fn link() {
     link_for("");
 }
 
-// Scope CUDA/frida-gum link flags to one binary so sibling binaries avoid frida-core clashes.
+// Scope CUDA link flags to the CLI binary so unit test targets avoid heavy driver deps.
 pub fn link_bin(bin: &str) {
     link_for(&format!("-bin={bin}"));
 }
@@ -24,7 +24,7 @@ fn link_for(scope: &str) {
     // Extract the initializer even when maps are used before any CUDA call.
     arg("-Wl,-u,bpftime_nv_init");
     let dir = release.display();
-    for file in ["ptxpass.o", "compiler.o", "libfrida-gum.a"] {
+    for file in ["ptxpass.o", "compiler.o"] {
         let file = format!("{dir}/cuda/{file}");
         println!("cargo:rerun-if-changed={file}");
         arg(&file);
