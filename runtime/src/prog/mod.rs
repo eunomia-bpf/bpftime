@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+pub(crate) mod aot;
 pub(crate) mod audit;
 pub(crate) mod tail;
 pub(crate) mod vm;

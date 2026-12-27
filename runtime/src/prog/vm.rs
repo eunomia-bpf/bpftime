@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 #![allow(unsafe_code)]
 //! Program loading, execution, relocation and async eligibility.
-use super::{audit, instruction_bytes, tail};
+use super::{aot, audit, instruction_bytes, tail};
 use crate::helper::adapters::words as instructions;
 use crate::{helper::algorithms::map_fd, map::Key, *};
 use bpftime_vm::*;
@@ -11,12 +11,13 @@ const UNSUPPORTED: i32 = -sys::ENOTSUP as i32;
 
 record!(ProgState {
     owner: Key, next: Key, name: Name, data: *mut u8, count: usize, vm: Ptr, native: AtomicNative,
+    aot_map: Ptr, aot_len: usize, aot_mask: u64,
     loaded: bool, signal_ready: AtomicBool, aot: bool, fd: i32, async_bits: u8, cuda: bool, rocm: bool,
     exec_error_logged: AtomicU32, ticket: u64, async_cache: AtomicU64,
 });
 pub(crate) type Program = *mut ProgState;
 type AtomicNative = AtomicPtr<c_void>;
-type Native = Option<unsafe extern "C" fn(Ptr, usize) -> u64>;
+pub(super) type Native = Option<bpftime_vm::Entry>;
 impl ProgState {
     fn register_groups(&mut self, enabled: [bool; GROUPS.len()]) {
         let groups = GROUPS.into_iter().zip(enabled).filter(|&(_, on)| on);
@@ -27,6 +28,9 @@ impl ProgState {
 
     pub fn reset(&mut self, aot: bool) {
         self.signal_ready.store(false, Release);
+        if !aot {
+            aot::unload(self);
+        }
         (self.aot, self.async_bits) = (aot, 0);
         self.async_cache.store(0, Relaxed);
     }
@@ -35,7 +39,7 @@ impl ProgState {
         // Only a null pointer or a live VM entry with the C signature is published.
         unsafe { core::mem::transmute::<Ptr, Native>(self.native.load(Acquire)) }
     }
-    fn set_native(&self, entry: Native) {
+    pub(super) fn set_native(&self, entry: Native) {
         self.native
             .store(entry.map_or(null_mut(), |f| f as Ptr), Release);
     }
@@ -151,7 +155,7 @@ pub unsafe fn register_helper(p: &mut ProgState, id: u32, name: Name, func: Ptr)
     rc
 }
 #[cold]
-fn program_error(p: &ProgState, fmt: &CStr, rc: i32, once: bool) -> i32 {
+pub(super) fn program_error(p: &ProgState, fmt: &CStr, rc: i32, once: bool) -> i32 {
     let ring = some_or_return!(unsafe { LOG_RING.load(Acquire).as_ref() }, rc);
     return_if!(once && p.exec_error_logged.swap(1, Relaxed) != 0, rc);
     log_named(ring, 4, fmt, unsafe { name_bytes(p.name) }, rc as u64);
@@ -165,20 +169,13 @@ pub unsafe fn bpftime_init_standalone(p: &mut ProgState) -> Name {
     vm
 }
 
-pub unsafe fn bpftime_rs_prog_aot(p: &mut ProgState, data: Key, len: usize) -> i32 {
-    p.reset(true);
-    let vm = p.vm.cast::<Vm>();
-    let entry = unsafe { vm.as_mut().and_then(|v| v.load_aot_object(data, len)) };
-    p.set_native(entry);
-    p.loaded = entry.is_some();
-    return_if!(p.loaded, 0);
-    program_error(p, c"Program %s AOT load failed", -1, false)
-}
+pub use aot::bpftime_rs_prog_aot;
 pub unsafe fn rs_prog_unload(p: &mut ProgState, destroy: bool) -> i32 {
     p.signal_ready.store(false, Release);
     p.loaded = false;
     return_if!(!destroy && !p.aot && p.native().is_some(), 0);
     p.set_native(None);
+    aot::unload(p);
     if let Some(vm) = unsafe { p.vm.cast::<Vm>().as_mut() } {
         vm.unload();
     }
@@ -227,11 +224,12 @@ pub unsafe fn rs_load(p: Program, signal: bool, backend: Name) -> i32 {
     let bits = {
         let state = unsafe { &*p };
         // AOT also needs an audit of the relocated helper implementations.
-        let bad_aot = signal && state.aot && !vm.aot_signal_safe(signal_safe);
+        let bad_aot = signal && state.aot && !aot::signal_safe(state, vm, signal_safe);
         return_if!(bad_aot, program_error(state, msg, UNSUPPORTED, false));
         let words = unsafe { instructions(state.data, state.count) };
         let (pc, bits) = audit::inspect(words.clone(), signal, |id| {
-            vm.helper(id).is_some_and(|f| !signal || signal_safe(id, f))
+            vm.helper(Some(id))
+                .is_some_and(|(_, f)| !signal || signal_safe(id, f as Ptr))
         });
         if pc < state.count {
             unsafe { log_emit(4, name_bytes(state.name)) };

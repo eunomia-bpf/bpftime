@@ -1,13 +1,12 @@
 // SPDX-License-Identifier: MIT
-use bpftime_vm::{ebpf_create, ebpf_destroy};
+use bpftime_runtime::{
+    bpftime_rs_prog_aot, register_helper, rs_exec, rs_prog_init, rs_prog_unload, ProgState,
+};
 use std::io::{self, Read};
 use std::process::ExitCode;
 
 fn bytes(input: &str) -> Option<Vec<u8>> {
-    input
-        .split_whitespace()
-        .map(|s| u8::from_str_radix(s, 16).ok())
-        .collect()
+    input.split_whitespace().map(|s| u8::from_str_radix(s, 16).ok()).collect()
 }
 
 extern "C" fn noop(_: u64, _: u64, _: u64, _: u64, _: u64) -> u64 {
@@ -24,15 +23,14 @@ fn run() -> Option<u64> {
     }
     let object = bpftime_aot::compiler::compile(&code)?;
     unsafe {
-        let vm = ebpf_create(c"ubpf".as_ptr()).as_mut()?;
-        let result = if vm.register(5, c"ktime_get_ns", noop as *mut _) == 0 {
-            vm.load_aot_object(object.as_ptr(), object.len())
-                .map(|entry| entry(memory.as_mut_ptr().cast(), memory.len()))
-        } else {
-            None
-        };
-        ebpf_destroy(vm);
-        result
+        let mut p: ProgState = core::mem::zeroed();
+        rs_prog_init(&mut p, c"ubpf".as_ptr());
+        let mut out = 0;
+        let ok = register_helper(&mut p, 5, c"ktime_get_ns".as_ptr(), noop as *mut _) == 0
+            && bpftime_rs_prog_aot(&mut p, object.as_ptr(), object.len()) == 0
+            && rs_exec(&p, memory.as_mut_ptr().cast(), memory.len(), &mut out, false, core::ptr::null()) == 0;
+        rs_prog_unload(&mut p, true);
+        ok.then_some(out)
     }
 }
 
