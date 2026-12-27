@@ -3,8 +3,7 @@
 //! Allocation-free x86-64 scan and trampoline slot encoding. Length and safety are
 //! independent: knowing where an instruction ends does not imply it preserves the syscall number.
 
-use crate::trampoline::COUNT;
-
+pub(super) const COUNT: usize = 512;
 pub(super) const SLOT: usize = 16;
 pub(super) const PAGE: usize = 4096;
 pub(super) const LOW_SIZE: usize = (COUNT * SLOT + 12).next_multiple_of(PAGE);
@@ -33,9 +32,7 @@ use Effect::*;
 
 fn decode(code: &[u8]) -> Option<(usize, Effect)> {
     let code = &code[..code.len().min(15)];
-    let mut i = 0;
-    let (mut word, mut addr32, mut f2) = (false, false, false);
-    let mut rex = 0;
+    let (mut i, mut word, mut addr32, mut f2, mut rex) = (0, false, false, false, 0);
     // Only the last REX immediately before the opcode takes effect.
     let lead = loop {
         let b = *code.get(i)?;
@@ -62,11 +59,9 @@ fn decode(code: &[u8]) -> Option<(usize, Effect)> {
         0x62 => (code.get(i)? & 7, 4),
         0xc4 => (code.get(i)? & 31, 3),
         0x8f if code.get(i)? & 31 >= 8 => (code[i] & 31, 3),
-        0x0f => match code.get(i)? {
-            0x38 => (2, 2),
-            0x3a => (3, 2),
-            _ => (1, 1),
-        },
+        0x0f if *code.get(i)? == 0x38 => (2, 2),
+        0x0f if *code.get(i)? == 0x3a => (3, 2),
+        0x0f => (1, 1),
         _ => (0, 0),
     };
     i += extra;
@@ -149,8 +144,7 @@ fn decode(code: &[u8]) -> Option<(usize, Effect)> {
 // Offsets are relative to this window. End the read borrow before either store.
 type Patch = (usize, Option<(usize, u32)>);
 pub(super) fn next_patch(code: &[u8], base: usize, skip: *const u8) -> Option<Patch> {
-    let mut candidate = None;
-    let mut offset = 0;
+    let (mut candidate, mut offset) = (None, 0);
     while offset < code.len() {
         let rest = &code[offset..];
         // Resynchronize on an overlong encoding, never on a truncated tail.
