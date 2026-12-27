@@ -5,18 +5,15 @@ use std::ops::Range;
 pub fn reads(words: &[u64], reg: u64) -> bool {
     // Stop each path at the first write. Both successors of a conditional
     // jump can still observe the incoming value.
-    let mut seen = vec![false; words.len()];
-    let mut todo = vec![0];
+    let (mut seen, mut todo) = (vec![false; words.len()], vec![0]);
     while let Some(pc) = todo.pop() {
         let Some(&word) = words.get(pc) else { continue };
         if std::mem::replace(&mut seen[pc], true) {
             continue;
         }
-        let op = word as u8;
-        let dst = (word >> 8) & 15 == reg;
-        let src = (word >> 12) & 15 == reg;
+        let (op, next) = (word as u8, pc + 1);
+        let (dst, src) = ((word >> 8) & 15 == reg, (word >> 12) & 15 == reg);
         let x = op & 8 != 0 && src;
-        let next = pc + 1;
         let (read, stop) = match op & 7 {
             4 | 7 => (x || dst && op & 0xf0 != 0xb0, dst),
             0 if op == 0x18 => (false, dst),
@@ -29,11 +26,12 @@ pub fn reads(words: &[u64], reg: u64) -> bool {
             class => {
                 // Only an unconditional JMP32 stores the displacement in imm.
                 let jump = op & 0xf0 == 0;
-                let delta = match (class, jump) {
-                    (6, true) => (word >> 32) as i32,
-                    _ => (word >> 16) as i16 as i32,
+                let d = if class == 6 && jump {
+                    (word >> 32) as i32
+                } else {
+                    word as i32 >> 16
                 };
-                todo.push(next.wrapping_add_signed(delta as isize));
+                todo.push(next.wrapping_add_signed(d as isize));
                 (!jump && (dst || x), jump)
             }
         };
@@ -52,27 +50,23 @@ fn in_comment(prefix: &str) -> bool {
 }
 
 pub fn kernel(ptx: &str, name: &str) -> Option<Range<usize>> {
-    if name.is_empty() {
-        return None;
-    }
+    (!name.is_empty()).then_some(())?;
     let (i, params) = ptx.match_indices(".entry").find_map(|(i, _)| {
         let tail = &ptx[i + 6..];
         let params = tail.trim_start().strip_prefix(name)?.trim_start();
         (tail.starts_with(char::is_whitespace) && params.starts_with('(') && !in_comment(&ptx[..i]))
             .then_some((i, params))
     })?;
-    let visible = ptx[..i].trim_end().strip_suffix(".visible");
-    let start = visible.map_or(i, str::len);
+    let head = ptx[..i].trim_end();
+    let start = head.strip_suffix(".visible").map_or(i, str::len);
     let body = params.split_once(')')?.1;
     // Match the closing brace, ignoring braces in comments.
     let mut depth = 0usize;
     for (pos, brace) in body.match_indices(['{', '}']) {
-        if in_comment(&body[..pos]) {
-            continue;
-        }
-        match brace {
-            "{" => depth += 1,
-            "}" if depth == 1 => return Some(start..ptx.len() - body.len() + pos + 1),
+        match (in_comment(&body[..pos]), brace) {
+            (true, _) => continue,
+            (_, "{") => depth += 1,
+            (_, "}") if depth == 1 => return Some(start..ptx.len() - body.len() + pos + 1),
             _ => depth = depth.checked_sub(1)?,
         }
     }
@@ -85,12 +79,10 @@ fn returns(body: &str, name: &str) -> String {
     let mut last = 0;
     for (end, _) in body.match_indices(';') {
         let inst = &body[..end];
-        let Some(prefix) = inst
+        let p = inst
             .strip_suffix("ret")
-            .or_else(|| inst.strip_suffix("exit"))
-        else {
-            continue;
-        };
+            .or_else(|| inst.strip_suffix("exit"));
+        let Some(prefix) = p else { continue };
         if prefix.ends_with(ident) || prefix.ends_with(['%', '@']) || in_comment(prefix) {
             continue;
         }
@@ -128,27 +120,23 @@ fn memory(line: &str) -> Option<()> {
 
 pub fn compile(words: &[u64], sm: &CStr, name: &CStr, sites: &str) -> Option<String> {
     use llvmbpf_compiler::{emit_llvm_ir_with_options, Options};
-
     // Device helpers take map fds. Other pseudo loads need device addresses.
-    if words.iter().any(|w| w & 0xff == 0x18 && (w >> 12) & 15 > 1) {
-        return None;
-    }
+    (!words.iter().any(|w| w & 0xff == 0x18 && (w >> 12) & 15 > 1)).then_some(())?;
     extern "C" fn map_fd(_: u8, id: u32) -> u64 {
         id.into()
     }
-    let options = Options {
+    let opt = Options {
         resolve_lddw: Some(map_fd),
         context_only: true,
         ..Default::default()
     };
-    let bytes: Vec<_> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
-    let ir = CString::new(emit_llvm_ir_with_options(&bytes, &options)?).ok()?;
+    let bytes: Vec<_> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let ir = CString::new(emit_llvm_ir_with_options(&bytes, &opt)?).ok()?;
     emit(&ir, sm, name, sites)
 }
 
 pub fn process(id: usize, input: &str, target: &str, words: &[u64]) -> Option<(String, bool)> {
-    let mut ptx = input.to_owned();
-    let mut sites = String::new();
+    let (mut ptx, mut sites) = (input.to_owned(), String::new());
     let name = match id {
         0 if words.is_empty() => return Some((ptx, false)),
         0 => format!("__probe_func__{target}"),
@@ -156,20 +144,14 @@ pub fn process(id: usize, input: &str, target: &str, words: &[u64]) -> Option<(S
         2 => "__memcapture__".into(),
         _ => return None,
     };
-    let mut patched = false;
     if id == 0 {
         for op in ["call", "call.uni"] {
-            let pattern = format!("{op} __bpftime_cuda__kernel_trace");
-            if ptx.contains(&pattern) {
-                ptx = ptx.replace(&pattern, &format!("{op} {name}"));
-                patched = true;
-            }
+            let pat = format!("{op} __bpftime_cuda__kernel_trace");
+            ptx = ptx.replace(&pat, &format!("{op} {name}"));
         }
     }
     if id == 2 {
-        let text = reads(words, 1);
-        let mut body = String::with_capacity(ptx.len());
-        let mut count = 0;
+        let (text, mut body, mut count) = (reads(words, 1), String::with_capacity(ptx.len()), 0);
         for line in ptx.split_terminator('\n') {
             let _ = writeln!(body, "{line}");
             if memory(line).is_some() {
@@ -183,7 +165,7 @@ pub fn process(id: usize, input: &str, target: &str, words: &[u64]) -> Option<(S
             return Some((ptx, false));
         }
         ptx = body;
-    } else if !patched {
+    } else if ptx == input {
         let Some(range) = kernel(&ptx, target) else {
             return Some((ptx, false));
         };
@@ -192,8 +174,7 @@ pub fn process(id: usize, input: &str, target: &str, words: &[u64]) -> Option<(S
             let at = i + usize::from(ptx[i..].starts_with('\n'));
             ptx.insert_str(at, &format!("\n    call {name};\n"));
         } else {
-            let body = returns(&ptx[range.clone()], &name);
-            ptx.replace_range(range, &body);
+            ptx.replace_range(range.clone(), &returns(&ptx[range], &name));
         }
     }
     let func = compile(words, c"sm_61", &CString::new(name).ok()?, &sites)?;

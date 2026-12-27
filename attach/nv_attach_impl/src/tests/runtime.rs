@@ -3,8 +3,8 @@ use super::*;
 #[test]
 fn second_probe_preserves_driver_modules_and_functions() {
     let mut session = Session::default();
-    let mut probes = Probes::new();
-    let probe = |kernel: &str| passes::Probe {
+    let mut probes = ptx::Probes::new();
+    let probe = |kernel: &str| ptx::Probe {
         program: c"probe".to_owned(),
         kernels: vec![kernel.into()],
         words: vec![],
@@ -12,21 +12,21 @@ fn second_probe_preserves_driver_modules_and_functions() {
     };
     session.add_probe(&mut probes, 1, probe("k"));
     session.loaded = true;
-    session.driver_modules.insert(10, vec![Module { raw: 11 }]);
+    session.driver_modules.insert(10, vec![Module(11)]);
     session.driver_functions.insert(20, (10, Some(21)));
     session.add_probe(&mut probes, 2, probe("other"));
     assert_eq!(probes.len(), 2);
     assert!(!session.loaded);
-    assert_eq!(session.driver_modules[&10][0].raw, 11);
+    assert_eq!(session.driver_modules[&10][0].0, 11);
     assert_eq!(session.driver_functions[&20], (10, Some(21)));
 }
 
 #[test]
 fn reports_only_unpatched_probe_kernels() {
-    let mut probes = Probes::new();
+    let mut probes = ptx::Probes::new();
     probes.insert(
         1,
-        passes::Probe {
+        ptx::Probe {
             program: c"probe".to_owned(),
             kernels: vec!["first".into(), "late".into()],
             words: vec![],
@@ -41,6 +41,7 @@ fn reports_only_unpatched_probe_kernels() {
 }
 
 #[cfg(all(test, native))]
+#[allow(unsafe_code)]
 #[test]
 fn backend_can_register_again_after_teardown() {
     unsafe {
@@ -51,7 +52,7 @@ fn backend_can_register_again_after_teardown() {
         for _ in 0..2 {
             let raw = bpftime_attach_ctx_create();
             assert!(!raw.is_null());
-            let ctx = OnDrop(move || {
+            let ctx = crate::OnDrop(move || {
                 close_context(raw);
             });
             assert_eq!(crate::bpftime_cuda_factory(raw), 0);

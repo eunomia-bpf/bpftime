@@ -14,11 +14,12 @@ extern "C" void ptx_emit(const char *source, const char *sm, const char *name,
                          const char *lines, size_t length, void *result,
                          void (*write)(void *, const char *, size_t)) noexcept
 try {
+	using namespace llvm;
 	// Worker threads may enter LLVM before initializing locale ctype tables.
 	uselocale(uselocale(nullptr));
-	llvm::LLVMContext context;
-	llvm::SMDiagnostic diag;
-	auto module = llvm::parseAssemblyString(source, diag, context);
+	LLVMContext context;
+	SMDiagnostic diag;
+	auto module = parseAssemblyString(source, diag, context);
 	// Registration mutates the global target registry.
 	static auto *target = [] {
 		LLVMInitializeNVPTXTargetInfo();
@@ -31,9 +32,8 @@ try {
 	auto machine = module && target
 		? LLVMCreateTargetMachine(target, triple, sm, "", LLVMCodeGenLevelDefault, LLVMRelocStatic, LLVMCodeModelDefault)
 		: nullptr;
-	if (!machine)
-		return;
-	auto cleanup = llvm::make_scope_exit([&] { LLVMDisposeTargetMachine(machine); });
+	if (!machine) return;
+	auto cleanup = make_scope_exit([&] { LLVMDisposeTargetMachine(machine); });
 
 	// The module copies the layout; run the O2 pass pipeline once before cloning sites.
 	auto ir = wrap(module.get());
@@ -45,12 +45,9 @@ try {
 	auto options = LLVMCreatePassBuilderOptions();
 	auto err = LLVMRunPasses(ir, "default<O2>", machine, options);
 	LLVMDisposePassBuilderOptions(options);
-	if (err)
-		return LLVMConsumeError(err);
-	using namespace llvm;
+	if (err) return LLVMConsumeError(err);
 	auto *body = module->getFunction("bpf_main");
-	if (!body)
-		return;
+	if (!body) return;
 	body->setName("");
 	IRBuilder<> b(context);
 	auto *type = FunctionType::get(b.getVoidTy(), false);
@@ -60,8 +57,7 @@ try {
 		auto [text, rest] = sites.split('\n');
 		auto sym = length ? name + std::to_string(++index) : std::string(name);
 		auto *probe = Function::Create(type, GlobalValue::ExternalLinkage, sym, *module);
-		if (sym == "bpf_main")
-			probe->setCallingConv(CallingConv::PTX_Kernel);
+		if (sym == "bpf_main") probe->setCallingConv(CallingConv::PTX_Kernel);
 		b.SetInsertPoint(BasicBlock::Create(context, "", probe));
 		Value *ctx = ConstantPointerNull::get(b.getPtrTy());
 		if (!text.empty()) {
@@ -78,8 +74,7 @@ try {
 		auto *call = b.CreateCall(body, { ctx });
 		b.CreateRetVoid();
 		InlineFunctionInfo info;
-		if (!InlineFunction(*call, info).isSuccess())
-			return;
+		if (!InlineFunction(*call, info).isSuccess()) return;
 		sites = rest;
 	} while (!sites.empty());
 	body->eraseFromParent();
@@ -91,5 +86,4 @@ try {
 	// The receiver copies the bytes synchronously while the buffer is live.
 	write(result, LLVMGetBufferStart(ptx), LLVMGetBufferSize(ptx));
 	LLVMDisposeMemoryBuffer(ptx);
-} catch (...) {
-}
+} catch (...) {}

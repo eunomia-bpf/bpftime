@@ -1,23 +1,14 @@
 #![allow(unsafe_code)]
 //! Optional GDRCopy read path. Each device view owns its mapping exclusively,
 //! needing no separate slot table, reader lock, or teardown sequence.
-use crate::{device::output, maps::Data, Addr};
-use bpftime_attach_common::linux::{dlsym, DlHandle};
+use crate::ffi::{output, symbol};
+use crate::maps::Data;
+use bpftime_attach_common::linux::DlHandle;
 use bpftime_runtime::{config_ptr, return_if, some_or_return};
-use std::{ffi::CStr, sync::OnceLock};
-
-// SAFETY: caller ensures exported symbol matches ABI `T` and keeps `lib` loaded.
-pub(crate) unsafe fn symbol<T: Copy>(lib: Addr, name: &CStr) -> Option<T> {
-    const { assert!(size_of::<T>() == size_of::<Addr>()) }
-    let ptr = unsafe { dlsym(lib, name.as_ptr()) };
-    (!ptr.is_null()).then(|| unsafe { std::mem::transmute_copy(&ptr) })
-}
+use std::sync::OnceLock;
 
 // Matches `gdr_info_t` (48 bytes): `[va, mapped_size, ..]`.
-#[repr(C)]
-#[derive(Default)]
-struct GdrInfo([u64; 6]);
-const _: () = assert!(size_of::<GdrInfo>() == 48);
+type GdrInfo = [u64; 6];
 
 struct Api {
     _lib: DlHandle,
@@ -81,6 +72,30 @@ impl Drop for Region {
     }
 }
 
+impl Region {
+    fn open(base: u64, len: usize) -> Option<Self> {
+        let api = api()?;
+        let ctx = (api.open)();
+        return_if!(ctx == 0, None);
+        let mut r = Self {
+            api,
+            ctx,
+            handle: 0,
+            bar: 0,
+            len,
+            offset: 0,
+        };
+        let v2 = api
+            .pin_v2
+            .and_then(|p| output(|o| unsafe { p(ctx, base, len, 0, o) }));
+        r.handle = v2.or_else(|| output(|o| unsafe { (api.pin)(ctx, base, len, 0, 0, o) }))?;
+        r.bar = output(|b| unsafe { (api.map)(ctx, r.handle, b, len) }).filter(|&b| b != 0)?;
+        let info = output(|i| unsafe { (api.info)(ctx, r.handle, i) })?;
+        r.offset = base.checked_sub(info[0])? as usize;
+        (r.offset.checked_add(len)? <= info[1] as usize).then_some(r)
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Mapping(Option<Option<Region>>);
 impl Mapping {
@@ -88,39 +103,12 @@ impl Mapping {
     pub(crate) fn copy(&mut self, base: u64, total: usize, offset: usize, dst: &mut [u8]) -> bool {
         let cfg = unsafe { &*config_ptr() };
         let limit = cfg.gpu_gdrcopy_max_per_key_bytes;
-        return_if!(
-            !cfg.enable_gpu_gdrcopy || (limit != 0 && dst.len() as u64 > limit),
-            false
-        );
-        let r = some_or_return!(
-            self.0.get_or_insert_with(|| {
-                let api = api()?;
-                let ctx = (api.open)();
-                return_if!(ctx == 0, None);
-                let mut r = Region {
-                    api,
-                    ctx,
-                    handle: 0,
-                    bar: 0,
-                    len: total,
-                    offset: 0,
-                };
-                let pin_v2 = api
-                    .pin_v2
-                    .and_then(|p| output(|o| unsafe { p(ctx, base, total, 0, o) }));
-                r.handle = pin_v2
-                    .or_else(|| output(|o| unsafe { (api.pin)(ctx, base, total, 0, 0, o) }))?;
-                r.bar = output(|b| unsafe { (api.map)(ctx, r.handle, b, total) })
-                    .filter(|&b| b != 0)?;
-                let info = output(|i| unsafe { (api.info)(ctx, r.handle, i) })?;
-                r.offset = base.checked_sub(info.0[0])? as usize;
-                (r.offset.checked_add(total)? <= info.0[1] as usize).then_some(r)
-            }),
-            false
-        );
+        let skip = !cfg.enable_gpu_gdrcopy || (limit != 0 && dst.len() as u64 > limit);
+        return_if!(skip, false);
+        let r = self.0.get_or_insert_with(|| Region::open(base, total));
+        let r = some_or_return!(r, false);
+        return_if!(offset > r.len || dst.len() > r.len - offset, false);
         let va = r.bar + r.offset + offset;
-        offset <= r.len
-            && dst.len() <= r.len - offset
-            && unsafe { (r.api.copy)(r.handle, dst.as_mut_ptr(), va, dst.len()) } == 0
+        (unsafe { (r.api.copy)(r.handle, dst.as_mut_ptr(), va, dst.len()) }) == 0
     }
 }
