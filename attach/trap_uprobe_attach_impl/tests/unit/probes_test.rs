@@ -10,6 +10,10 @@ use std::time::{Duration, Instant};
 type Helper = unsafe extern "C" fn(u64, u64, u64, u64, u64) -> u64;
 pub(super) type CallbackFn = fn(&Regs) -> i32;
 
+pub(super) fn attach_cb(addr: usize, kind: i32, cb: Callback) -> i32 {
+    with_attach_writer(|g| BACKEND.attach(g, cb, addr, kind).unwrap_or_else(|e| e))
+        .unwrap_or(-os::EBUSY)
+}
 pub(super) fn try_attach(addr: usize, kind: i32, cb: CallbackFn) -> i32 {
     fn run(data: usize, regs: &mut [u8]) -> Result<u64, i32> {
         return_if!(data == 0 || regs.is_empty(), Err(-os::EINVAL));
@@ -17,17 +21,7 @@ pub(super) fn try_attach(addr: usize, kind: i32, cb: CallbackFn) -> i32 {
         let rc = unsafe { core::mem::transmute::<usize, CallbackFn>(data)(&*regs.as_ptr().cast()) };
         (rc >= 0).then_some(0).ok_or(rc)
     }
-    with_attach_writer(|g| {
-        BACKEND
-            .attach(
-                g,
-                bpftime_runtime::Callback::Fn(run, cb as usize),
-                addr,
-                kind,
-            )
-            .unwrap_or_else(|e| e)
-    })
-    .unwrap_or(-os::EBUSY)
+    attach_cb(addr, kind, Callback::Fn(run, cb as usize))
 }
 pub(super) fn remove(id: i32) -> i32 {
     with_attach_writer(|g| BACKEND.detach(g, id)).unwrap_or(-os::EBUSY)
@@ -283,6 +277,16 @@ fn reentry() {
     detach(entry_id);
 }
 
+fn set_sigtrap(
+    handler: extern "C" fn(i32, *mut os::SigInfo, Ptr),
+    old: Option<&mut os::SigAction>,
+) {
+    let mut action = os::SigAction::default();
+    action.sa_sigaction = handler as Ptr as usize;
+    action.sa_flags = os::SA_SIGINFO;
+    signal::sigtrap(Some(&action), old).unwrap();
+}
+
 #[test]
 fn chain_sigtrap() {
     let _guard = REGISTRY.lock().unwrap();
@@ -290,27 +294,36 @@ fn chain_sigtrap() {
     extern "C" fn host(_: i32, _: *mut os::SigInfo, _: Ptr) {
         HOST.fetch_add(1, Relaxed);
     }
-    unsafe {
-        let (mut action, mut saved) = (os::SigAction::default(), os::SigAction::default());
-        action.sa_sigaction = host as Ptr as usize;
-        action.sa_flags = os::SA_SIGINFO;
-        let sa = |a: &os::SigAction, old| os::sigaction(os::SIGTRAP, (&raw const *a).cast(), old);
-        assert_eq!(sa(&action, (&raw mut saved).cast()), 0);
-        HITS.store(0, Relaxed);
-        let entry_id = arm(add_one as Ptr as usize, ENTRY, count);
-        assert_eq!(
-            (add_one(1), HITS.load(Relaxed), HOST.load(Relaxed)),
-            (2, 1, 0)
-        );
-        os::raise(os::SIGTRAP);
-        assert_eq!(
-            (HOST.load(Relaxed), add_one(2), HITS.load(Relaxed)),
-            (1, 3, 2)
-        );
-        detach(entry_id);
-        assert_eq!((add_one(3), HITS.load(Relaxed)), (4, 2));
-        os::raise(os::SIGTRAP);
-        assert_eq!(HOST.load(Relaxed), 2);
-        assert_eq!(sa(&saved, null_mut()), 0);
+    let mut saved = os::SigAction::default();
+    set_sigtrap(host, Some(&mut saved));
+    HITS.store(0, Relaxed);
+    let entry_id = arm(add_one as Ptr as usize, ENTRY, count);
+    assert_eq!(
+        (add_one(1), HITS.load(Relaxed), HOST.load(Relaxed)),
+        (2, 1, 0)
+    );
+    unsafe { os::raise(os::SIGTRAP) };
+    assert_eq!(
+        (HOST.load(Relaxed), add_one(2), HITS.load(Relaxed)),
+        (1, 3, 2)
+    );
+    detach(entry_id);
+    assert_eq!((add_one(3), HITS.load(Relaxed)), (4, 2));
+    unsafe { os::raise(os::SIGTRAP) };
+    assert_eq!(HOST.load(Relaxed), 2);
+    signal::sigtrap(Some(&saved), None).unwrap();
+}
+
+#[test]
+fn empty_return_trampoline_chains_sigtrap() {
+    let _guard = REGISTRY.lock().unwrap();
+    extern "C" fn host(_: i32, _: *mut os::SigInfo, _: Ptr) {
+        unsafe { tests::_exit(0) }
     }
+    tests::in_forked_child(|| {
+        set_sigtrap(host, None);
+        signal::install().unwrap();
+        signal::trampoline();
+        false
+    });
 }
