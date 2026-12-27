@@ -6,11 +6,13 @@
 #![allow(clippy::missing_safety_doc)]
 #![deny(clippy::unwrap_used, clippy::expect_used)]
 
-use core::cell::UnsafeCell;
-use core::ffi::{c_char, c_void, CStr};
-use core::mem::MaybeUninit;
-use core::ptr::{null_mut, NonNull};
-use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering::*};
+use core::{
+    cell::UnsafeCell,
+    ffi::{c_char, c_void, CStr},
+    mem::MaybeUninit,
+    ptr::{null_mut, NonNull},
+    sync::atomic::{AtomicBool, AtomicPtr, Ordering::*},
+};
 
 #[cfg(any(feature = "std", panic = "unwind"))]
 extern crate std;
@@ -25,10 +27,8 @@ fn panic(_info: &core::panic::PanicInfo) -> ! {
 
     unsafe { __bpftime_nostd_panic_forbidden() }
 }
-
 mod patch;
 mod ubpf;
-
 use patch::Helpers;
 pub use patch::{insn, Insn};
 pub use ubpf::*;
@@ -41,22 +41,16 @@ type BoundsFn = Option<extern "C" fn(Ptr, u64, u64) -> bool>;
 type ErrorOut<'a> = Option<&'a mut MaybeUninit<Option<NonNull<c_char>>>>;
 pub type Entry = unsafe extern "C" fn(Ptr, usize) -> u64;
 type Resolve<T = u32> = Option<extern "C" fn(T) -> u64>;
-
 pub type Helper = extern "C" fn(u64, u64, u64, u64, u64) -> u64;
 pub type Lddw = (Resolve, Resolve, Resolve<u64>, Resolve, Resolve);
 
 // A slot stays reserved from before initialization until its last use.
 // The C owner publishes the handle and serializes destruction with all users.
 struct Slot<T>(AtomicBool, UnsafeCell<T>);
-
 // SAFETY: Only the successful claimant accesses storage. Release after the
 // last access pairs with the next claim, even when a backend fails to start.
 #[allow(unsafe_code)]
 unsafe impl<T> Sync for Slot<T> {}
-
-const fn slot<T>(value: T) -> Slot<T> {
-    Slot(AtomicBool::new(false), UnsafeCell::new(value))
-}
 
 // Skip busy slots with a relaxed read. Only the successful exchange
 // needs to acquire the previous owner's writes.
@@ -67,21 +61,25 @@ fn claim<T>(pool: &'static [Slot<T>]) -> Option<(Claim, NonNull<T>)> {
         Some((Claim(taken), NonNull::new(storage.get())?))
     })
 }
-
 struct Claim(&'static AtomicBool);
-
 impl Drop for Claim {
     fn drop(&mut self) {
         self.0.store(false, Release);
     }
 }
 
-static VMS: [Slot<MaybeUninit<Vm>>; 1024] = [const { slot(MaybeUninit::uninit()) }; 1024];
+static VMS: [Slot<MaybeUninit<Vm>>; 1024] = [const {
+    Slot(
+        AtomicBool::new(false),
+        UnsafeCell::new(MaybeUninit::uninit()),
+    )
+}; 1024];
 
 // uBPF rejects counts >= UBPF_MAX_INSTS. Keep large copies off the host stack.
 const MAX_INSNS: usize = 65_535;
 const EMPTY: Insn = insn(0, 0, 0, 0);
-static LARGE: [Slot<[Insn; MAX_INSNS]>; 4] = [const { slot([EMPTY; MAX_INSNS]) }; 4];
+static LARGE: [Slot<[Insn; MAX_INSNS]>; 4] =
+    [const { Slot(AtomicBool::new(false), UnsafeCell::new([EMPTY; MAX_INSNS])) }; 4];
 
 // Keep dispatch data together ahead of the cold helper table.
 #[repr(C)]
@@ -93,12 +91,9 @@ pub struct Vm {
 
 #[cfg(all(test, feature = "native-tests"))]
 fn with_vm(run: impl FnOnce(&mut Vm)) {
-    let Some(mut vm) = VmHandle::create(Vm::NAME) else {
-        panic!("failed to create uBPF VM");
-    };
+    let mut vm = VmHandle::create(Vm::NAME).unwrap_or_else(|| panic!("uBPF VM"));
     run(&mut vm);
 }
-
 #[cfg(all(test, feature = "native-tests"))]
 #[allow(unsafe_code)]
 mod tests {
@@ -124,10 +119,10 @@ mod tests {
 
     fn check_jit(vm: &mut Vm, expected: u64) {
         if cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
-            let Some(entry) = (unsafe { vm.compile() }) else {
-                panic!("JIT compilation failed");
-            };
-            assert_eq!(unsafe { entry(null_mut(), 0) }, expected);
+            assert_eq!(
+                unsafe { vm.compile().map(|f| f(null_mut(), 0)) },
+                Some(expected)
+            );
         }
     }
 
@@ -250,24 +245,24 @@ mod tests {
 
     #[test]
     fn safe_exec_enforces_bounds_even_after_jit_compile() {
-        use core::sync::atomic::AtomicUsize;
-        static LOGGED: AtomicUsize = AtomicUsize::new(0);
-        set_error_log(|msg| {
-            if !msg.is_empty() {
-                LOGGED.fetch_add(1, Relaxed);
+        static LOGGED: AtomicBool = AtomicBool::new(false);
+        set_error_log(|m| {
+            if !m.is_empty() {
+                LOGGED.store(true, Relaxed)
             }
         });
         // r1 = 0x41414141; r0 = *(u64 *)r1; exit
-        let mut oob = [insn(0xb7, 0, 0, 0x4141_4141), insn(0x79, 1, 0, 0), EXIT];
-        oob[0].regs = 1;
+        let oob = [
+            super::insn(0xb7, 1, 0, 0x4141_4141),
+            insn(0x79, 1, 0, 0),
+            EXIT,
+        ];
         with_vm(|vm| {
-            assert_eq!(vm.load_insns(&oob), 0);
-            assert!(vm.exec(&mut []).is_err());
-            assert!(LOGGED.load(Relaxed) > 0);
+            assert_eq!((vm.load_insns(&oob), vm.exec(&mut []).is_err()), (0, true));
+            assert!(LOGGED.load(Relaxed));
             if cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
-                assert!(unsafe { vm.compile() }.is_some());
                 // Safe exec must stay on the bounds-checked interpreter, never unchecked JIT.
-                assert!(vm.exec(&mut []).is_err());
+                assert!(unsafe { vm.compile() }.is_some() && vm.exec(&mut []).is_err());
             }
         });
         set_error_log(|_| {});

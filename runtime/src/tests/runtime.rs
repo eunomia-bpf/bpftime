@@ -30,15 +30,17 @@ pub(crate) fn reexec() -> Option<std::process::Command> {
 pub(crate) fn with_segment(unlink: bool, run: impl FnOnce()) {
     if let Some(mut cmd) = reexec() {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let id = NEXT.fetch_add(1, Relaxed);
-        let name = std::format!("bpftime-seg-{}-{id}", std::process::id());
-        let status = cmd
+        let name = std::format!(
+            "bpftime-seg-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Relaxed)
+        );
+        let ok = cmd
             .env("BPFTIME_GLOBAL_SHM_NAME", &name)
             .env("BPFTIME_SHM_MEMORY_MB", "16")
             .status();
         let _ = std::fs::remove_file(std::format!("/dev/shm/{name}"));
-        assert!(status.as_ref().is_ok_and(|s| s.success()), "{status:?}");
-        return;
+        return assert!(ok.as_ref().is_ok_and(|s| s.success()), "{ok:?}");
     }
     unsafe {
         bpftime_initialize_global_shm(0);

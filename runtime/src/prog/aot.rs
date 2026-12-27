@@ -23,12 +23,10 @@ pub(crate) fn unload(p: &mut ProgState) {
 pub(crate) fn signal_safe(p: &ProgState, vm: &Vm, ok: fn(u32, *const c_void) -> bool) -> bool {
     // The bit above the slots marks the map-value callback, unsafe in a signal handler.
     let slots = vm.helper_slots();
-    !p.aot_map.0.is_null()
-        && p.aot_mask >> slots.len() == 0
-        && slots
-            .iter()
-            .enumerate()
-            .all(|(i, &(id, a))| p.aot_mask & (1 << i) == 0 || id.is_some_and(|n| ok(n, a as Ptr)))
+    let good = |(i, &(id, a)): (usize, &(Option<u32>, usize))| {
+        p.aot_mask & (1 << i) == 0 || id.is_some_and(|n| ok(n, a as Ptr))
+    };
+    !p.aot_map.0.is_null() && p.aot_mask >> slots.len() == 0 && slots.iter().enumerate().all(good)
 }
 
 #[cfg(target_os = "linux")]
@@ -97,7 +95,12 @@ fn load(p: &mut ProgState, src: &[u8]) -> Option<usize> {
     Some(start.wrapping_add(offset) as usize)
 }
 
-fn load_aot(p: &mut ProgState, src: &[u8]) -> i32 {
+pub unsafe fn bpftime_rs_prog_aot(p: &mut ProgState, data: Key, len: usize) -> i32 {
+    let src = if !data.is_null() && len <= isize::MAX as usize {
+        unsafe { core::slice::from_raw_parts(data, len) }
+    } else {
+        &[]
+    };
     p.reset(true);
     #[cfg(target_os = "linux")]
     let entry = load(p, src);
@@ -107,12 +110,6 @@ fn load_aot(p: &mut ProgState, src: &[u8]) -> i32 {
     p.loaded = entry.is_some();
     return_if!(p.loaded, 0);
     program_error(p, c"Program %s AOT load failed", -1, false)
-}
-
-pub unsafe fn bpftime_rs_prog_aot(p: &mut ProgState, data: Key, len: usize) -> i32 {
-    let src = (!data.is_null() && len <= isize::MAX as usize)
-        .then(|| unsafe { core::slice::from_raw_parts(data, len) });
-    load_aot(p, src.unwrap_or(&[]))
 }
 
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]

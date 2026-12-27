@@ -40,12 +40,10 @@ impl Insn {
         let [code, regs] = op.to_ne_bytes();
         insn(code, regs, i16::from_ne_bytes([jt, jf]), k as i32)
     }
-
     pub(crate) const fn from_bytes([code, regs, o0, o1, i0, i1, i2, i3]: [u8; 8]) -> Self {
         let off = i16::from_ne_bytes([o0, o1]);
         insn(code, regs, off, i32::from_ne_bytes([i0, i1, i2, i3]))
     }
-
     pub fn src(&self) -> u8 {
         (self.regs >> SRC_SHIFT) & 15
     }
@@ -65,7 +63,6 @@ impl Helpers {
         count: 0,
         lddw: (None, None, None, None, None),
     };
-
     pub fn register(&mut self, id: u32) -> Option<(u32, &mut usize)> {
         // A failed re-registration at capacity must not reuse the old slot.
         if let Some(old) = self.slots.iter_mut().find(|(key, _)| *key == Some(id)) {
@@ -76,17 +73,13 @@ impl Helpers {
         self.count += 1;
         Some((self.count as u32, target))
     }
-
     pub(crate) fn target(&self, id: Option<u32>) -> Option<(usize, usize)> {
         let Some(id) = id else {
             return Some((63, self.lddw.2? as usize));
         };
-        self.slots
-            .iter()
-            .enumerate()
-            .find_map(|(i, &(k, a))| (k == Some(id) && a != 0).then_some((i, a)))
+        let f = |(i, &(k, a))| (k == Some(id) && a != 0).then_some((i, a));
+        self.slots.iter().enumerate().find_map(f)
     }
-
     pub fn patch(&self, code: &mut [Insn]) -> Result<(), PatchError> {
         let (fd, idx, val, var, addr) = self.lddw;
         let mut words = code.iter_mut().enumerate();

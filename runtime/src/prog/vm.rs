@@ -239,10 +239,8 @@ fn load_prog(mut target: Result<&mut ProgState, &ProgState>, jit: bool) -> i32 {
 /// against other signal loads while allowing concurrent program execution.
 pub unsafe fn rs_load(p: Program, signal: bool, backend: Name) -> i32 {
     return_if!(p.is_null() || !p.is_aligned(), INVALID);
-    match signal {
-        true => load_prog(Err(unsafe { &*p }), false),
-        false => load_prog(Ok(unsafe { &mut *p }), !backend.is_null()),
-    }
+    return_if!(signal, load_prog(Err(unsafe { &*p }), false));
+    load_prog(Ok(unsafe { &mut *p }), !backend.is_null())
 }
 
 fn async_flags(p: &ProgState) -> u8 {
@@ -307,9 +305,18 @@ fn exec_one(prog: &ProgState, mem: &mut [u8], signal: bool) -> Result<u64, i32> 
     return_if!(signal || prog.aot, Err(-1));
     prog.vm.as_deref().map_or(Err(-1), |v| v.exec(mem))
 }
-type Call = (Ptr, usize, *const c_void);
 const EXEC_ERR: &CStr = c"Program %s ebpf_exec failed (%d)";
-fn exec_prog(prog: &ProgState, (ctx, len, link): Call, out: &mut u64, signal: bool) -> i32 {
+/// # Safety
+/// `ctx` must be valid for `len` bytes for the VM/native entry, and `prog` must
+/// remain live for the duration of the call.
+pub unsafe fn rs_exec(
+    prog: &ProgState,
+    ctx: Ptr,
+    len: usize,
+    out: &mut u64,
+    signal: bool,
+    link: *const c_void,
+) -> i32 {
     let mem_mut = |p: Ptr, n| {
         return_if!(n == 0 || p.is_null(), &mut [][..]);
         unsafe { slice_mut(p.cast(), n) }
@@ -361,35 +368,18 @@ fn exec_prog(prog: &ProgState, (ctx, len, link): Call, out: &mut u64, signal: bo
                 }
             }
         }
-        let Some(ts) = (unsafe { thread.as_mut() }).filter(|_| rc == 0 && pending.target.is_some())
-        else {
-            break;
-        };
-        (ts.depth, may_offload) = (ts.depth + 1, true);
+        let keep = rc == 0 && pending.target.is_some();
+        match unsafe { thread.as_mut() }.filter(|_| keep) {
+            Some(ts) => (ts.depth, may_offload) = (ts.depth + 1, true),
+            None => break,
+        }
     }
     *out = val;
-    if let Some(ts) = unsafe { thread.as_mut() } {
-        ts.depth = depth;
-    }
-    if outer {
-        cpu.leave();
-    }
+    _ = unsafe { thread.as_mut() }.map(|ts| ts.depth = depth);
+    outer.then(|| cpu.leave());
     cpu.tail.set(saved_tail);
     cpu.entry.set(saved);
     rc
-}
-/// # Safety
-/// `ctx` must be valid for `len` bytes for the VM/native entry, and `prog` must
-/// remain live for the duration of the call.
-pub unsafe fn rs_exec(
-    prog: &ProgState,
-    ctx: Ptr,
-    len: usize,
-    out: &mut u64,
-    signal: bool,
-    link: *const c_void,
-) -> i32 {
-    exec_prog(prog, (ctx, len, link), out, signal)
 }
 extern "C" fn map_ptr_by_fd(fd: u32) -> u64 {
     return_if!(!is_map(fd as i32), u64::MAX);
@@ -424,7 +414,7 @@ pub fn bpftime_is_map_referenced_by_prog(fd: i32) -> i32 {
 extern "C" fn in_segment(_: Ptr, addr: u64, n: u64) -> bool {
     shm::segment::bounds(addr, n)
 }
-fn load_configured(p: &mut ProgState) -> i32 {
+pub unsafe fn load_program(p: &mut ProgState) -> i32 {
     p.ticket = fd_ticket(p.fd);
     let cfg = some_or_return!(unsafe { config_ptr().as_ref() }, INVALID);
     p.register_groups([
@@ -440,7 +430,4 @@ fn load_configured(p: &mut ProgState) -> i32 {
         }
     }
     load_prog(Ok(p), cfg.jit_enabled)
-}
-pub unsafe fn load_program(p: &mut ProgState) -> i32 {
-    load_configured(p)
 }

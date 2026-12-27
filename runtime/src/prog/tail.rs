@@ -30,10 +30,6 @@ pub unsafe fn drop_targets(mut p: *const ProgState) {
 /// Only a test-run scope retains newly loaded targets, never a host callback.
 /// `ctx` must be null or readable for the entry slice (or 64 bytes outside it).
 pub(crate) unsafe fn run(ctx: u64, map: i32, index: i32) -> i64 {
-    run_tail(ctx, map, index)
-}
-
-fn run_tail(ctx: u64, map: i32, index: i32) -> i64 {
     let slab = some_or_return!(unsafe { map_slab(map) }, -1);
     return_if!(slab.plan.ty != PROG_ARRAY, -1);
     let entry = unsafe { slab.lookup(map, (&raw const index).cast(), -1, &mut 0) };
@@ -73,14 +69,13 @@ fn run_tail(ctx: u64, map: i32, index: i32) -> i64 {
     if target.is_err() && (!cache.is_null() || attached_program(fd, |_| ()).is_none()) {
         return_if!(sys::task::active(), -1);
         let next = some_or_return!(unsafe { create_program(fd).as_mut() }, -1);
-        if let Some(head) = unsafe { cache.as_mut() } {
-            next.next = core::mem::replace(head, next.owner.cast_mut().cast());
-        }
+        _ = unsafe { cache.as_mut() }
+            .map(|h| next.next = core::mem::replace(h, next.owner.cast_mut().cast()));
         target = Ok(next);
     }
-    let next_len = if alias { remaining } else { size };
     (pending.target, pending.index) = (Some(target), Some(index));
-    (pending.ctx, pending.len, pending.scratch) = (alias.then_some(ctx as Ptr), next_len, scratch);
+    pending.len = if alias { remaining } else { size };
+    (pending.ctx, pending.scratch) = (alias.then_some(ctx as Ptr), scratch);
     0
 }
 
@@ -109,35 +104,37 @@ pub(crate) fn offload(p: &ProgState, name: &[u8], ctx: &[u8], idx: Option<i32>, 
     }
     some_or_return!(unsafe { thread.as_mut() }, false).pushing = true;
     let mut i = cpu.slot.get();
-    if i < 0 && cpu.cpu.get() == platform::LAZY_UNSET {
-        i = cpu.claim(platform::LAZY_UNSET);
-    }
+    i = if i < 0 && cpu.cpu.get() == platform::LAZY_UNSET {
+        cpu.claim(platform::LAZY_UNSET)
+    } else {
+        i
+    };
     // Hold one validated ring view throughout the reservation. The lease
     // and empty slot give this producer the payload; keep the frame raw
     // because other threads can still read its atomic flags.
-    let slot = ring
-        .slot(i as u32)
-        .zip(ring.flags(i as u32))
-        .filter(|(_, (_, ready, _))| ready.load(Acquire) == 0);
+    let slot = ring.slot(i as u32).zip(ring.flags(i as u32));
+    let slot = slot.filter(|(_, (_, ready, _))| ready.load(Acquire) == 0);
     if let Some((slot, (_, ready, executing))) = slot {
         let (id, cookie, fsbase) = (local_identity(), callback(false), sys::task::tp());
+        let (mut stack_rsp, mut stack_len) = (0, 0);
         #[cfg(target_os = "linux")]
-        let (stack_rsp, stack_len) = (flags & 8 != 0 && ring.max_stack_bytes != 0)
+        if let Some(word) = (flags & 8 != 0 && ring.max_stack_bytes != 0)
             .then(|| ctx.get(SP_INDEX * 8..SP_INDEX * 8 + size_of::<usize>()))
             .flatten()
-            .map_or((0, 0), |word| {
-                // The saved SP fits in ctx. Only the kernel reads the user stack.
-                let rsp = usize::from_ne_bytes(word.try_into().unwrap_or_default());
-                let max = ring.max_stack_bytes as usize;
-                let cache = PROCESS.fork_ready.load(Relaxed);
-                let len = unsafe { thread.as_mut() }
-                    .map_or(0, |t| t.stack.bytes(rsp, fsbase as usize, max, cache));
-                let dst = ring_stack(ring.offset(0).cast(), i) as usize;
-                let ok = len > 0 && unsafe { sys::os::probe_copy(0, dst, rsp, len, false) } == 0;
-                (rsp, if ok { len as u32 } else { 0 })
-            });
-        #[cfg(not(target_os = "linux"))]
-        let (stack_rsp, stack_len) = (0, 0);
+        {
+            // The saved SP fits in ctx. Only the kernel reads the user stack.
+            stack_rsp = usize::from_ne_bytes(word.try_into().unwrap_or_default());
+            let (max, cache) = (
+                ring.max_stack_bytes as usize,
+                PROCESS.fork_ready.load(Relaxed),
+            );
+            let len = unsafe { thread.as_mut() }
+                .map_or(0, |t| t.stack.bytes(stack_rsp, fsbase as usize, max, cache));
+            let dst = ring_stack(ring.offset(0).cast(), i) as usize;
+            if len > 0 && unsafe { sys::os::probe_copy(0, dst, stack_rsp, len, false) } == 0 {
+                stack_len = len as u32;
+            }
+        }
         let s = unsafe { &raw mut (*slot).frame };
         let (ktime, func_ip) = (clock(sys::os::MONOTONIC), callback(true).unwrap_or(0));
         let depth = if idx.is_some() { depth as u8 } else { 0 };
@@ -155,15 +152,11 @@ pub(crate) fn offload(p: &ProgState, name: &[u8], ctx: &[u8], idx: Option<i32>, 
         ready.swap(1, AcqRel);
         // Still holding the lease. Either reset cleared ready or our swap
         // acquired its invalidation and we must discard this old target.
-        if p.ticket != fd_ticket(p.fd) {
-            ready.store(0, Release);
-        }
+        (p.ticket != fd_ticket(p.fd)).then(|| ready.store(0, Release));
         ring.enqueued.fetch_add(1, Relaxed);
     } else {
         ring.sync_fallbacks.fetch_add(1, Relaxed);
     }
-    if let Some(state) = unsafe { thread.as_mut() } {
-        state.pushing = false;
-    }
+    _ = unsafe { thread.as_mut() }.map(|s| s.pushing = false);
     slot.is_some()
 }
