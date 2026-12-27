@@ -2,22 +2,20 @@ use super::*;
 #[cfg(test)]
 fn drain_values(ring: &mut [u64], stride: usize, entries: usize) -> Vec<u64> {
     let (bytes, mut values) = (ring_thread_bytes(stride, entries).unwrap(), vec![]);
-    unsafe {
-        drain(
-            ring.as_mut_ptr().cast(),
-            stride,
-            entries,
-            std::mem::size_of_val(ring) / bytes,
-            |p, n| {
-                assert_eq!(n as usize, stride - 8);
-                values.push(match n {
-                    4 => u64::from(p.cast::<u32>().read_unaligned()),
-                    8 => p.cast::<u64>().read_unaligned(),
-                    _ => unreachable!(),
-                });
-            },
-        );
-    }
+    drain(
+        ring.as_mut_ptr().cast(),
+        stride,
+        entries,
+        std::mem::size_of_val(ring) / bytes,
+        |rec| {
+            assert_eq!(rec.len(), stride - 8);
+            values.push(match rec.len() {
+                4 => u64::from(u32::from_ne_bytes(rec.try_into().unwrap())),
+                8 => u64::from_ne_bytes(rec.try_into().unwrap()),
+                _ => unreachable!(),
+            });
+        },
+    );
     values
 }
 #[test]

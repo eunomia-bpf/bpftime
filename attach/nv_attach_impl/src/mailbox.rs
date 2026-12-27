@@ -1,9 +1,7 @@
 #![allow(unsafe_code)]
 //! One pinned host-device mailbox per process. Two atomic flags hand ownership
 //! between GPU kernels and the host watcher; stop the watcher before unmapping.
-#[cfg(all(test, native))]
-pub(crate) use crate::ffi::cuPointerGetAttribute;
-use crate::{device::output, ffi::*, log};
+use crate::ffi::*;
 use bpftime_runtime::*;
 use std::ffi::CStr;
 use std::sync::atomic::{fence, AtomicBool, AtomicI32, AtomicUsize, Ordering::*};
@@ -33,10 +31,8 @@ const _: () = assert!(
         && std::mem::offset_of!(Mailbox, result) == 2097184
 );
 
-release_handle!(Pinned: *mut Mailbox, cudaFreeHost);
-
 pub(crate) struct Context {
-    host: Pinned,
+    host: *mut Mailbox,
     pub device: usize,
 }
 // SAFETY: `Context` is accessed exclusively under `Runtime`'s RwLock and Drop joins the watcher.
@@ -45,13 +41,14 @@ unsafe impl Sync for Context {}
 #[cfg(all(test, native))]
 impl Context {
     pub(crate) fn host(&self) -> *mut Mailbox {
-        self.host.raw
+        self.host
     }
 }
 // Join the watcher thread before dropping the pinned mailbox allocation.
 impl Drop for Context {
     fn drop(&mut self) {
         stop();
+        unsafe { cudaFreeHost(self.host) };
     }
 }
 
@@ -77,10 +74,8 @@ pub(crate) fn register() -> bool {
         unsafe { base.add(offset).read_volatile() };
     }
     return_if!(unsafe { cudaHostRegister(base.cast(), len, 3) } != 0, false);
-    let device = output(|out| cudaHostGetDevicePointer(out, base.cast(), 0)).unwrap_or_else(|| {
-        cudaGetLastError();
-        0
-    });
+    let device = output(|out| unsafe { cudaHostGetDevicePointer(out, base.cast(), 0) })
+        .unwrap_or_else(|| (cudaGetLastError(), 0).1);
     DEVICE_BASE.store(device, Release);
     REGISTERED.store(true, Release);
     true
@@ -92,11 +87,9 @@ static WATCHER: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
 extern "C" fn stop() {
     let mut watcher = WATCHER.lock().unwrap();
     STOP.store(true, Release);
-    if let Some(handle) = watcher
-        .take()
-        .filter(|h| h.thread().id() != thread::current().id())
-    {
-        let _ = handle.join();
+    let cur = thread::current().id();
+    if let Some(h) = watcher.take().filter(|h| h.thread().id() != cur) {
+        let _ = h.join();
     }
 }
 
@@ -108,18 +101,14 @@ fn serve(mailbox: &mut Mailbox) {
     mailbox.result = match op {
         1 => {
             let ptr = unsafe { bpftime_map_lookup_elem_with_origin(fd, key, false) } as u64;
-            let mem_type = output(|val: &mut u32| {
-                let dst = (&raw mut *val).cast();
-                unsafe { cuPointerGetAttribute(dst, 2, ptr) }
-            });
-            if ptr == 0 || matches!(mem_type, Some(2 | 4)) {
+            let mut ty = 0u32;
+            let dev = unsafe { cuPointerGetAttribute((&raw mut ty).cast(), 2, ptr) } == 0
+                && matches!(ty, 2 | 4);
+            if ptr == 0 || dev {
                 ptr
             } else {
-                state_mapping()
-                    .and_then(|(base, len)| {
-                        translate(ptr as usize, base as usize, len, DEVICE_BASE.load(Acquire))
-                    })
-                    .unwrap_or(0)
+                let (b, l) = state_mapping().unwrap_or((std::ptr::null_mut(), 0));
+                translate(ptr as usize, b as usize, l, DEVICE_BASE.load(Acquire)).unwrap_or(0)
             }
         }
         2 if map_value_size(fd).is_ok_and(|size| size > 0 && size as usize <= MAX) => {
@@ -150,19 +139,19 @@ fn serve(mailbox: &mut Mailbox) {
 }
 
 // Allocate the pinned mailbox, register SHM if live, and spawn the single watcher thread.
-pub(crate) fn create() -> Option<Box<Context>> {
-    let raw = output(|ptr| cudaHostAlloc(ptr, size_of::<Mailbox>(), 2)).filter(|p| !p.is_null())?;
-    let host = Pinned { raw };
-    unsafe { host.raw.write_bytes(0, 1) };
-    let device = output(|ptr| cudaHostGetDevicePointer(ptr, host.raw.cast(), 0))?;
+pub(crate) fn create() -> Option<Context> {
+    let host = output(|p| unsafe { cudaHostAlloc(p, size_of::<Mailbox>(), 2) })
+        .filter(|p| !p.is_null())?;
+    let mut ctx = Context { host, device: 0 };
+    unsafe { host.write_bytes(0, 1) };
+    ctx.device = output(|p| unsafe { cudaHostGetDevicePointer(p, host.cast(), 0) })?;
     if bpftime_global_shm_is_initialized() {
         register();
     }
-    let ctx = Box::new(Context { host, device });
     let mut watcher = WATCHER.lock().unwrap();
     return_if!(watcher.is_some(), Some(ctx));
     // Only this watcher services this mailbox until `Context::drop` joins it.
-    let mailbox_addr = ctx.host.raw as usize;
+    let mailbox_addr = ctx.host as usize;
     STOP.store(false, Release);
     *watcher = thread::Builder::new()
         .spawn(move || {
@@ -173,19 +162,17 @@ pub(crate) fn create() -> Option<Box<Context>> {
         })
         .ok();
     static ONCE: Once = Once::new();
-    ONCE.call_once(|| {
-        atexit(stop);
-    });
+    ONCE.call_once(|| _ = atexit(stop));
     Some(ctx)
 }
 
 // Quiesce the watcher and drop CUDA views before unmapping the shared-memory region.
-pub(crate) unsafe fn before_unmap(base: *mut u8) {
+pub(crate) fn quiesce(unregister: impl FnOnce()) {
     stop();
     crate::device::release_views();
     let _guard = REGISTER_LOCK.lock().unwrap();
     if REGISTERED.swap(false, AcqRel) {
-        unsafe { cudaHostUnregister(base.cast()) };
+        unregister();
     }
     DEVICE_BASE.store(0, Release);
 }
