@@ -3,6 +3,8 @@
 //! Allocation-free x86-64 scan and trampoline slot encoding. Length and safety are
 //! independent: knowing where an instruction ends does not imply it preserves the syscall number.
 
+use bpftime_attach_common::modrm_end;
+
 pub(super) const COUNT: usize = 512;
 pub(super) const SLOT: usize = 16;
 pub(super) const PAGE: usize = 4096;
@@ -12,11 +14,10 @@ pub(super) fn fill_slots(page: &mut [u8; LOW_SIZE], jump: &[u8; 13]) {
     let (slots, common) = page.split_at_mut(COUNT * SLOT);
     for (nr, slot) in slots.as_chunks_mut::<SLOT>().0.iter_mut().enumerate() {
         // mov $nr, %eax; push %rax; jmp common
-        let [a, b, c, d] = (nr as u32).to_le_bytes();
-        let [e, f, g, h] = (((COUNT - nr) * SLOT - 11) as u32).to_le_bytes();
-        *slot = [
-            0xb8, a, b, c, d, 0x50, 0xe9, e, f, g, h, 0x90, 0x90, 0x90, 0x90, 0x90,
-        ];
+        slot.fill(0x90);
+        (slot[0], slot[5], slot[6]) = (0xb8, 0x50, 0xe9);
+        slot[1..5].copy_from_slice(&(nr as u32).to_le_bytes());
+        slot[7..11].copy_from_slice(&(((COUNT - nr) * SLOT - 11) as u32).to_le_bytes());
     }
     common[..12].copy_from_slice(&jump[1..]);
 }
@@ -32,55 +33,45 @@ use Effect::*;
 
 fn decode(code: &[u8]) -> Option<(usize, Effect)> {
     let code = &code[..code.len().min(15)];
-    let (mut i, mut word, mut addr32, mut f2, mut rex) = (0, false, false, false, 0);
+    let (mut i, mut p66, mut p67, mut pf2, mut rex) = (0, false, false, false, 0);
     // Only the last REX immediately before the opcode takes effect.
-    let lead = loop {
-        let b = *code.get(i)?;
-        i += 1;
-        match b {
-            0x66 => word = true,
-            0x67 => addr32 = true,
-            0xf2 => f2 = true,
-            0x26 | 0x2e | 0x36 | 0x3e | 0x64 | 0x65 | 0xf0 | 0xf3 | 0x40..=0x4f => {}
-            _ => break b,
-        }
+    let mut b = *code.first()?;
+    while b & 0xe7 == 0x26 || matches!(b, 0x40..=0x4f | 0x64..=0x67 | 0xf0 | 0xf2 | 0xf3) {
+        (p66, p67, pf2) = (p66 | (b == 0x66), p67 | (b == 0x67), pf2 | (b == 0xf2));
         rex = if b & 0xf0 == 0x40 { b } else { 0 };
-    };
+        i += 1;
+        b = *code.get(i)?;
+    }
+    i += 1;
 
     // REX2 selects the primary or 0F map. Its extra register bits make
     // ordinary REX operand checks insufficient, so always invalidate.
-    let rex2 = lead == 0xd5;
-    let (map, extra) = match lead {
-        0xd5 => {
-            rex = *code.get(i)?;
-            (rex >> 7, 2)
-        }
+    let (rex2, next) = (b == 0xd5, code.get(i).copied());
+    let (map, extra) = match b {
+        0xd5 => (next? >> 7, 2),
         0xc5 => (1, 2),
-        0x62 => (code.get(i)? & 7, 4),
-        0xc4 => (code.get(i)? & 31, 3),
-        0x8f if code.get(i)? & 31 >= 8 => (code[i] & 31, 3),
-        0x0f if *code.get(i)? == 0x38 => (2, 2),
-        0x0f if *code.get(i)? == 0x3a => (3, 2),
+        0x62 => (next? & 7, 4),
+        0xc4 | 0x8f if b == 0xc4 || next? & 31 >= 8 => (next? & 31, 3),
+        0x0f if matches!(next?, 0x38 | 0x3a) => (2 + u8::from(next? == 0x3a), 2),
         0x0f => (1, 1),
         _ => (0, 0),
     };
+    rex = if rex2 { next? } else { rex };
     i += extra;
-    let op = *code.get(i - 1)?;
-    let mut effect = Invalidate;
-    let wide = rex & 8 != 0;
-    let immz = if word && !wide { 2 } else { 4 };
+    let (op, m) = (*code.get(i - 1)?, code.get(i).copied().unwrap_or(0));
+    let (mut effect, wide) = (Invalidate, rex & 8 != 0);
+    let immz = if p66 && !wide { 2 } else { 4 };
     // VEX/EVEX and XOP may use GPRs via vvvv or implicit operands.
     // Consume the entire encoding but never carry a candidate across one.
     let (modrm, imm) = if !rex2 && extra > 1 {
+        let evex_imm = if code[i - 3] & 0x83 == 1 { 2 } else { 4 };
         match (map, op) {
             (1, 0x77) => (false, 0),
             (1, 0x70..=0x73 | 0xc2 | 0xc4..=0xc6) | (3 | 8, _) => (true, 1),
             // APX immediate shifts, arithmetic and conditional TEST.
             (4, 0x24 | 0x2c | 0x6b | 0x80 | 0x83 | 0xc0 | 0xc1) => (true, 1),
-            (4, 0xf6) if code.get(i)? & 0x38 == 0 => (true, 1),
-            (4, 0x69 | 0x81 | 0xf7) if op != 0xf7 || code.get(i)? & 0x38 == 0 => {
-                (true, if code[i - 3] & 0x83 == 1 { 2 } else { 4 })
-            }
+            (4, 0xf6) if m & 0x38 == 0 => (true, 1),
+            (4, 0x69 | 0x81 | 0xf7) if op != 0xf7 || m & 0x38 == 0 => (true, evex_imm),
             (7 | 10, _) => (true, 4),
             _ => (true, 0),
         }
@@ -94,50 +85,43 @@ fn decode(code: &[u8]) -> Option<(usize, Effect)> {
             0x20..=0x23 => (false, 1), // CR/DR moves ignore the ModRM mode bits
             0x80..=0x8f => (false, 4),
             0x0f | 0x70..=0x73 | 0xa4 | 0xac | 0xba | 0xc2 | 0xc4..=0xc6 => (true, 1),
-            0x78 if word || f2 => (true, 2), // SSE4a EXTRQ / INSERTQ
+            0x78 if p66 || pf2 => (true, 2), // SSE4a EXTRQ / INSERTQ
             _ => (true, 0),
         }
     } else {
         // Only pass known-safe argument setup through to the next syscall.
         // In particular, byte operands, memory addressing, groups, x87 and
         // control transfers need no speculative register-effect decoding.
-        let extended = rex & 1 != 0;
-        let preserves_rax =
-            |m: u8| m >= 0xc0 && (m & 7 != 0 || extended) && (m & 0x38 != 0 || rex & 4 != 0);
+        let ext = rex & 1 != 0;
+        let ok = m >= 0xc0 && (m & 7 != 0 || ext) && (m & 0x38 != 0 || rex & 4 != 0);
         effect = match op {
-            0x90 if !extended => Preserve, // REX.B selects XCHG with R8
-            0xb8..=0xbf if op != 0xb8 || extended => Preserve,
-            0xb8 if !word && !wide => MovImm32,
-            0xc7 if *code.get(i)? == 0xc0 && !extended && immz == 4 => MovImm32,
-            0x31 | 0x33 | 0x89 | 0x8b if preserves_rax(*code.get(i)?) => Preserve,
+            0x90 if !ext => Preserve, // REX.B selects XCHG with R8
+            0xb8..=0xbf if op != 0xb8 || ext => Preserve,
+            0xb8 if !p66 && !wide => MovImm32,
+            0xc7 if m == 0xc0 && !ext && immz == 4 => MovImm32,
+            0x31 | 0x33 | 0x89 | 0x8b if ok => Preserve,
             _ => Invalidate,
         };
         match op {
-            0x00..=0x3f if op & 7 <= 3 => (true, 0),
-            0x00..=0x3f if op & 7 == 4 => (false, 1),
-            0x00..=0x3f if op & 7 == 5 => (false, immz),
-            0x63 | 0x84..=0x8f | 0xd0..=0xd3 | 0xd8..=0xdf | 0xfe | 0xff => (true, 0),
+            0x00..=0x3f if op & 7 <= 5 => (op & 7 <= 3, [0, 0, 0, 0, 1, immz][(op & 7) as usize]),
+            0xf6 | 0xf7 if m & 0x38 <= 8 => (true, if op == 0xf6 { 1 } else { immz }),
+            0x63 | 0x84..=0x8f | 0xd0..=0xd3 | 0xd8..=0xdf | 0xf6 | 0xf7 | 0xfe | 0xff => (true, 0),
             0x68 | 0xa9 => (false, immz),
             0x69 | 0x81 | 0xc7 => (true, immz),
             0x6b | 0x80 | 0x83 | 0xc0 | 0xc1 | 0xc6 => (true, 1),
             0x6a | 0x70..=0x7f | 0xa8 | 0xb0..=0xb7 | 0xcd | 0xe0..=0xe7 | 0xeb => (false, 1),
             0xa1 if rex2 => (false, 8), // JMPABS
-            0xa0..=0xa3 => (false, if addr32 { 4 } else { 8 }),
+            0xa0..=0xa3 => (false, if p67 { 4 } else { 8 }),
             0xb8..=0xbf => (false, if wide { 8 } else { immz }),
             0xc2 | 0xca => (false, 2),
             0xc8 => (false, 3),
             0xe8 | 0xe9 => (false, 4),
-            0xf6 | 0xf7 if code.get(i)? & 0x38 <= 8 => (true, if op == 0xf6 { 1 } else { immz }),
-            0xf6 | 0xf7 => (true, 0),
             _ => (false, 0), // single-byte or reserved in long mode
         }
     };
 
     // Both the transformer and the trap decoder reject truncated SIBs and displacements.
-    if modrm {
-        i = bpftime_attach_common::modrm_end(code, i)?;
-    }
-    let len = i + imm;
+    let len = if modrm { modrm_end(code, i)? } else { i } + imm;
     (len <= code.len()).then_some((len, if rex2 { Invalidate } else { effect }))
 }
 
@@ -156,8 +140,10 @@ pub(super) fn next_patch(code: &[u8], base: usize, skip: *const u8) -> Option<Pa
             }
             MovImm32 if base != 0 => {
                 let n = u32::from_le_bytes(*rest[..size].last_chunk()?) as usize;
-                let slot = u32::try_from(base + n * SLOT).ok().filter(|_| n < COUNT);
-                slot.map(|s| (offset + size - 4, s))
+                let s = u32::try_from(base.saturating_add(n.saturating_mul(SLOT)))
+                    .ok()
+                    .filter(|_| n < COUNT);
+                s.map(|s| (offset + size - 4, s))
             }
             Preserve => candidate,
             _ => None,
@@ -246,7 +232,14 @@ mod tests {
             &[0x0f, 0xc8],
             &[0x0f, 0x20, 0x25],
             &[0xd5, 0x10, 0xb8, 0x0f, 5, 0, 0],
+            &[0x67, 0xd5, 0x00, 0xa1, 1, 2, 3, 4, 5, 6, 7, 8],
             &[0x62, 0xf4, 0x7c, 0x18, 0x83, 0xc1, 5],
+            &[0x62, 0xf4, 0x7d, 0x18, 0x81, 0xc1, 1, 2],
+            &[0x8f, 0x00],
+            &[0xf6, 0xc0, 1],
+            &[0xf6, 0xd0],
+            &[0xf7, 0xc0, 1, 2, 3, 4],
+            &[0xf7, 0xd0],
             &[0x60],
         ] {
             assert_eq!(decode(op), Some((op.len(), Invalidate)), "{op:02x?}");
@@ -257,5 +250,9 @@ mod tests {
             );
             assert_eq!(next_patch(op, 0, core::ptr::null()), None);
         }
+        // An out-of-range syscall number clears the candidate without aborting the scan.
+        let high_nr = [&[0xb8, 0, 2, 0, 0][..], &STUB].concat();
+        assert_eq!(scan(&high_nr), Some((10, Some((6, 0x10270)))));
+        assert_eq!(next_patch(&STUB, usize::MAX - 8, core::ptr::null()), None);
     }
 }
