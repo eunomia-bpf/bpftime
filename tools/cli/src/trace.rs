@@ -65,11 +65,9 @@ pub(crate) fn target(pid: i32, comm: &OsStr) -> Exit {
 pub(crate) fn run(pid: i32, keep: bool, agent: &Path, server: PathBuf, mut cmd: Command) -> Exit {
     let data = "force_reinit=1";
     #[cfg(target_os = "linux")]
-    let (shm, _ids) = {
-        let s = bpftimetool::shm_path().map_err(str::to_owned)?;
-        let ids = linux::owner(pid, &mut cmd, &s);
-        (s, ids)
-    };
+    let shm = bpftimetool::shm_path().map_err(str::to_owned)?;
+    #[cfg(target_os = "linux")]
+    let _ids = linux::owner(pid, &mut cmd, &shm);
     #[cfg(all(target_os = "linux", feature = "cuda"))]
     let (ref data, _dir) = {
         let d = cuda::extract(pid, _ids);

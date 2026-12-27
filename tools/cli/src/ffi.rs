@@ -60,8 +60,8 @@ pub fn kill_pid(pid: i32, sig: i32) -> i32 {
 pub fn wait_status(pid: i32) -> Option<i32> {
     let mut raw = 0i32;
     loop {
-        match unsafe { linux!(61, 260, pid, &raw mut raw, 0, 0, 0, 0) } {
-            -4 => {}
+        match unsafe { sys!(SYS_WAIT4, pid, &raw mut raw) } {
+            r if r == -sys::abi::EINTR => {}
             r => return (r == pid as isize).then_some(raw),
         }
     }
@@ -86,7 +86,7 @@ pub fn spawn_setup(cmd: &mut Command, env: Vec<CString>, keep_pipe: bool, mode: 
             unsafe { environ = ptr };
             // Allow same-UID `bpftime detach` (including child helpers) under Yama ptrace_scope=1.
             if mode == 1 {
-                let _ = unsafe { linux!(157, 167, 0x5961_6d61, usize::MAX, 0, 0, 0, 0) };
+                let _ = unsafe { sys!(SYS_PRCTL, 0x5961_6d61, usize::MAX) };
             }
             #[cfg(target_arch = "x86_64")]
             if mode == 2 {
@@ -244,9 +244,7 @@ pub fn frida_inject(pid: i32, blob: &[u8], dat: &CStr, inproc: bool) -> Result<u
     }
     unsafe { frida_injector_close_sync(inj, null_mut(), null_mut()) };
     unsafe { frida_unref(inj) };
-    if err.is_null() {
-        return Ok(id);
-    }
+    return_if!(err.is_null(), Ok(id));
     let m = unsafe { c_os((*err).2) }.map(|s| s.to_string_lossy().into_owned());
     unsafe { g_error_free(err) };
     Err(m.unwrap_or_else(|| "Frida injection failed".into()).into())
