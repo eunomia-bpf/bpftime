@@ -122,17 +122,28 @@ impl RingView {
         let claims = unsafe { &*self.head.add(1).cast() };
         Some((ring, tail, head, claims))
     }
-    #[allow(unsafe_code)]
     #[inline(always)]
-    fn cell<T>(&self, off: usize) -> &T {
-        unsafe { &*self.data.add(off).cast() }
+    fn slot_ptr(&self, off: usize, shadow: bool) -> Option<Data> {
+        let cap = self.cap as usize;
+        let ok = !self.data.is_null()
+            && self.data.addr() & 7 == 0
+            && off & 7 == 0
+            && cap.checked_sub(off)? >= HEADER;
+        ok.then(|| self.data.wrapping_add(if shadow { cap + off } else { off }))
     }
     // Padded records leave the second half for ready ends and odd owner tags.
-    fn tag(&self, off: usize) -> &AtomicU64 {
-        self.cell(self.cap as usize + off)
+    #[allow(unsafe_code)]
+    #[inline(always)]
+    fn tag(&self, off: usize) -> Option<&AtomicU64> {
+        self.slot_ptr(off, true).map(|p| unsafe { &*p.cast() })
+    }
+    #[allow(unsafe_code)]
+    #[inline(always)]
+    fn record_hdr(&self, off: usize) -> Option<&[AtomicU32; 2]> {
+        self.slot_ptr(off, false).map(|p| unsafe { &*p.cast() })
     }
     fn ready_end(&self, off: usize, pos: u64) -> Option<u64> {
-        let end = self.tag(off).load(Acquire);
+        let end = self.tag(off)?.load(Acquire);
         (end > pos && end & 7 == 0).then_some(end)
     }
     // Order ready tags before checking head and vice versa. Both producers
@@ -203,9 +214,10 @@ impl RingView {
         let ((ring, _, head, claims), slot, claim) = self.claim(size)?;
         // Only the reserving writer touches the fd before releasing the header.
         let publish = |off: usize, len| {
-            let [header, id]: &[AtomicU32; 2] = self.cell(off);
-            id.store(fd as u32, Relaxed);
-            header.store(len, Release);
+            if let Some([header, id]) = self.record_hdr(off) {
+                id.store(fd as u32, Relaxed);
+                header.store(len, Release);
+            }
         };
         let start = claim.start.load(Relaxed);
         let (first, remaining) = ring.span(start);
@@ -215,13 +227,16 @@ impl RingView {
         let off = ring.span(slot.start).0;
         #[cfg(target_os = "linux")]
         if size != 0 {
-            self.tag(off + HEADER)
-                .store(claim.owner.load(Acquire), Release);
+            if let Some(tag) = self.tag(off + HEADER) {
+                tag.store(claim.owner.load(Acquire), Release);
+            }
         }
         publish(off, size as u32 | BUSY);
         // Publish directly when there is no gap. Otherwise leave a ready end tag.
         let direct = head.load(Acquire) == start;
-        (if direct { head } else { self.tag(first) }).store(slot.end, Release);
+        if let Some(dst) = if direct { Some(head) } else { self.tag(first) } {
+            dst.store(slot.end, Release);
+        }
         claim.owner.store(0, Release);
         self.advance(&ring, head, claims);
         Ok(self.data.wrapping_add(off + HEADER))
@@ -260,11 +275,12 @@ impl RingView {
                 self.advance(&ring, head, claims);
                 continue;
             }
-            let header: &AtomicU32 = self.cell(off);
+            let [header, _] = some_or_return!(self.record_hdr(off), count);
             let mut len = header.load(Acquire);
             if len & BUSY != 0 {
                 return_if!(len == BUSY || remaining < 2 * HEADER, count);
-                return_if!(!abandoned(self.tag(off + HEADER).load(Acquire)), count);
+                let owner = some_or_return!(self.tag(off + HEADER), count).load(Acquire);
+                return_if!(!abandoned(owner), count);
                 // A final submit may have raced the owner check.
                 if header.load(Acquire) != len {
                     continue;
