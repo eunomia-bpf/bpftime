@@ -42,7 +42,7 @@ fn mapped_external_kernel_lookup_returns_region_pointer() {
         fd: file.into(),
         region: Some(region),
         bytes: 4096,
-        registered: AtomicU8::new(0),
+        registered: OnceLock::new(),
     };
     let mut scratch = [0xAAu8; 8];
     let ptr = view.access(&mut scratch, 1, Op::Lookup).unwrap();

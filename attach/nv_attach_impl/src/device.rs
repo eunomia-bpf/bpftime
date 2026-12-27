@@ -2,28 +2,14 @@
 //! Process-local CUDA IPC and external kernel-map views.
 //! Never carry a context, stream, or mapped fd across processes; the slab
 //! stores only export handles, slots, and generations.
-pub(crate) use crate::ffi::Buf;
 use crate::ffi::*;
-#[cfg(all(test, native))]
-pub(crate) use crate::ffi::{
-    cuCtxSetCurrent, cuDevicePrimaryCtxRelease_v2, cuDevicePrimaryCtxRetain, cuInit, mmap,
-};
-use crate::{
-    gdr::Mapping,
-    maps::{Data, Map, Op, PER_THREAD},
-    OnDrop,
-};
+use crate::maps::{Data, Map, Op, PER_THREAD};
+use crate::{gdr::Mapping, ptx, OnDrop};
 use bpftime_attach_common::linux::{getpagesize, MappedRegion};
-use bpftime_runtime::{return_if, some_or_return};
+use bpftime_runtime::{host_errno, return_if, some_or_return};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::sync::atomic::{fence, AtomicU8, AtomicUsize, Ordering::*};
-use std::sync::{Arc, Mutex};
-
-// CUDA out parameters are meaningful only when the driver returns CUDA_SUCCESS (0).
-pub(crate) fn output<T: Default>(query: impl FnOnce(&mut T) -> i32) -> Option<T> {
-    let mut value = T::default();
-    (query(&mut value) == 0).then_some(value)
-}
+use std::sync::atomic::{fence, AtomicUsize, Ordering::*};
+use std::sync::{Arc, Mutex, OnceLock};
 
 // Exported CUDA IPC handle bytes shared through the map slab.
 #[derive(Clone, Copy)]
@@ -92,23 +78,17 @@ impl View {
             self.ctx == 0 || unsafe { cuCtxPushCurrent_v2(self.ctx) } != 0,
             None
         );
-        Some(OnDrop(|| {
-            cuCtxPopCurrent_v2(&mut 0);
-        }))
+        Some(OnDrop(|| _ = cuCtxPopCurrent_v2(&mut 0)))
     }
 
     // Open the slab's IPC handle on the caller's context or a retained primary context.
     fn import(&mut self, map: &Map) -> bool {
-        if cfg!(all(test, not(native))) {
-            unreachable!("unexpected device import");
-        }
+        return_if!(cfg!(all(test, not(native))), false);
         let per_thread = map.kind == PER_THREAD;
         self.imported = true;
         return_if!(!per_thread && cuInit(0) != 0, false);
         let prev = output(cuCtxGetCurrent).unwrap_or(0);
-        let _restore = OnDrop(|| {
-            unsafe { cuCtxSetCurrent(prev) };
-        });
+        let _restore = OnDrop(|| _ = unsafe { cuCtxSetCurrent(prev) });
         let open =
             || output(|p| unsafe { cuIpcOpenMemHandle_v2(p, map.handle, 1) }).filter(|&p| p != 0);
         self.ctx = prev;
@@ -126,34 +106,28 @@ impl View {
                     (self.base, self.ctx, self.retained) = (p, ctx, dev + 1);
                     break;
                 }
-                unsafe { cuCtxSetCurrent(prev) };
                 unsafe { cuDevicePrimaryCtxRelease_v2(dev) };
             }
         }
+        return_if!(self.base == 0, false);
         // A blocking default-stream copy can deadlock with an active kernel.
-        if self.base != 0 {
-            self.stream = output(|s| cuStreamCreate(s, 1)).unwrap_or(0);
-        }
+        self.stream = output(|s| cuStreamCreate(s, 1)).unwrap_or(0);
         self.stream != 0
     }
 
     // Copy one entry between GPU memory and a validated host slice, using GDRCopy when enabled.
-    pub(crate) fn transfer(&self, map: &Map, offset: usize, buf: Buf<'_>) -> bool {
-        let (host, len, write) = match buf {
-            Buf::Read(dst) => {
-                let total = map.stride * map.entries;
-                let gdr = option_env!("NV_GDRCOPY") == Some("1")
-                    && self
-                        .mapping
-                        .lock()
-                        .unwrap()
-                        .copy(self.base, total, offset, dst);
-                return_if!(gdr, true);
+    pub(crate) fn transfer(&self, n: usize, off: usize, w: Option<&[u8]>, dst: &mut [u8]) -> bool {
+        let (host, len, write) = match w {
+            Some(s) => (s.as_ptr() as u64, s.len(), true),
+            None => {
+                if option_env!("NV_GDRCOPY") == Some("1") {
+                    let mut m = self.mapping.lock().unwrap();
+                    return_if!(m.copy(self.base, n, off, dst), true);
+                }
                 (dst.as_mut_ptr() as u64, dst.len(), false)
             }
-            Buf::Write(src) => (src.as_ptr() as u64, src.len(), true),
         };
-        let addr = some_or_return!(self.base.checked_add(offset as u64), false);
+        let addr = some_or_return!(self.base.checked_add(off as u64), false);
         let stream = (self.stream != 0).then_some(self.stream);
         let _ctx = self.push();
         return_if!(self.ctx != 0 && _ctx.is_none(), false);
@@ -169,17 +143,15 @@ pub(crate) struct KernelView {
     fd: OwnedFd,
     region: Option<MappedRegion>,
     bytes: usize,
-    registered: AtomicU8,
+    registered: OnceLock<bool>,
 }
 
 // Unregister host mapping from CUDA before MappedRegion unmaps it so no stale device pointer survives.
 impl Drop for KernelView {
     fn drop(&mut self) {
         #[cfg(any(not(test), native))]
-        if *self.registered.get_mut() == 2 {
-            if let Some(region) = &self.region {
-                unsafe { cuMemHostUnregister(region.as_ptr() as usize) };
-            }
+        if let (Some(r), Some(true)) = (&self.region, self.registered.get()) {
+            unsafe { cuMemHostUnregister(r.as_ptr() as usize) };
         }
     }
 }
@@ -188,43 +160,33 @@ impl KernelView {
     // Own the newly opened fd before any fallible query; read-only fds fall back to syscalls.
     fn open(id: u32, size: usize, count: usize) -> Result<Self, i32> {
         let raw_fd = bpf_map_get_fd_by_id(id);
-        return_if!(
-            raw_fd == -1,
-            Err(-std::io::Error::last_os_error().raw_os_error().unwrap_or(1))
-        );
+        return_if!(raw_fd == -1, Err(-host_errno().max(1)));
         return_if!(raw_fd < 0, Err(raw_fd));
         let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
         let (mut info, mut len) = ([0u32; 6], 24u32);
-        let rc = bpf_obj_get_info_by_fd(raw_fd, &mut info, &mut len);
+        let rc = unsafe { bpf_obj_get_info_by_fd(raw_fd, &mut info, &mut len) };
         return_if!(rc < 0, Err(rc));
         return_if!(info[2..5] != [4, size as u32, count as u32], Err(-22));
-        let page = getpagesize() as usize;
-        let bytes = size
-            .next_multiple_of(8)
-            .checked_mul(count)
-            .and_then(|n| n.checked_next_multiple_of(page))
+        let align = size.next_multiple_of(8).checked_mul(count).ok_or(-7)?;
+        let bytes = align
+            .checked_next_multiple_of(getpagesize() as usize)
             .ok_or(-7)?;
         let region = unsafe { MappedRegion::map(0, bytes, 3, 1, fd.as_raw_fd()) };
         Ok(Self {
             fd,
             region,
             bytes,
-            registered: AtomicU8::new(0),
+            registered: OnceLock::new(),
         })
     }
 
     // Register the mapping once; failed registrations stop retrying without spinning.
     pub(crate) fn device_address(&self) -> u64 {
         let base = some_or_return!(self.region.as_ref(), 0).as_ptr() as usize;
-        if self
+        let ok = *self
             .registered
-            .compare_exchange(0, 1, AcqRel, Acquire)
-            .is_ok()
-        {
-            let ok = unsafe { cuMemHostRegister_v2(base, self.bytes, 3) == 0 };
-            self.registered.store(if ok { 2 } else { 3 }, Release);
-        }
-        return_if!(self.registered.load(Acquire) != 2, 0);
+            .get_or_init(|| unsafe { cuMemHostRegister_v2(base, self.bytes, 3) == 0 });
+        return_if!(!ok, 0);
         device_pointer(base as Data)
     }
 
@@ -251,9 +213,7 @@ impl KernelView {
             let (fd, dst) = (self.fd.as_raw_fd(), data.as_mut_ptr());
             let rc = match op {
                 Op::Lookup => unsafe { bpf_map_lookup_elem(fd, &index, dst) },
-                Op::Update(src, flags) => unsafe {
-                    bpf_map_update_elem(fd, &index, src.as_ptr(), flags)
-                },
+                Op::Update(s, f) => unsafe { bpf_map_update_elem(fd, &index, s.as_ptr(), f) },
                 Op::Delete => unsafe { bpf_map_delete_elem(fd, &index) },
                 Op::Next(_) => return Err(-22),
             };
@@ -321,13 +281,11 @@ pub(crate) fn with_view<T>(map: &Map, import: bool, action: impl FnOnce(&View) -
         let ok = v.import(map);
         let mut entry = slot.lock().unwrap();
         return_if!(!matches!(*entry, SlotState::Busy(t) if t == token), None);
-        if !ok {
-            *entry = SlotState::Empty;
-            return None;
-        }
-        let arc = Arc::new(v);
-        *entry = SlotState::Device(token, Arc::clone(&arc));
-        Some(arc)
+        let arc = ok.then(|| Arc::new(v));
+        *entry = arc.as_ref().map_or(SlotState::Empty, |a| {
+            SlotState::Device(token, Arc::clone(a))
+        });
+        arc
     })?;
     let result = action(&view);
     matches!(*slot.lock().unwrap(), SlotState::Device(t, _) if t == token).then_some(result)
@@ -351,32 +309,30 @@ pub(crate) fn with_kernel<T>(map: &Map, action: impl FnOnce(&KernelView) -> T) -
 // Remove a slot entry only when its generation token matches; drop the view outside the lock.
 pub(crate) fn release(slot: usize, token: u64) {
     let slot = some_or_return!(VIEWS.get(slot).filter(|_| token != 0));
-    let old = {
-        let mut e = slot.lock().unwrap();
-        let hit = matches!(*e, SlotState::Busy(t) | SlotState::Device(t, _) | SlotState::Kernel(t, _) if t == token);
-        hit.then(|| std::mem::replace(&mut *e, SlotState::Empty))
-    };
-    drop(old);
+    let mut e = slot.lock().unwrap();
+    let hit = matches!(*e, SlotState::Busy(t) | SlotState::Device(t, _) | SlotState::Kernel(t, _) if t == token);
+    let old = hit.then(|| std::mem::replace(&mut *e, SlotState::Empty));
+    drop((e, old));
 }
 
 // Drain populated slots on SHM teardown before unmapping host memory without faulting unused pages.
 pub(crate) fn release_views() {
     for s in &VIEWS[..HIGH_SLOT.load(Acquire).min(SLOTS)] {
-        drop(std::mem::replace(&mut *s.lock().unwrap(), SlotState::Empty));
+        let old = std::mem::replace(&mut *s.lock().unwrap(), SlotState::Empty);
+        drop(old);
     }
 }
 
 fn preferred_device() -> Option<i32> {
-    std::env::var("BPFTIME_CUDA_DEVICE")
-        .ok()?
-        .parse()
-        .ok()
-        .filter(|&id| id >= 0)
+    let s = ptx::setting("BPFTIME_CUDA_DEVICE")?;
+    s.parse().ok().filter(|&id| id >= 0)
 }
-
 fn primary(index: i32) -> Option<(i32, usize)> {
     let dev = output(|o| cuDeviceGet(o, index))?;
     output(|c| cuDevicePrimaryCtxRetain(c, dev)).map(|c| (dev, c))
+}
+fn dev0() -> Option<i32> {
+    (cuInit(0) == 0).then(|| output(|o| cuDeviceGet(o, 0)))?
 }
 
 // Lazily retain and bind the primary context of the preferred device when none is current.
@@ -393,9 +349,7 @@ pub(crate) fn map_context() {
     static CTX: Mutex<usize> = Mutex::new(0);
     let mut ctx = CTX.lock().unwrap();
     if *ctx == 0 {
-        *ctx = (cuInit(0) == 0)
-            .then(|| output(|o| cuDeviceGet(o, 0)))
-            .flatten()
+        *ctx = dev0()
             .and_then(|d| output(|o| cuCtxCreate_v2(o, 0, d)))
             .unwrap_or(0);
     } else if output(cuCtxGetCurrent).is_some_and(|c| c != *ctx) {
@@ -405,18 +359,14 @@ pub(crate) fn map_context() {
 
 // CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR (75) and MINOR (76).
 pub(crate) fn compute_capability() -> Option<i32> {
-    let dev = output(cuCtxGetDevice).or_else(|| {
-        (cuInit(0) == 0)
-            .then(|| output(|o| cuDeviceGet(o, 0)))
-            .flatten()
-    })?;
+    let dev = output(cuCtxGetDevice).or_else(dev0)?;
     let attr = |k| output(|o| cuDeviceGetAttribute(o, k, dev));
     Some(10 * attr(75)? + attr(76)?)
 }
 
 // Address translation only; does not read or write host bytes.
 pub(crate) fn device_pointer(host: Data) -> u64 {
-    output(|o| cuMemHostGetDevicePointer_v2(o, host, 0)).unwrap_or(0)
+    output(|o| unsafe { cuMemHostGetDevicePointer_v2(o, host, 0) }).unwrap_or(0)
 }
 
 #[cfg(all(test, not(native)))]

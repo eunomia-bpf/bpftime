@@ -1,6 +1,6 @@
 #![allow(unsafe_code)]
 //! Integration tests linked to the configured runtime and bundled plugins.
-use crate::{device, mailbox::*, maps, passes};
+use crate::{ffi, maps, ptx};
 use bpftime_runtime::elf::MAGIC;
 use bpftime_runtime::{
     bpftime_close, bpftime_destroy_global_shm, bpftime_global_shm_is_initialized,
@@ -61,7 +61,7 @@ const SIMPLE: &CStr =
 #[test]
 fn compiler_recovers_from_invalid_input() {
     for src in [SIMPLE, c"invalid", SIMPLE] {
-        let elf = passes::compile_cubin(src.to_bytes(), "sm_75", false);
+        let elf = ffi::compile_cubin(src.to_bytes(), "sm_75", false);
         if src == SIMPLE {
             let bytes = elf.unwrap();
             assert!(bytes.len() >= MAGIC.len());
@@ -91,11 +91,11 @@ fn compile_map_lookup_program() {
         0xb7,
         0x95,
     ];
-    let code = passes::direct(&words, "sm_75").unwrap();
+    let code = ptx::direct(&words, "sm_75").unwrap();
     let ptx = std::str::from_utf8(&code).unwrap();
     assert!(ptx.contains(".visible .entry bpf_main"));
     assert!(!ptx.contains(".visible .func bpf_main"));
-    assert!(passes::compile_cubin(&code, "sm_75", false).is_some());
+    assert!(ffi::compile_cubin(&code, "sm_75", false).is_some());
 }
 
 fn create(fd: i32, attr: MapAttr) -> i32 {
@@ -156,7 +156,7 @@ unsafe_shm_test!(host_array_reopen_and_reuse, state, {
         assert!(pid >= 0);
         if pid == 0 {
             bpftime_destroy_global_shm();
-            if crate::device::mmap(base.cast(), 1, 0, 0x22, -1, 0) != base.cast() {
+            if ffi::mmap(base.cast(), 1, 0, 0x22, -1, 0) != base.cast() {
                 _exit(1)
             }
             bpftime_initialize_global_shm(1);
@@ -226,7 +226,7 @@ fn available() -> usize {
 }
 fn live(p: u64) -> bool {
     let mut owner = 0usize;
-    unsafe { cuPointerGetAttribute((&raw mut owner).cast(), 1, p) == 0 }
+    unsafe { ffi::cuPointerGetAttribute((&raw mut owner).cast(), 1, p) == 0 }
 }
 unsafe_shm_test!(gpu_watcher_stops_before_unmap, _state, {
     let ctx = crate::mailbox::create().unwrap();
@@ -248,7 +248,7 @@ unsafe_shm_test!(gpu_watcher_stops_before_unmap, _state, {
     drop(ctx);
 });
 unsafe_shm_test!(gpu_context_and_descriptor_reuse, _state, {
-    assert_eq!(device::cuInit(0), 0);
+    assert_eq!(ffi::cuInit(0), 0);
     let a = array();
     assert_eq!(create(7, a), 7);
     let key = std::ptr::from_ref(&0u32).cast();
@@ -292,9 +292,9 @@ fn gpu_import_lives_until_final_close() {
         let mut primary = 0;
         let _state = if importer {
             bpftime_initialize_global_shm(1);
-            assert_eq!(device::cuInit(0), 0);
-            assert_eq!(device::cuDevicePrimaryCtxRetain(&mut primary, 0), 0);
-            assert_eq!(device::cuCtxSetCurrent(primary), 0);
+            assert_eq!(ffi::cuInit(0), 0);
+            assert_eq!(ffi::cuDevicePrimaryCtxRetain(&mut primary, 0), 0);
+            assert_eq!(ffi::cuCtxSetCurrent(primary), 0);
             None
         } else {
             let state = State::new();
@@ -309,7 +309,7 @@ fn gpu_import_lives_until_final_close() {
             assert!(live(p));
             bpftime_close(8);
             assert!(!live(p));
-            assert_eq!(device::cuDevicePrimaryCtxRelease_v2(0), 0);
+            assert_eq!(ffi::cuDevicePrimaryCtxRelease_v2(0), 0);
             return;
         }
         assert!(std::process::Command::new("/proc/self/exe")
@@ -337,9 +337,9 @@ unsafe_shm_test!(gpu_retirement_invalidates_cached_address, _state, {
 
 #[test]
 fn bundled_passes_select_and_patch_only_matching_kernels() {
-    use passes::{Pipeline, Probe};
-    let mut pipeline = Pipeline::default();
-    let select = |ty, name| passes::select(ty, name).unwrap();
+    use ptx::{Probe, Probes};
+    let mut probes = Probes::new();
+    let select = |ty, name| ptx::select(ty, name).unwrap();
     let (entry, ret, capture) = (select(8, "k"), select(9, "k"), select(8, "__memcapture"));
     assert_ne!(entry, capture);
     assert_ne!(entry, ret);
@@ -352,7 +352,7 @@ fn bundled_passes_select_and_patch_only_matching_kernels() {
     ret;
 }\n";
     let mut run = |pass, kernel: &str, words: Vec<u64>| {
-        pipeline.probes.insert(
+        probes.insert(
             1,
             Probe {
                 program: c"probe".to_owned(),
@@ -361,7 +361,7 @@ fn bundled_passes_select_and_patch_only_matching_kernels() {
                 pass,
             },
         );
-        pipeline.patch(ptx.into())
+        ptx::patch(&probes, ptx.into())
     };
     for (pass, function) in [(entry, "__probe_func__k"), (ret, "__retprobe_func__k")] {
         assert!(run(pass, "missing", vec![u64::MAX]).is_none());
