@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MIT
 use crate::perf::{self, Perf};
-use bpftime_runtime::linux::OwnedFd as Fd;
 use bpftime_runtime::{bpftime_possible_cpus, return_if, KernelHooks, MapAttr as Attr};
-use bpftime_runtime::{linux::*, Addr as Ptr};
+use bpftime_runtime::{
+    linux::{OwnedFd as Fd, *},
+    Addr as Ptr,
+};
 use core::sync::atomic::{Ordering::*, *};
 use core::{cell::UnsafeCell, ptr::null_mut};
 type Key = *const u8;
@@ -64,16 +66,13 @@ fn layout(a: Attr) -> (usize, usize, i32) {
     if a.ty == ARRAY && a.kernel_bpf_map_id as i32 <= 0 {
         return (a.value_size as usize * a.max_ents as usize, 0, 1);
     }
-    let cpus = if a.ty != PERCPU {
-        1
-    } else {
-        libbpf_num_possible_cpus()
-    };
-    let cpus = if cpus > 0 {
-        cpus
-    } else {
-        bpftime_possible_cpus().max(1)
-    };
+    let mut cpus = 1;
+    if a.ty == PERCPU {
+        cpus = libbpf_num_possible_cpus();
+        if cpus <= 0 {
+            cpus = bpftime_possible_cpus().max(1);
+        }
+    }
     let width = stride(a.value_size).saturating_mul(cpus as usize);
     (width, (262144 / width.max(1)).clamp(16, 256), cpus)
 }
@@ -103,18 +102,9 @@ fn map(slot: u32, a: Attr) -> Map {
 
 const BUSY: u64 = u64::MAX;
 const RETIRED: u32 = 1 << 31;
-struct Array {
-    region: Option<MappedRegion>,
-    size: u32,
-    count: u32,
-    readonly: bool,
-}
-const EMPTY: Array = Array {
-    region: None,
-    size: 0,
-    count: 0,
-    readonly: false,
-};
+// (region, value_size, max_entries, readonly)
+struct Array(Option<MappedRegion>, u32, u32, bool);
+const EMPTY: Array = Array(None, 0, 0, false);
 struct Local {
     handle: AtomicU64, // Publish id and fd+1 together.
     users: AtomicU32,
@@ -181,16 +171,11 @@ impl Local {
         fd
     }
 }
+enum Op<'a> {
+    Lookup(&'a dyn Fn(i32, *mut u8) -> i32),
+    Write(&'a dyn Fn(*mut u8, usize), &'a dyn Fn(i32) -> i32),
+}
 impl Map {
-    fn reserve(&self, size: u32) -> Result<(usize, usize), i32> {
-        let copies = self.copies as usize;
-        let need = stride(size).saturating_mul(self.cpus as usize);
-        let total = self.width.saturating_mul(copies);
-        return_if!(!(1..=self.width).contains(&need), Err(-EINVAL));
-        return_if!(!(1..=isize::MAX as usize).contains(&total), Err(-EINVAL));
-        let cur = self.cursor.fetch_add(1, Relaxed);
-        Ok((cur, cur % copies * self.width))
-    }
     fn local(&self) -> Result<(Pin, i32), i32> {
         let local = local_slot(self.slot).ok_or(-ENOSPC)?;
         local
@@ -203,80 +188,76 @@ impl Map {
             return_if!(self.ty != ARRAY, Ok(fd));
             let raw = fd.as_raw();
             if let Some([_, _, _, size, count, flags]) = query(raw) {
-                let (readonly, len) = (flags & 128 != 0, stride(size) * count as usize);
-                let prot = if readonly { 1 } else { 3 };
-                let region = unsafe { MappedRegion::map(0, len, prot, 1, raw) }
-                    .filter(|m| !m.as_ptr().is_null());
-                let array = Array {
-                    region,
-                    size,
-                    count,
-                    readonly,
-                };
+                let (ro, len) = (flags & 128 != 0, stride(size) * count as usize);
+                let map = unsafe { MappedRegion::map(0, len, if ro { 1 } else { 3 }, 1, raw) };
+                let array = Array(map.filter(|m| !m.as_ptr().is_null()), size, count, ro);
                 unsafe { *local.array.get() = array };
             }
             Ok(fd)
         })?;
         Ok((pin, fd))
     }
+    fn access(
+        &self,
+        ty: i32,
+        vals: *mut u8,
+        idx: impl FnOnce() -> Option<u32>,
+        op: Op<'_>,
+    ) -> Result<*mut u8, i32> {
+        let dense = |base: *mut u8, size: u32, count, step, readonly: bool| {
+            let i = idx().ok_or(-EINVAL)?;
+            return_if!(i >= count, Err(-ENOENT));
+            let dst = base.wrapping_add(i as usize * step);
+            match op {
+                Op::Lookup(_) => Ok(dst),
+                Op::Write(_, _) if readonly => Err(-EPERM),
+                Op::Write(write, _) => {
+                    write(dst, size as usize);
+                    Ok(null_mut())
+                }
+            }
+        };
+        if ty == ARRAY && self.id <= 0 {
+            let sz = self.value_size;
+            return dense(vals, sz, self.max_entries, sz as usize, false);
+        }
+        let (pin, fd) = self.local()?;
+        let Array(region, sz, count, ro) = unsafe { &*pin.0.array.get() };
+        let size = if *sz != 0 { *sz } else { self.value_size };
+        if let Some(region) = region {
+            return dense(region.as_ptr(), size, *count, stride(size), *ro);
+        }
+        let (dst, rc) = match op {
+            Op::Write(_, kernel) => (null_mut(), kernel(fd)),
+            Op::Lookup(fill) => {
+                let copies = self.copies as usize;
+                let need = stride(size).saturating_mul(self.cpus as usize);
+                let total = self.width.saturating_mul(copies);
+                return_if!(!(1..=self.width).contains(&need), Err(-EINVAL));
+                return_if!(!(1..=isize::MAX as usize).contains(&total), Err(-EINVAL));
+                let cur = self.cursor.fetch_add(1, Relaxed);
+                let dst = vals.wrapping_add(cur % copies * self.width);
+                let rc = fill(fd, dst);
+                if rc != 0 {
+                    // Roll back only if no other reader moved on.
+                    let next = cur.wrapping_add(1);
+                    let _ = self.cursor.compare_exchange(next, cur, Relaxed, Relaxed);
+                }
+                (dst, rc)
+            }
+        };
+        (rc == 0).then_some(dst).ok_or(rc)
+    }
 }
-use Operation::*;
-enum Operation {
-    Lookup,
-    Update(Key, u64),
-    Delete,
-}
-unsafe fn access(ty: i32, p: Ptr, k: Key, op: Operation) -> Result<*mut u8, i32> {
+unsafe fn dispatch(ty: i32, p: Ptr, k: Key, op: Op<'_>) -> Result<*mut u8, i32> {
     return_if!(matches!(ty, PERF | ARRAY) && k.is_null(), Err(-EINVAL));
-    let index = || unsafe { k.cast::<u32>().read_unaligned() };
+    let idx = || (!k.is_null()).then(|| unsafe { k.cast::<u32>().read_unaligned() });
     if ty == PERF {
         let limit = unsafe { (*p.cast::<Perf>()).cpu_count }.min(1 << 31);
-        return_if!(index() >= limit, Err(-EINVAL));
+        return_if!(idx().is_none_or(|i| i >= limit), Err(-EINVAL));
         return Ok(p.cast());
     }
-    return_if!(matches!(op, Update(v, _) if v.is_null()), Err(-EINVAL));
-    let m = unsafe { &*p.cast::<Map>() };
-    let values = p.cast::<Map>().wrapping_add(1).cast::<u8>();
-    let dense = |base: *mut u8, size: u32, count, step, readonly: bool| {
-        let i = index();
-        return_if!(i >= count, Err(-ENOENT));
-        let dst = base.wrapping_add(i as usize * step);
-        match op {
-            Lookup => return Ok(dst),
-            _ if readonly => return Err(-EPERM),
-            Update(v, _) => unsafe { dst.copy_from(v, size as usize) },
-            Delete => unsafe { dst.write_bytes(0, size as usize) },
-        }
-        Ok(null_mut())
-    };
-    if ty == ARRAY && m.id <= 0 {
-        let size = m.value_size;
-        return dense(values, size, m.max_entries, size as usize, false);
-    }
-
-    let (pin, fd) = m.local()?;
-    let a = unsafe { &*pin.0.array.get() };
-    let size = if a.size != 0 { a.size } else { m.value_size };
-    if let Some(region) = &a.region {
-        return dense(region.as_ptr(), size, a.count, stride(size), a.readonly);
-    }
-    let mut dst = null_mut();
-    let rc = match op {
-        Update(v, f) => unsafe { bpf_map_update_elem(fd, k, v, f) },
-        Delete => unsafe { bpf_map_delete_elem(fd, k) },
-        Lookup => {
-            let (cur, off) = m.reserve(size)?;
-            dst = values.wrapping_add(off);
-            let rc = unsafe { bpf_map_lookup_elem(fd, k, dst) };
-            if rc != 0 {
-                // Roll back only if no other reader moved on.
-                let next = cur.wrapping_add(1);
-                let _ = m.cursor.compare_exchange(next, cur, Relaxed, Relaxed);
-            }
-            rc
-        }
-    };
-    (rc == 0).then_some(dst).ok_or(rc)
+    unsafe { &*p.cast::<Map>() }.access(ty, p.cast::<Map>().wrapping_add(1).cast(), idx, op)
 }
 
 fn next_index(ty: i32, count: u32, key: Option<u32>) -> Result<u32, i32> {
@@ -302,9 +283,21 @@ pub(super) static HOOKS: KernelHooks = KernelHooks {
             l.retire();
         }
     },
-    lookup: |t, p, k| unsafe { access(t, p, k, Lookup) }.unwrap_or(null_mut()),
-    update: |t, p, k, v, f| err(unsafe { access(t, p, k, Update(v, f)) }),
-    delete: |t, p, k| err(unsafe { access(t, p, k, Delete) }),
+    lookup: |t, p, k| {
+        let fill = |fd, dst| unsafe { bpf_map_lookup_elem(fd, k, dst) };
+        unsafe { dispatch(t, p, k, Op::Lookup(&fill)) }.unwrap_or(null_mut())
+    },
+    update: |t, p, k, v, f| {
+        return_if!(t != PERF && v.is_null(), -EINVAL as i64);
+        let copy = |dst: *mut u8, n| unsafe { dst.copy_from(v, n) };
+        let sys = |fd| unsafe { bpf_map_update_elem(fd, k, v, f) };
+        err(unsafe { dispatch(t, p, k, Op::Write(&copy, &sys)) })
+    },
+    delete: |t, p, k| {
+        let zero = |dst: *mut u8, n| unsafe { dst.write_bytes(0, n) };
+        let sys = |fd| unsafe { bpf_map_delete_elem(fd, k) };
+        err(unsafe { dispatch(t, p, k, Op::Write(&zero, &sys)) })
+    },
     next: |ty, p, k, out| {
         let count = match ty {
             PERF => unsafe { (*p.cast::<Perf>()).cpu_count },
@@ -319,7 +312,12 @@ pub(super) static HOOKS: KernelHooks = KernelHooks {
         let write = |i| unsafe { out.cast::<u32>().write_unaligned(i) };
         next_index(ty, count, key).map(write).err().unwrap_or(0)
     },
-    output: |p, b, n| err(unsafe { perf::output(p, b, n) }),
+    output: |p, b, n| {
+        return_if!(n > perf::PAYLOAD as usize, -7);
+        return_if!(n != 0 && b.is_null(), -EINVAL as i64);
+        let copy = |dst: *mut u8| unsafe { dst.copy_from_nonoverlapping(b, n) };
+        err(perf::publish(unsafe { &*p.cast() }, n, copy))
+    },
     run: |fd, ctx, len, out| {
         let sz = size_of::<RunOpts>();
         let mut opts = RunOpts(sz, [0; 3], ctx, null_mut(), len as u32, 0, 0, [0; 5]);
