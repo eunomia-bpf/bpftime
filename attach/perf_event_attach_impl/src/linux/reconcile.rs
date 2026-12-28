@@ -10,6 +10,7 @@ pub(super) struct Task {
     pub(super) target: i32,
     pub(super) pid: i32,
     pub(super) tid: i32,
+    pub(super) meta: (u32, u32), // (task_flags, nr_threads)
     pub(super) rate: u64,
     pub(super) freq: bool,
     pub(super) delta: u64,
@@ -22,8 +23,17 @@ pub(super) struct Activity {
     tid: i32,
     generation: u64,
     ticks: u64,
+    meta: (u32, u32),
     delta: u64,
     idle: u32,
+}
+
+fn update_stat(row: &mut Activity, stat: &[u8], now: u64) {
+    let (cpu, meta) = task_stat(stat).unwrap_or((row.ticks, row.meta));
+    let (init, diff) = (cpu.min(1), cpu.saturating_sub(row.ticks));
+    row.delta = if row.generation == 0 { init } else { diff };
+    row.idle = if row.delta == 0 { row.idle + 1 } else { 0 };
+    (row.generation, row.ticks, row.meta) = (now, cpu, meta);
 }
 
 impl State {
@@ -54,14 +64,10 @@ impl State {
                     };
                     let a = act.insert(fresh, |a| a.tid)?;
                     if a.generation != now {
-                        let n = ticks(read(pid, tid, c"stat", &mut [0; 512])).unwrap_or(a.ticks);
-                        let elapsed = n.saturating_sub(a.ticks);
-                        a.delta = if a.generation == 0 { n.min(1) } else { elapsed };
-                        a.idle = if a.delta == 0 { a.idle + 1 } else { 0 };
-                        (a.generation, a.ticks) = (now, n);
+                        update_stat(a, read(pid, tid, c"stat", &mut [0; 512]), now);
                     }
                     let prior = self.wall.iter().find(|w| key(w) == key(t));
-                    (t.delta, t.due) = (a.delta, prior.map_or(0, |w| w.due));
+                    (t.meta, t.delta, t.due) = (a.meta, a.delta, prior.map_or(0, |row| row.due));
                     // Stable hot-first ordering without the generic sort's panic path.
                     // Insert after equally hot tasks to preserve discovery order.
                     let j = tasks[..i].partition_point(|x| x.delta >= a.delta);
@@ -73,13 +79,17 @@ impl State {
         act.retain(|a| a.generation == now);
         let live = |pid| pids.contains(&pid) || specs.iter().any(|s| s.target == pid);
         let activity = |tid| act.iter().find(|a| a.tid == tid);
-        let Tls(cache, scans) = &mut self.tls;
-        cache.retain(|&(p, t, _)| live(p) && activity(t).is_some());
-        scans.retain(|v| live(v.0));
+        self.tls
+            .0
+            .retain(|row| live(row.0) && activity(row.1).is_some());
+        self.tls.1.retain(|row| live(row.0));
         let filter = tasks.len() > 64;
-        self.entries.retain(|e| {
-            tasks.iter().any(|t| key(t) == key(&e.task))
-                && !(filter && activity(e.task.tid).is_some_and(|a| a.idle >= 6))
+        self.entries.retain(|entry| {
+            let live = tasks.iter().find(|task| key(task) == key(&entry.task));
+            let ok = !(filter && activity(entry.task.tid).is_some_and(|row| row.idle >= 6));
+            live.filter(|_| ok)
+                .inspect(|task| entry.task.meta = task.meta)
+                .is_some()
         });
         self.wall.truncate(0);
         self.times[1] = if specs.is_empty() { 0 } else { now };
@@ -128,4 +138,18 @@ impl State {
             }
         }
     }
+}
+
+#[test]
+fn failed_stat_read_preserves_cached_signal_metadata() {
+    let mut row = Activity::default();
+    let mut step = |stat, now| {
+        update_stat(&mut row, stat, now);
+        (row.ticks, row.meta, row.delta, row.idle)
+    };
+    let ok = b"4242 (worker) R 1 2 3 4 5 6 7 8 9 10 100 200 0 0 0 0 4";
+    assert_eq!(step(ok, 1), (300, (6, 4), 1, 0));
+    assert_eq!(step(b"", 2), (300, (6, 4), 0, 1));
+    let next = b"4242 (worker) R 1 2 3 4 5 6 7 8 9 10 150 200 0 0 0 0 5";
+    assert_eq!(step(next, 3), (350, (6, 5), 50, 0));
 }

@@ -135,6 +135,10 @@ fn probe_plan(dst: usize, n: usize, src: usize, stub: &mut [u8; STUB_SIZE]) -> R
         // A replay's task and stack remain local even for a remote PID.
         let has = |b, l| helper::contains(b, l, src, n);
         let local = has(&raw const t.task as usize, size_of::<TaskStruct>())
+            || has(
+                core::ptr::from_ref(&t.signal) as usize,
+                size_of::<btf::SignalStruct>(),
+            )
             || has(ZERO_STACK.as_ptr() as usize, sys::task::SIZE);
         return_if!(local, Ok(Read::Copy(0, src, check_destination())));
         let sample = with_sample(|s| (s.pid, s.stack_data, s.stack_rsp, s.stack_len));
