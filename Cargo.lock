@@ -59,7 +59,6 @@ dependencies = [
 name = "bpftime_bpf_iter"
 version = "0.1.0"
 dependencies = [
- "bpftime_perf_event",
  "bpftime_runtime",
 ]
 

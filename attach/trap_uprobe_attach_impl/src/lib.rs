@@ -8,7 +8,7 @@ use bpftime_runtime::{
     AttachGuard, Callback, Dispatch, HelperList, Points, ATTACH_SIGNAL, ATTACH_UPROBE,
     UPROBE_TYPES,
 };
-use core::ptr::{from_ref, null, null_mut};
+use core::ptr::{from_ref, null_mut};
 use core::sync::atomic::{Ordering::*, *};
 use patch::{code_for, retain, Code};
 

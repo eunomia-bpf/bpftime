@@ -11,7 +11,7 @@
 //! nothing panics.
 #![forbid(unsafe_code)]
 use super::{dispatch::*, Data};
-use crate::sys::{fail, prog_fd, prog_id, Input, ShmSlice, View, E2BIG, EEXIST, EINVAL, ENOENT};
+use crate::sys::{fail, Input, ShmSlice, View, E2BIG, EBADF, EEXIST, EINVAL, ENOENT};
 use crate::{bump_generation, descriptor, MapPlan, Slab};
 use core::sync::atomic::{Ordering::*, *};
 // Userspace program fds are encoded below the empty-entry sentinel (-1).
@@ -108,7 +108,7 @@ impl MapPlan {
 fn decode_prog(entry: i32) -> Option<i32> {
     let fd = match entry {
         -1 => -1,
-        0.. => prog_fd(entry as u32) as i32,
+        0.. => backend(false).map_or(-1, |imp| imp.prog_fd(entry as u32) as i32),
         _ => prog_entry(entry),
     };
     (fd >= 0 && (entry >= -1 || crate::is_program(fd))).then_some(fd)
@@ -131,7 +131,10 @@ pub(crate) fn fd_store(
         (true, None) => return -EINVAL,
         (true, Some(fd)) if kind == PERF_EVENT_ARRAY => fd as i32,
         (true, Some(fd)) if crate::is_program(fd as i32) => prog_entry(fd as i32),
-        (true, Some(fd)) => status!(prog_id(fd as i32)),
+        (true, Some(fd)) => {
+            let err = Err(-i64::from(EBADF));
+            status!(backend(false).map_or(err, |imp| imp.prog_id(fd as i32)))
+        }
     };
     slot.store(entry, Release);
     (kind == PROG_ARRAY).then(bump_generation);

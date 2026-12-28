@@ -302,14 +302,14 @@ fn chain_sigtrap() {
         (add_one(1), HITS.load(Relaxed), HOST.load(Relaxed)),
         (2, 1, 0)
     );
-    unsafe { os::raise(os::SIGTRAP) };
+    os::raise(os::SIGTRAP);
     assert_eq!(
         (HOST.load(Relaxed), add_one(2), HITS.load(Relaxed)),
         (1, 3, 2)
     );
     detach(entry_id);
     assert_eq!((add_one(3), HITS.load(Relaxed)), (4, 2));
-    unsafe { os::raise(os::SIGTRAP) };
+    os::raise(os::SIGTRAP);
     assert_eq!(HOST.load(Relaxed), 2);
     signal::sigtrap(Some(&saved), None).unwrap();
 }
