@@ -21,10 +21,10 @@ pub(crate) fn with_window<T>(run: impl FnOnce() -> T) -> T {
     result
 }
 
-enum Read {
-    Copy(i32, usize, bool),
+enum Read<'a> {
+    Copy(i32, usize, bool, core::marker::PhantomData<&'a ()>),
     #[cfg(target_os = "linux")]
-    Refill(*mut ProbeWindow, usize, usize),
+    Refill(&'a mut ProbeWindow, usize, usize),
 }
 
 // Keep the syscall and its iovecs off the stack on hits.
@@ -63,7 +63,7 @@ unsafe fn transfer(pid: i32, dst: usize, src: usize, n: usize, chk: bool, wr: bo
 }
 
 // A failed read may also mean the destination is inaccessible.
-pub(super) unsafe fn clear_fault(dst: usize, size: usize, checked: bool) -> i64 {
+unsafe fn clear_fault(dst: usize, size: usize, checked: bool) -> i64 {
     let (z, cap) = (ZERO_STACK.as_ptr() as usize, sys::task::SIZE);
     let put = |i| unsafe { transfer(0, dst + i, z, cap.min(size - i), checked, true) == 0 };
     (0..size).step_by(cap).all(put);
@@ -87,16 +87,15 @@ pub(super) unsafe fn copy_padded(dst: Data, size: usize, src: Key, len: usize) {
 // arbitrary native destination. In a callback the destination is a BPF
 // stack/map buffer, as on a regular event-window hit.
 fn check_destination() -> bool {
-    checked_read() && platform::tls().is_none_or(|t| t.entry.get().0 == 0) && !sys::task::active()
+    CHECKED_READ && platform::tls().is_none_or(|cpu| cpu.entry.get().0 == 0) && !sys::task::active()
 }
 
 fn synthetic(src: usize) -> bool {
     sys::task::SUPPORTED && src >= 0xffff_0000_0000_0000
 }
 
-fn checked_read() -> bool {
-    !matches!(option_env!("BPFTIME_CHECK_READ"), Some("0"))
-}
+const READ_ENV: Option<&str> = option_env!("BPFTIME_CHECK_READ");
+const CHECKED_READ: bool = !matches!(READ_ENV, Some(raw) if matches!(raw.as_bytes(), [b'0']));
 
 fn read_stub(out: &mut [u8], src: usize) -> bool {
     let off = src % STUB_SIZE;
@@ -117,69 +116,69 @@ fn read_stub(out: &mut [u8], src: usize) -> bool {
 // Stack walks repeatedly read adjacent words. Only the current outer
 // callback (including nested tail calls) may reuse this snapshot. Stores
 // outside probe_write_user need not be visible until the next event.
-fn probe_plan(dst: usize, n: usize, src: usize, stub: &mut [u8; STUB_SIZE]) -> Result<Read, i64> {
-    return_if!(n == 0, Err(0));
-    let ok = valid_buffer(src as u64, n as u64) && valid_buffer(dst as u64, n as u64);
+fn probe_plan(dst: usize, len: usize, src: usize, stub: &mut [u8]) -> Result<Read<'_>, i64> {
+    return_if!(len == 0, Err(0));
+    let ok = valid_buffer(src as u64, len as u64) && valid_buffer(dst as u64, len as u64);
     return_if!(!ok, Err(-EFAULT));
+    let copy = |pid, addr, chk| Ok(Read::Copy(pid, addr, chk, core::marker::PhantomData));
     if synthetic(src) {
-        let out = some_or_return!(stub.get_mut(..n), Err(-EFAULT));
+        let out = some_or_return!(stub.get_mut(..len), Err(-EFAULT));
         let bad = dst < 4096 || synthetic(dst) || !read_stub(out, src);
         return_if!(bad, Err(-EFAULT));
-        return Ok(Read::Copy(0, stub.as_ptr() as usize, check_destination()));
+        return copy(0, stub.as_ptr() as usize, check_destination());
     }
-    let checked = checked_read();
-    let t = some_or_return!(unsafe { tls().as_ref() }, Ok(Read::Copy(0, src, checked)));
-    return_if!(!t.iter.is_null(), Ok(Read::Copy(0, src, true)));
+    let thr = some_or_return!(unsafe { tls().as_ref() }, copy(0, src, CHECKED_READ));
+    return_if!(!thr.iter.is_null(), copy(0, src, true));
     #[cfg(target_os = "linux")]
     {
         // A replay's task and stack remain local even for a remote PID.
-        let has = |b, l| helper::contains(b, l, src, n);
-        let local = has(&raw const t.task as usize, size_of::<TaskStruct>())
+        let has = |base, size| helper::contains(base, size, src, len);
+        let local = has(&raw const thr.task as usize, size_of::<TaskStruct>())
             || has(
-                core::ptr::from_ref(&t.signal) as usize,
+                core::ptr::from_ref(&thr.signal) as usize,
                 size_of::<btf::SignalStruct>(),
             )
             || has(ZERO_STACK.as_ptr() as usize, sys::task::SIZE);
-        return_if!(local, Ok(Read::Copy(0, src, check_destination())));
-        let sample = with_sample(|s| (s.pid, s.stack_data, s.stack_rsp, s.stack_len));
-        if let Some((pid, data, rsp, len)) = sample.filter(|s| s.0 > 0) {
-            let addr = (!data.is_null() && has(rsp, len)).then(|| data as usize + (src - rsp));
-            return Ok(addr.map_or(Read::Copy(pid, src, true), |a| Read::Copy(0, a, checked)));
+        return_if!(local, copy(0, src, check_destination()));
+        let sample = with_sample(|ev| (ev.pid, ev.stack_data, ev.stack_rsp, ev.stack_len));
+        if let Some((pid, data, rsp, size)) = sample.filter(|ev| ev.0 > 0) {
+            let addr = (!data.is_null() && has(rsp, size)).then(|| data as usize + (src - rsp));
+            return addr.map_or_else(|| copy(pid, src, true), |ptr| copy(0, ptr, CHECKED_READ));
         }
-        if let Some(w) = unsafe { t.window.as_mut() }.filter(|_| checked) {
-            let c = unsafe { &*config_ptr() };
-            let bytes = w.storage.len().min(c.probe_read_window_bytes as usize);
-            return_if!(bytes == 0, Ok(Read::Copy(0, src, true)));
-            let rev = src < core::mem::replace(&mut w.prev, src);
-            let hit = w.storage.as_ptr().wrapping_add(src.wrapping_sub(w.base)) as usize;
-            return_if!(has(w.base, w.len), Ok(Read::Copy(0, hit, false)));
+        if let Some(win) = unsafe { thr.window.as_mut() }.filter(|_| CHECKED_READ) {
+            let cfg = unsafe { &*config_ptr() };
+            let bytes = win.storage.len().min(cfg.probe_read_window_bytes as usize);
+            return_if!(bytes == 0, copy(0, src, true));
+            let rev = src < core::mem::replace(&mut win.prev, src);
+            let hit = (win.storage.as_ptr() as usize).wrapping_add(src.wrapping_sub(win.base));
+            return_if!(has(win.base, win.len), copy(0, hit, false));
             // Widen only within this 4 KiB page. Oversized and straddling
             // reads fall back to a single exact transfer.
-            w.len = 0;
+            win.len = 0;
             let page = src & 4095;
-            return_if!(n > bytes || n > 4096 - page, Ok(Read::Copy(0, src, true)));
-            let pre = bytes.min(c.probe_read_lookbehind_bytes as usize);
+            return_if!(len > bytes || len > 4096 - page, copy(0, src, true));
+            let pre = bytes.min(cfg.probe_read_lookbehind_bytes as usize);
             let bias = if rev && pre != 0 { bytes - pre } else { pre };
-            let behind = bias.min(page).min(bytes - n);
+            let behind = bias.min(page).min(bytes - len);
             let fetch = bytes.min(4096 - page + behind);
-            w.base = src - behind;
-            return Ok(Read::Refill(t.window, behind, fetch));
+            win.base = src - behind;
+            return Ok(Read::Refill(win, behind, fetch));
         }
     }
-    Ok(Read::Copy(0, src, checked))
+    copy(0, src, CHECKED_READ)
 }
 
-pub unsafe fn probe(dst: usize, n: usize, src: usize) -> i64 {
+pub unsafe fn probe(dst: usize, len: usize, src: usize) -> i64 {
     let mut stub = [0u8; STUB_SIZE];
-    match status!(probe_plan(dst, n, src, &mut stub)) {
-        Read::Copy(pid, addr, c) => unsafe { transfer(pid, dst, addr, n, c, false) },
+    match status!(probe_plan(dst, len, src, &mut stub)) {
+        Read::Copy(pid, addr, chk, _) => unsafe { transfer(pid, dst, addr, len, chk, false) },
         #[cfg(target_os = "linux")]
-        Read::Refill(w, b, f) => unsafe { refill(&mut *w, dst, n, b, f) },
+        Read::Refill(win, behind, fetch) => unsafe { refill(win, dst, len, behind, fetch) },
     }
 }
 
 pub fn probe_read_words(addr: u64, out: &mut [u64]) -> bool {
-    checked_read()
+    CHECKED_READ
         && unsafe { probe(out.as_mut_ptr() as usize, size_of_val(out), addr as usize) } == 0
 }
 
@@ -217,7 +216,7 @@ fn scan_string(
     let ordinary = !trace && !stub;
     let iter = ordinary && unsafe { tls().as_ref() }.is_some_and(|t| !t.iter.is_null());
     let sample_pid = ordinary.then(|| with_sample(|s| s.pid)).flatten();
-    let checked = (!trace && stub && check_destination()) || (ordinary && (iter || checked_read()));
+    let checked = (!trace && stub && check_destination()) || (ordinary && (iter || CHECKED_READ));
     if ordinary && !checked && sample_pid.is_none_or(|p| p <= 0) {
         return_if!(dst == 0 || src == 0, Ok(-EINVAL));
         // Unchecked local strings may overlap. Stop at NUL without reading the last byte.
@@ -411,7 +410,7 @@ mod synthetic_tests {
             assert_eq!(read(-1, FSBASE), -EFAULT);
             assert_eq!(read(8, usize::MAX - 2), -EFAULT);
             assert_eq!(probe(0, 1, FSBASE), -EFAULT);
-            if checked_read() {
+            if CHECKED_READ {
                 assert_eq!(probe(0x10000, 1, FSBASE), -EFAULT);
                 assert_eq!(
                     bpf_probe_read_str(0x10000, 1, TLS_SET as u64, 0, 0),

@@ -14,7 +14,6 @@ use core::sync::atomic::{Ordering::*, *};
 type Reserve = fn(i32) -> i32;
 type FreeFd = fn(i32);
 type Epoll = extern "C" fn(i32) -> i32;
-type Dup = fn(i32, i32, i32, Ptr) -> i32;
 use segment::{mapped, table, Mapped};
 record! { Handler {
     kind: i32, ty: i32, id: i32, owner: i32, value: u64, aux: usize, offset: usize, len: usize,
@@ -34,7 +33,7 @@ impl Handler {
             .unwrap_or_default()
     }
     pub(super) fn perf(&self) -> Option<*mut PerfData> {
-        return_if!(self.ty != 1 || self.custom, None);
+        return_if!(self.kind != 4 || self.ty != 1 || self.custom, None);
         mapped()?.payload(self.offset, self.len)
     }
     pub fn label_cstr(&self) -> &CStr {
@@ -354,7 +353,7 @@ impl Handler {
 }
 // Private to the preload boundary. Prepare the alias while the previous
 // handler still owns its resources. Nothing after a successful dup3 can fail.
-pub fn bpftime_map_dup3(fd: i32, to: i32, flags: i32, dup: Dup) -> i32 {
+pub fn bpftime_map_dup3(fd: i32, to: i32, flags: i32, dup: fn(i32, i32, i32, Ptr) -> i32) -> i32 {
     let view = some_or_return!(mapped(), -ENOSPC as i32);
     hm::replace(view.table, to, |live| {
         return_if!(fd < 0, -sys::EBADF);
