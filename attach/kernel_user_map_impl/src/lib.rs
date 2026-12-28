@@ -6,7 +6,6 @@
 #[allow(unsafe_code)]
 mod maps;
 #[cfg(target_os = "linux")]
-#[allow(unsafe_code)]
 mod perf;
 #[cfg(all(not(test), target_os = "linux"))]
 #[used]

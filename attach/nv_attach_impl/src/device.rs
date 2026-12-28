@@ -3,10 +3,10 @@
 //! Never carry a context, stream, or mapped fd across processes; the slab
 //! stores only export handles, slots, and generations.
 use crate::ffi::*;
-use crate::maps::{Data, Map, PER_THREAD};
+use crate::maps::{atomic_write, Data, Map, PER_THREAD};
 use crate::{gdr::Mapping, ptx, OnDrop};
 use bpftime_attach_common::linux::{getpagesize, MappedRegion};
-use bpftime_runtime::{host_errno, return_if, some_or_return, MapOp, MapResult};
+use bpftime_runtime::{return_if, some_or_return, sys, MapOp, MapResult};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{fence, AtomicU8, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -87,7 +87,7 @@ impl View {
         let per_thread = map.kind == PER_THREAD;
         self.imported = true;
         return_if!(!per_thread && cuInit(0) != 0, false);
-        let prev = output(cuCtxGetCurrent).unwrap_or(0);
+        let prev = output_c(cuCtxGetCurrent).unwrap_or(0);
         let _restore = OnDrop(|| _ = unsafe { cuCtxSetCurrent(prev) });
         let open =
             || output(|p| unsafe { cuIpcOpenMemHandle_v2(p, map.handle, 1) }).filter(|&p| p != 0);
@@ -99,7 +99,7 @@ impl View {
         if self.base == 0 {
             self.ctx = 0;
             let pref = preferred_device();
-            let count = output(cuDeviceGetCount).unwrap_or(0).max(1);
+            let count = output_c(cuDeviceGetCount).unwrap_or(0).max(1);
             let devs = pref
                 .into_iter()
                 .chain((0..count).filter(|&idx| Some(idx) != pref));
@@ -118,17 +118,24 @@ impl View {
     }
 
     // Copy one entry between GPU memory and a validated host slice, using GDRCopy when enabled.
-    pub(crate) fn transfer(&self, n: usize, off: usize, w: Option<&[u8]>, dst: &mut [u8]) -> bool {
-        let (host, len, write) = match w {
-            Some(s) => (s.as_ptr() as u64, s.len(), true),
+    pub(crate) fn transfer(
+        &self,
+        total: usize,
+        off: usize,
+        src: Option<&[u8]>,
+        dst: &mut [u8],
+    ) -> bool {
+        let (host, len, write) = match src {
+            Some(buf) => (buf.as_ptr() as u64, buf.len(), true),
             None => {
                 if option_env!("NV_GDRCOPY") == Some("1") {
-                    let mut m = self.mapping.lock().unwrap();
-                    return_if!(m.copy(self.base, n, off, dst), true);
+                    let mut gdr = self.mapping.lock().unwrap();
+                    return_if!(gdr.copy(self.base, total, off, dst), true);
                 }
                 (dst.as_mut_ptr() as u64, dst.len(), false)
             }
         };
+        return_if!(off.checked_add(len).is_none_or(|end| end > total), false);
         let addr = some_or_return!(self.base.checked_add(off as u64), false);
         let stream = (self.stream != 0).then_some(self.stream);
         let _ctx = self.push();
@@ -161,15 +168,23 @@ impl Drop for KernelView {
 impl KernelView {
     // Own the newly opened fd before any fallible query; read-only fds fall back to syscalls.
     fn open(id: u32, size: usize, count: usize) -> Result<Self, i32> {
-        let raw_fd = bpf_map_get_fd_by_id(id);
-        return_if!(raw_fd == -1, Err(-host_errno().max(1)));
+        let mut get_fd = [u64::from(id), 0];
+        let raw_fd = unsafe { sys!(SYS_BPF, 14, get_fd.as_mut_ptr(), 16) } as i32;
         return_if!(raw_fd < 0, Err(raw_fd));
         let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
-        let (mut info, mut len) = ([0u32; 6], 24u32);
-        let rc = unsafe { bpf_obj_get_info_by_fd(raw_fd, &mut info, &mut len) };
+        let mut info = [0u32; 6];
+        let mut attr = [
+            u64::from(raw_fd as u32) | (24 << 32),
+            info.as_mut_ptr() as u64,
+        ];
+        let rc = unsafe { sys!(SYS_BPF, 15, attr.as_mut_ptr(), 16) } as i32;
         return_if!(rc < 0, Err(rc));
-        return_if!(info[2..5] != [4, size as u32, count as u32], Err(-22));
-        let align = size.next_multiple_of(8).checked_mul(count).ok_or(-7)?;
+        let ok = info[2] == 4 && info[3] as usize == size && info[4] as usize == count;
+        return_if!(!ok, Err(-22));
+        let align = size
+            .checked_next_multiple_of(8)
+            .and_then(|step| step.checked_mul(count))
+            .ok_or(-7)?;
         let bytes = align
             .checked_next_multiple_of(getpagesize() as usize)
             .ok_or(-7)?;
@@ -196,14 +211,18 @@ impl KernelView {
     pub(crate) fn access<'a>(&self, dst: &'a [AtomicU8], idx: u32, op: MapOp<'_>) -> MapResult<'a> {
         let size = dst.len();
         if let Some(region) = &self.region {
-            let ptr = region.as_ptr().wrapping_add(idx as usize * size);
-            let slot = unsafe { std::slice::from_raw_parts_mut(ptr, size) };
+            let off = (idx as usize).checked_mul(size).ok_or(-22)?;
+            return_if!(off.checked_add(size).ok_or(-22)? > self.bytes, Err(-22));
+            let ptr = region.as_ptr().wrapping_add(off);
+            let slot = unsafe { std::slice::from_raw_parts(ptr.cast::<AtomicU8>(), size) };
             match op {
-                MapOp::Update(Some(src), _) => slot.copy_from_slice(&src[..size]),
-                MapOp::Delete => slot.fill(0),
+                MapOp::Update(Some(src), _) => {
+                    atomic_write(slot, Some(src.get(..size).ok_or(-22)?))
+                }
+                MapOp::Delete => atomic_write(slot, None),
                 _ => (),
             }
-            return Ok(unsafe { std::slice::from_raw_parts(ptr.cast(), size) });
+            return Ok(slot);
         }
         #[cfg(all(test, not(native)))]
         {
@@ -213,13 +232,15 @@ impl KernelView {
         #[cfg(any(not(test), native))]
         {
             use MapOp::*;
-            let (fd, out) = (self.fd.as_raw_fd(), dst.as_ptr().cast_mut().cast());
-            let rc = match op {
-                Lookup => unsafe { bpf_map_lookup_elem(fd, &idx, out) },
-                Update(Some(src), fl) => unsafe { bpf_map_update_elem(fd, &idx, src.as_ptr(), fl) },
-                Delete => unsafe { bpf_map_delete_elem(fd, &idx) },
+            let (fd, key) = (self.fd.as_raw_fd(), (&raw const idx) as u64);
+            let (cmd, val, fl) = match op {
+                Lookup => (1, dst.as_ptr() as u64, 0),
+                Update(Some(src), fl) if src.len() >= size => (2, src.as_ptr() as u64, fl),
+                Delete => (3, 0, 0),
                 _ => return Err(-22),
             };
+            let mut attr = [u64::from(fd as u32), key, val, fl];
+            let rc = unsafe { sys!(SYS_BPF, cmd, attr.as_mut_ptr(), 32) } as i32;
             (rc >= 0).then_some(dst).ok_or(i64::from(rc))
         }
     }
@@ -243,11 +264,13 @@ static HIGH_SLOT: AtomicUsize = AtomicUsize::new(0);
 
 // The allocation belongs to `view` so Drop frees it even if IPC export fails.
 pub(crate) fn allocate(map: &mut Map) -> bool {
-    let (token, size) = (map.token, map.stride * map.entries);
+    let size = some_or_return!(map.stride.checked_mul(map.entries), false);
+    let token = map.token;
     return_if!(token == 0, false);
     let mut view = View::default();
-    view.ctx = output(cuCtxGetCurrent).unwrap_or(0);
-    view.base = some_or_return!(output(|p| cuMemAlloc_v2(p, size)), false);
+    view.ctx = output_c(cuCtxGetCurrent).unwrap_or(0);
+    view.base = some_or_return!(output(|ptr| cuMemAlloc_v2(ptr, size)), false);
+    return_if!(view.base == 0, false);
     let fail = unsafe { cuMemsetD8_v2(view.base, 0, size) } != 0
         || unsafe { cuIpcGetMemHandle(&mut map.handle, view.base) } != 0;
     return_if!(fail, false);
@@ -340,7 +363,7 @@ fn dev0() -> Option<i32> {
 
 // Lazily retain and bind the primary context of the preferred device when none is current.
 pub(crate) fn ensure_context() {
-    if output(cuCtxGetCurrent).unwrap_or(0) == 0 && cuInit(0) == 0 {
+    if output_c(cuCtxGetCurrent).unwrap_or(0) == 0 && cuInit(0) == 0 {
         if let Some((_, ctx)) = primary(preferred_device().unwrap_or(0)) {
             unsafe { cuCtxSetCurrent(ctx) };
         }
@@ -355,14 +378,14 @@ pub(crate) fn map_context() {
         *ctx = dev0()
             .and_then(|d| output(|o| cuCtxCreate_v2(o, 0, d)))
             .unwrap_or(0);
-    } else if output(cuCtxGetCurrent).is_some_and(|cur| cur != *ctx) {
+    } else if output_c(cuCtxGetCurrent).is_some_and(|cur| cur != *ctx) {
         unsafe { cuCtxPushCurrent_v2(*ctx) };
     }
 }
 
 // CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR (75) and MINOR (76).
 pub(crate) fn compute_capability() -> Option<i32> {
-    let dev = output(cuCtxGetDevice).or_else(dev0)?;
+    let dev = output_c(cuCtxGetDevice).or_else(dev0)?;
     let attr = |k| output(|o| cuDeviceGetAttribute(o, k, dev));
     Some(10 * attr(75)? + attr(76)?)
 }

@@ -2,9 +2,7 @@
 //! Raw CUDA, kernel-map, PTX compiler, and libc FFI declarations plus thin RAII/ABI boundaries.
 //! Scalar/output-only calls are `safe` in `unsafe extern "C"`; handle/pointer calls stay in
 //! plain `extern "C"`.
-#[cfg(any(not(test), native))]
-use crate::maps::{Data, Key};
-use crate::{device::Handle, mailbox::Mailbox, maps::Info, Addr, OnDrop, Str};
+use crate::{device::Handle, maps::Info, Addr, OnDrop, Str};
 use bpftime_attach_common::elf as host;
 use bpftime_attach_common::linux::{dlsym, DlHandle};
 use bpftime_runtime::{log_emit, register_map_backend, return_if, tls};
@@ -29,7 +27,6 @@ unsafe extern "C" {
     pub safe fn cuMemAlloc_v2(ptr: &mut u64, size: usize) -> i32;
     pub safe fn cudaSetDeviceFlags(flags: u32) -> i32;
     pub safe fn cudaGetLastError() -> i32;
-    pub safe fn bpf_map_get_fd_by_id(id: u32) -> i32;
     pub safe fn atexit(func: extern "C" fn()) -> i32;
 }
 
@@ -57,8 +54,6 @@ extern "C" {
     pub fn cuMemcpyHtoDAsync_v2(dst: u64, src: *const u8, len: usize, stream: usize) -> i32;
     pub fn cuMemHostRegister_v2(base: usize, len: usize, flags: u32) -> i32;
     pub fn cuMemHostGetDevicePointer_v2(out: &mut u64, host: *mut u8, flags: u32) -> i32;
-    // Kernel-shared array map syscalls and host memory mapping entrypoints.
-    pub fn bpf_obj_get_info_by_fd(fd: i32, info: &mut [u32; 6], len: &mut u32) -> i32;
     #[cfg(all(test, native))]
     pub fn mmap(addr: Addr, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> Addr;
     fn cuModuleLoadData(module: &mut usize, image: *const u8) -> i32;
@@ -81,11 +76,11 @@ extern "C" {
     fn cuEventCreate(event: &mut usize, flags: u32) -> i32;
     fn cuEventRecord(event: usize, stream: usize) -> i32;
     fn cuEventQuery(event: usize) -> i32;
-    pub fn cudaHostAlloc(host: &mut *mut Mailbox, bytes: usize, flags: u32) -> i32;
-    pub fn cudaFreeHost(host: *mut Mailbox) -> i32;
-    pub fn cudaHostGetDevicePointer(out: &mut usize, base: Addr, flags: u32) -> i32;
-    pub fn cudaHostRegister(ptr: Addr, bytes: usize, flags: u32) -> i32;
-    pub fn cudaHostUnregister(base: Addr) -> i32;
+    pub fn cudaHostAlloc(host: &mut usize, bytes: usize, flags: u32) -> i32;
+    pub fn cudaFreeHost(host: usize) -> i32;
+    pub fn cudaHostGetDevicePointer(out: &mut usize, base: usize, flags: u32) -> i32;
+    pub fn cudaHostRegister(ptr: usize, bytes: usize, flags: u32) -> i32;
+    pub fn cudaHostUnregister(base: usize) -> i32;
     pub fn cuPointerGetAttribute(out: Addr, attr: i32, ptr: u64) -> i32;
     fn nvPTXCompilerCreate(out: &mut usize, len: usize, ptx: Str) -> i32;
     fn nvPTXCompilerDestroy(handle: &mut usize) -> i32;
@@ -115,15 +110,16 @@ extern "C" {
 #[cfg(any(not(test), native))]
 extern "C" {
     pub fn cuMemHostUnregister(base: usize) -> i32;
-    pub fn bpf_map_lookup_elem(fd: i32, key: &u32, value: Data) -> i32;
-    pub fn bpf_map_update_elem(fd: i32, key: &u32, value: Key, flags: u64) -> i32;
-    pub fn bpf_map_delete_elem(fd: i32, key: &u32) -> i32;
     fn cuModuleUnload(module: usize) -> i32;
     fn cuEventDestroy_v2(event: usize) -> i32;
 }
 
 // CUDA out parameters are meaningful only when the driver returns CUDA_SUCCESS (0).
 pub(crate) fn output<T: Default>(query: impl FnOnce(&mut T) -> i32) -> Option<T> {
+    let mut value = T::default();
+    (query(&mut value) == 0).then_some(value)
+}
+pub(crate) fn output_c<T: Default>(query: extern "C" fn(&mut T) -> i32) -> Option<T> {
     let mut value = T::default();
     (query(&mut value) == 0).then_some(value)
 }
@@ -173,9 +169,8 @@ pub(crate) fn for_each_module(mut f: impl FnMut(&host::Module, &CStr) -> bool) {
 pub(crate) fn dynamic_symbol(addr: usize) -> Option<CString> {
     let (addr, mut info) = (addr as Addr, host::DlInfo::default());
     // dladdr fills info and owns the returned NUL-terminated name.
-    let rc = unsafe { host::dladdr(addr, &mut info) };
-    let ok = !addr.is_null() && rc != 0 && info.addr == addr && !info.name.is_null();
-    return_if!(!ok, None);
+    let ok = !addr.is_null() && unsafe { host::dladdr(addr, &mut info) } != 0;
+    return_if!(!ok || info.addr != addr || info.name.is_null(), None);
     let name = unsafe { CStr::from_ptr(info.name) };
     (!name.is_empty()).then(|| name.to_owned())
 }
@@ -184,17 +179,15 @@ pub(crate) fn dynamic_symbol(addr: usize) -> Option<CString> {
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub(crate) fn lookup_export(name: &CStr, next: bool) -> usize {
     let scope = if next { -1isize as Addr } else { null_mut() };
-    if let Some(addr) = unsafe { symbol(scope, name) } {
-        return addr;
-    }
-    return_if!(next, 0);
+    let addr = unsafe { dlsym(scope, name.as_ptr()) } as usize;
+    return_if!(addr != 0 || next, addr);
     let mut found = 0;
     // Fall back to already-loaded RTLD_LOCAL objects (e.g. Python CUDA extensions).
-    for_each_module(|_, p| {
-        return_if!(p.is_empty(), false);
+    for_each_module(|_, path| {
+        return_if!(path.is_empty(), false);
         // RTLD_LAZY (1) | RTLD_NOLOAD (4) borrows an already-loaded object.
-        if let Some(lib) = unsafe { DlHandle::open(p, 5) } {
-            found = unsafe { symbol(lib.as_raw(), name) }.unwrap_or(0);
+        if let Some(lib) = unsafe { DlHandle::open(path, 5) } {
+            found = unsafe { dlsym(lib.as_raw(), name.as_ptr()) } as usize;
         }
         found != 0
     });

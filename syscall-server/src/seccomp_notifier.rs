@@ -23,16 +23,15 @@ const _: () = assert!(size_of::<Request>() == 80 && size_of::<Response>() == 24)
 mod tests;
 #[cfg(test)]
 use tests::{raw, spawn};
+#[cfg_attr(test, allow(dead_code))]
 unsafe extern "C" {
     static __ehdr_start: u8;
     static etext: u8;
+    fn pthread_create(tid: &mut usize, attr: Ptr, run: extern "C" fn(Ptr) -> Ptr, arg: Ptr) -> i32;
+    fn pthread_detach(tid: usize) -> i32;
 }
 #[cfg(not(test))]
 fn spawn() -> Option<()> {
-    unsafe extern "C" {
-        fn pthread_create(tid: &mut usize, attr: Ptr, f: extern "C" fn(Ptr) -> Ptr, a: Ptr) -> i32;
-        fn pthread_detach(tid: usize) -> i32;
-    }
     let mut tid = 0;
     let rc = unsafe { pthread_create(&mut tid, null_mut(), worker, null_mut()) };
     return_if!(rc != 0, None);

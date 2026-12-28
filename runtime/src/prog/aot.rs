@@ -7,16 +7,13 @@ use bpftime_vm::Vm;
 /// Owned AOT code mapping with the exact `(void *, size_t)` C layout; all-zero is empty.
 #[repr(C)]
 pub struct AotMap(Ptr, #[allow(dead_code)] usize);
+pub(crate) const EMPTY_AOT: AotMap = AotMap(null_mut(), 0);
 
 #[cfg(target_os = "linux")]
 impl Drop for AotMap {
     fn drop(&mut self) {
         let _ = unsafe { crate::linux::MappedRegion::take(&mut self.0, &mut self.1) };
     }
-}
-
-pub(crate) fn unload(p: &mut ProgState) {
-    (p.aot_mask, p.aot_map) = (0, AotMap(null_mut(), 0));
 }
 
 // Slots are never reused. Replacing a helper invalidates its old slot.
@@ -30,7 +27,7 @@ pub(crate) fn signal_safe(p: &ProgState, vm: &Vm, ok: fn(u32, *const c_void) -> 
 }
 
 #[cfg(target_os = "linux")]
-fn load(p: &mut ProgState, src: &[u8]) -> Option<usize> {
+fn load(p: &mut ProgState, data: Key, len: usize) -> Option<usize> {
     use crate::elf::Object;
     use crate::linux::{flush_icache, mprotect, MappedRegion as Map};
     use core::slice;
@@ -43,13 +40,14 @@ fn load(p: &mut ProgState, src: &[u8]) -> Option<usize> {
 
     // Invalidate the entry on failure, but keep the old mapping alive through the copy.
     p.aot_mask = 0;
-    let _prev = core::mem::replace(&mut p.aot_map, AotMap(null_mut(), 0));
+    let _prev = core::mem::replace(&mut p.aot_map, EMPTY_AOT);
     let vm = p.vm.as_deref()?;
-    return_if!(src.len() < 64, None);
+    let bad = data.is_null() || !(64..=isize::MAX as usize).contains(&len);
+    return_if!(bad, None);
     // Never re-read shared bytes after checking their structure.
-    let mut copy_map = Map::writable(src.len()).ok()?;
-    let input = slice(&mut copy_map, src.len());
-    input.copy_from_slice(src);
+    let mut copy_map = Map::writable(len).ok()?;
+    let input = slice(&mut copy_map, len);
+    unsafe { crate::sys::atomic_load_bytes(data, input.as_mut_ptr(), len) };
     let obj = Object::parse(input)?;
 
     let mut next = obj.text.len().checked_next_multiple_of(8)?;
@@ -95,17 +93,13 @@ fn load(p: &mut ProgState, src: &[u8]) -> Option<usize> {
     Some(start.wrapping_add(offset) as usize)
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
 pub unsafe fn bpftime_rs_prog_aot(p: &mut ProgState, data: Key, len: usize) -> i32 {
-    let src = if !data.is_null() && len <= isize::MAX as usize {
-        unsafe { core::slice::from_raw_parts(data, len) }
-    } else {
-        &[]
-    };
     p.reset(true);
     #[cfg(target_os = "linux")]
-    let entry = load(p, src);
+    let entry = load(p, data, len);
     #[cfg(not(target_os = "linux"))]
-    let entry: Option<usize> = (src, None).1;
+    let entry = None;
     p.set_native(entry);
     p.loaded = entry.is_some();
     return_if!(p.loaded, 0);

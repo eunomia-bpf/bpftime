@@ -7,8 +7,6 @@ use std::sync::{atomic::Ordering::Acquire, Barrier, Mutex, MutexGuard};
 use std::{collections::BTreeSet, io::Error, time::Instant};
 
 unsafe extern "C" {
-    fn bpf_map_update_elem(fd: i32, k: &u32, v: &u32, flags: u64) -> i32;
-    fn bpf_obj_get_info_by_fd(fd: i32, info: &mut [u32; 64], n: &mut u32) -> i32;
     fn sched_getaffinity(pid: i32, n: usize, set: &mut [u64; 16]) -> i32;
     fn sched_setaffinity(pid: i32, n: usize, set: &[u64; 16]) -> i32;
 }
@@ -27,7 +25,11 @@ fn session() -> (Session, MutexGuard<'static, ()>) {
 fn kernel_map_id(fd: &KernelMap) -> u32 {
     // BPF_OBJ_GET_INFO_BY_FD starts with the map type and ID.
     let mut info = [0u32; 64];
-    let rc = unsafe { bpf_obj_get_info_by_fd(fd.as_raw_fd(), &mut info, &mut 256) };
+    let mut attr = [
+        u64::from(fd.as_raw_fd() as u32) | (256u64 << 32),
+        info.as_mut_ptr() as u64,
+    ];
+    let rc = unsafe { bpftime_runtime::sys!(SYS_BPF, 15, attr.as_mut_ptr(), 16) } as i32;
     assert_eq!(rc, 0);
     info[1]
 }
@@ -529,7 +531,13 @@ fn mmapable_array_uses_kernel_stride() {
             0x85ebca77u32 ^ (k * 0x01010101),
         );
         unsafe {
-            assert_eq!(bpf_map_update_elem(fd, &k, &w, 0), 0);
+            let mut attr = [
+                u64::from(fd as u32),
+                (&raw const k) as u64,
+                (&raw const w) as u64,
+                0,
+            ];
+            assert_eq!(bpftime_runtime::sys!(SYS_BPF, 2, attr.as_mut_ptr(), 32), 0);
             assert_eq!(element(map, k as i32).cast::<u32>().as_ref(), Some(&w));
         }
         put(map, k as i32, u as i32);

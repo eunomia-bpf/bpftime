@@ -1,177 +1,24 @@
 // SPDX-License-Identifier: MIT
-use crate::maps::*;
-use bpftime_runtime::{linux::*, return_if, some_or_return, Addr as Ptr, MapAttr, Str};
-use bpftime_vm::{insn as I, Insn};
-use core::ptr::null_mut;
-use core::sync::atomic::{Ordering::*, *};
-unsafe extern "C" {
-    pub(super) fn bpf_map_create(ty: i32, name: Str, k: u32, v: u32, n: u32, opts: Ptr) -> i32;
-    fn bpf_btf_load(data: &Btf, size: usize, opts: Ptr) -> i32;
-    fn bpf_prog_load(t: i32, n: Str, l: Str, p: *const Insn, len: usize, o: &mut LoadOpts) -> i32;
-    fn user_ring_buffer__new(fd: i32, opts: Ptr) -> Ptr;
-    fn user_ring_buffer__free(rb: Ptr);
-    fn user_ring_buffer__reserve(rb: Ptr, size: u32) -> *mut u8;
-    fn user_ring_buffer__submit(rb: Ptr, data: *mut u8);
-}
-type Registry = [(AtomicI32, AtomicPtr<core::ffi::c_void>); 64];
-static RINGS: Registry = [const { (AtomicI32::new(0), AtomicPtr::new(null_mut())) }; 64];
-// Write-once keys. Failed creations are retryable in place.
-type Ring = Result<Ptr, i32>;
-fn ring(slots: &Registry, key: i32, make: impl FnOnce() -> Ring, free: impl FnOnce(Ptr)) -> Ring {
-    return_if!(key <= 0, Err(-EPERM));
-    for (id, handle) in slots {
-        let old = id.load(Acquire);
-        let claim = || id.compare_exchange(0, key, AcqRel, Acquire);
-        if old != key && (old != 0 || claim().is_err_and(|v| v != key)) {
-            continue;
-        }
-        let rb = handle.load(Acquire);
-        return_if!(!rb.is_null(), Ok(rb));
-        let rb = make()?;
-        if let Err(winner) = handle.compare_exchange(null_mut(), rb, AcqRel, Acquire) {
-            free(rb);
-            return Ok(winner);
-        }
-        return Ok(rb);
-    }
-    Err(-ENOMEM)
-}
+#![forbid(unsafe_code)]
+use bpftime_vm::{insn as op, Insn};
 
-#[test]
-fn cold_registry_converges_and_releases_losers() {
-    extern crate std;
-    use core::sync::atomic::AtomicUsize;
-    let made = AtomicUsize::new(0);
-    let freed = AtomicUsize::new(0);
-    let make = || Ok((made.fetch_add(1, Relaxed) + 1) as Ptr);
-    let free = |_| _ = freed.fetch_add(1, Relaxed);
-    let empty = || [const { (AtomicI32::new(0), AtomicPtr::new(null_mut())) }; 64];
-    let registry = empty();
-    std::thread::scope(|scope| {
-        let workers = [(); 16].map(|_| {
-            scope.spawn(|| {
-                let first = ring(&registry, 42, make, free).unwrap();
-                for _ in 0..2000 {
-                    assert_eq!(ring(&registry, 42, make, free), Ok(first));
-                }
-                first as usize
-            })
-        });
-        let mut values = workers.into_iter().map(|h| h.join().unwrap());
-        let first = values.next().unwrap();
-        assert!(values.all(|v| v == first));
-        free(first as Ptr);
-    });
-    let registry = empty();
-    assert!([0, -1]
-        .into_iter()
-        .all(|k| ring(&registry, k, make, free) == Err(-EPERM)));
-    assert_eq!(ring(&registry, 7, || Err(-ENOMEM), free), Err(-ENOMEM));
-    assert!([7]
-        .into_iter()
-        .chain(1001..1064)
-        .all(|k| ring(&registry, k, make, free).is_ok()));
-    assert_eq!(ring(&registry, 9999, make, free), Err(-ENOMEM));
-    for (_, handle) in &registry {
-        let p = handle.load(Relaxed);
-        assert!(!p.is_null());
-        free(p);
-    }
-    assert_eq!(made.load(Relaxed), freed.load(Relaxed));
-}
-
-#[repr(C)]
-pub(super) struct Perf {
-    ty: u32,
-    pub(super) cpu_count: u32,
-    id: i32,
-    ring_id: i32,
-    slot: u32,
-}
-pub(super) fn new(slot: u32, attr: MapAttr) -> Perf {
-    let id = attr.kernel_bpf_map_id as i32;
-    Perf {
-        ty: u32::MAX,
-        cpu_count: sysconf(84) as u32,
-        id,
-        ring_id: setup(slot, id).unwrap_or(-1),
-        slot,
-    }
-}
+pub(super) const EPERM: i32 = 1;
 pub(super) const PAYLOAD: i32 = 448;
-pub(super) fn publish(map: &Perf, data: &[u8]) -> Result<(), i32> {
-    let size = data.len();
-    return_if!(size > PAYLOAD as usize, Err(-7));
-    return_if!(map.ring_id <= 0, Err(-EPERM));
-    let make = || {
-        let fd = open(map.ring_id)?;
-        let rb = unsafe { user_ring_buffer__new(fd.as_raw(), null_mut()) };
-        return_if!(!rb.is_null(), Ok(rb));
-        Err(-Some(errno()).filter(|&err| err != 0).unwrap_or(ENOMEM))
-    };
-    let rb = ring(&RINGS, map.id, make, |ptr| unsafe {
-        user_ring_buffer__free(ptr)
-    })?;
-    let dst = unsafe { user_ring_buffer__reserve(rb, (size + 8) as u32) };
-    return_if!(dst.is_null(), Err(-errno()));
-    unsafe { dst.cast::<u64>().write_unaligned(size as u64) };
-    if size != 0 {
-        unsafe {
-            dst.wrapping_add(8)
-                .copy_from_nonoverlapping(data.as_ptr(), size)
-        };
-    }
-    unsafe { user_ring_buffer__submit(rb, dst) };
-    Ok(())
-}
-// PERF_EVENT_IOC_SET_BPF holds its own program reference until the event closes.
-static DAEMONS: [[AtomicI32; 2]; SLOTS] = [const { [const { AtomicI32::new(0) }; 2] }; SLOTS];
-pub(super) fn destroy(m: &Perf) {
-    let [event, owner] = some_or_return!(DAEMONS.get(m.slot as usize));
-    let pid = owner.swap(0, AcqRel);
-    return_if!(pid == 0);
-    let fd = event.load(Relaxed);
-    if pid == getpid() {
-        unsafe { ioctl_arg(fd, 0x2401, 0) };
-    }
-    drop(unsafe { OwnedFd::from_raw(fd) });
-}
-// bpf_prog_load_opts through func_info_rec_size.
-#[repr(C)]
-struct LoadOpts(usize, [u32; 10], usize, *const core::ffi::c_void, u32, u32);
-const _: () = assert!(size_of::<LoadOpts>() == 72);
-fn setup(slot: u32, id: i32) -> Option<i32> {
-    let [event, owner] = DAEMONS.get(slot as usize)?;
-    let perf = open(id).ok()?;
-    let mut name = *b"ku_perf_id_\0\0\0\0\0\0\0\0\0\0\0";
+
+pub(super) fn ring_attr(map_id: i32) -> [u64; 6] {
+    let mut raw = *b"\0\0\0\0ku_perf_id_\0\0\0\0\0\0\0\0\0";
     let mut buf = core::fmt::NumBuffer::new();
-    let digits = id.unsigned_abs().format_into(&mut buf).as_bytes();
-    name.get_mut(11..11 + digits.len())?.copy_from_slice(digits);
-    // PERF_COUNT_SW_CPU_CLOCK, period 10,000, raw samples, CLOEXEC.
-    let attr = [1u64 | (64 << 32), 0, 10000, 1 << 10, 0, 0, 0, 0];
-    let info = [[0, 9], [CALLBACK as u32, 7]];
-    let n = name.as_ptr().cast();
-    let rb = unsafe { OwnedFd::from_raw(bpf_map_create(31, n, 0, 0, 1 << 20, null_mut())) }?;
-    let ring_id = query(rb.as_raw())?[1] as i32;
-    let ev = unsafe { OwnedFd::from_raw(perf_event_open(&attr, 0, -1, -1, 8) as i32) }?;
-    let btf = unsafe { OwnedFd::from_raw(bpf_btf_load(&BTF, size_of::<Btf>(), null_mut())) }?;
-    let code = program(rb.as_raw(), perf.as_raw());
-    let meta = [0, 0, btf.as_raw() as u32, 0, 0, 0, 0, 0, 0, 0];
-    let mut opts = LoadOpts(size_of::<LoadOpts>(), meta, 0, info.as_ptr().cast(), 2, 8);
-    let (p, l, o) = (c"transporter".as_ptr(), c"GPL".as_ptr(), &mut opts);
-    let prog = unsafe { OwnedFd::from_raw(bpf_prog_load(7, p, l, code.as_ptr(), code.len(), o)) }?;
-    let (e, f) = (ev.as_raw(), prog.as_raw() as usize);
-    return_if!(unsafe { ioctl_arg(e, 0x40042408, f) } < 0, None);
-    return_if!(unsafe { ioctl_arg(e, 0x2400, 0) } < 0, None);
-    event.store(ev.into_raw(), Relaxed);
-    owner.store(getpid(), Release);
-    Some(ring_id)
+    let digits = map_id.unsigned_abs().format_into(&mut buf).as_bytes();
+    let len = digits.len().min(4);
+    raw[15..15 + len].copy_from_slice(&digits[..len]);
+    let word = |off| u64::from_ne_bytes(raw[off..off + 8].try_into().unwrap_or([0; 8]));
+    [31, 1 << 52, 0, word(0), word(8), word(16)]
 }
 // Fixed transporter BTF, one row per type. IDs 7 and 9 are callback and entry.
 #[repr(C, packed)]
-struct Btf(u16, u8, u8, [u32; 40], [u8; 67]);
+pub(super) struct Btf(u16, u8, u8, [u32; 40], [u8; 67]);
 #[rustfmt::skip]
-static BTF: Btf = Btf(0xeb9f, 1, 0, [
+pub(super) static BTF: Btf = Btf(0xeb9f, 1, 0, [
     24, 0, 140, 140, 67,               // header, types and strings
     1, 4 << 24, 0,                     // struct bpf_dynptr
     0, 2 << 24, 1,                     // bpf_dynptr *
@@ -184,33 +31,33 @@ static BTF: Btf = Btf(0xeb9f, 1, 0, [
     55, (12 << 24) | 1, 8,             // transporter
 ], *b"\0bpf_dynptr\0long\0int\0dynptr\0context\0transporter_cb\0ctx\0transporter\0");
 const BODY: usize = 2 + 1 + PAYLOAD as usize / 8;
-const CALLBACK: usize = BODY + 27;
-fn program(rb: i32, perf: i32) -> [Insn; CALLBACK + 20] {
+pub(super) const CALLBACK: u32 = (BODY + 27) as u32;
+pub(super) fn program(ring_fd: i32, perf_fd: i32) -> [Insn; CALLBACK as usize + 20] {
     // Clear the length and payload on the BPF stack before draining
     // one record. The second byte encodes source:destination registers.
-    let zero = I(0, 0, 0, 0);
-    let mut code = [zero; CALLBACK + 20];
-    code[..2].copy_from_slice(&[I(0xbf, 0x16, 0, 0), I(0xb7, 1, 0, 0)]);
-    for (i, insn) in code[2..BODY].iter_mut().enumerate() {
-        *insn = I(0x7b, 0x1a, -8 * (i as i16 + 1), 0);
+    let zero = op(0, 0, 0, 0);
+    let mut code = [zero; CALLBACK as usize + 20];
+    code[..2].copy_from_slice(&[op(0xbf, 0x16, 0, 0), op(0xb7, 1, 0, 0)]);
+    for (idx, insn) in code[2..BODY].iter_mut().enumerate() {
+        *insn = op(0x7b, 0x1a, -8 * (idx as i16 + 1), 0);
     }
     let length = -(PAYLOAD as i16 + 8);
     // Keep LDDW pairs and each helper's argument setup together.
     #[rustfmt::skip]
     let body = [
-        I(0xbf,0xa3,0,0), I(0x07,3,0,-PAYLOAD-8), I(0x18,0x11,0,rb), zero,
-        I(0x18,0x42,0,22), zero, I(0xb7,4,0,0), I(0x85,0,0,209), // user_ringbuf_drain
-        I(0x67,0,0,32), I(0xc7,0,0,32), I(0xb7,1,0,1), I(0x6d,1,13,0),
-        I(0xbf,0xa4,0,0), I(0x07,4,0,-PAYLOAD), I(0x79,0xa5,length,0),
-        I(0xb7,1,0,PAYLOAD+1), I(0x2d,0x51,2,0), I(0xb7,5,0,PAYLOAD), I(0x7b,0x5a,length,0),
-        I(0xbf,0x61,0,0), I(0x18,0x12,0,perf), zero, I(0x18,3,0,-1), zero,
-        I(0x85,0,0,25), I(0xb7,0,0,0), I(0x95,0,0,0), // perf_event_output
+        op(0xbf,0xa3,0,0), op(0x07,3,0,-PAYLOAD-8), op(0x18,0x11,0,ring_fd), zero,
+        op(0x18,0x42,0,22), zero, op(0xb7,4,0,0), op(0x85,0,0,209), // user_ringbuf_drain
+        op(0x67,0,0,32), op(0xc7,0,0,32), op(0xb7,1,0,1), op(0x6d,1,13,0),
+        op(0xbf,0xa4,0,0), op(0x07,4,0,-PAYLOAD), op(0x79,0xa5,length,0),
+        op(0xb7,1,0,PAYLOAD+1), op(0x2d,0x51,2,0), op(0xb7,5,0,PAYLOAD), op(0x7b,0x5a,length,0),
+        op(0xbf,0x61,0,0), op(0x18,0x12,0,perf_fd), zero, op(0x18,3,0,-1), zero,
+        op(0x85,0,0,25), op(0xb7,0,0,0), op(0x95,0,0,0), // perf_event_output
         // Callback reads the length, checks it, then copies the payload.
-        I(0xbf,0x27,0,0), I(0xbf,0x16,0,0), I(0xb7,8,0,0),
-        I(0xbf,0x71,0,0), I(0xb7,2,0,8), I(0xbf,0x63,0,0), I(0xb7,4,0,0), I(0xb7,5,0,0),
-        I(0x85,0,0,201), I(0x6d,8,8,0), I(0x79,0x72,0,0), I(0x25,2,6,PAYLOAD),
-        I(0x07,7,0,8), I(0xbf,0x71,0,0), I(0xbf,0x63,0,0), I(0xb7,4,0,8), I(0xb7,5,0,0),
-        I(0x85,0,0,201), I(0xb7,0,0,1), I(0x95,0,0,0),
+        op(0xbf,0x27,0,0), op(0xbf,0x16,0,0), op(0xb7,8,0,0),
+        op(0xbf,0x71,0,0), op(0xb7,2,0,8), op(0xbf,0x63,0,0), op(0xb7,4,0,0), op(0xb7,5,0,0),
+        op(0x85,0,0,201), op(0x6d,8,8,0), op(0x79,0x72,0,0), op(0x25,2,6,PAYLOAD),
+        op(0x07,7,0,8), op(0xbf,0x71,0,0), op(0xbf,0x63,0,0), op(0xb7,4,0,8), op(0xb7,5,0,0),
+        op(0x85,0,0,201), op(0xb7,0,0,1), op(0x95,0,0,0),
     ];
     code[BODY..].copy_from_slice(&body);
     code
