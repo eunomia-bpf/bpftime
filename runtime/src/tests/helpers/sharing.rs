@@ -110,6 +110,54 @@ fixture!(shared, perf_link_close_preserves_target, || unsafe {
     bpftime_close(7);
 });
 
+fixture!(
+    shared,
+    uprobe_target_pid_filters_all_uprobe_types,
+    || unsafe {
+        struct Count(AtomicUsize);
+        impl Attach for Count {
+            fn parse(&self, _: &CStr) -> Result<usize, i32> {
+                Ok(0)
+            }
+            fn attach(
+                &self,
+                _: &mut AttachGuard,
+                _: Callback,
+                _: usize,
+                _: i32,
+            ) -> Result<i32, i32> {
+                Ok(self.0.fetch_add(1, SeqCst) as i32)
+            }
+            fn detach(&self, _: &mut AttachGuard, _: i32) -> i32 {
+                self.0.fetch_sub(1, SeqCst);
+                0
+            }
+        }
+        static COUNT: Count = Count(AtomicUsize::new(0));
+        let ctx = create_context();
+        assert_eq!(register_attach(ctx, &UPROBE_TYPES, &COUNT), 0);
+        let code = [0x0000_002a_0000_00b7u64, 0x95];
+        assert_eq!(
+            bpftime_progs_create(4, code.as_ptr().cast(), 2, c"pid".as_ptr(), 2),
+            4
+        );
+        let cur = local_pid();
+        for (pid, want) in [(if cur == 1 { 2 } else { 1 }, 0), (cur, UPROBE_TYPES.len())] {
+            for (idx, &ty) in UPROBE_TYPES.iter().enumerate() {
+                let (ev_fd, lnk_fd) = (10 + idx as i32, 20 + idx as i32);
+                assert_eq!(probe_event(ev_fd, pid, &[], 0, ty, 0), ev_fd);
+                assert_eq!(attach_link(lnk_fd, ev_fd, 4, None, 0), lnk_fd);
+            }
+            assert_eq!((ctx_run(ctx, 0, -1), COUNT.0.load(SeqCst)), (0, want));
+            for idx in 0..UPROBE_TYPES.len() as i32 {
+                bpftime_close(20 + idx);
+                bpftime_close(10 + idx);
+            }
+        }
+        assert_eq!(close_context(ctx), 0);
+    }
+);
+
 fixture!(shared, reused_descriptor_and_abandoned_install, || unsafe {
     let slots = segment::table();
     let open = || probe_event(7, 1, &[], 1, 2, 0);
