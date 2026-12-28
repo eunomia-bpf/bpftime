@@ -35,30 +35,26 @@ fn mapped_external_kernel_lookup_returns_region_pointer() {
         .unwrap();
     file.write_all(&[1, 2, 3, 4, 5, 6, 7, 8, 11, 12, 13, 14, 15, 16, 17, 18])
         .unwrap();
-    let region = unsafe { MappedRegion::map(0, 4096, 3, 1, file.as_raw_fd()) }.unwrap();
-    let base = region.as_ptr() as usize;
+    let fd: std::os::fd::OwnedFd = file.into();
+    let (view, base) = KernelMap::from_fd_for_test(fd, 4096).unwrap();
     let _ = std::fs::remove_file("/tmp/bpftime_kv_test");
-    let view = KernelView {
-        fd: file.into(),
-        region: Some(region),
-        bytes: 4096,
-        registered: OnceLock::new(),
-    };
-    let scratch = [const { AtomicU8::new(0xAA) }; 8];
-    let read = |slice: &[AtomicU8]| {
+    let scratch = [const { std::sync::atomic::AtomicU8::new(0xAA) }; 8];
+    let read = |slice: &[std::sync::atomic::AtomicU8]| {
         slice
             .iter()
             .map(|byte| byte.load(Relaxed))
             .collect::<Vec<_>>()
     };
-    let entry = view.access(&scratch, 1, MapOp::Lookup).unwrap();
+    let entry = view
+        .access(&scratch, 1, bpftime_runtime::MapOp::Lookup)
+        .unwrap();
     assert_eq!(entry.as_ptr() as usize, base + 8);
     assert_ne!(entry.as_ptr(), scratch.as_ptr());
     assert_eq!(read(entry), [11, 12, 13, 14, 15, 16, 17, 18]);
     let next = [9u8; 8];
     for (op, want) in [
-        (MapOp::Update(Some(&next), 0), next),
-        (MapOp::Delete, [0; 8]),
+        (bpftime_runtime::MapOp::Update(Some(&next), 0), next),
+        (bpftime_runtime::MapOp::Delete, [0; 8]),
     ] {
         let got = view.access(&scratch, 1, op).unwrap();
         assert_eq!((got.as_ptr(), read(got)), (entry.as_ptr(), want.to_vec()));

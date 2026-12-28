@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#![forbid(unsafe_code)]
 use super::*;
 use std::ops::Range;
 
@@ -26,21 +27,19 @@ pub fn reads(words: &[u64], reg: u64) -> bool {
             class => {
                 // Only an unconditional JMP32 stores the displacement in imm.
                 let jump = op & 0xf0 == 0;
-                let d = if class == 6 && jump {
+                let disp = if class == 6 && jump {
                     (word >> 32) as i32
                 } else {
                     word as i32 >> 16
                 };
-                todo.push(next.wrapping_add_signed(d as isize));
+                todo.push(next.wrapping_add_signed(disp as isize));
                 (!jump && (dst || x), jump)
             }
         };
         if read {
             return true;
         }
-        if !stop {
-            todo.push(next + usize::from(op == 0x18))
-        }
+        (!stop).then(|| todo.push(next + usize::from(op == 0x18)));
     }
     false
 }
@@ -79,10 +78,12 @@ fn returns(body: &str, name: &str) -> String {
     let mut last = 0;
     for (end, _) in body.match_indices(';') {
         let inst = &body[..end];
-        let p = inst
+        let Some(prefix) = inst
             .strip_suffix("ret")
-            .or_else(|| inst.strip_suffix("exit"));
-        let Some(prefix) = p else { continue };
+            .or_else(|| inst.strip_suffix("exit"))
+        else {
+            continue;
+        };
         if prefix.ends_with(ident) || prefix.ends_with(['%', '@']) || in_comment(prefix) {
             continue;
         }
@@ -109,11 +110,8 @@ fn memory(line: &str) -> Option<()> {
     let (op, rest) = op.split_once('.')?;
     let (space, ty) = rest.split_once('.')?;
     let (dest, source) = args.split_once(',')?;
-    const TYPES: &[&str] = &[
-        "s8", "s16", "s32", "s64", "u8", "u16", "u32", "u64", "b8", "b16", "b32", "b64", "b128",
-        "f16", "f16x2", "f32", "f64",
-    ];
-    let valid_op = matches!(op, "ld" | "st") && TYPES.contains(&ty);
+    const TYPES: &str = "s8 s16 s32 s64 u8 u16 u32 u64 b8 b16 b32 b64 b128 f16 f16x2 f32 f64";
+    let valid_op = matches!(op, "ld" | "st") && TYPES.split(' ').any(|kind| kind == ty);
     let valid_space = matches!(space, "const" | "global" | "local" | "param" | "");
     (valid_op && valid_space && !dest.is_empty() && !source.is_empty()).then_some(())
 }

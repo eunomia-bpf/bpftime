@@ -1,113 +1,19 @@
-#![allow(unsafe_code)]
+#![forbid(unsafe_code)]
 //! Optional GDRCopy read path. Each device view owns its mapping exclusively,
 //! needing no separate slot table, reader lock, or teardown sequence.
-use crate::ffi::{output, symbol};
-use bpftime_attach_common::linux::DlHandle;
-use bpftime_runtime::{config_ptr, return_if, some_or_return};
-use std::{ptr::NonNull, sync::OnceLock};
+use crate::ffi::{with_config, CudaBuf, GdrRegion};
+use bpftime_runtime::return_if;
 
-// Matches `gdr_info_t` (48 bytes): `[va, mapped_size, ..]`.
-type GdrInfo = [u64; 6];
-
-struct Api {
-    _lib: DlHandle,
-    open: extern "C" fn() -> usize,
-    close: unsafe extern "C" fn(usize) -> i32,
-    pin: unsafe extern "C" fn(usize, u64, usize, u64, u32, &mut usize) -> i32,
-    pin_v2: Option<unsafe extern "C" fn(usize, u64, usize, u32, &mut usize) -> i32>,
-    unpin: unsafe extern "C" fn(usize, usize) -> i32,
-    map: unsafe extern "C" fn(usize, usize, &mut usize, usize) -> i32,
-    unmap: unsafe extern "C" fn(usize, usize, usize, usize) -> i32,
-    info: unsafe extern "C" fn(usize, usize, &mut GdrInfo) -> i32,
-    copy: unsafe extern "C" fn(usize, NonNull<u8>, usize, usize) -> i32,
-}
-
-// Zero-initialized `.bss` cache for the optional `libgdrapi` shared library.
-static API: OnceLock<Option<Api>> = OnceLock::new();
-fn api() -> Option<&'static Api> {
-    API.get_or_init(|| {
-        [c"libgdrapi.so", c"libgdrapi.so.2"]
-            .into_iter()
-            .find_map(|path| {
-                let lib = unsafe { DlHandle::open(path, 1) }?;
-                let raw = lib.as_raw();
-                // SAFETY: libgdrapi exports match `gdrapi.h` while `_lib` stays loaded.
-                Some(Api {
-                    open: unsafe { symbol(raw, c"gdr_open") }?,
-                    close: unsafe { symbol(raw, c"gdr_close") }?,
-                    pin: unsafe { symbol(raw, c"gdr_pin_buffer") }?,
-                    pin_v2: unsafe { symbol(raw, c"gdr_pin_buffer_v2") },
-                    unpin: unsafe { symbol(raw, c"gdr_unpin_buffer") }?,
-                    map: unsafe { symbol(raw, c"gdr_map") }?,
-                    unmap: unsafe { symbol(raw, c"gdr_unmap") }?,
-                    info: unsafe { symbol(raw, c"gdr_get_info") }?,
-                    copy: unsafe { symbol(raw, c"gdr_copy_from_mapping") }?,
-                    _lib: lib,
-                })
-            })
-    })
-    .as_ref()
-}
-
-struct Region {
-    api: &'static Api,
-    ctx: usize,
-    handle: usize,
-    bar: usize,
-    len: usize,
-    offset: usize,
-}
-
-// Unmap BAR, unpin device memory, then close the GDRCopy context in reverse order.
-impl Drop for Region {
-    fn drop(&mut self) {
-        if self.bar != 0 {
-            unsafe { (self.api.unmap)(self.ctx, self.handle, self.bar, self.len) };
-        }
-        if self.handle != 0 {
-            unsafe { (self.api.unpin)(self.ctx, self.handle) };
-        }
-        unsafe { (self.api.close)(self.ctx) };
-    }
-}
-
-impl Region {
-    fn open(base: u64, len: usize) -> Option<Self> {
-        let api = api()?;
-        let ctx = (api.open)();
-        return_if!(ctx == 0, None);
-        let mut r = Self {
-            api,
-            ctx,
-            handle: 0,
-            bar: 0,
-            len,
-            offset: 0,
-        };
-        let v2 = api
-            .pin_v2
-            .and_then(|p| output(|o| unsafe { p(ctx, base, len, 0, o) }));
-        r.handle = v2.or_else(|| output(|o| unsafe { (api.pin)(ctx, base, len, 0, 0, o) }))?;
-        r.bar = output(|b| unsafe { (api.map)(ctx, r.handle, b, len) }).filter(|&b| b != 0)?;
-        let info = output(|i| unsafe { (api.info)(ctx, r.handle, i) })?;
-        r.offset = base.checked_sub(info[0])? as usize;
-        (r.offset.checked_add(len)? <= info[1] as usize).then_some(r)
-    }
-}
-
+// Lazily caches the BAR mapping attempt (None = unattempted, Some(None) = unavailable).
 #[derive(Default)]
-pub(crate) struct Mapping(Option<Option<Region>>);
+pub(crate) struct Mapping(Option<Option<GdrRegion>>);
 impl Mapping {
-    // Lazily pin and map `base..base+total`, then copy `dst.len()` bytes from `offset` into `dst`.
-    pub(crate) fn copy(&mut self, base: u64, total: usize, offset: usize, dst: &mut [u8]) -> bool {
-        let cfg = unsafe { &*config_ptr() };
-        let limit = cfg.gpu_gdrcopy_max_per_key_bytes;
-        let skip = !cfg.enable_gpu_gdrcopy || (limit != 0 && dst.len() as u64 > limit);
-        return_if!(skip, false);
-        let r = self.0.get_or_insert_with(|| Region::open(base, total));
-        let r = some_or_return!(r, false);
-        return_if!(offset > r.len || dst.len() > r.len - offset, false);
-        let (va, len) = (r.bar + r.offset + offset, dst.len());
-        (unsafe { (r.api.copy)(r.handle, NonNull::from(dst).cast(), va, len) }) == 0
+    // Lazily pin and map `buf`, then copy `dst.len()` bytes from `offset` into `dst`.
+    pub(crate) fn copy(&mut self, buf: &CudaBuf, offset: usize, dst: &mut [u8]) -> bool {
+        let (enabled, limit) =
+            with_config(|cfg| (cfg.enable_gpu_gdrcopy, cfg.gpu_gdrcopy_max_per_key_bytes));
+        return_if!(!enabled || (limit != 0 && dst.len() as u64 > limit), false);
+        let reg = self.0.get_or_insert_with(|| GdrRegion::open(buf));
+        reg.as_ref().is_some_and(|region| region.copy(offset, dst))
     }
 }

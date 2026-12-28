@@ -27,6 +27,14 @@ unsafe extern "C" {
     fn fork() -> i32;
     fn _exit(code: i32) -> !;
     fn waitpid(pid: i32, status: *mut i32, flags: i32) -> i32;
+    fn mmap(
+        addr: bpftime_runtime::Addr,
+        len: usize,
+        prot: i32,
+        flags: i32,
+        fd: i32,
+        offset: i64,
+    ) -> bpftime_runtime::Addr;
 }
 pub static SHM: Mutex<()> = Mutex::new(());
 struct State {
@@ -156,7 +164,7 @@ unsafe_shm_test!(host_array_reopen_and_reuse, state, {
         assert!(pid >= 0);
         if pid == 0 {
             bpftime_destroy_global_shm();
-            if ffi::mmap(base.cast(), 1, 0, 0x22, -1, 0) != base.cast() {
+            if mmap(base.cast(), 1, 0, 0x22, -1, 0) != base.cast() {
                 _exit(1)
             }
             bpftime_initialize_global_shm(1);
@@ -224,27 +232,26 @@ fn available() -> usize {
     assert_eq!(cuMemGetInfo_v2(&mut free, &mut total), 0);
     free
 }
-fn live(p: u64) -> bool {
-    let mut owner = 0usize;
-    unsafe { ffi::cuPointerGetAttribute((&raw mut owner).cast(), 1, p) == 0 }
+fn live(addr: u64) -> bool {
+    ffi::has_cuda_ctx(addr)
 }
 unsafe_shm_test!(gpu_watcher_stops_before_unmap, _state, {
     let ctx = crate::mailbox::create().unwrap();
-    let host = ctx.host();
-    (*host).op = 14;
-    (*host).request.store(1, Release);
+    let host = ctx.mailbox();
+    host.op.store(14, Relaxed);
+    host.request.store(1, Release);
     for _ in 0..100 {
-        if (*host).response.load(Acquire) == 1 {
+        if host.response.load(Acquire) == 1 {
             break;
         }
         std::thread::sleep(Duration::from_millis(1));
     }
-    assert_eq!((*host).response.load(Acquire), 1);
+    assert_eq!(host.response.load(Acquire), 1);
     bpftime_destroy_global_shm();
-    (*host).response.store(0, Release);
-    (*host).request.store(1, Release);
+    host.response.store(0, Release);
+    host.request.store(1, Release);
     std::thread::sleep(Duration::from_millis(5));
-    assert_eq!((*host).response.load(Acquire), 0);
+    assert_eq!(host.response.load(Acquire), 0);
     drop(ctx);
 });
 unsafe_shm_test!(gpu_context_and_descriptor_reuse, _state, {
@@ -289,12 +296,11 @@ fn gpu_close_releases_device_buffer() {
 fn gpu_import_lives_until_final_close() {
     unsafe {
         let importer = std::env::var_os("BPFTIME_TEST_IMPORT").is_some();
-        let mut primary = 0;
         let _state = if importer {
             bpftime_initialize_global_shm(1);
             assert_eq!(ffi::cuInit(0), 0);
-            assert_eq!(ffi::cuDevicePrimaryCtxRetain(&mut primary, 0), 0);
-            assert_eq!(ffi::cuCtxSetCurrent(primary), 0);
+            let primary = ffi::CudaCtx::open(0, true).unwrap();
+            assert!(ffi::CudaCtx::set(Some(primary)));
             None
         } else {
             let state = State::new();

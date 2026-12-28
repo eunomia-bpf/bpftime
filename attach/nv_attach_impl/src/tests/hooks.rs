@@ -3,7 +3,7 @@
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 #![allow(unsafe_code)]
-use super::imp::{arg, Node};
+use crate::{ffi::hook::arg, hooks::imp::Node};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use verihook::{Context, Handler, Hook, HookConfig, IH_LIVE};
 
