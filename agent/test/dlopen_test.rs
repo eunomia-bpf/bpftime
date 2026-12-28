@@ -300,10 +300,10 @@ fn pending_main_program_probe() {
         assert!(bpftime_trap::register(ctx) >= 0);
         assert_eq!(ctx_run(ctx, 0, -1), 0);
         A.probe(c"", off);
-        assert_eq!(bpftime_attach_ctx_attach_uninstantiated(ctx), 0);
+        assert_eq!(ctx_run(ctx, 1, -1), 0);
         assert_eq!(target(1), 2);
-        assert_eq!(bpftime_attach_ctx_detach_all(ctx), 0);
-        assert_eq!(bpftime_attach_ctx_destroy_all(ctx), 0);
+        assert_eq!(ctx_run(ctx, 4, -1), 0);
+        assert_eq!(ctx_run(ctx, 5, -1), 0);
         close_context(ctx);
         unsafe { _exit(0) };
     }

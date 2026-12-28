@@ -251,7 +251,7 @@ fixture!(
     per_cpu_lru_preserves_slices_and_reuses_storage,
     || unsafe {
         create(FD, attr(LRU_PERCPU_HASH, 4, 3, 2));
-        let n = bpftime_map_value_size_from_syscall(FD) as usize / 8;
+        let n = map_value_size(FD).unwrap() as usize / 8;
         assert!(n > 0);
         let buf = vec![u64::MAX; n];
         let update = |k: u32, f| put(FD, &k, &buf[..], f, true);

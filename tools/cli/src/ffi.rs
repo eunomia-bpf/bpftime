@@ -98,8 +98,8 @@ pub fn spawn_setup(cmd: &mut Command, env: Vec<CString>, keep_pipe: bool, mode: 
 // Shared-memory session lifecycle and CLI program execution boundary.
 pub fn shm_ctl(mode: i32) {
     match mode {
-        -2 => unsafe { bpftime_destroy_global_shm() },
-        open_mode => unsafe { bpftime_initialize_global_shm(open_mode) },
+        -2 => _ = unsafe { detach_global_shm() },
+        open_mode => _ = unsafe { initialize_global_shm(open_mode, false) },
     }
 }
 type RunOut = std::result::Result<(u64, u64), i32>;
@@ -131,12 +131,6 @@ pub unsafe extern "C" fn bpftime_import_global_shm_from_json(file: Str) -> i32 {
 #[cfg_attr(not(test), no_mangle)]
 pub unsafe extern "C" fn bpftime_export_global_shm_to_json(file: Str) -> i32 {
     c_json(unsafe { c_os(file) }, |path| shm_json::export(path, |_| {}))
-}
-/// # Safety
-/// Pass a valid NUL-terminated JSON string while the registry is quiescent.
-#[cfg_attr(not(test), no_mangle)]
-pub unsafe extern "C" fn bpftime_import_shm_handler_from_json(fd: i32, json: Str) -> i32 {
-    c_json(unsafe { c_os(json) }, |raw| shm_json::import_one(fd, raw))
 }
 
 // Frida injector and GLib main-context FFI.

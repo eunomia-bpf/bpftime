@@ -525,7 +525,7 @@ fn backtrace(skip_symbol_test: bool) {
 fn failures() {
     fn scan(ctx: Ptr, expected: i32) {
         let mut failed = -1;
-        let rc = unsafe { bpftime_attach_ctx_init_from_handlers(ctx, &mut failed) };
+        let rc = bpftime_attach_ctx_init_from_handlers(ctx, Some(&mut failed));
         assert_eq!((rc, failed), (0, expected));
     }
     let expected = b"bpftime: 2 handler(s) could not be instantiated: 1 (-2), 2 (-2)";
@@ -549,17 +549,17 @@ fn failures() {
             assert!(!ctx.is_null() && fd == 0);
             if prog == c"bad" {
                 scan(ctx, 1);
-                assert!(bpftime_program(ctx, 0).is_null());
+                assert!(with_program(ctx, 0, |_| ()).is_none());
             } else {
                 let ev = bpftime_uprobe_create(1, -1, c"".as_ptr(), 0, false, 0);
                 assert_eq!((ev, set_event_enabled(ev, true)), (1, 0));
                 assert_eq!(attach_link(2, ev, 0, None, 0), 2);
                 scan(ctx, 2);
-                assert!(!bpftime_program(ctx, 0).is_null() && warnings() == 1);
+                assert!(with_program(ctx, 0, |_| ()).is_some() && warnings() == 1);
                 let _ = [ev, 2].map(bpftime_close);
                 assert_eq!(ctx_run(ctx, 5, -1), 0);
                 scan(ctx, 0);
-                assert_eq!(bpftime_attach_ctx_init_from_handlers(ctx, null_mut()), 0);
+                assert_eq!(bpftime_attach_ctx_init_from_handlers(ctx, None), 0);
                 assert_eq!(warnings(), 0);
                 bpftime_close(0);
                 assert_eq!(bpftime_frida::register(ctx), 0);
@@ -582,7 +582,7 @@ fn failures() {
             }
             close_context(ctx);
             bpftime_destroy_global_shm();
-            assert!(bpftime_rs_shm_remove(name.as_ptr()));
+            assert!(remove_shm(name.as_bytes()));
         }
     }
 }

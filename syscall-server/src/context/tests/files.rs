@@ -24,9 +24,9 @@ fn update(fd: i32, key: u32, value: u64) {
 }
 unsafe fn lookup(fd: i32, key: u32) -> u64 {
     assert!(is_map(fd));
-    let p = unsafe { bpftime_map_lookup_elem_with_origin(fd, (&raw const key).cast(), true) };
-    assert!(!p.is_null());
-    unsafe { p.cast::<u64>().read_unaligned() }
+    let ptr = unsafe { bpftime_runtime::map_lookup(fd, (&raw const key).cast(), -1, &mut 0) };
+    assert!(!ptr.is_null());
+    unsafe { ptr.cast::<u64>().read_unaligned() }
 }
 
 #[test]
@@ -299,8 +299,8 @@ fn backing_paths() {
             };
             let fd = check(uprobe(&CString::new(path).unwrap(), getpid()));
             drop(file);
-            let h = bpftime_handler(fd, 4).cast::<Handler>().as_ref().unwrap();
-            assert_eq!((h.id, h.value), (getpid(), 16));
+            let pair = handler_fields(fd, 4, |hdr| (hdr.id, hdr.value)).unwrap();
+            assert_eq!(pair, (getpid(), 16));
             assert!(handler_fields(fd, 0, |slot| slot.label_cstr().to_bytes()
                 == real.as_bytes())
             .unwrap());

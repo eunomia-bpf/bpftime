@@ -5,13 +5,13 @@ pub use super::*;
 pub(crate) use super::{after_fork, allow_helper, before_fork, parent_fork, walk_stack};
 use super::{ExecutionCount, BUSY, NOMEM};
 use crate::*;
-use core::mem::{replace, DropGuard, ManuallyDrop, MaybeUninit};
+use core::mem::{DropGuard, ManuallyDrop, MaybeUninit};
 use core::ptr::{from_mut, from_ref, without_provenance, without_provenance_mut, NonNull};
 use core::sync::atomic::{Ordering::*, *};
 use core::{cell::Cell, fmt::NumBuffer, marker::PhantomData, slice};
 use shm::segment;
+use sys::platform;
 pub use sys::task::{with_active_iter, with_iter_buf, IterSlot};
-use sys::{platform, task::edit_tls};
 #[cfg(test)]
 use sys::{EFAULT, ENOTSUP};
 type Entry = (u64, Handler);
@@ -86,7 +86,8 @@ pub(crate) fn callback(want_ip: bool) -> Option<u64> {
     let cb = &sys::task::local()?.callbacks;
     let allow = cb.signal_depth.get() == 0 || cb.depth.get() == 0;
     let pick = |ev: &PerfSample| (ev.func_ip, ev.has_cookie.then_some(ev.attach_cookie));
-    if let Some((ip, cookie)) = allow.then(|| helper::adapters::with_sample(pick)).flatten() {
+    let sample = allow.then(|| sys::task::thread_state()?.with_sample(pick));
+    if let Some(Some((ip, cookie))) = sample {
         return if want_ip { Some(ip) } else { cookie };
     }
     return_if!(want_ip, Some(cb.ip.get() as u64));
@@ -125,12 +126,12 @@ pub(super) fn backend(ty: i32) -> Option<(usize, &'static dyn Attach)> {
     })? as usize;
     Some((idx, CTX.backends().nth(idx)?))
 }
-pub(crate) fn create_context() -> Ptr {
+pub fn create_context() -> Ptr {
     with_attach_writer(|_| (USERS.fetch_add(1, Release), context()).1).unwrap_or_default()
 }
-pub fn bpftime_program(ctx: Ptr, fd: i32) -> Program {
-    return_if!(!live(ctx), Program::default());
-    attached_program(fd, |prog| from_ref(prog).cast_mut()).unwrap_or_default()
+pub fn with_program<T>(ctx: Ptr, fd: i32, run: impl FnOnce(&ProgState) -> T) -> Option<T> {
+    return_if!(!live(ctx), None);
+    attached_program(fd, run)
 }
 fn parse_event(imp: &dyn Attach, handler: &Handler, late: bool) -> Result<usize, i32> {
     let name = handler.label_cstr();
@@ -219,7 +220,10 @@ fn bind_link(guard: &mut AttachGuard, fd: i32, ent: &Entry, late: bool) -> Resul
     // Failed attach retains no callback. Success transfers ownership to the slot.
     let rc = if is_dev {
         let name = CStr::from_bytes_until_nul(&prog_alloc.1).unwrap_or(c"");
-        let code = unsafe { slice::from_raw_parts(prog_ref.data.cast(), prog_ref.count) };
+        let (data_raw, count) = prog_ref.data.map_or((core::ptr::dangling(), 0), |ptr| {
+            (ptr.as_ptr(), prog_ref.count)
+        });
+        let code = unsafe { slice::from_raw_parts(data_raw.cast(), count) };
         imp.attach_device(guard, data, name, code, ty)
     } else {
         imp.attach(guard, Callback::Link(fd, *ticket), data, ty)
@@ -231,8 +235,9 @@ fn bind_link(guard: &mut AttachGuard, fd: i32, ent: &Entry, late: bool) -> Resul
 }
 
 fn exec_sample_bytes(fd: i32, ticket: u64, sample: &PerfSample, bytes: &mut [u8]) {
-    let prev = some_or_return!(edit_tls(|st| replace(&mut st.sample, from_ref(sample))));
-    let _guard = DropGuard::new(prev, |old| _ = edit_tls(|st| st.sample = old));
+    let st = some_or_return!(sys::task::thread_state());
+    let prev = st.sample.replace(from_ref(sample));
+    let _guard = DropGuard::new(prev, |old| st.sample.set(old));
     let mut exec = |prog: &ProgState| {
         return_if!(ticket != 0 && prog.ticket != ticket);
         unsafe { rs_exec(prog, bytes, &mut 0, false) };
@@ -255,9 +260,9 @@ pub(crate) fn attached_program<T>(fd: i32, run: impl FnOnce(&ProgState) -> T) ->
     })
 }
 /// # Safety
-/// `owner` must be null or a uniquely owned allocation returned by `load`.
-pub(crate) unsafe fn destroy_program(owner: map::Key) {
-    let _ = (!owner.is_null()).then(|| StandaloneProg(owner.cast_mut().cast()));
+/// `prog` must be null or a uniquely owned allocation returned by `load`.
+pub(crate) unsafe fn destroy_program(prog: Program) {
+    let _ = (!prog.is_null()).then(|| StandaloneProg(prog));
 }
 // Snapshot the handler before callbacks can release or reuse its descriptor.
 fn handler(fd: i32, kind: i32) -> Result<Entry, i32> {
@@ -310,10 +315,10 @@ impl StandaloneProg {
         let name_len = name.len().min(39);
         alloc.1[..name_len].copy_from_slice(&name[..name_len]);
         let prog = &mut alloc.0;
-        (prog.name, prog.owner, prog.count) = (alloc.1.as_ptr().cast(), raw.cast(), count);
-        (prog.data, prog.cuda, prog.rocm) = (tail, dev & 4 != 0, dev & 8 != 0);
-        let vm_buf = unsafe { config_ptr().as_ref() }.map(|cfg| cfg.vm_name.map(|ch| ch as u8));
-        let vm = CStr::from_bytes_until_nul(vm_buf.as_ref().map_or(&[], |buf| buf)).ok();
+        (prog.name, prog.count) = (NonNull::new(alloc.1.as_mut_ptr().cast()), count);
+        (prog.data, prog.cuda, prog.rocm) = (NonNull::new(tail), dev & 4 != 0, dev & 8 != 0);
+        let vm_buf = with_config(|cfg| cfg.vm_name.map(|ch| ch as u8));
+        let vm = CStr::from_bytes_until_nul(&vm_buf).ok();
         prog.init_vm(&name[..name_len], insns, vm);
         prog.fd = fd;
         Ok(owned)

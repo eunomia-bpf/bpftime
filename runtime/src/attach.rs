@@ -149,10 +149,10 @@ pub fn notify_backends(args: Option<&[u8]>, start: bool) {
     CTX.readers
         .with_lease(|| CTX.backends().for_each(|imp| imp.notify(args, start)));
 }
-pub(crate) fn allow_helper(id: u32, addr: Ptr) -> bool {
-    let has = |&(hid, _, func): &(u32, &CStr, Helper)| hid == id && func as Ptr == addr;
+pub(crate) fn allow_helper(id: u32, addr: usize) -> bool {
+    let has = |&(hid, _, func): &(u32, &CStr, Helper)| hid == id && func as usize == addr;
     let ok = |imp: &dyn Attach| imp.flags() & ATTACH_SIGNAL != 0 && imp.helpers().iter().any(has);
-    !addr.is_null() && CTX.readers.with_lease(|| CTX.backends().any(ok))
+    addr != 0 && CTX.readers.with_lease(|| CTX.backends().any(ok))
 }
 pub(crate) fn walk_stack(out: &mut [u64; 127]) -> i32 {
     let read = || {
@@ -489,7 +489,7 @@ pub(crate) extern "C" fn after_fork() {
     let preload = cfg!(target_os = "linux") && bpftime_mode() == 1 && !context().is_null();
     if !locked || preload {
         let keep = locked && single && ACTIVE_PRELOAD_PID.swap(0, AcqRel) != 0;
-        if keep && bpftime_global_shm_is_initialized() && bpftime_agent_pid(local_pid(), true) {
+        if keep && is_shm_initialized() && bpftime_agent_pid(local_pid(), true) {
             ACTIVE_PRELOAD_PID.store(local_pid(), Release);
         } else {
             // Never traverse a partially published target or owner table.

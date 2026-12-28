@@ -87,7 +87,7 @@ impl Session {
 impl Drop for Session {
     fn drop(&mut self) {
         unsafe { bpftime_destroy_global_shm() };
-        unsafe { bpftime_rs_shm_remove(self.0.as_ptr()) };
+        remove_shm(self.0.as_bytes());
     }
 }
 
@@ -106,21 +106,19 @@ impl Collector {
     pub fn poll(&self, only_async: bool) -> usize {
         self.0.poll_if(only_async, || true)
     }
-    pub fn program(&self, fd: i32) -> *mut ProgState {
-        let prog = bpftime_program(self.1, fd);
-        assert!(!prog.is_null());
-        prog
-    }
     pub fn repeat(&self, fd: i32, count: usize, value: u64) {
         for mut ctx in core::iter::repeat_n(value, count) {
             self.run(fd, &mut ctx);
         }
     }
     pub fn run<T>(&self, fd: i32, ctx: &mut T) -> u64 {
-        let (prog, mut value) = (self.program(fd), 0xdead);
-        let data = std::ptr::from_mut(ctx).cast();
-        let rc =
-            unsafe { bpftime_rs_exec(prog, data, size_of::<T>(), &mut value, false, null_mut()) };
+        let mut value = 0xdead;
+        let ptr = std::ptr::from_mut(ctx).cast::<u8>();
+        let bytes = unsafe { core::slice::from_raw_parts_mut(ptr, size_of::<T>()) };
+        let rc = with_program(self.1, fd, |prog| unsafe {
+            rs_exec(prog, bytes, &mut value, false)
+        })
+        .expect("missing attached program");
         assert_eq!(rc, 0);
         value
     }
@@ -161,7 +159,7 @@ pub fn get(fd: i32, key: i32) -> u64 {
     unsafe { *element(fd, key).cast::<u64>().as_ref().unwrap() }
 }
 pub fn delete(fd: i32, key: i32) {
-    let rc = unsafe { bpftime_map_delete_elem_with_origin(fd, (&raw const key).cast(), true) };
+    let rc = unsafe { map_apply(fd, 2, (&raw const key).cast(), null_mut(), 0, true) };
     assert_eq!(rc, 0);
 }
 pub fn returning_zero(name: &CStr, kind: i32, mut code: Vec<u64>) -> i32 {
@@ -264,11 +262,12 @@ pub fn stop() {
 pub fn pause_ms(ms: u64) {
     thread::sleep(Duration::from_millis(ms));
 }
-pub fn with_sample(sample: Option<&PerfSample>, f: impl FnOnce()) {
-    let tls = core::ptr::NonNull::new(helper_tls()).expect("helper tls");
-    let slot = unsafe { &raw mut (*tls.as_ptr()).sample };
-    let prev = unsafe { slot.replace(sample.map_or(null(), core::ptr::from_ref)) };
-    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
-    unsafe { slot.write(prev) };
-    res.unwrap_or_else(|e| std::panic::resume_unwind(e));
+pub fn with_sample(sample: Option<&PerfSample>, run: impl FnOnce()) {
+    let state = thread_state().expect("thread state");
+    let prev = state
+        .sample
+        .replace(sample.map_or(null(), core::ptr::from_ref));
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
+    state.sample.set(prev);
+    res.unwrap_or_else(|err| std::panic::resume_unwind(err));
 }

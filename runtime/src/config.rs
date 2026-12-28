@@ -19,6 +19,14 @@ record! { RuntimeConfig {
     async_tail_call_rules: [c_char; 256] = [0; 256],
     async_tail_call_queue_size: u32 = 128, async_tail_call_stack_size: u32 = 16384,
 } }
+/// Return the three helper-group enable flags in loader registration order.
+pub fn helper_groups(cfg: &RuntimeConfig) -> [bool; 3] {
+    [
+        cfg.enable_kernel_helper_group,
+        cfg.enable_shm_maps_helper_group,
+        cfg.enable_ufunc_helper_group,
+    ]
+}
 
 fn present(key: &CStr) -> bool {
     env(key, |v| v.is_some())

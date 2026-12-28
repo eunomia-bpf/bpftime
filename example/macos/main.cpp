@@ -97,8 +97,13 @@ int main(int argc, char **argv)
 
 		const std::string name =
 			"/bpt-demo-" + std::to_string(getpid());
-		require(setenv("BPFTIME_GLOBAL_SHM_NAME", name.c_str(), 1) == 0,
-			"setting private SHM name failed");
+		require(setenv("BPFTIME_GLOBAL_SHM_NAME", name.c_str(), 1) == 0 &&
+				setenv("BPFTIME_VM_NAME", "ubpf", 1) == 0 &&
+				setenv("BPFTIME_HELPER_GROUPS", "shm_map", 1) == 0 &&
+				(mode == "jit"
+					 ? unsetenv("BPFTIME_DISABLE_JIT")
+					 : setenv("BPFTIME_DISABLE_JIT", "1", 1)) == 0,
+			"setting runtime environment failed");
 		bpftime_remove_global_shm();
 		bpftime_initialize_global_shm(SHM_CREATE_ONLY);
 		require(bpftime_global_shm_is_initialized(),
@@ -107,13 +112,6 @@ int main(int argc, char **argv)
 		session s;
 		s.owns_shm = true;
 		const size_t fds_before = open_fd_count();
-
-		auto config = bpftime_rs_config_defaults("ubpf", "");
-		config.jit_enabled = (mode == "jit");
-		config.enable_kernel_helper_group = false;
-		config.enable_ufunc_helper_group = false;
-		config.enable_shm_maps_helper_group = true;
-		*bpftime_config() = config;
 
 		// Slots: 0 = call count, 1 = first-argument sum, 2 = return sum.
 		bpf_map_attr attr{};
@@ -203,14 +201,12 @@ int main(int argc, char **argv)
 		require(s.uprobe_event_fd >= 0 && s.uret_event_fd >= 0,
 			"bpftime_uprobe_create failed");
 
-		bpf_link_create_args link_args{};
-		link_args.prog_fd = s.uprobe_prog_fd;
-		link_args.target_fd = s.uprobe_event_fd;
-		link_args.attach_type = BPFTIME_BPF_PERF_EVENT_ATTACH_TYPE;
-		s.uprobe_link_fd = bpftime_link_create(-1, &link_args);
-		link_args.prog_fd = s.uret_prog_fd;
-		link_args.target_fd = s.uret_event_fd;
-		s.uret_link_fd = bpftime_link_create(-1, &link_args);
+		s.uprobe_link_fd = bpftime_link_create(
+			-1, s.uprobe_prog_fd, s.uprobe_event_fd,
+			BPFTIME_BPF_PERF_EVENT_ATTACH_TYPE, 0);
+		s.uret_link_fd = bpftime_link_create(
+			-1, s.uret_prog_fd, s.uret_event_fd,
+			BPFTIME_BPF_PERF_EVENT_ATTACH_TYPE, 0);
 		require(s.uprobe_link_fd >= 0 && s.uret_link_fd >= 0,
 			"bpftime_link_create failed");
 

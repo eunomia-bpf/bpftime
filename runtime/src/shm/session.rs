@@ -25,6 +25,18 @@ pub fn shm_status(name: &[u8]) -> i32 {
     return_if!(fd < 0, fd);
     crate::sys::shm::close(fd)
 }
+/// Return whether this process currently holds a mapped global shared-memory session.
+pub fn is_shm_initialized() -> bool {
+    INITIALIZED.load(Acquire)
+}
+/// Unlink a named POSIX shared-memory segment from the host namespace.
+pub fn remove_shm(name: &[u8]) -> bool {
+    path(&mut [0; 265], name).is_ok_and(|shm| crate::sys::shm::unlink(shm) == 0)
+}
+/// Unlink the configured process global shared-memory segment.
+pub fn remove_global_shm() -> bool {
+    crate::with_shm_name(remove_shm)
+}
 
 pub fn rules(spec: &[u8]) -> impl Iterator<Item = AsyncRule> + '_ {
     spec.split(|&b| b == b',')

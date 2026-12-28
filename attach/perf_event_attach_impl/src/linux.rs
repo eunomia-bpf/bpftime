@@ -34,7 +34,7 @@ fn run_sample<T>(fd: i32, ticket: u64, mut sample: PerfSample, comm: &Comm, data
 
 fn drain_async() -> usize {
     let raw_ring = bpftime_async_ring();
-    let tls = some_or_return!(ptr::NonNull::new(helper_tls()), 0).as_ptr();
+    let state = some_or_return!(thread_state(), 0);
     let ring = some_or_return!(unsafe { raw_ring.as_ref() }, 0);
     let mut drained = 0;
     // Until we hold the lease a producer may still be writing the payload.
@@ -66,11 +66,10 @@ fn drain_async() -> usize {
                     func_ip: frame.func_ip,
                     ..PerfSample::default()
                 };
-                let next_depth = frame.tail_call_depth.into();
-                let prev = unsafe { core::mem::replace(&mut (*tls).depth, next_depth) };
+                let prev = state.depth.replace(frame.tail_call_depth.into());
                 let (prog_fd, ticket) = (frame.target_prog_fd, frame.target_ticket);
                 run_sample(prog_fd, ticket, sample, &frame.comm, &mut data[..ctx_len]);
-                unsafe { (*tls).depth = prev };
+                state.depth.set(prev);
                 restore_vcpu(saved);
             }
             drained += 1;

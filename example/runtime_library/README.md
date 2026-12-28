@@ -38,7 +38,7 @@ embedded instructions avoid a BPF compiler, ELF loader and generated skeleton.
 
 The example links `bpftime_runtime` and the platform libraries. The runtime
 brings in `bpftime_vm`, which references the uBPF library directly.
-The single-callback helper is header-only (`bpftime_attach_ops.h`).
+The attach callback table is declared in `bpftime_attach_ops.h`.
 
 Neither `bpftime-agent.so` nor
 `bpftime-syscall-server.so` is required.
@@ -59,9 +59,8 @@ Other configurations may add their own link/build dependencies.
 4. Register the source with `bpftime_attach_ctx_register_ops`, create the custom
    event and its link, then call `bpftime_attach_ctx_init_from_handlers` with
    the SHM map helper group. This creates the VM, registers helpers, loads
-   the program (optionally with JIT), and attaches it. Check
-   `bpftime_simple_attached(source.id)` because initialization can succeed
-   even when an individual handler fails.
+   the program (optionally with JIT), and attaches it. Check `source.id != -1`
+   because initialization can succeed even when an individual handler fails.
 5. The callback passes the array's one value as the VM context (eight bytes).
    The interpreter checks loads/stores against context/stack memory; this makes
    the map helper's returned pointer accessible without disabling bounds
