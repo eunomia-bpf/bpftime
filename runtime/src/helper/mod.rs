@@ -81,9 +81,7 @@ pub(crate) mod identity {
     pub(crate) fn nspid(root: &[u8], suffix: &[u8]) -> Option<u32> {
         let root = CStr::from_bytes_until_nul(root).ok()?.to_bytes();
         let mut path = [0; 1024 + b"/thread-self/status".len()];
-        for (d, &b) in path.iter_mut().zip(root.iter().chain(suffix)) {
-            *d = b;
-        }
+        crate::maps::join(&mut path, &[root, suffix])?;
         let mut bytes = procfs::proc_bytes::<512>(CStr::from_bytes_until_nul(&path).ok()?)?;
         field(&mut bytes, b"NSpid:")?;
         let line = bytes.take_while(|&b| b != b'\n');
