@@ -85,7 +85,7 @@ jobs:
       - name: Build and test installed executables
         run: |
           export PATH="${LLVM_ROOT:+$LLVM_ROOT/bin:}$PATH"
-          make install FEATURES=llvm-aot
+          make install FEATURES=llvm-aot FRIDA=1
           export BPFTIME_CLI_BINARY="$HOME/.bpftime/bpftime"
           export BPFTIME_SYSCALL_SERVER_LIBRARY="$HOME/.bpftime/libbpftime-syscall-server.so"
           export BPFTIME_AGENT_LIBRARY="$HOME/.bpftime/libbpftime-agent.so"

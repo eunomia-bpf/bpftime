@@ -108,7 +108,7 @@ jobs:
         env:
           PROBE_CHECK: ${{ inputs.probe_check || '0' }}
         run: |
-          LLVM_CONFIG=llvm-config-17 make install FEATURES=llvm-aot
+          LLVM_CONFIG=llvm-config-17 make install FEATURES=llvm-aot FRIDA=1
           make -C benchmark native
           make -C benchmark/syscall
 
