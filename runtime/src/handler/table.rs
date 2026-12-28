@@ -65,6 +65,7 @@ pub fn agent_config() -> *const BootstrapConfig {
 pub(crate) fn shm_name() -> Name {
     unsafe { (&raw const (*agent_config()).global_shm_name).cast() }
 }
+// Startup populates the NUL-terminated SHM name before main.
 pub fn with_shm_name<T>(read: impl FnOnce(&[u8]) -> T) -> T {
     read(unsafe { name_bytes(shm_name()) })
 }

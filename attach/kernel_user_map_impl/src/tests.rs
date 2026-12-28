@@ -111,24 +111,13 @@ fn with_map(
 
 #[test]
 fn dense_walk_restarts_only_for_array_keys_out_of_range() {
-    let step = |ty, key: Option<u32>| {
-        let (buf, mut out) = (key.map(u32::to_ne_bytes), [0u8; 4]);
-        let res = next_idx(
-            buf.as_ref().map(<[u8; 4]>::as_slice),
-            3,
-            ty == PERF,
-            &mut out,
-        );
-        res.map(|_| u32::from_ne_bytes(out))
-            .map_err(|code| code as i32)
-    };
     for ty in [ARRAY, PERF] {
-        assert_eq!(step(ty, None), Ok(0));
-        assert_eq!(step(ty, Some(1)), Ok(2));
-        assert_eq!(step(ty, Some(2)), Err(-ENOENT));
+        assert_eq!(next_index(ty, 3, None), Ok(0));
+        assert_eq!(next_index(ty, 3, Some(1)), Ok(2));
+        assert_eq!(next_index(ty, 3, Some(2)), Err(-ENOENT));
     }
-    assert_eq!(step(ARRAY, Some(u32::MAX)), Ok(0));
-    assert_eq!(step(PERF, Some(u32::MAX)), Err(-EINVAL));
+    assert_eq!(next_index(ARRAY, 3, Some(u32::MAX)), Ok(0));
+    assert_eq!(next_index(PERF, 3, Some(u32::MAX)), Err(-EINVAL));
 }
 
 #[test]

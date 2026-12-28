@@ -169,6 +169,7 @@ pub(crate) fn import(input: &str, single: Option<i32>) -> Result<()> {
     publish(&plan)
 }
 
+// Copy descriptor, bytecode, and name while the registry is quiescent.
 fn encode(fd: i32, info: &impl Fn(std::fmt::Arguments)) -> Result<String> {
     let read = |slot: &Handler| {
         let label = slot.label_cstr().to_str().ok().map(str::to_owned);

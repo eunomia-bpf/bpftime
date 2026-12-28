@@ -120,7 +120,7 @@ fn mappings() {
         unmap(consumer, page);
         unmap(producer, 3 * page);
         release(rb);
-        let sw = check(probe_event(-1, 0, core::ptr::null(), 0, 1, 0));
+        let sw = check(probe_event(-1, 0, b"", 0, 1, 0));
         let perf = map(sw, 2 * page, 3, 0);
         assert!(perf > 0);
         unmap(perf, 2 * page);

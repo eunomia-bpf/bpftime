@@ -50,6 +50,7 @@ pub(crate) struct Map {
     pub(super) id: u32,
 }
 
+// Validate alignment and mapped extent before borrowing `Map`.
 fn split_map(storage: &[AtomicU8]) -> Option<(&Map, &[AtomicU8])> {
     let ptr = storage.as_ptr().cast::<Map>();
     (storage.len() >= size_of::<Map>() && ptr.is_aligned())
@@ -141,11 +142,7 @@ impl MapBackend for GpuMaps {
             _ => return -ENOTSUP,
         }
         .max(1) as usize;
-        let stride = if kind == RING {
-            size.checked_add(8)
-        } else {
-            size.checked_mul(threads)
-        };
+        let stride = [size.checked_mul(threads), size.checked_add(8)][usize::from(kind == RING)];
         let stride = some_or_return!(stride, E2BIG);
         let mut map = Map {
             slot: id as usize,
@@ -201,9 +198,10 @@ impl MapBackend for GpuMaps {
                 return Ok(&[]);
             }
             return_if!(map.key_size < 4, Err(EINV));
+            let valid = |src: &[u8], fl: u64| src.len() >= map.stride && fl as u32 <= 2;
             let (write, src_val, flags) = match op {
-                MapOp::Update(Some(src), flags) if src.len() >= map.stride && flags as u32 <= 2 => {
-                    (true, Some(&src[..map.stride]), flags)
+                MapOp::Update(Some(src), fl) if valid(src, fl) => {
+                    (true, Some(&src[..map.stride]), fl)
                 }
                 MapOp::Update(..) => return Err(EINV),
                 MapOp::Delete if map.kind != KERNEL => return Err(EINV),
@@ -238,6 +236,7 @@ impl MapBackend for GpuMaps {
         })
         .ok_or(EBAD)?
     }
+    // Quiesce the watcher and drop CUDA views before unmapping the shared-memory region.
     fn before_unmap(&self) {
         mailbox::quiesce();
     }

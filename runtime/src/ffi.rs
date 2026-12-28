@@ -28,10 +28,6 @@ impl CAttach {
         // and cleared in `destroy` only after all readers have quiesced.
         self.0.load(Acquire).then(|| unsafe { *self.1 .0.get() })?
     }
-    fn call<T>(&self, run: impl FnOnce(COps, Ptr) -> Option<T>) -> Option<T> {
-        let (ops, obj) = self.live()?;
-        run(ops, obj)
-    }
 }
 // All C_POOL mutations are serialized under CTX.writer (`AttachGuard`).
 static C_POOL: [CAttach; 64] = [const { CAttach(AtomicBool::new(false), Bss::new(None)) }; 64];
@@ -49,8 +45,9 @@ impl Attach for CAttach {
         }
     }
     fn is_mapped(&self, module: &CStr) -> bool {
-        self.call(|ops, obj| Some(unsafe { ops.mapped?(obj, module.as_ptr()) }))
-            .unwrap_or(true)
+        let check =
+            |(ops, obj): (COps, Ptr)| ops.mapped.map(|fun| unsafe { fun(obj, module.as_ptr()) });
+        self.live().and_then(check).unwrap_or(true)
     }
     fn attach(&self, _: &mut AttachGuard, cb: Callback, event: usize, ty: i32) -> Result<i32, i32> {
         unsafe extern "C" fn dispatch(data: Ptr, mem: Ptr, len: usize, out: *mut u64) -> i32 {
@@ -69,8 +66,8 @@ impl Attach for CAttach {
         (rc >= 0).then_some(rc).ok_or(rc)
     }
     fn detach(&self, _: &mut AttachGuard, id: i32) -> i32 {
-        self.call(|ops, obj| Some(unsafe { ops.detach?(obj, id) }))
-            .unwrap_or(INVALID)
+        let run = |(ops, obj): (COps, Ptr)| ops.detach.map(|fun| unsafe { fun(obj, id) });
+        self.live().and_then(run).unwrap_or(INVALID)
     }
     fn destroy(&self, _: &mut AttachGuard, close: bool) {
         return_if!(!close);
@@ -80,7 +77,8 @@ impl Attach for CAttach {
         self.0.store(false, Release);
     }
     fn stack(&self, frames: &mut [u64]) -> Option<i32> {
-        self.call(|ops, obj| Some(unsafe { ops.stack?(obj, frames.as_mut_ptr(), frames.len()) }))
+        let (ops, obj) = self.live()?;
+        Some(unsafe { ops.stack?(obj, frames.as_mut_ptr(), frames.len()) })
     }
 }
 export!(unsafe fn bpftime_rs_config_defaults(vm: Name, log: Name) -> RuntimeConfig => crate::config::defaults(unsafe { name_bytes(vm) }, unsafe { name_bytes(log) }));
@@ -100,8 +98,10 @@ pub unsafe extern "C" fn bpftime_publish_prog(
     len: usize,
 ) -> i32 {
     let bytes = some_or_return!(prog::instruction_bytes(code, cnt), INVALID);
-    let ok = bytes != 0 && helper::valid_buffer(obj as u64, len as u64);
-    return_if!(!ok, INVALID);
+    return_if!(
+        bytes == 0 || !helper::valid_buffer(obj as u64, len as u64),
+        INVALID
+    );
     let extra = match len {
         0 => &[],
         _ => unsafe { from_raw_parts(obj, len) },

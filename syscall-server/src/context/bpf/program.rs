@@ -51,12 +51,12 @@ fn verify_program(kind: i32, code: &[u8]) -> Result<(), i32> {
         let ok = (g == 1 && c.enable_kernel_helper_group)
             || (g == 2 && c.enable_shm_maps_helper_group)
             || (g == 3 && c.enable_ufunc_helper_group);
-        let h = some_or_return!(
+        let entry = some_or_return!(
             ok.then(|| helper_entries(g).get(i)).flatten(),
             core::ptr::null()
         );
-        unsafe { id.write(h.id as i32) };
-        h.name
+        unsafe { id.write(entry.id as i32) };
+        entry.name
     }
     unsafe extern "C" fn map(fd: i32, out: *mut [u32; 4]) -> bool {
         let a = some_or_return!(handler_fields(fd, 1, |h| h.attr), false);

@@ -234,11 +234,8 @@ impl<'a> View<'a, Slab> {
             4 => MapOp::NextKey(&mut []),
             _ => MapOp::Delete,
         };
-        Ok(be
-            .access(map, bytes(key, klen), map_op)?
-            .as_ptr()
-            .cast_mut()
-            .cast())
+        let slice = be.access(map, bytes(key, klen), map_op)?;
+        Ok(slice.as_ptr().cast_mut().cast())
     }
     fn discard(&self) {
         // destroy skips uninitialized locks on partial allocation failure.

@@ -164,7 +164,8 @@ pub(crate) unsafe fn init_standalone(prog: &mut ProgState) -> Name {
     vm
 }
 
-/// Run published program `fd` `rep` times (`mode & 3`: 0=interp, 1=JIT, 2=AOT, 3=test_run; bits 2..4=CUDA/ROCm).
+/// Run published program `fd` `rep` times and return the program result and average execution time in nanoseconds.
+/// `mode & 3`: 0=interp, 1=JIT, 2=AOT, 3=test_run; bits 2..4=CUDA/ROCm.
 /// # Safety
 /// Executes native AOT/JIT code from SHM against `buf`; SHM code must be trusted and `buf` must match the program ABI.
 pub unsafe fn run_program(fd: i32, buf: &mut [u8], rep: u32, mode: u8) -> Result<(u64, u64), i32> {
@@ -173,6 +174,7 @@ pub unsafe fn run_program(fd: i32, buf: &mut [u8], rep: u32, mode: u8) -> Result
     let pair = || execution_tls().zip(unsafe { helper_tls().as_mut() });
     let mut tls = (kind == 3).then(pair).flatten();
     return_if!(kind == 3 && tls.is_none(), Err(-sys::ENOSPC as i32));
+    // The VM may relocate instructions. Never modify the shared handler.
     let copy = attach::owner::local_bytes::<u8>(insns.len())?.as_ptr();
     unsafe { core::ptr::copy_nonoverlapping(insns.as_ptr(), copy, insns.len()) };
     let (mut prog, start): (ProgState, u64) = (unsafe { core::mem::zeroed() }, clock(1));
@@ -183,6 +185,7 @@ pub unsafe fn run_program(fd: i32, buf: &mut [u8], rep: u32, mode: u8) -> Result
     if kind != 3 {
         prog.register_groups([true, true, false]);
     }
+    // Borrow AOT bytes only after standalone VM setup; all modes share one unload.
     let rc = match kind {
         3 => (prog.fd = fd, unsafe { load_program(&mut prog) }).1,
         2 => get(fd, 3).and_then(object).map_or(MISSING, |pair| unsafe {
@@ -191,14 +194,8 @@ pub unsafe fn run_program(fd: i32, buf: &mut [u8], rep: u32, mode: u8) -> Result
         _ => load_prog(Ok(&mut prog), kind == 1 && !vm.is_null()),
     };
     let out = (|| {
-        return_if!(
-            rc < 0,
-            Err(if kind == 2 && rc == MISSING {
-                rc
-            } else {
-                INVALID
-            })
-        );
+        let load_err = [INVALID, rc][usize::from(kind == 2 && rc == MISSING)];
+        return_if!(rc < 0, Err(load_err));
         let ptr = [null_mut(), buf.as_mut_ptr().cast()][usize::from(!buf.is_empty())];
         let (mut rv, mut head, mut outer, mut prev, mut t0) = (0, null(), false, null_mut(), start);
         if let Some((cpu, helpers)) = tls.as_mut() {
@@ -213,8 +210,8 @@ pub unsafe fn run_program(fd: i32, buf: &mut [u8], rep: u32, mode: u8) -> Result
             unsafe { tail::drop_targets(head.cast()) };
             outer.then(|| cpu.leave());
         }
-        ok.then_some((rv, ns))
-            .ok_or(if kind == 3 { INVALID } else { -sys::abi::EIO })
+        let exec_err = [-sys::abi::EIO, INVALID][usize::from(kind == 3)];
+        ok.then_some((rv, ns)).ok_or(exec_err)
     })();
     rs_prog_unload(&mut prog, true);
     unsafe { sys::shm::munmap(copy, insns.len()) };

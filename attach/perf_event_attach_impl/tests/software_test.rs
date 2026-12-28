@@ -32,7 +32,7 @@ fn kernel_map_id(fd: &KernelMap) -> u32 {
     info[1]
 }
 fn event(cpu: i32) -> i32 {
-    let fd = unsafe { probe_event(-1, cpu, null(), 0, 1, 0) };
+    let fd = probe_event(-1, cpu, b"", 0, 1, 0);
     assert!(fd >= 0 && !bpftime_perf_data(fd).is_null());
     fd
 }

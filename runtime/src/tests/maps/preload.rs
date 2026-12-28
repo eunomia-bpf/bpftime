@@ -396,7 +396,7 @@ fixture!(session, live_cursor_and_crashed_server, || unsafe {
     assert!(poll().is_empty());
     reserve(8).submit(&3u64.to_ne_bytes());
     assert_eq!(poll(), [3u64.to_ne_bytes()]);
-    assert!(pid_set::remove(slots, process::id() as i32));
+    assert!(with_pid_slots(true, |slots| pid_set::remove(slots, process::id() as i32)).unwrap());
     clear();
     let first = waiting();
     ring();

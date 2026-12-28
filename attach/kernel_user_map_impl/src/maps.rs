@@ -220,17 +220,17 @@ fn put<T>(buf: &mut [u8], value: T) -> i32 {
 }
 
 const EINV: i64 = -EINVAL as i64;
-fn next_idx(key: Option<&[u8]>, count: u32, strict: bool, out: &mut [u8]) -> MapResult<'static> {
-    let next = match read_u32(key) {
-        Some(idx) if idx >= count && strict => return Err(EINV),
-        Some(idx) if idx < count => (idx + 1 < count).then_some(idx + 1).ok_or(-ENOENT as i64)?,
-        _ => 0,
-    };
-    (
-        *out.first_chunk_mut::<4>().ok_or(EINV)? = next.to_ne_bytes(),
-        Ok(&[][..]),
-    )
-        .1
+fn next_index(ty: i32, count: u32, key: Option<u32>) -> Result<u32, i32> {
+    match key {
+        Some(idx) if idx >= count && ty == PERF => Err(-EINVAL),
+        Some(idx) if idx < count => (idx + 1 < count).then_some(idx + 1).ok_or(-ENOENT),
+        _ => Ok(0),
+    }
+}
+fn write_next(ty: i32, count: u32, key: Option<&[u8]>, out: &mut [u8]) -> MapResult<'static> {
+    let next = next_index(ty, count, read_u32(key)).map_err(i64::from)?;
+    *out.first_chunk_mut::<4>().ok_or(EINV)? = next.to_ne_bytes();
+    Ok(&[])
 }
 
 impl MapBackend for KernelMaps {
@@ -250,43 +250,33 @@ impl MapBackend for KernelMaps {
     }
     fn sizes(&self, map_ref: MapRef<'_>, key: u32, value: u32) -> (usize, usize) {
         return_if!(map_ref.ty == PERF, (4, 0));
-        let percpu = usize::from(map_ref.ty == PERCPU);
-        let pick = |ent: &Map| {
-            (
-                ent.key_size as usize,
-                [ent.value_size as usize, ent.width][percpu],
-            )
+        let Some(ent) = header::<Map>(map_ref.storage) else {
+            return (key as usize, value as usize);
         };
-        header::<Map>(map_ref.storage).map_or((key as usize, value as usize), pick)
+        let val = [ent.value_size as usize, ent.width][usize::from(map_ref.ty == PERCPU)];
+        (ent.key_size as usize, val)
     }
-    fn access<'a>(&self, map: MapRef<'a>, key: Option<&[u8]>, op: MapOp<'_>) -> MapResult<'a> {
+    fn access<'a>(&self, map: MapRef<'a>, key: Option<&[u8]>, mut op: MapOp<'_>) -> MapResult<'a> {
         let (ty, storage) = (map.ty, map.storage);
         if ty == PERF {
             let count = header::<Perf>(storage).ok_or(EINV)?.cpu_count;
             if let MapOp::NextKey(out) = op {
-                return next_idx(key, count, true, out);
+                return write_next(ty, count, key, out);
             }
             let ok = read_u32(key).is_some_and(|idx| idx < count.min(1 << 31));
             return ok.then_some(storage).ok_or(EINV);
         }
         let ent = header::<Map>(storage).ok_or(EINV)?;
-        let ksz = ent.key_size as usize;
-        if let MapOp::NextKey(out) = op {
-            return_if!(ty == ARRAY, next_idx(key, ent.max_entries, false, out));
-            let bad = out.is_empty() || out.len() < ksz || key.is_some_and(|buf| buf.len() < ksz);
-            return_if!(bad, Err(EINV));
-            let (_, fd) = ent.local().map_err(i64::from)?;
-            let cur = key.map_or(core::ptr::null(), <[u8]>::as_ptr);
-            let rc = unsafe { bpf_map_get_next_key(fd, cur, out.as_mut_ptr()) };
-            return (rc >= 0).then_some(&[][..]).ok_or(i64::from(rc));
+        if let MapOp::NextKey(out) = &mut op {
+            return_if!(ty == ARRAY, write_next(ty, ent.max_entries, key, out));
         }
-        let dense = |slice: &'a [AtomicU8], size: u32, count, step: usize, ro| {
+        let dense = |slice: &'a [AtomicU8], size: u32, count, step: usize, ro, op: &MapOp<'_>| {
             let idx = read_u32(key).ok_or(EINV)?;
             return_if!(idx >= count, Err(-ENOENT as i64));
             let off = (idx as usize).checked_mul(step).ok_or(EINV)?;
             let end = off.checked_add(size as usize).ok_or(EINV)?;
             let slot = slice.get(off..end).ok_or(EINV)?;
-            let src = match &op {
+            let src = match op {
                 MapOp::Lookup => return Ok(slot),
                 _ if ro => return Err(-EPERM as i64),
                 MapOp::Update(Some(val), _) if val.len() >= slot.len() => Some(*val),
@@ -300,28 +290,30 @@ impl MapBackend for KernelMaps {
         };
         let vals = &storage[size_of::<Map>()..];
         let (sz, cnt) = (ent.value_size, ent.max_entries);
-        return_if!(
-            ty == ARRAY && ent.id <= 0,
-            dense(vals, sz, cnt, sz as usize, false)
-        );
+        if ty == ARRAY && ent.id <= 0 {
+            return dense(vals, sz, cnt, sz as usize, false, &op);
+        }
         let (pin, fd) = ent.local().map_err(i64::from)?;
         let Array(region, msz, count, ro) = unsafe { &*pin.0.array.get() };
         let size = if *msz != 0 { *msz } else { sz };
         if let Some(region) = region {
             let step = stride(size);
             let mapped = unsafe { from_raw_parts(region.as_ptr().cast(), step * *count as usize) };
-            return dense(mapped, size, *count, step, *ro);
+            return dense(mapped, size, *count, step, *ro, &op);
         }
-        let kptr = || {
-            key.filter(|buf| buf.len() >= ksz)
-                .ok_or(EINV)
-                .map(<[u8]>::as_ptr)
-        };
+        let ksz = ent.key_size as usize;
+        let kptr = key.filter(|buf| buf.len() >= ksz).map(<[u8]>::as_ptr);
         let rc = match op {
+            MapOp::NextKey(out) => {
+                return_if!(out.is_empty() || out.len() < ksz, Err(EINV));
+                return_if!(key.is_some() && kptr.is_none(), Err(EINV));
+                let cur = kptr.unwrap_or(core::ptr::null());
+                unsafe { bpf_map_get_next_key(fd, cur, out.as_mut_ptr()) }
+            }
             MapOp::Update(val, fl) => {
                 let need = [size as usize, ent.width][usize::from(ty == PERCPU)];
                 let src = val.filter(|buf| buf.len() >= need).ok_or(EINV)?.as_ptr();
-                unsafe { bpf_map_update_elem(fd, kptr()?, src, fl) }
+                unsafe { bpf_map_update_elem(fd, kptr.ok_or(EINV)?, src, fl) }
             }
             MapOp::Lookup => {
                 let copies = ent.copies as usize;
@@ -332,14 +324,14 @@ impl MapBackend for KernelMaps {
                 let cur = ent.cursor.fetch_add(1, Relaxed);
                 let dst = &vals[cur % copies * ent.width..][..ent.width];
                 let out = dst.as_ptr().cast_mut().cast();
-                let rc = unsafe { bpf_map_lookup_elem(fd, kptr()?, out) };
+                let rc = unsafe { bpf_map_lookup_elem(fd, kptr.ok_or(EINV)?, out) };
                 return_if!(rc == 0, Ok(dst));
                 // Roll back only if no other reader moved on.
                 let next = cur.wrapping_add(1);
                 let _ = ent.cursor.compare_exchange(next, cur, Relaxed, Relaxed);
                 return Err(i64::from(rc));
             }
-            _ => unsafe { bpf_map_delete_elem(fd, kptr()?) },
+            _ => unsafe { bpf_map_delete_elem(fd, kptr.ok_or(EINV)?) },
         };
         (rc >= 0).then_some(&[][..]).ok_or(i64::from(rc))
     }
