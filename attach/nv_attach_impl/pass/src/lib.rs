@@ -44,11 +44,23 @@ extern "C" {
     fn ptx_emit(ir: Str, sm: Str, nm: Str, s: *const u8, n: usize, o: *mut c_void, w: EmitFn);
 }
 
+// Validate C-ABI non-nullness, alignment, and isize::MAX slice length bounds.
+#[allow(unsafe_code)]
+unsafe fn slice<'a, T>(ptr: *const T, len: usize, null_ok: bool) -> Option<&'a [T]> {
+    let max = isize::MAX as usize / size_of::<T>().max(1);
+    let ok = !ptr.is_null() && ptr.is_aligned() && len <= max;
+    (ok || (null_ok && len == 0)).then(|| match len {
+        0 => &[],
+        _ => unsafe { from_raw_parts(ptr, len) },
+    })
+}
+
 #[allow(unsafe_code)]
 pub(crate) fn emit(ir: &CStr, sm: &CStr, name: &CStr, sites: &str) -> Option<String> {
     extern "C" fn receive(out: *mut c_void, data: *const u8, len: usize) {
-        if let Ok(s) = std::str::from_utf8(unsafe { from_raw_parts(data, len) }) {
-            unsafe { *out.cast::<String>() = compiled(s) };
+        let text = unsafe { slice(data, len, false) }.and_then(|raw| std::str::from_utf8(raw).ok());
+        if let Some(ptx) = text {
+            unsafe { *out.cast::<String>() = compiled(ptx) };
         }
     }
     let mut ptx = String::new();
@@ -71,21 +83,16 @@ unsafe extern "C" fn ptx_compile(
     out: *mut c_void,
     write: EmitFn,
 ) -> bool {
-    if data.is_null() || sm.is_null() || name.is_null() || n > isize::MAX as usize / 8 {
+    let Some(words) = (!sm.is_null() && !name.is_null())
+        .then(|| unsafe { slice(data, n, false) })
+        .flatten()
+    else {
         return false;
-    }
-    let w = unsafe { from_raw_parts(data, n) };
-    let (s, nm) = unsafe { (CStr::from_ptr(sm), CStr::from_ptr(name)) };
-    compile(w, s, nm, "")
-        .inspect(|p| unsafe { write(out, p.as_ptr(), p.len()) })
+    };
+    let (sm_str, fn_name) = unsafe { (CStr::from_ptr(sm), CStr::from_ptr(name)) };
+    compile(words, sm_str, fn_name, "")
+        .inspect(|ptx| unsafe { write(out, ptx.as_ptr(), ptx.len()) })
         .is_some()
-}
-
-fn pass_bytes(id: usize, ptx: &[u8], target: &[u8], words: &[u64]) -> Option<Option<String>> {
-    let p = std::str::from_utf8(ptx).ok()?;
-    let t = std::str::from_utf8(target).ok()?;
-    let (text, modified) = process(id, p, t, words)?;
-    Some(modified.then_some(text))
 }
 
 /// Direct in-process pass entrypoint: returns 0 (unmodified), 1 (modified), or -1 (error).
@@ -105,20 +112,16 @@ unsafe extern "C" fn ptx_pass(
     out: *mut c_void,
     write: EmitFn,
 ) -> i32 {
-    let bad = ptx.is_null() || target.is_null() || words_len > isize::MAX as usize / 8;
-    if bad || (words_len > 0 && words.is_null()) {
+    let utf8 = |ptr, len| std::str::from_utf8(unsafe { slice(ptr, len, false)? }).ok();
+    let Some(((ptx_str, tgt_str), insns)) = utf8(ptx, ptx_len)
+        .zip(utf8(target, target_len))
+        .zip(unsafe { slice(words, words_len, true) })
+    else {
         return -1;
-    }
-    let pb = unsafe { from_raw_parts(ptx, ptx_len) };
-    let tb = unsafe { from_raw_parts(target, target_len) };
-    let ws = if words_len > 0 {
-        unsafe { from_raw_parts(words, words_len) }
-    } else {
-        &[]
     };
-    match pass_bytes(id, pb, tb, ws) {
-        Some(Some(t)) => (unsafe { write(out, t.as_ptr(), t.len()) }, 1).1,
-        Some(None) => 0,
+    match process(id, ptx_str, tgt_str, insns) {
+        Some((text, true)) => (unsafe { write(out, text.as_ptr(), text.len()) }, 1).1,
+        Some((_, false)) => 0,
         None => -1,
     }
 }

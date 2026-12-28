@@ -2,10 +2,9 @@
 //! Optional GDRCopy read path. Each device view owns its mapping exclusively,
 //! needing no separate slot table, reader lock, or teardown sequence.
 use crate::ffi::{output, symbol};
-use crate::maps::Data;
 use bpftime_attach_common::linux::DlHandle;
 use bpftime_runtime::{config_ptr, return_if, some_or_return};
-use std::sync::OnceLock;
+use std::{ptr::NonNull, sync::OnceLock};
 
 // Matches `gdr_info_t` (48 bytes): `[va, mapped_size, ..]`.
 type GdrInfo = [u64; 6];
@@ -20,7 +19,7 @@ struct Api {
     map: unsafe extern "C" fn(usize, usize, &mut usize, usize) -> i32,
     unmap: unsafe extern "C" fn(usize, usize, usize, usize) -> i32,
     info: unsafe extern "C" fn(usize, usize, &mut GdrInfo) -> i32,
-    copy: unsafe extern "C" fn(usize, Data, usize, usize) -> i32,
+    copy: unsafe extern "C" fn(usize, NonNull<u8>, usize, usize) -> i32,
 }
 
 // Zero-initialized `.bss` cache for the optional `libgdrapi` shared library.
@@ -108,7 +107,7 @@ impl Mapping {
         let r = self.0.get_or_insert_with(|| Region::open(base, total));
         let r = some_or_return!(r, false);
         return_if!(offset > r.len || dst.len() > r.len - offset, false);
-        let va = r.bar + r.offset + offset;
-        (unsafe { (r.api.copy)(r.handle, dst.as_mut_ptr(), va, dst.len()) }) == 0
+        let (va, len) = (r.bar + r.offset + offset, dst.len());
+        (unsafe { (r.api.copy)(r.handle, NonNull::from(dst).cast(), va, len) }) == 0
     }
 }

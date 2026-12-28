@@ -89,7 +89,6 @@ dependencies = [
 name = "bpftime_kernel_user_map"
 version = "0.1.0"
 dependencies = [
- "bpftime_build",
  "bpftime_runtime",
  "bpftime_vm",
 ]

@@ -159,7 +159,7 @@ impl<const N: usize> Output<N> {
 }
 pub fn message(level: i32, bytes: &[u8]) {
     return_if!(!ENABLED.load(Acquire));
-    return_if!(bpftime_global_shm_is_initialized(), emit_log(level, bytes));
+    return_if!(bpftime_global_shm_is_initialized(), log_emit(level, bytes));
     with_output(|out| {
         return_if!(out.staged >= out.batch.len());
         let record = &mut out.batch[out.staged];

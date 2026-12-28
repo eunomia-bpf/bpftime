@@ -7,8 +7,7 @@
 use bpftime_runtime::sys::abi::{MAP_SHARED, PROT_READ, PROT_WRITE};
 use bpftime_runtime::*;
 pub use bpftime_runtime::{linux, linux as sys, sys::raw};
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering::*};
-use core::{cell::UnsafeCell, ffi::c_char, marker::PhantomData, ptr};
+use core::{ffi::c_char, marker::PhantomData, ptr, sync::atomic::Ordering::*, sync::atomic::*};
 use linux::{MappedRegion, OwnedFd};
 
 mod reconcile;
@@ -26,9 +25,11 @@ fn nonzero<T: From<u8> + Eq>(value: T, default: T) -> T {
     value
 }
 
-fn cstr_ptr(c: &Comm) -> *const c_char {
-    return_if!(c[0] == 0, ptr::null());
-    c.as_ptr()
+fn run_sample<T>(fd: i32, ticket: u64, mut sample: PerfSample, comm: &Comm, data: &mut [T]) {
+    if comm[0] != 0 {
+        sample.comm = comm.as_ptr();
+    }
+    unsafe { exec_sample(fd, ticket, &sample, data) };
 }
 
 fn drain_async() -> usize {
@@ -37,45 +38,46 @@ fn drain_async() -> usize {
     let ring = some_or_return!(unsafe { raw_ring.as_ref() }, 0);
     let mut drained = 0;
     // Until we hold the lease a producer may still be writing the payload.
-    let take = |i| {
-        let s = unsafe { ring_slot(raw_ring, i).as_ref() }?;
-        Some((i, s, s.lock.take_if(|| s.frame.ready.load(Acquire) != 0)?))
+    let take = |slot_idx| {
+        let slot_ptr = ptr::NonNull::new(ring_slot(raw_ring, slot_idx))?.as_ptr();
+        let (lock, ready) = unsafe { (&(*slot_ptr).lock, &(*slot_ptr).frame.ready) };
+        let guard = lock.take_if(|| ready.load(Acquire) != 0)?;
+        Some((slot_idx, unsafe { &(*slot_ptr).frame }, guard))
     };
-    for (i, slot, _guard) in (0..ring.capacity as i32).filter_map(take) {
-        let s = &slot.frame;
-        if s.executing.swap(1, Relaxed) != 0 {
+    for (slot_idx, frame, _guard) in (0..ring.capacity as i32).filter_map(take) {
+        if frame.executing.swap(1, Relaxed) != 0 {
             ring.dead_skipped.fetch_add(1, Relaxed);
         } else {
-            let n = s.ctx_len as usize;
-            if s.target_ticket != 0 && n > 0 && n <= s.ctx_buf.len() {
-                let mut data = s.ctx_buf;
-                let vcpu = ring.real_ncpu as i32 + i;
-                let saved = override_vcpu(if s.tail_call_depth > 0 { vcpu } else { -1 });
-                let stack = (s.stack_len != 0).then(|| ring_stack(raw_ring, i));
+            let ctx_len = frame.ctx_len as usize;
+            if frame.target_ticket != 0 && ctx_len > 0 && ctx_len <= frame.ctx_buf.len() {
+                let mut data = frame.ctx_buf;
+                let vcpu = ring.real_ncpu as i32 + slot_idx;
+                let saved = override_vcpu(if frame.tail_call_depth > 0 { vcpu } else { -1 });
+                let stack = (frame.stack_len != 0).then(|| ring_stack(raw_ring, slot_idx));
                 let sample = PerfSample {
-                    pid: s.pid,
-                    tid: s.tid,
-                    fsbase: s.fsbase,
-                    stack_rsp: s.stack_rsp,
+                    pid: frame.pid,
+                    tid: frame.tid,
+                    fsbase: frame.fsbase,
+                    stack_rsp: frame.stack_rsp,
                     stack_data: stack.unwrap_or_default(),
-                    stack_len: s.stack_len as usize,
-                    comm: cstr_ptr(&s.comm),
-                    ktime_ns: s.ktime_ns,
-                    has_cookie: s.has_cookie != 0,
-                    attach_cookie: s.attach_cookie,
-                    func_ip: s.func_ip,
+                    stack_len: frame.stack_len as usize,
+                    ktime_ns: frame.ktime_ns,
+                    has_cookie: frame.has_cookie != 0,
+                    attach_cookie: frame.attach_cookie,
+                    func_ip: frame.func_ip,
                     ..PerfSample::default()
                 };
-                let prev = unsafe { (&raw mut (*tls).depth).replace(s.tail_call_depth.into()) };
-                unsafe { exec_sample(s.target_prog_fd, s.target_ticket, &sample, &mut data[..n]) };
+                let prev = unsafe { (&raw mut (*tls).depth).replace(frame.tail_call_depth.into()) };
+                let (prog_fd, ticket) = (frame.target_prog_fd, frame.target_ticket);
+                run_sample(prog_fd, ticket, sample, &frame.comm, &mut data[..ctx_len]);
                 unsafe { (&raw mut (*tls).depth).write(prev) };
                 restore_vcpu(saved);
             }
             drained += 1;
             ring.consumed.fetch_add(1, Relaxed);
         }
-        s.executing.store(0, Relaxed);
-        s.ready.store(0, Release);
+        frame.executing.store(0, Relaxed);
+        frame.ready.store(0, Release);
     }
     drained
 }
@@ -97,12 +99,11 @@ struct State {
 }
 
 // The collector starts with empty tables, counters and scratch space.
-pub struct Sampler(AtomicBool, UnsafeCell<State>);
 // The existing busy flag gives one poller exclusive access to the collector.
-unsafe impl Sync for Sampler {}
+pub struct Sampler(AtomicBool, Bss<State>);
 impl Sampler {
     pub const fn empty() -> Self {
-        let s = State {
+        let state = State {
             activity: Table::EMPTY,
             entries: Table::EMPTY,
             wall: Table::EMPTY,
@@ -111,7 +112,7 @@ impl Sampler {
             times: [0; 2],
             cursors: [0; 2],
         };
-        Self(AtomicBool::new(false), UnsafeCell::new(s))
+        Self(AtomicBool::new(false), Bss::new(state))
     }
 
     // A busy collector still owns its session. The owner retries on return.
@@ -119,19 +120,19 @@ impl Sampler {
         return_if!(self.0.swap(true, AcqRel));
         release_samples();
         // No further access is possible once busy stays set.
-        unsafe { self.1.get().drop_in_place() };
+        unsafe { self.1 .0.get().drop_in_place() };
     }
 
     #[cfg(all(test, feature = "native-tests"))]
-    fn with<T: Default>(&self, f: impl FnOnce(&mut State) -> T) -> T {
-        try_with(&self.0, || f(unsafe { &mut *self.1.get() }))
+    fn with<T: Default>(&self, func: impl FnOnce(&mut State) -> T) -> T {
+        try_with(&self.0, || func(unsafe { &mut *self.1 .0.get() }))
     }
 
     // Check admission inside the same guard that excludes finish.
     pub fn poll_if(&self, only_async: bool, active: impl FnOnce() -> bool) -> usize {
         // Only the thread that acquired busy may borrow the state.
         try_with(&self.0, || {
-            unsafe { &mut *self.1.get() }.poll(only_async, active)
+            unsafe { &mut *self.1 .0.get() }.poll(only_async, active)
         })
     }
 }
@@ -179,7 +180,7 @@ impl<T> Table<T> {
     fn ptr(&self) -> *mut T {
         self.0
             .as_ref()
-            .map_or(ptr::dangling_mut(), |m| m.as_ptr().cast())
+            .map_or(ptr::dangling_mut(), |reg| reg.as_ptr().cast())
     }
     fn items_mut(&mut self) -> &mut [T] {
         unsafe { core::slice::from_raw_parts_mut(self.ptr(), self.1) }
@@ -262,39 +263,32 @@ fn open_entry(mut task: Task, page: usize, mut pages: usize, stack: u32) -> Resu
         }
     };
     return_if!(page < 1040 || map.as_ptr().is_null(), Err(0));
-    let (name, size) = (comm(task.pid, task.tid), pages * page);
     Ok(Entry {
+        name: comm(task.pid, task.tid),
         task,
-        name,
         map,
         _fd,
-        size,
+        size: pages * page,
         clock,
     })
 }
 
 fn emit(tls: &mut Tls, (task, regs, ktime_ns, stack): Frame, name: &Comm) {
-    let Task {
-        pid,
-        tid,
-        meta: (task_flags, nr_threads),
-        ..
-    } = task;
+    let (task_flags, nr_threads) = task.meta;
     let mut data = registers(regs, if task.freq { 0 } else { task.rate });
     let sample = PerfSample {
-        pid,
-        tid,
-        fsbase: tls.resolve(pid, tid),
+        pid: task.pid,
+        tid: task.tid,
+        fsbase: tls.resolve(task.pid, task.tid),
         stack_rsp: regs[SP] as usize,
         stack_data: stack.first().map_or(ptr::null(), ptr::from_ref),
         stack_len: stack.len(),
-        comm: cstr_ptr(name),
         ktime_ns,
         task_flags,
         nr_threads,
         ..PerfSample::default()
     };
-    unsafe { exec_sample(task.event.0, 0, &sample, &mut data) };
+    run_sample(task.event.0, 0, sample, name, &mut data);
 }
 
 impl State {

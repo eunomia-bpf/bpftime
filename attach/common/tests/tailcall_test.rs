@@ -10,10 +10,6 @@ use std::{
     thread,
 };
 
-extern "C" {
-    fn bpf_prog_load(ty: i32, name: Name, lic: Name, code: *const u64, n: usize, opts: Ptr) -> i32;
-}
-
 // User callers pass a raw handle. Async eligibility needs a map relocation.
 fn caller(mut prefix: Vec<u64>, pa: i32, relocation: Option<i32>) -> i32 {
     let map = ins(0x18, 2, u8::from(relocation.is_some()), 0, pa);
@@ -162,14 +158,19 @@ fn kernel_target() {
     code.extend([copy(2, 10), add(2, -4), copy(3, 10), add(3, -8)]);
     let load_map = ins(0x18, 1, 1, 0, kernel.as_raw_fd());
     code.extend([load_map, 0, mov(4, 0), call(2), EXIT]);
-    let (name, license) = (c"target".as_ptr(), c"GPL".as_ptr());
-    let p = unsafe { bpf_prog_load(17, name, license, code.as_ptr(), code.len(), null_mut()) };
-    if p < 0 && !required && std::io::Error::last_os_error().raw_os_error() == Some(1) {
+    let mut attr = [0u64; 10];
+    attr[0] = 17 | ((code.len() as u64) << 32);
+    attr[1] = code.as_ptr() as u64;
+    attr[2] = c"GPL".as_ptr() as u64;
+    attr[6] = u64::from_ne_bytes(*b"target\0\0");
+    let prog_fd =
+        unsafe { bpftime_runtime::sys!(SYS_BPF, 5, attr.as_mut_ptr(), size_of_val(&attr)) } as i32;
+    if prog_fd < 0 && !required && prog_fd == -1 {
         eprintln!("kernel program load denied");
         return;
     }
-    assert!(p >= 0, "load: {}", std::io::Error::last_os_error());
-    let target = unsafe { OwnedFd::from_raw_fd(p) };
+    assert!(prog_fd >= 0, "load: {prog_fd}");
+    let target = unsafe { OwnedFd::from_raw_fd(prog_fd) };
     let _session = session(false);
     let pa = map(3, 10);
     put(pa, 0, target.as_raw_fd());

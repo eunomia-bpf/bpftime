@@ -79,13 +79,27 @@ pub(super) mod imp {
 
     // Read the i-th integer/pointer ABI argument across register and stack slots.
     // On x86-64 [rsp] holds the return address so stack args start at sp+8; on aarch64 at sp+0.
-    pub(super) fn arg(c: &Context, i: usize) -> usize {
+    pub(super) fn arg(ctx: &Context, idx: usize) -> usize {
         const REGS: usize = if cfg!(target_arch = "x86_64") { 6 } else { 8 };
         const BASE: usize = if cfg!(target_arch = "x86_64") { 8 } else { 0 };
-        if i < REGS {
-            return c.args[i] as usize;
+        if idx < REGS {
+            return ctx.args[idx] as usize;
         }
-        unsafe { ((c.sp as usize + BASE + (i - REGS) * 8) as *const usize).read() }
+        let addr = (ctx.sp as usize)
+            .checked_add(BASE)
+            .and_then(|base| base.checked_add((idx - REGS).checked_mul(8)?));
+        unsafe { (some_or_return!(addr, 0) as *const usize).read_unaligned() }
+    }
+
+    fn mapped_word(addr: usize, idx: usize) -> Option<usize> {
+        let pos = addr.checked_add(idx * size_of::<usize>())?;
+        let read = |buf: &[u8]| buf.first_chunk().copied().map(usize::from_ne_bytes);
+        unsafe { elf::with_mapped(pos, size_of::<usize>(), size_of::<usize>(), read) }?
+    }
+
+    fn mapped_cstr(addr: usize) -> Option<std::ffi::CString> {
+        let parse = |buf: &[u8]| CStr::from_bytes_until_nul(buf).ok().map(CStr::to_owned);
+        unsafe { elf::with_mapped(addr, 1, 65536, parse) }?
     }
 
     impl Hooks {
@@ -182,8 +196,9 @@ pub(super) mod imp {
         let a = |i| arg(c, i);
         match kind {
             1 | 2 if a(3) != 0 => {
-                let s = unsafe { CStr::from_ptr(a(3) as Str) };
-                runtime::write(|r| r.register(a(0), a(1), s, kind == 2));
+                if let Some(name) = mapped_cstr(a(3)) {
+                    runtime::write(|r| r.register(a(0), a(1), &name, kind == 2));
+                }
             }
             3 => runtime::write(|r| _ = r.session.registrations.remove(&a(0))),
             4 | 5 | 18 | 19 => {
@@ -197,8 +212,10 @@ pub(super) mod imp {
                 });
                 let rc = runtime::read_symbol(sym, |r, name| {
                     let (base, len) = r.global(sym, name)?;
-                    let (dst, n) = (base + off as u64, a(2).min(len.saturating_sub(off)));
-                    let ok = n != 0 && unsafe { device::copy(dst, other as u64, n, w, k, s) } == 0;
+                    let dst = base.checked_add(off as u64)?;
+                    let cnt = a(2).min(len.saturating_sub(off));
+                    let ok =
+                        cnt != 0 && unsafe { device::copy(dst, other as u64, cnt, w, k, s) } == 0;
                     Some(if ok { 0 } else { UNKNOWN })
                 });
                 return_if!(!w, rc);
@@ -245,37 +262,36 @@ pub(super) mod imp {
             // CUDA may concatenate multiple fat binaries. Bound the walk to the
             // readable mapping containing the wrapper's data.
             runtime::write(|r| {
-                let fatbin = |addr| {
-                    let parse = |b: &[u8]| ptx::extract(elf::fatbin(b));
-                    // SAFETY: `need = 1` bounds the slice to the image's own VMA, kept live by CUDA until return.
-                    unsafe { elf::with_mapped(addr, 1, elf::MAX_FATBIN, parse) }.unwrap_or_default()
-                };
-                let ptr = out as *const usize;
+                let pull = |raw: &[u8]| ptx::extract(elf::fatbin(raw));
                 if kind == 0 {
-                    let data = unsafe { ptr.add(1).read_unaligned() };
+                    let data = some_or_return!(mapped_word(out, 1));
                     return_if!(result == 0 || data == 0);
-                    r.session.registrations.entry(result).or_default().0 = Some(fatbin(data));
+                    // SAFETY: `need = 1` bounds the slice to the image's own VMA,
+                    // kept live by CUDA until return.
+                    let src = unsafe { elf::with_mapped(data, 1, elf::MAX_FATBIN, pull) };
+                    r.session.registrations.entry(result).or_default().0 =
+                        Some(src.unwrap_or_default());
                     return;
                 }
                 return_if!(result as i32 != 0);
                 return_if!(kind == 8, r.driver_unload(out));
                 return_if!(image == 0 || (kind == 7 && name == 0));
-                let handle = unsafe { ptr.read_unaligned() };
+                let handle = some_or_return!(mapped_word(out, 0));
                 if kind == 7 {
-                    return r
-                        .driver_function(image, handle, unsafe { CStr::from_ptr(name as Str) });
+                    return r.driver_function(image, handle, &some_or_return!(mapped_cstr(name)));
                 }
-                const CUBIN: u32 = u32::from_le_bytes(*MAGIC);
-                let sources = match unsafe { (image as *const u32).read_unaligned() } {
-                    elf::FATBIN_MAGIC => fatbin(image),
-                    CUBIN => ptx::Sources::new(),
+                const FATBIN: &[u8; 4] = &elf::FATBIN_MAGIC.to_le_bytes();
+                let parse = |bytes: &[u8]| match bytes.first_chunk::<4>() {
+                    Some(FATBIN) => Some(pull(bytes)),
+                    Some(MAGIC) => Some(ptx::Sources::new()),
                     _ => {
-                        let text = unsafe { CStr::from_ptr(image as Str) }.to_bytes();
-                        return_if!(ptx::find(text, b".version").is_none());
-                        ptx::Sources::from([("module.ptx".into(), text.into())])
+                        let text = CStr::from_bytes_until_nul(bytes).ok()?.to_bytes();
+                        ptx::find(text, b".version")?;
+                        Some(ptx::Sources::from([("module.ptx".into(), text.into())]))
                     }
                 };
-                r.driver_load(handle, sources);
+                let src = unsafe { elf::with_mapped(image, 1, elf::MAX_FATBIN, parse) }.flatten();
+                r.driver_load(handle, some_or_return!(src));
             });
         }
     }
