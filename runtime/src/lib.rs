@@ -237,7 +237,7 @@ extern "C" fn startup() {
         fn pthread_atfork(_: extern "C" fn(), _: extern "C" fn(), _: extern "C" fn()) -> i32;
     }
     #[cfg(target_os = "linux")]
-    for (slot, addr) in sys::os::VDSO.iter().zip(sys::linux::vdso()) {
+    for (slot, addr) in sys::os::VDSO.iter().zip(elf::vdso()) {
         slot.store(addr, Release);
     }
     unsafe { defaults() };

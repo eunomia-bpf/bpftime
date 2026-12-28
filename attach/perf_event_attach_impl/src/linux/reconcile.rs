@@ -97,7 +97,7 @@ impl State {
         refresh_samples();
         let (page, stack) = (sys::getpagesize().max(1) as usize, stack_bytes());
         let min = (2 * (stack as usize + 4096)).div_ceil(page);
-        let raw = bpftime_runtime::env(c"BPFTIME_PERF_RING_PAGES", |v| os::number(v?, 10));
+        let raw = bpftime_runtime::env(c"BPFTIME_PERF_RING_PAGES", |val| maps::number(val?, 10));
         let want = nonzero(raw.unwrap_or(0), 65536usize.div_ceil(page) as u64);
         let pages = (want as usize).max(min).min(1024).next_power_of_two();
         let max = sys::nofile_limit()

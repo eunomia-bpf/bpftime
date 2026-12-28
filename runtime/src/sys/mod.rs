@@ -37,7 +37,6 @@ pub fn host_errno() -> i32 {
 pub(crate) use atomic::*;
 #[cfg(target_os = "linux")]
 pub use linux::raw;
-pub(crate) use os::{prog_fd, prog_id};
 pub use shm::close;
 #[cfg(test)]
 pub(crate) use shm::span;

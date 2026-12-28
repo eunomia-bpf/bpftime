@@ -150,10 +150,7 @@ fn wrapped_and_shared_mappings() {
     let path = CString::new(format!("/dev/shm/{name}")).unwrap();
     let file = bpftime_runtime::linux::OwnedFd::open(&path, 2).unwrap();
     let offset = meta.mapping.offset.load(Acquire);
-    let alias = unsafe {
-        bpftime_runtime::linux::MappedRegion::try_map(0, 3 * page(), 3, 1, file.as_raw(), offset)
-    }
-    .unwrap();
+    let alias = bpftime_runtime::linux::MappedRegion::shared(&file, 3 * page(), 3, offset).unwrap();
     set_meta(p, 0, 99);
     assert_eq!(head_tail(alias.as_ptr())[0], 99);
     set_meta(alias.as_ptr(), 8, 77);
