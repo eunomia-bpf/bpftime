@@ -114,7 +114,7 @@ fn dense_walk_restarts_only_for_array_keys_out_of_range() {
     let step = |ty, key: Option<u32>| {
         let (buf, mut out) = (key.map(u32::to_ne_bytes), [0u8; 4]);
         let res = next_idx(
-            buf.as_ref().map(|bytes| &bytes[..]),
+            buf.as_ref().map(<[u8; 4]>::as_slice),
             3,
             ty == PERF,
             &mut out,

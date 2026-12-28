@@ -6,7 +6,6 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::sync::atomic::Ordering::Acquire;
 use std::time::Duration;
 
 const HELPER: &str = env!("agent_dlopen_helper");
@@ -319,7 +318,7 @@ fn bare_name_uses_caller_runpath_twice() {
 #[cfg(target_arch = "x86_64")]
 mod transformer {
     use super::*;
-    use std::{os::unix::process::CommandExt, ptr::null};
+    use std::os::unix::process::CommandExt;
 
     fn transform(exe: &str) -> Command {
         let mut cmd = preloaded(exe, env!("TRANSFORMER"));

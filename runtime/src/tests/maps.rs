@@ -765,14 +765,11 @@ fixture! { in_shm, reject_unversioned_map_layouts, || unsafe {
 }}
 
 fixture! { in_shm, abandoned_reservations_and_external_callbacks, || unsafe {
-    struct AbandonBackend;
-    impl MapBackend for AbandonBackend {
+    struct Ext(bool);
+    impl MapBackend for Ext {
         fn create<'a>(&self, _: i32, _: &MapAttr, _: &mut Alloc<'a>) -> i32 {
-            unsafe { _exit(0) }
+            if self.0 { unsafe { _exit(0) } } else { 0 }
         }
-    }
-    struct TableBackend;
-    impl MapBackend for TableBackend {
         fn access<'a>(&self, _: MapRef<'a>, key: Option<&[u8]>, op: MapOp<'_>) -> MapResult<'a> {
             use core::sync::atomic::AtomicU8;
             static VALUES: [[AtomicU8; 8]; 100] = [const { [const { AtomicU8::new(0) }; 8] }; 100];
@@ -781,9 +778,7 @@ fixture! { in_shm, abandoned_reservations_and_external_callbacks, || unsafe {
             if let MapOp::Update(Some(val), _) = op {
                 slot.iter().zip(val).for_each(|(dst, byte)| dst.store(*byte, Relaxed));
             }
-            matches!(op, MapOp::Lookup | MapOp::Update(Some(_), _))
-                .then_some(slot.as_slice())
-                .ok_or(-EOPNOTSUPP)
+            matches!(op, MapOp::Lookup | MapOp::Update(Some(_), _)).then_some(slot.as_slice()).ok_or(-EOPNOTSUPP)
         }
     }
     let high = bpftime_reserve_fd();
@@ -792,7 +787,7 @@ fixture! { in_shm, abandoned_reservations_and_external_callbacks, || unsafe {
     create(5, array);
     for fd in [3, high] {
         run_child(0, || {
-            external_backend(&AbandonBackend);
+            external_backend(&Ext(true));
             bpftime_maps_create(fd, c"abandoned".as_ptr(), external);
             _exit(1);
         });
@@ -813,7 +808,7 @@ fixture! { in_shm, abandoned_reservations_and_external_callbacks, || unsafe {
     bpftime_epoch(true);
     assert_eq!(bpftime_reserve_fd(), high);
     for fd in [3, 4, high] { create(fd, array) }
-    external_backend(&TableBackend);
+    external_backend(&Ext(false));
     // Opting into external maps must not claim a built-in device type.
     let device = attr(1513, 4, 8, 1);
     assert_eq!(bpftime_maps_create(FD, c"device".as_ptr(), device), -EOPNOTSUPP as i32);

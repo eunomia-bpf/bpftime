@@ -234,13 +234,14 @@ fn tool_cmd(p: &str, args: &[impl AsRef<OsStr>]) -> Result<i32> {
             ensure!(id < bpftime_capacity() as i32, "Invalid id {id} not exist");
             let dev = u8::from(cfg!(feature = "cuda")) * 4 + u8::from(cfg!(feature = "rocm")) * 8;
             let flags = u8::from(mode == "JIT") + 2 * u8::from(mode == "AOT") + dev;
-            let (val, ns) = run_program(id, &mut buf, n as u32, flags).map_err(|rc| match rc {
-                -9 => format!("Invalid id {id} not a bpf program"),
-                -14 => "bad insns".into(),
-                -2 => "AOT instructions not found".into(),
-                INVALID => format!("Failed to load eBPF program in {mode} mode"),
-                _ => "Failed to execute eBPF program".into(),
-            })?;
+            let (val, ns) =
+                ffi::run_prog(id, &mut buf, n as u32, flags).map_err(|rc| match rc {
+                    -9 => format!("Invalid id {id} not a bpf program"),
+                    -14 => "bad insns".into(),
+                    -2 => "AOT instructions not found".into(),
+                    INVALID => format!("Failed to load eBPF program in {mode} mode"),
+                    _ => "Failed to execute eBPF program".into(),
+                })?;
             println!("Time taken: {ns} ns\nReturn value: {val}");
             Ok(0)
         }

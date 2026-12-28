@@ -164,10 +164,10 @@ pub(crate) unsafe fn init_standalone(prog: &mut ProgState) -> Name {
     vm
 }
 
-/// Load and run published program `fd` `rep` times in a private VM copy.
-/// `mode` bits `0..2`: `0` = interpret, `1` = JIT, `2` = AOT, `3` = server `BPF_PROG_TEST_RUN`;
-/// bit 2 = CUDA, bit 3 = ROCm.
-pub fn run_program(fd: i32, buf: &mut [u8], rep: u32, mode: u8) -> Result<(u64, u64), i32> {
+/// Run published program `fd` `rep` times (`mode & 3`: 0=interp, 1=JIT, 2=AOT, 3=test_run; bits 2..4=CUDA/ROCm).
+/// # Safety
+/// Executes native AOT/JIT code from SHM against `buf`; SHM code must be trusted and `buf` must match the program ABI.
+pub unsafe fn run_program(fd: i32, buf: &mut [u8], rep: u32, mode: u8) -> Result<(u64, u64), i32> {
     let handler = handler_fields(fd, 3, Handler::snapshot).ok_or(-sys::EBADF)?;
     let (kind, insns) = (mode & 3, handler.insns().ok_or(-sys::EFAULT as i32)?);
     let pair = || execution_tls().zip(unsafe { helper_tls().as_mut() });

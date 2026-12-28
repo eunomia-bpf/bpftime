@@ -51,7 +51,10 @@ fn verify_program(kind: i32, code: &[u8]) -> Result<(), i32> {
         let ok = (g == 1 && c.enable_kernel_helper_group)
             || (g == 2 && c.enable_shm_maps_helper_group)
             || (g == 3 && c.enable_ufunc_helper_group);
-        let h = some_or_return!(ok.then(|| helper_entries(g).get(i)).flatten(), null());
+        let h = some_or_return!(
+            ok.then(|| helper_entries(g).get(i)).flatten(),
+            core::ptr::null()
+        );
         unsafe { id.write(h.id as i32) };
         h.name
     }
@@ -179,7 +182,7 @@ pub(super) fn test(a: &Run, out: impl Fn(usize, u32)) -> Option<i32> {
     let run = |m: &mut [u8]| {
         (!m.is_empty()).then(|| unsafe { copy_nonoverlapping(p, m.as_mut_ptr(), m.len()) });
         // A zero-size request must still pass a null pointer to the VM.
-        let res = run_program(a.fd, m, a.repeat.max(1), RUN_MODE);
+        let res = unsafe { run_program(a.fd, m, a.repeat.max(1), RUN_MODE) };
         let (rv, time) =
             or_return!(res.map_err(|rc| Some(if rc == -ENOSPC { rc } else { -EINVAL })));
         out(4, rv as u32);
@@ -243,7 +246,7 @@ pub(super) fn enter(cmd: i32, p: Ptr, n: usize, tid: u32) {
         let sp = if raw { top } else { 0 };
         let mut ctx = [sp, BPF as _, cmd as _, p as _, n as _, 0, 0, 0].map(u64::to_ne_bytes);
         let len = if raw { 16 } else { 64 };
-        let _ = run_program(prog, &mut ctx.as_flattened_mut()[..len], 1, RUN_MODE);
+        let _ = unsafe { run_program(prog, &mut ctx.as_flattened_mut()[..len], 1, RUN_MODE) };
     }
     unsafe { (*tls).caller = saved };
 }

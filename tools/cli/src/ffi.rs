@@ -103,13 +103,17 @@ pub fn spawn_setup(cmd: &mut Command, env: Vec<CString>, keep_pipe: bool, mode: 
     unsafe { cmd.pre_exec(hook) };
 }
 
-// Shared-memory session lifecycle FFI.
+// Shared-memory session lifecycle and CLI program execution boundary.
 pub fn shm_ctl(mode: i32) {
-    if mode == -2 {
-        unsafe { bpftime_destroy_global_shm() };
-    } else {
-        unsafe { bpftime_initialize_global_shm(mode) };
+    match mode {
+        -2 => unsafe { bpftime_destroy_global_shm() },
+        open_mode => unsafe { bpftime_initialize_global_shm(open_mode) },
     }
+}
+type RunOut = std::result::Result<(u64, u64), i32>;
+pub(crate) fn run_prog(fd: i32, buf: &mut [u8], rep: u32, mode: u8) -> RunOut {
+    // SAFETY: `bpftimetool run` executes a user-selected program from the opened global SHM.
+    unsafe { run_program(fd, buf, rep, mode) }
 }
 
 // C ABI JSON snapshot entrypoints exported in `libbpftimetool.a`.
