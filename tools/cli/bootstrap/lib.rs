@@ -3,6 +3,7 @@
 //! host's dynamic linker so its dependencies participate in the link map.
 #![no_std]
 use core::ffi::{c_char, c_void, CStr};
+use core::{mem::transmute, ptr::null_mut};
 
 type Text = *const c_char;
 type Handle = *mut c_void;
@@ -11,9 +12,9 @@ type Entry = unsafe extern "C" fn(Text, *mut i32);
 #[link(name = "dl")]
 #[link(name = "c")]
 extern "C" {
-    fn dlopen(p: Text, f: i32) -> Handle;
-    fn dlclose(h: Handle) -> i32;
-    fn dlsym(h: Handle, n: Text) -> Handle;
+    fn dlopen(path: Text, flags: i32) -> Handle;
+    fn dlclose(handle: Handle) -> i32;
+    fn dlsym(handle: Handle, name: Text) -> Handle;
     #[cfg(target_arch = "x86_64")]
     static mut __environ: usize;
 }
@@ -26,66 +27,82 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
     }
 }
 
-fn dec(bs: &[u8]) -> Option<usize> {
-    let mut v = 0usize;
-    for &b in bs {
-        let d = b.checked_sub(b'0').filter(|&d| d < 10)?;
-        v = v.checked_mul(10)?.checked_add(d as usize)?;
+fn dec(bytes: &[u8]) -> Option<usize> {
+    let mut val = 0usize;
+    for &byte in bytes {
+        let digit = byte.checked_sub(b'0').filter(|&dig| dig < 10)?;
+        val = val.checked_mul(10)?.checked_add(digit as usize)?;
     }
-    (!bs.is_empty()).then_some(v)
+    (!bytes.is_empty()).then_some(val)
 }
 
-// Dispatch dynamic agent injection (`<len>:<path><arg>`) and static ELF server
+fn open(path: &[u8], flags: i32, name: &CStr) -> (Handle, Handle) {
+    if !path.iter().any(|&byte| byte == 0) {
+        return (null_mut(), null_mut());
+    }
+    let handle = unsafe { dlopen(path.as_ptr().cast(), flags) };
+    if handle.is_null() {
+        return (null_mut(), null_mut());
+    }
+    (handle, unsafe { dlsym(handle, name.as_ptr()) })
+}
+
+// Dispatch dynamic agent injection (`<len>:<path><arg>`) or parse static ELF server
 // bootstrap (`@<envp>:<slot>:<server_path>`) through one TLS-free entrypoint.
 // Never write to target stdout/stderr from injected bootstrap code.
-unsafe fn dispatch(bs: &[u8], stay: &mut i32) -> Option<()> {
-    *stay = 0;
-    let sep = bs.iter().position(|&b| b == b':')?;
-    let (head, body) = (&bs[..sep], &bs[sep + 1..]);
-    let sym = |p: &[u8], f, s: &CStr| {
-        let h = dlopen(p.as_ptr().cast(), f);
-        (h, if h.is_null() { core::ptr::null_mut() } else { dlsym(h, s.as_ptr()) })
-    };
+fn dispatch<'a>(bytes: &'a [u8], stay: &mut i32) -> Option<(usize, usize, &'a [u8])> {
+    let bytes = matches!(bytes, [.., 0]).then_some(bytes)?;
+    let sep = bytes.iter().position(|&byte| byte == b':')?;
+    let (head, body) = (&bytes[..sep], &bytes[sep + 1..]);
     #[cfg(target_arch = "x86_64")]
-    if let Some(ep) = head.strip_prefix(b"@") {
+    if let Some(env_str) = head.strip_prefix(b"@") {
         *stay = 1;
-        let i = body.iter().position(|&b| b == b':')?;
-        let (envp, slot) = (dec(ep)?, dec(&body[..i])?);
-        __environ = envp;
-        let (_, p) = sym(&body[i + 1..], 2, c"bpftime_syscall_server_main");
-        if !p.is_null() && slot != 0 { *(slot as *mut usize) = p as usize; }
-        return Some(());
+        let split = body.iter().position(|&byte| byte == b':')?;
+        return Some((dec(env_str)?, dec(&body[..split])?, &body[split + 1..]));
     }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = stay;
     // Leave the terminating NUL in the argument, even when it is empty.
-    let len = dec(head).filter(|&n| n > 0 && n < 4096 && n < body.len())?;
+    let len = dec(head).filter(|&num| num > 0 && num < 4096 && num < body.len())?;
     let mut path = [0u8; 4096];
     path[..len].copy_from_slice(&body[..len]);
-    let arg = &body[len..];
-    type Control = unsafe extern "C" fn(Text);
-    let existing = dlsym(core::ptr::null_mut(), c"bpftime_agent_control".as_ptr());
-    if !existing.is_null() {
-        core::mem::transmute::<Handle, Control>(existing)(arg.as_ptr().cast());
-        return Some(());
-    }
-    if arg.starts_with(b"detach\0") {
-        let (h, p) = sym(&path, 1 | 4, c"bpftime_agent_control");
-        if !p.is_null() { core::mem::transmute::<Handle, Control>(p)(arg.as_ptr().cast()); }
-        if !h.is_null() { dlclose(h); }
-        return Some(());
-    }
-    let (h, p) = sym(&path, 1, c"bpftime_agent_main");
+    let (arg, ctrl) = (&body[len..], c"bpftime_agent_control");
+    let existing = unsafe { dlsym(null_mut(), ctrl.as_ptr()) };
+    let is_main = existing.is_null() && !arg.starts_with(b"detach\0");
+    let (handle, func) = match (existing.is_null(), is_main) {
+        (false, _) => (null_mut(), existing),
+        (true, false) => open(&path, 1 | 4, ctrl),
+        (true, true) => open(&path, 1, c"bpftime_agent_main"),
+    };
     let mut res = 0;
-    if !p.is_null() { core::mem::transmute::<Handle, Entry>(p)(arg.as_ptr().cast(), &mut res); }
+    if !func.is_null() && is_main {
+        unsafe { transmute::<Handle, Entry>(func)(arg.as_ptr().cast(), &mut res) };
+    } else if !func.is_null() {
+        unsafe { transmute::<Handle, unsafe extern "C" fn(Text)>(func)(arg.as_ptr().cast()) };
+    }
     // Release the handle on lookup failure or when the entry declines residency.
-    if !h.is_null() && res == 0 { dlclose(h); }
-    Some(())
+    if !handle.is_null() && res == 0 {
+        unsafe { dlclose(handle) };
+    }
+    None
 }
 
 /// # Safety
-/// `data` must be a valid NUL-terminated C string and `stay_resident` a writable pointer.
+/// `data` must be a valid NUL-terminated launcher payload (with valid `@<envp>:<slot>`
+/// addresses when prefixed with `@`) and `stay_resident` must be null or writable.
 #[no_mangle]
-unsafe extern "C" fn bpftime_frida_bootstrap(data: Text, stay_resident: *mut i32) {
-    let Some(stay) = stay_resident.as_mut() else { return };
-    let bs = if data.is_null() { &[] } else { CStr::from_ptr(data).to_bytes_with_nul() };
-    let _ = dispatch(bs, stay);
+unsafe extern "C" fn bpftime_frida_bootstrap(data: Text, stay_resident: Option<&mut i32>) {
+    let Some(stay) = stay_resident else { return };
+    *stay = 0;
+    if !data.is_null() {
+        let _req = dispatch(CStr::from_ptr(data).to_bytes_with_nul(), stay);
+        #[cfg(target_arch = "x86_64")]
+        if let Some((envp, slot, srv)) = _req {
+            __environ = envp;
+            let entry = open(srv, 2, c"bpftime_syscall_server_main").1 as usize;
+            if entry != 0 && slot != 0 {
+                *(slot as *mut usize) = entry;
+            }
+        }
+    }
 }

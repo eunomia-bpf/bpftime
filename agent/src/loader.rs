@@ -4,6 +4,9 @@ use super::*;
 pub(super) use bpftime_runtime::sys::os::getpid;
 #[cfg(target_os = "linux")]
 use bpftime_syscall_trace::{bpftime_trace_register, install_syscall_hook, syscall_ffi::Hook};
+use core::{ffi::*, ptr::*};
+
+static CTX: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 
 #[cfg(all(target_os = "linux", not(test)))]
 bpftime_attach_common::preload_main!(dlsym, main = MAIN, skip_agent, start_preload());
@@ -13,30 +16,28 @@ type RocmInit = extern "C" fn() -> bool;
 unsafe extern "C" {
     pub(super) safe fn pthread_setcancelstate(mode: i32, previous: &mut i32) -> i32;
     safe fn usleep(us: u32) -> i32;
-    fn setenv(key: Args, value: Args, overwrite: i32) -> i32;
-    fn dlsym(handle: Ptr, symbol: Args) -> Ptr;
+    fn setenv(key: Str, value: Str, overwrite: i32) -> i32;
+    fn dlsym(handle: Addr, symbol: Str) -> Addr;
     #[cfg(feature = "rocm")]
-    fn bpftime_rocm_register(ctx: Ptr) -> i32;
+    fn bpftime_rocm_register(ctx: Addr) -> i32;
     #[cfg(all(feature = "rocm", not(test)))]
-    fn configure_rocm_profiler(_: u32, _: Ptr, _: RocmInit, _: extern "C" fn()) -> Ptr;
+    fn configure_rocm_profiler(_: u32, _: Addr, _: RocmInit, _: extern "C" fn()) -> Addr;
     #[cfg(target_os = "linux")]
-    fn prctl(opt: i32, ...) -> i32;
-    #[cfg(target_os = "linux")]
-    static program_invocation_short_name: Args;
+    static program_invocation_short_name: Str;
 }
 
-unsafe fn cstr<'a>(p: Args) -> Option<&'a CStr> {
-    (!p.is_null()).then(|| unsafe { CStr::from_ptr(p) })
+unsafe fn cstr<'a>(ptr: Str) -> Option<&'a CStr> {
+    (!ptr.is_null()).then(|| unsafe { CStr::from_ptr(ptr) })
 }
-fn sym(h: Ptr, s: &CStr) -> Option<Ptr> {
-    NonNull::new(unsafe { dlsym(h, s.as_ptr()) }).map(NonNull::as_ptr)
+fn sym(handle: Addr, name: &CStr) -> Option<Addr> {
+    NonNull::new(unsafe { dlsym(handle, name.as_ptr()) }).map(NonNull::as_ptr)
 }
 
 fn skip_agent(argv: Option<&CStr>) -> bool {
-    let bytes = |p: Args| unsafe { cstr(p) }.map_or(&[][..], CStr::to_bytes);
+    let bytes = |ptr: Str| unsafe { cstr(ptr) }.map_or(&[][..], CStr::to_bytes);
     let cfg = unsafe { &*agent_config() };
     return_if!(cfg.invalid_process_filter, true);
-    let [allow, deny] = [&cfg.allow_process, &cfg.deny_process].map(|s| bytes(s.as_ptr()));
+    let [allow, deny] = [&cfg.allow_process, &cfg.deny_process].map(|it| bytes(it.as_ptr()));
     return_if!(allow.is_empty() && deny.is_empty(), false);
     #[cfg(target_os = "linux")]
     let (mut buf, fallback) = ([0u8; 4096], unsafe { program_invocation_short_name });
@@ -53,7 +54,7 @@ fn skip_agent(argv: Option<&CStr>) -> bool {
 #[no_mangle]
 static bpftime_agent_injected: AtomicBool = AtomicBool::new(true);
 
-fn dlopen_hook(ctx: Ptr, arm: bool) {
+fn dlopen_hook(ctx: Addr, arm: bool) {
     // Zero-initialized in .bss: 0 means no hook installed, `id + 1` stores the active hook id.
     const SHIFT: u32 = usize::BITS / 2;
     const MASK: usize = (1usize << SHIFT) - 1;
@@ -77,13 +78,14 @@ fn dlopen_hook(ctx: Ptr, arm: bool) {
     }
     return_if!(!cfg!(target_os = "linux") || ctx.is_null() || (HOOKS[0].load(Acquire) != 0) == arm);
     let disarm = || {
-        for raw in HOOKS.iter().map(|s| s.swap(0, AcqRel)).filter(|&r| r > 0) {
-            _ = detach_callback(ctx, 7, raw - 1);
+        let ids = HOOKS.iter().map(|slot| slot.swap(0, AcqRel));
+        for id in ids.filter(|&id| id > 0) {
+            _ = detach_callback(ctx, 7, id - 1);
         }
     };
     EPOCH.fetch_add(1, Release);
     return_if!(!arm, disarm());
-    let find = |s| sym(null_mut(), s).or_else(|| sym(usize::MAX as Ptr, s));
+    let find = |nm| sym(null_mut(), nm).or_else(|| sym(usize::MAX as Addr, nm));
     // Hook _dl_catch_exception instead of dlopen return so dlopen sees the real
     // caller return address ($ORIGIN). Track per-thread nesting to ignore dlsym,
     // and fail closed when _dl_catch_exception is unavailable.
@@ -117,7 +119,7 @@ pub(super) extern "C" fn fini() {
     leave_shm(pid, false);
 }
 
-fn detach(ctx: Ptr) -> i32 {
+fn detach(ctx: Addr) -> i32 {
     ACTIVE.store(0, Release);
     dlopen_hook(ctx, false);
     // Refresh reuses this mapping. Keep its PID registered until exit.
@@ -135,13 +137,13 @@ fn update_session(data: Option<&[u8]>, retry: bool) -> i32 {
             let rc = detach(CTX.load(Acquire));
             // Restore default Yama ptrace_scope after explicit detach.
             #[cfg(target_os = "linux")]
-            (rc == 0).then(|| unsafe { prctl(0x5961_6d61, 0usize, 0usize, 0usize, 0usize) });
+            if rc == 0 {
+                _ = unsafe { sys!(SYS_PRCTL, 0x5961_6d61, 0usize) };
+            }
             rc
         });
-        return_if!(
-            !retry || rc != BUSY || data.is_some() && retries.next().is_none(),
-            rc
-        );
+        let done = !retry || rc != BUSY || data.is_some() && retries.next().is_none();
+        return_if!(done, rc);
         usleep(10000);
     }
 }
@@ -167,7 +169,7 @@ fn refresh(args: &[u8]) -> i32 {
     INVALID
 }
 
-fn initialize(ctx: Ptr, args: &[u8]) -> bool {
+fn initialize(ctx: Addr, args: &[u8]) -> bool {
     return_if!(ctx.is_null(), false);
     // Registration and initial arming share exclusive access to the new context.
     #[cfg(uprobe = "frida")]
@@ -194,7 +196,7 @@ fn initialize(ctx: Ptr, args: &[u8]) -> bool {
     true
 }
 
-fn arm(ctx: Ptr, args: &[u8]) -> i32 {
+fn arm(ctx: Addr, args: &[u8]) -> i32 {
     return_if!(STATE.load(Acquire) == EXITING, INVALID);
     notify_backends(Some(args), false);
     let old = suppress_callbacks(true);
@@ -222,17 +224,19 @@ fn arm(ctx: Ptr, args: &[u8]) -> i32 {
 }
 
 fn forward(data: Option<&CStr>) -> bool {
-    let other = some_or_return!(sym(usize::MAX as Ptr, c"bpftime_agent_control"), false);
-    return_if!(other == bpftime_agent_control as Ptr, false);
+    let other = some_or_return!(sym(usize::MAX as Addr, c"bpftime_agent_control"), false);
+    return_if!(other == bpftime_agent_control as Addr, false);
     let ptr = data.map_or(core::ptr::null(), CStr::as_ptr);
     // Only the matching control symbol from another loaded object is callable.
-    unsafe { core::mem::transmute::<Ptr, unsafe extern "C" fn(Args)>(other)(ptr) };
+    unsafe { core::mem::transmute::<Addr, unsafe extern "C" fn(Str)>(other)(ptr) };
     true
 }
 
 fn dispatch_control(data: Option<&CStr>, main: bool) -> bool {
     if data == Some(c"detach") {
-        (!main || !forward(data)).then(|| update_session(None, true));
+        if !main || !forward(data) {
+            update_session(None, true);
+        }
         return false;
     }
     bpftime_agent_injected.store(true, Release);
@@ -242,12 +246,12 @@ fn dispatch_control(data: Option<&CStr>, main: bool) -> bool {
 }
 
 #[no_mangle]
-unsafe extern "C" fn bpftime_agent_control(data: Args) {
+unsafe extern "C" fn bpftime_agent_control(data: Str) {
     dispatch_control(unsafe { cstr(data) }, false);
 }
 
 #[no_mangle]
-unsafe extern "C" fn bpftime_agent_main(data: Args, resident: &mut i32) {
+unsafe extern "C" fn bpftime_agent_main(data: Str, resident: &mut i32) {
     *resident = dispatch_control(unsafe { cstr(data) }, true).into();
 }
 
@@ -282,8 +286,7 @@ extern "C" fn start_preload() {
     // The Darwin initializer can run before the runtime snapshots the environment.
     #[cfg(target_os = "macos")]
     {
-        let cfg = unsafe { &mut *agent_config().cast_mut() };
-        bootstrap(cfg);
+        bootstrap(unsafe { &mut *agent_config().cast_mut() });
         return_if!(skip_agent(None) || with_shm_name(shm_status) != 0);
     }
     bpftime_agent_injected.store(false, Release);
@@ -300,17 +303,22 @@ extern "C" fn _bpftime__setup_syscall_trace_callback(hook: Option<&mut Hook>) {
 }
 
 #[cfg(all(feature = "rocm", not(test)))]
+extern "C" fn rocm_init() -> bool {
+    if STATE.load(Acquire) == IDLE {
+        start_preload();
+    }
+    !matches!(STATE.load(Acquire), IDLE | STARTING | EXITING)
+}
+#[cfg(all(feature = "rocm", not(test)))]
+extern "C" fn rocm_fini() {
+    update_session(None, false);
+}
+#[cfg(all(feature = "rocm", not(test)))]
 #[no_mangle]
-unsafe extern "C" fn rocprofiler_configure(version: u32, _: Args, _: u32, client: Ptr) -> Ptr {
-    extern "C" fn init() -> bool {
-        (STATE.load(Acquire) == IDLE).then(start_preload);
-        !matches!(STATE.load(Acquire), IDLE | STARTING | EXITING)
-    }
-    extern "C" fn fini() {
-        update_session(None, false);
-    }
-    return_if!(env(c"BPFTIME_ROCM_ATTACH", |v| v != Some(b"1")), null_mut());
-    unsafe { configure_rocm_profiler(version, client, init, fini) }
+unsafe extern "C" fn rocprofiler_configure(version: u32, _: Str, _: u32, client: Addr) -> Addr {
+    let off = env(c"BPFTIME_ROCM_ATTACH", |val| val != Some(b"1"));
+    return_if!(off, null_mut());
+    unsafe { configure_rocm_profiler(version, client, rocm_init, rocm_fini) }
 }
 
 #[test]
@@ -347,8 +355,8 @@ fn exit_during_update() {
             let rc = refresh(b"");
             assert!(registered());
             let mut logs = [LogRecord::EMPTY; 8];
-            let n = drain_logs(&mut logs);
-            assert!(logs[..n].iter().any(|log| log.level == 3
+            let count = drain_logs(&mut logs);
+            assert!(logs[..count].iter().any(|log| log.level == 3
                 && &log.data[..log.len as usize]
                     == b"Attach finished with 1 handler(s) not instantiated"));
 
