@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#![forbid(unsafe_code)]
 //! A snapshot describes definitions, not live map contents. The caller
 //! quiesces the registry for the duration of an import.
 
