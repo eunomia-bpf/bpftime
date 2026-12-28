@@ -5,7 +5,7 @@ case ${1:-} in
     ""|--write) ;;
     *) echo "Usage: $0 [--write]" >&2; exit 2 ;;
 esac
-: "${XDG_CACHE_HOME:?Set XDG_CACHE_HOME before extracting}"
+export XDG_CACHE_HOME="${XDG_CACHE_HOME:-$HOME/.cache}"
 base=$XDG_CACHE_HOME/hax/tools
 aeneas=$base/aeneas/build-cfd79c8
 charon=$base/charon/nightly-2026.12.03/charon

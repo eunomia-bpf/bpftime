@@ -334,3 +334,34 @@ jobs:
           flags: runtime tests
           token: ${{ secrets.CODECOV_TOKEN }} # required
           verbose: true # optional (default = false)
+
+  lean-verification:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Initialize required submodules
+        run: git submodule update --init --depth 1 third_party/bpftime-inline-hook third_party/ubpf
+      - name: Install Lean
+        working-directory: tools/verification
+        run: |
+          version=$(sed "s/.*:v//" lean-toolchain)
+          archive="lean-$version-linux.tar.zst"
+          curl -fsSL --retry 3 "https://github.com/leanprover/lean4/releases/download/v$version/$archive" -o "$RUNNER_TEMP/$archive"
+          tar -xf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/lean-$version-linux/bin" >> "$GITHUB_PATH"
+      - name: Install extraction tooling
+        run: |
+          curl -fsSL --retry 3 https://github.com/pereq-dev/hax/releases/download/cargo-hax-v0.5.1/cargo-hax-x86_64-unknown-linux-gnu.tar.zst -o "$RUNNER_TEMP/hax.tar.zst"
+          tar -xf "$RUNNER_TEMP/hax.tar.zst" -C "$HOME/.cargo/bin"
+          rustup toolchain install nightly-2026-11-25 --profile minimal --component rustc-dev,rust-src,llvm-tools-preview
+          export XDG_CACHE_HOME="$HOME/.cache"
+          cargo hax tools install
+      - name: Regenerate and compare extraction
+        run: |
+          export XDG_CACHE_HOME="$HOME/.cache"
+          ./tools/verification/extract.sh
+          git diff --exit-code -- tools/verification
+          test -z "$(git ls-files --others --exclude-standard tools/verification)"
+      - name: Build proofs and audit axioms
+        working-directory: tools/verification
+        run: lake build
