@@ -120,15 +120,13 @@ pub fn detach_callback(ctx: Ptr, ty: i32, id: i32) -> i32 {
 
 impl Backend {
     pub(super) fn parse(&self, handler: &Handler, late: bool) -> Result<usize, i32> {
-        let raw = handler.label();
-        let label = (!raw.is_null()).then(|| unsafe { CStr::from_ptr(raw) });
+        let name = handler.label_cstr();
         if handler.custom || matches!(handler.ty, 8 | 9) {
-            return self.impl_.parse(label.ok_or(INVALID)?);
+            return self.impl_.parse(name);
         }
         let (mut buf, mut num) = ([0u8; 2070], core::fmt::NumBuffer::new());
         let mut parts: [&[u8]; 3] = [&[], &[], handler.value.format_into(&mut num).as_bytes()];
         if handler.ty != 2 {
-            let name = label.unwrap_or(c"");
             let skip = name.to_bytes().len() >= 2048 || (late && !self.impl_.is_mapped(name));
             return_if!(skip, Err(MISSING));
             (parts[0], parts[1]) = (name.to_bytes(), b":");

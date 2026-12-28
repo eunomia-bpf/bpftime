@@ -3,19 +3,19 @@
 //! quiesces the registry for the duration of an import.
 
 use crate::json::Json::{self, Array, Bool, Null, Object};
-use crate::{ffi::snapshot, json::quote, publish, Result};
-use bpftime_runtime::{bpftime_capacity, bpftime_possible_cpus, has_handler, live_fds, MapAttr};
+use crate::{json::quote, publish, Result};
+use bpftime_runtime::*;
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::{CString, OsStr};
+use std::ffi::OsStr;
 use std::io::{self, ErrorKind, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::{fs, path::Path};
 use Definition::{Event, Link, Map, Program};
 
 pub(crate) enum Definition {
-    Map(CString, MapAttr),
-    Program(CString, i32, Vec<u64>),
-    Event(i32, i32, Option<CString>, u64, usize, bool),
+    Map(String, MapAttr),
+    Program(String, i32, Vec<u8>),
+    Event(i32, i32, String, u64, usize, bool),
     Link(i32, i32),
 }
 pub type Plan = BTreeMap<i32, Definition>;
@@ -83,7 +83,7 @@ map_fields! {
 fn decode(val: &Json, fd: i32, legacy: &mut BTreeMap<i32, Vec<i32>>) -> Result<Definition> {
     let a = val.field("attr")?;
     Ok(match val.text("type")? {
-        "bpf_map_handler" => Map(val.cstring("name")?, map_attr(a)?),
+        "bpf_map_handler" => Map(val.text("name")?.into(), map_attr(a)?),
         "bpf_prog_handler" => {
             let (ty, hex) = (a.num("type")?, a.text("insns")?);
             let ok = ty >= 0
@@ -91,8 +91,8 @@ fn decode(val: &Json, fd: i32, legacy: &mut BTreeMap<i32, Vec<i32>>) -> Result<D
                 && hex.bytes().all(|b| b.is_ascii_hexdigit());
             ensure!(ok, "bad insns");
             let code = (0..hex.len())
-                .step_by(16)
-                .map(|o| Ok(u64::from_str_radix(&hex[o..o + 16], 16)?.to_be()))
+                .step_by(2)
+                .map(|off| Ok(u8::from_str_radix(&hex[off..off + 2], 16)?))
                 .collect::<Result<_>>()?;
             if let Some(list) = a.get("attach_fds") {
                 let Array(xs) = list else {
@@ -100,7 +100,7 @@ fn decode(val: &Json, fd: i32, legacy: &mut BTreeMap<i32, Vec<i32>>) -> Result<D
                 };
                 legacy.insert(fd, xs.iter().map(Json::integer).collect::<Result<_>>()?);
             }
-            Program(val.cstring("name")?, ty, code)
+            Program(val.text("name")?.into(), ty, code)
         }
         "bpf_perf_event_handler" => {
             let ty = a.num("type")?;
@@ -114,7 +114,7 @@ fn decode(val: &Json, fd: i32, legacy: &mut BTreeMap<i32, Vec<i32>>) -> Result<D
             let Bool(en) = val.field("enabled")? else {
                 return Err("expected enabled".into());
             };
-            let name = key.map(|k| a.cstring(k)).transpose()?;
+            let name = key.map_or(Ok(String::new()), |col| a.text(col).map(str::to_owned))?;
             let (i, j) = (|k| a.num::<i64>(k), |k| a.num::<i32>(k));
             let off = || a.optional("ref_ctr_off");
             let (id, v, aux) = match ty {
@@ -169,22 +169,27 @@ pub(crate) fn import(input: &str, single: Option<i32>) -> Result<()> {
     publish(&plan)
 }
 
+// Copy descriptor, bytecode, and name while the registry is quiescent.
 fn encode(fd: i32, info: &impl Fn(std::fmt::Arguments)) -> Result<String> {
-    let (h, words, label) = snapshot(fd, 0, "handler disappeared")?;
+    let read = |slot: &Handler| {
+        let label = slot.label_cstr().to_str().ok().map(str::to_owned);
+        (slot.snapshot(), slot.insns().map(<[u8]>::to_vec), label)
+    };
+    let (h, insns, label) = handler_fields(fd, 0, read).ok_or("handler disappeared")?;
+    let label = label.ok_or("null input")?;
     let (ty, id, v, aux) = (h.ty, h.id, h.value, h.aux);
     let (kind, ex, attr) = match h.kind {
         1 | 3 => {
-            let nm = label.ok_or("null input")?;
-            let q = format!(r#"{I2}"name": {}"#, quote(&nm));
+            let name_field = format!(r#"{I2}"name": {}"#, quote(&label));
             if h.kind == 1 {
-                info(format_args!("bpf_map_handler name={nm} found at {fd}"));
-                ("bpf_map_handler", q, map_json(h.attr))
+                info(format_args!("bpf_map_handler name={label} found at {fd}"));
+                ("bpf_map_handler", name_field, map_json(h.attr))
             } else {
-                info(format_args!("find prog fd={fd} name={nm}"));
-                let hex = words.iter().map(|w| format!("{:016x}", w.to_be()));
-                let hex: String = hex.collect();
+                let raw = insns.ok_or("bad insns")?;
+                info(format_args!("find prog fd={fd} name={label}"));
+                let hex: String = raw.iter().map(|byte| format!("{byte:02x}")).collect();
                 let a = format!(r#""cnt": {aux}{I3}"insns": "{hex}"{I3}"type": {ty}"#);
-                ("bpf_prog_handler", q, a)
+                ("bpf_prog_handler", name_field, a)
             }
         }
         2 => {
@@ -208,8 +213,8 @@ fn encode(fd: i32, info: &impl Fn(std::fmt::Arguments)) -> Result<String> {
             };
             if let Some((dt, key)) = perf {
                 if let Some(k) = key {
-                    let s = quote(&label.ok_or("null input")?);
-                    a += &format!(r#""{k}": {s}{I3}"#);
+                    let quoted = quote(&label);
+                    a += &format!(r#""{k}": {quoted}{I3}"#);
                 }
                 a += &format!(r#""data_type": "{dt}"{I3}"#);
             }

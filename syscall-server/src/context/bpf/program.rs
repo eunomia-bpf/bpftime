@@ -3,7 +3,6 @@
 //! BPF program loading, test execution, and raw-tracepoint/link dispatch.
 //! Callers pass copied attributes from a validated `Call` frame.
 use super::*;
-use core::ptr::null;
 use core::sync::atomic::AtomicI32;
 
 const SRC_SHIFT: u8 = if cfg!(target_endian = "little") { 4 } else { 0 };
@@ -52,9 +51,12 @@ fn verify_program(kind: i32, code: &[u8]) -> Result<(), i32> {
         let ok = (g == 1 && c.enable_kernel_helper_group)
             || (g == 2 && c.enable_shm_maps_helper_group)
             || (g == 3 && c.enable_ufunc_helper_group);
-        let h = some_or_return!(ok.then(|| helper_entries(g).get(i)).flatten(), null());
-        unsafe { id.write(h.id as i32) };
-        h.name
+        let entry = some_or_return!(
+            ok.then(|| helper_entries(g).get(i)).flatten(),
+            core::ptr::null()
+        );
+        unsafe { id.write(entry.id as i32) };
+        entry.name
     }
     unsafe extern "C" fn map(fd: i32, out: *mut [u32; 4]) -> bool {
         let a = some_or_return!(handler_fields(fd, 1, |h| h.attr), false);
@@ -88,54 +90,20 @@ fn matches_not_load(name: &CStr) -> bool {
     rc == 0 && m == [0, name.count_bytes() as i32]
 }
 fn store_prog(fd: i32, code: &[u8], name: &CStr, ty: i32) -> i32 {
-    let (ptr, n) = (code.as_ptr(), code.len() / 8);
     #[cfg(feature = "llvm-aot")]
     type P = unsafe extern "C" fn(i32, *const u8, usize, Name, i32, *const u8, usize) -> i32;
     #[cfg(feature = "llvm-aot")]
-    if n != 0 && unsafe { (*bpftime_config()).jit_enabled } {
+    if code.len() >= 8 && unsafe { (*bpftime_config()).jit_enabled } {
+        let (ptr, cnt) = (code.as_ptr(), code.len() / 8);
         let (cuda, rocm) = (cfg!(feature = "cuda"), cfg!(feature = "rocm"));
         if device_program(name.to_bytes(), cuda, rocm) == (false, false) {
             let p = provider(c"bpftime_compile_prog");
             let f = unsafe { symbol!(p, (i32, *const u8, usize, Name, i32, P) -> i32) };
             let f = some_or_return!(f, -38);
-            return unsafe { f(fd, ptr, n, name.as_ptr(), ty, bpftime_publish_prog) };
+            return unsafe { f(fd, ptr, cnt, name.as_ptr(), ty, bpftime_publish_prog) };
         }
     }
-    unsafe { bpftime_progs_create(fd, ptr, n, name.as_ptr(), ty) }
-}
-// Return the program result and the average execution time in nanoseconds.
-fn execute(fd: i32, mem: Option<&mut [u8]>, repeat: u32) -> Result<(u32, u32), i32> {
-    let h = handler_fields(fd, 3, Handler::snapshot).ok_or(-EINVAL)?;
-    return_if!(
-        h.data().is_null() || h.aux == 0 || h.len / 8 != h.aux,
-        Err(-EINVAL)
-    );
-    let (cpu, tls) = (execution_tls().ok_or(-ENOSPC)?, helper_tls());
-    return_if!(tls.is_null(), Err(-ENOSPC));
-    // The VM may relocate instructions. Never modify the shared handler.
-    let code = MappedRegion::writable(h.len)?;
-    unsafe { copy_nonoverlapping(h.data(), code.as_ptr().cast(), h.len) };
-    let mut prog: ProgState = unsafe { core::mem::zeroed() };
-    prog.owner = (&raw const prog).cast();
-    (prog.name, prog.data, prog.count) = (h.name.as_ptr(), code.as_ptr(), h.aux);
-    (prog.cuda, prog.rocm) = (cfg!(feature = "cuda"), cfg!(feature = "rocm"));
-    unsafe { rs_prog_init(&mut prog, (*bpftime_config()).vm_name.as_ptr()) };
-    prog.fd = fd;
-    let (ptr, len) = mem.map_or((null_mut(), 0), |s| (s.as_mut_ptr().cast(), s.len()));
-    let mut result = Err(-EINVAL);
-    if unsafe { load_program(&mut prog) } >= 0 {
-        let (outer, mut head, mut rv, start) = (cpu.enter(false), null(), 0, clock(1));
-        let prev = unsafe { core::ptr::replace(&raw mut (*tls).cache, &raw mut head) };
-        let run = |_| unsafe { rs_exec(&prog, ptr, len, &mut rv, false, null_mut()) >= 0 };
-        let ok = (0..repeat).all(run);
-        let dt = (clock(1).wrapping_sub(start) / u64::from(repeat.max(1))).min(u32::MAX as u64);
-        unsafe { (*tls).cache = prev };
-        unsafe { drop_targets(head.cast()) };
-        outer.then(|| cpu.leave());
-        result = ok.then_some((rv as u32, dt as u32)).ok_or(-EINVAL);
-    }
-    rs_prog_unload(&mut prog, true);
-    result
+    publish_program(fd, code, name.to_bytes(), ty, &[])
 }
 /// # Safety
 /// `arg.code` must be readable for `arg.count` instructions, and `arg.log` writable for
@@ -195,6 +163,9 @@ pub(super) fn load(arg: &mut Load, size: usize, host: impl FnOnce() -> i32) -> i
     or_return!(verify_program(arg.ty, b));
     fd::create(fd::reserve(3), |fd| store_prog(fd, b, name, arg.ty))
 }
+const RUN_MODE: u8 =
+    3 | ((cfg!(feature = "cuda") as u8) << 2) | ((cfg!(feature = "rocm") as u8) << 3);
+
 /// # Safety
 /// Non-null input/output buffers in `a` must be valid for their declared lengths
 /// (guaranteed by a validated `Call`).
@@ -211,10 +182,11 @@ pub(super) fn test(a: &Run, out: impl Fn(usize, u32)) -> Option<i32> {
     let run = |m: &mut [u8]| {
         (!m.is_empty()).then(|| unsafe { copy_nonoverlapping(p, m.as_mut_ptr(), m.len()) });
         // A zero-size request must still pass a null pointer to the VM.
-        let arg = (!m.is_empty()).then_some(&mut *m);
-        let (rv, time) = or_return!(execute(a.fd, arg, a.repeat.max(1)).map_err(Some));
-        out(4, rv);
-        out(36, time);
+        let res = unsafe { run_program(a.fd, m, a.repeat.max(1), RUN_MODE) };
+        let (rv, time) =
+            or_return!(res.map_err(|rc| Some(if rc == -ENOSPC { rc } else { -EINVAL })));
+        out(4, rv as u32);
+        out(36, time.min(u32::MAX as u64) as u32);
         return_if!(ctx && dst.is_null(), Some(0));
         let copied = if !ctx && cap == 0 { len } else { len.min(cap) };
         if !dst.is_null() && copied != 0 {
@@ -274,7 +246,7 @@ pub(super) fn enter(cmd: i32, p: Ptr, n: usize, tid: u32) {
         let sp = if raw { top } else { 0 };
         let mut ctx = [sp, BPF as _, cmd as _, p as _, n as _, 0, 0, 0].map(u64::to_ne_bytes);
         let len = if raw { 16 } else { 64 };
-        let _ = execute(prog, Some(&mut ctx.as_flattened_mut()[..len]), 1);
+        let _ = unsafe { run_program(prog, &mut ctx.as_flattened_mut()[..len], 1, RUN_MODE) };
     }
     unsafe { (*tls).caller = saved };
 }

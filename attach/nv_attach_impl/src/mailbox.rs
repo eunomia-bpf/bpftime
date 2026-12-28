@@ -167,12 +167,14 @@ pub(crate) fn create() -> Option<Context> {
 }
 
 // Quiesce the watcher and drop CUDA views before unmapping the shared-memory region.
-pub(crate) fn quiesce(unregister: impl FnOnce()) {
+pub(crate) fn quiesce() {
     stop();
     crate::device::release_views();
     let _guard = REGISTER_LOCK.lock().unwrap();
     if REGISTERED.swap(false, AcqRel) {
-        unregister();
+        if let Some((base, _)) = state_mapping() {
+            let _ = unsafe { cudaHostUnregister(base.cast()) };
+        }
     }
     DEVICE_BASE.store(0, Release);
 }

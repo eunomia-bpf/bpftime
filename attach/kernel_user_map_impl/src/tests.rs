@@ -64,7 +64,7 @@ fn child_succeeds(check: impl FnOnce() -> bool) {
     unsafe {
         let pid = fork();
         if pid == 0 {
-            (HOOKS.after_fork)();
+            BACKEND.after_fork();
             _exit(i32::from(!check()));
         }
         let mut status = 0;
@@ -76,32 +76,36 @@ fn child_succeeds(check: impl FnOnce() -> bool) {
 // to be reused without creating immutable references to its contents.
 type Lookup<'a> = dyn Fn(Key) -> Option<&'a [AtomicU64]> + Sync + 'a;
 fn with_map(
-    slot: i32,
+    fd: i32,
     ty: i32,
     value_size: u32,
     width: usize,
     run: impl for<'a> FnOnce(&'a Map, &'a Lookup<'a>),
 ) {
-    let a = attr(ty, value_size, 1);
+    let map_attr = attr(ty, value_size, 1);
     VALUE_SIZE.set((value_size, width));
     unsafe {
-        let len = (HOOKS.size)(a);
+        let len = size(map_attr);
         let mapping = MappedRegion::map(0, len, 3, 0x21, -1).unwrap(); // MAP_SHARED | MAP_ANONYMOUS
-        let p = mapping.as_ptr().cast();
-        assert_ne!(p as isize, -1);
-        (HOOKS.init)(slot, a, p);
-        let m = &*p.cast::<Map>();
-        assert_eq!(m.width, width);
-        assert_eq!(len, size_of::<Map>() + width * m.copies as usize);
-        drop(m.local().unwrap()); // Publish the descriptor before racing lookups.
+        let ptr = mapping.as_ptr();
+        assert_ne!(ptr as isize, -1);
+        let mut give = |_| Some(core::slice::from_raw_parts_mut(ptr, len));
+        assert_eq!(BACKEND.create(fd, &map_attr, &mut give), 0);
+        let storage = core::slice::from_raw_parts(ptr.cast::<AtomicU8>(), len);
+        let map_ref = &*ptr.cast::<Map>();
+        assert_eq!(map_ref.width, width);
+        assert_eq!(len, size_of::<Map>() + width * map_ref.copies as usize);
+        drop(map_ref.local().unwrap()); // Publish the descriptor before racing lookups.
         assert!(width.is_multiple_of(8));
-        let map = AtomicPtr::new(p);
-        run(m, &|key| {
-            let words = (HOOKS.lookup)(ty, map.load(Relaxed), key).cast::<AtomicU64>();
-            (!words.is_null() && words.is_aligned())
+        let ref_view = MapRef { fd, ty, storage };
+        run(map_ref, &|key| {
+            let key_slice = (!key.is_null()).then(|| core::slice::from_raw_parts(key, 0));
+            let slice = BACKEND.access(ref_view, key_slice, MapOp::Lookup).ok()?;
+            let words = slice.as_ptr().cast::<AtomicU64>();
+            (slice.len() >= width && words.is_aligned())
                 .then(|| core::slice::from_raw_parts(words, width / 8))
         });
-        (HOOKS.drop)(ty, p);
+        BACKEND.destroy(ref_view);
     }
 }
 

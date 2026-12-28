@@ -388,9 +388,7 @@ pub(crate) unsafe extern "C" fn after_fork() {
         cnt.pin();
         cur = *prev;
     }
-    if let Some(k) = kernel() {
-        unsafe { (k.after_fork)() };
-    }
+    backend(false).map_or((), MapBackend::after_fork)
 }
 
 #[test]

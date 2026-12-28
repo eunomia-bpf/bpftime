@@ -217,7 +217,7 @@ fn arm(ctx: Ptr, args: &[u8]) -> i32 {
         let len = maps::join(&mut buf, &[b"Attach finished with ", digits, tail]).unwrap_or(0);
         msg = &buf[..len];
     }
-    unsafe { log_emit(if failed == 0 { 2 } else { 3 }, msg) };
+    log_emit(if failed == 0 { 2 } else { 3 }, msg);
     0
 }
 
@@ -284,8 +284,7 @@ extern "C" fn start_preload() {
     {
         let cfg = unsafe { &mut *agent_config().cast_mut() };
         bootstrap(cfg);
-        let name = cfg.global_shm_name.as_ptr();
-        return_if!(skip_agent(None) || unsafe { bpftime_rs_shm_status(name) } != 0);
+        return_if!(skip_agent(None) || with_shm_name(shm_status) != 0);
     }
     bpftime_agent_injected.store(false, Release);
     start_agent(Some(c""));
@@ -337,10 +336,10 @@ fn exit_during_update() {
     unsafe { bpftime_initialize_global_shm(0) };
     assert!(bpftime_global_shm_is_initialized());
     let registered = || {
-        unsafe { pid_slots(false) }
-            .unwrap()
-            .iter()
-            .any(|slot| slot.load(Acquire) == pid)
+        with_pid_slots(false, |slots| {
+            slots.iter().any(|slot| slot.load(Acquire) == pid)
+        })
+        .unwrap()
     };
     assert_eq!(
         run(STARTING, || {
@@ -369,5 +368,5 @@ fn exit_during_update() {
     assert!(!registered());
     assert_eq!(bpftime_attach_ctx_destroy(CTX.swap(null_mut(), AcqRel)), 0);
     unsafe { bpftime_destroy_global_shm() };
-    unsafe { bpftime_remove_global_shm() };
+    bpftime_remove_global_shm();
 }

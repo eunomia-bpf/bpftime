@@ -2,20 +2,22 @@ use super::*;
 #[cfg(test)]
 fn drain_values(ring: &mut [u64], stride: usize, entries: usize) -> Vec<u64> {
     let (bytes, mut values) = (ring_thread_bytes(stride, entries).unwrap(), vec![]);
-    drain(
-        ring.as_mut_ptr().cast(),
+    let threads = std::mem::size_of_val(ring) / bytes;
+    let map = Map {
         stride,
         entries,
-        std::mem::size_of_val(ring) / bytes,
-        |rec| {
-            assert_eq!(rec.len(), stride - 8);
-            values.push(match rec.len() {
-                4 => u64::from(u32::from_ne_bytes(rec.try_into().unwrap())),
-                8 => u64::from_ne_bytes(rec.try_into().unwrap()),
-                _ => unreachable!(),
-            });
-        },
-    );
+        threads,
+        ..Map::default()
+    };
+    let data = unsafe { from_raw_parts(ring.as_ptr().cast(), std::mem::size_of_val(ring)) };
+    drain(&map, data, |rec| {
+        assert_eq!(rec.len(), stride - 8);
+        values.push(match rec.len() {
+            4 => u64::from(u32::from_ne_bytes(rec.try_into().unwrap())),
+            8 => u64::from_ne_bytes(rec.try_into().unwrap()),
+            _ => unreachable!(),
+        });
+    });
     values
 }
 #[test]
@@ -49,7 +51,7 @@ fn address_during_transfer_and_retirement() {
         stride: 8,
         key_size: 4,
         handle: Handle([0; 64]),
-        retired: AtomicBool::new(false),
+        retired: AtomicU8::new(0),
         id: 0,
     };
     device::publish_test_view(map.slot, map.token, 0x1000);

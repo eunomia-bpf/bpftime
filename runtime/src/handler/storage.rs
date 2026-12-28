@@ -9,44 +9,95 @@ use crate::{
     sys::{self, fail, Input, ShmSlice, View, EFAULT, EINVAL, EOPNOTSUPP},
     *,
 };
+use core::slice::{from_raw_parts, from_raw_parts_mut};
 use core::sync::atomic::{Ordering::*, *};
 use segment::{Slab, Trie};
 use sys::{ENOENT, ENOMEM};
-#[derive(Clone, Copy, Default)]
-pub struct MapOps {
-    pub alloc: Option<unsafe extern "C" fn(i32, Name, MapAttr) -> i32>,
-    pub free: Option<unsafe extern "C" fn(i32)>,
-    pub lookup: Option<unsafe extern "C" fn(i32, Key, bool) -> Data>,
-    pub update: Option<unsafe extern "C" fn(i32, Key, Key, u64, bool) -> i64>,
-    pub delete: Option<unsafe extern "C" fn(i32, Key, bool) -> i64>,
-    pub next: Option<unsafe extern "C" fn(i32, Key, Data, bool) -> i32>,
+#[derive(Clone, Copy)]
+pub struct MapRef<'a> {
+    pub fd: i32,
+    pub ty: i32,
+    pub storage: &'a [AtomicU8],
 }
-/// Built-in device maps own their slab and use only the element callbacks
-/// of `maps`. The attach state lives until the context resets after detach.
-pub struct DeviceHooks {
-    pub maps: MapOps,
-    pub create: unsafe fn(i32, &MapAttr, &mut dyn FnMut(usize) -> Data) -> i32,
-    pub destroy: unsafe fn(Data),
-    pub threads: unsafe fn(i32) -> u64,
-    pub before_unmap: unsafe fn(Data),
-    pub types: &'static [i32],
+pub type Alloc<'a> = dyn FnMut(usize) -> Option<&'a mut [u8]> + 'a;
+pub type MapResult<'a> = Result<&'a [AtomicU8], i64>;
+/// Element operation routed to a `MapBackend`.
+pub enum MapOp<'a> {
+    Lookup,
+    Update(Option<&'a [u8]>, u64),
+    Delete,
+    NextKey(&'a mut [u8]),
+}
+/// Safe backend interface for built-in device, kernel-shared, and external maps.
+/// Backends own their slab payload layout and stay installed through context teardown.
+pub trait MapBackend: Sync {
+    fn create<'a>(&self, _fd: i32, _attr: &MapAttr, _alloc: &mut Alloc<'a>) -> i32 {
+        0
+    }
+    fn destroy(&self, _map: MapRef<'_>) {}
+    fn access<'a>(&self, _map: MapRef<'a>, _key: Option<&[u8]>, _op: MapOp<'_>) -> MapResult<'a> {
+        Err(-EOPNOTSUPP)
+    }
+    fn sizes(&self, _map: MapRef<'_>, key: u32, value: u32) -> (usize, usize) {
+        (key as usize, value as usize)
+    }
+    fn before_unmap(&self) {}
+    fn output(&self, _storage: &[AtomicU8], _data: &[u8]) -> i32 {
+        -sys::ENOTSUP as i32
+    }
+    fn run_prog(&self, _fd: i32, _ctx: &[u8]) -> Result<u64, i32> {
+        Err(-sys::ENOTSUP as i32)
+    }
+    fn after_fork(&self) {}
 }
 
-#[cfg(test)]
-static OPS: Bss<[Option<MapOps>; MAP_TYPE_MAX as usize]> = Bss::new([None; MAP_TYPE_MAX as usize]);
-#[cfg(test)]
-pub(crate) unsafe fn register_map_ops(ty: i32, ops: MapOps) -> i32 {
-    let slot = some_or_return!(unsafe { (*OPS.0.get()).get_mut(ty as usize) }, -1);
-    *slot = Some(ops);
-    0
-}
-fn ops(p: &MapPlan) -> Option<MapOps> {
-    return_if!(p.backend == DEVICE_MAP, device().map(|d| d.maps));
-    #[cfg(test)]
-    if p.backend == EXTENSION {
-        return unsafe { (*OPS.0.get()).get(p.ty as usize).copied().flatten() };
+struct Slot(AtomicU32, Bss<Option<&'static dyn MapBackend>>);
+impl Slot {
+    fn install(&self, be: &'static dyn MapBackend) -> bool {
+        let set = || (unsafe { *self.1 .0.get() = Some(be) }, true).1;
+        init_once(&self.0, || false, set);
+        self.get().is_some_and(|cur| core::ptr::addr_eq(cur, be))
     }
-    None
+    fn get(&self) -> Option<&'static dyn MapBackend> {
+        (self.0.load(Acquire) == 2).then(|| unsafe { *self.1 .0.get() })?
+    }
+}
+static BACKENDS: [Slot; 2] = [const { Slot(AtomicU32::new(0), Bss::new(None)) }; 2];
+#[cfg(test)]
+static EXT_SLOT: (AtomicI32, Slot) = (AtomicI32::new(-1), Slot(AtomicU32::new(0), Bss::new(None)));
+
+/// Install the process-wide map backend (`device = true` for GPU, `false` for kernel-shared).
+/// Returns false if a different backend already owns that slot.
+pub fn register_map_backend(device: bool, backend: &'static dyn MapBackend) -> bool {
+    BACKENDS[usize::from(device)].install(backend)
+}
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn register_extension_backend(map_type: i32, backend: &'static dyn MapBackend) {
+    EXT_SLOT.1 .0.store(0, Release);
+    EXT_SLOT.0.store(map_type, Release);
+    EXT_SLOT.1.install(backend);
+}
+pub(crate) fn backend(device: bool) -> Option<&'static dyn MapBackend> {
+    BACKENDS[usize::from(device)].get()
+}
+pub fn shared_perf_event_output(fd: i32, data: &[u8]) -> i32 {
+    let hit = unsafe { map_slab(fd) }.filter(|item| item.plan.ty == 1004);
+    let slab = some_or_return!(hit, INVALID);
+    backend(false).map_or(-sys::ENOTSUP as i32, |be| be.output(slab.bytes().0, data))
+}
+fn map_backend(plan: &MapPlan) -> Option<&'static dyn MapBackend> {
+    match plan.backend {
+        DEVICE_MAP => backend(true),
+        KERNEL_USER_ARRAY => backend(false),
+        EXTENSION => {
+            #[cfg(test)]
+            if EXT_SLOT.0.load(Acquire) == plan.ty {
+                return EXT_SLOT.1.get();
+            }
+            None
+        }
+        _ => None,
+    }
 }
 pub(super) fn create(header: &segment::Mapped, h: &mut Handler, fd: i32) -> Result<(), i32> {
     if h.id < 0 {
@@ -103,22 +154,19 @@ pub(super) fn create(header: &segment::Mapped, h: &mut Handler, fd: i32) -> Resu
     let rc = match plan.backend {
         HASH => return unsafe { hash::create(&plan, reserve) },
         LPM_TRIE => return unsafe { Trie::create(&plan, reserve) },
-        DEVICE_MAP => {
-            let hooks = device().ok_or(unsupported)?;
-            let mut allocate = |n| reserve(n).unwrap_or_default();
-            unsafe { (hooks.create)(fd, &a, &mut allocate) }
-        }
-        KERNEL_USER_ARRAY => {
-            let k = kernel().ok_or(unsupported)?;
-            let data = reserve(unsafe { (k.size)(a) })?;
-            unsafe { (k.init)(fd, a, data.cast()) };
-            0
+        DEVICE_MAP | KERNEL_USER_ARRAY => {
+            let backend = map_backend(&plan).ok_or(unsupported)?;
+            let mut alloc = |bytes| {
+                return_if!(bytes > isize::MAX as usize, None);
+                // Exclusive private reservation before publication.
+                Some(unsafe { from_raw_parts_mut(reserve(bytes).ok()?, bytes) })
+            };
+            backend.create(fd, &h.attr, &mut alloc)
         }
         EXTENSION if !header.config().allow_non_buildin_map_types => return Err(unsupported),
         EXTENSION => {
             reserve(0)?;
-            let alloc = ops(&plan).and_then(|o| o.alloc);
-            alloc.map_or(0, |f| unsafe { f(fd, h.name.as_ptr(), a) })
+            map_backend(&plan).map_or(0, |be| be.create(fd, &h.attr, &mut |_| None))
         }
         _ => {
             let data = reserve(plan.bytes)?;
@@ -141,13 +189,10 @@ fn release_ref(refs: &AtomicU32, destroy: impl FnOnce()) {
 pub(crate) fn release_map(m: View<'_, Slab>) {
     // The final reference exclusively owns the backend allocation and its locks.
     release_ref(&m.refs, || {
-        if m.plan.backend == KERNEL_USER_ARRAY {
-            kernel().map_or((), |k| unsafe { (k.drop)(m.plan.ty, m.data().cast()) })
-        } else if m.plan.backend == DEVICE_MAP && m.plan.bytes != 0 {
+        let valid = m.plan.backend != DEVICE_MAP || m.plan.bytes != 0;
+        if let Some(backend) = valid.then(|| map_backend(&m.plan)).flatten() {
             // Descriptors and links share the same view until the last release.
-            device().map_or((), |d| unsafe { (d.destroy)(m.data()) })
-        } else if let Some(free) = ops(&m.plan).and_then(|o| o.free) {
-            unsafe { free(m.plan.id) }
+            backend.destroy(m.map_ref(m.plan.id));
         }
         m.discard();
     });
@@ -173,6 +218,25 @@ fn slab_fields<T: Default>(fd: i32, read: impl FnOnce(View<'_, Slab>) -> T) -> T
     unsafe { map_slab(fd) }.map(read).unwrap_or_default()
 }
 impl<'a> View<'a, Slab> {
+    fn map_ref(&self, fd: i32) -> MapRef<'a> {
+        let (ty, storage) = (self.plan.ty, self.bytes().0);
+        MapRef { fd, ty, storage }
+    }
+    unsafe fn backend(&self, fd: i32, op: u32, key: Key, val: Data, fl: u64) -> Result<Data, i64> {
+        let be = map_backend(&self.plan).ok_or(-EOPNOTSUPP)?;
+        let map = self.map_ref(fd);
+        let (klen, vlen) = be.sizes(map, self.plan.key, self.plan.size);
+        let bytes = |ptr: Key, len| (!ptr.is_null()).then(|| unsafe { from_raw_parts(ptr, len) });
+        let map_op = match op {
+            0 => MapOp::Lookup,
+            1 => MapOp::Update(bytes(val, vlen), fl),
+            4 if !val.is_null() => MapOp::NextKey(unsafe { from_raw_parts_mut(val, klen) }),
+            4 => MapOp::NextKey(&mut []),
+            _ => MapOp::Delete,
+        };
+        let slice = be.access(map, bytes(key, klen), map_op)?;
+        Ok(slice.as_ptr().cast_mut().cast())
+    }
     fn discard(&self) {
         // destroy skips uninitialized locks on partial allocation failure.
         for lock in self.locks() {
@@ -218,23 +282,21 @@ impl<'a> View<'a, Slab> {
             Ok(STACK_TRACE) if !k.is_null() => {
                 stack_trace::lookup(self, unsafe { sys::read_key(k) }).cast()
             }
-            Ok(KERNEL_USER_ARRAY) => kernel().map_or(null_mut(), |o| unsafe {
-                (o.lookup)(p.ty, self.data().cast(), k)
-            }),
-            Ok(DEVICE_MAP | EXTENSION) => match ops(p).and_then(|o| o.lookup) {
-                Some(f) => unsafe { f(id, k, sys) },
-                None if p.backend == DEVICE_MAP => null_mut(),
-                None => fail(err, -EOPNOTSUPP),
-            },
+            Ok(KERNEL_USER_ARRAY | DEVICE_MAP | EXTENSION) => unsafe {
+                self.backend(id, 0, k, null_mut(), 0)
+            }
+            .unwrap_or_else(|rc| [null_mut(), fail(err, rc)][usize::from(p.backend == EXTENSION)]),
             _ => fail(err, -EOPNOTSUPP),
         }
     }
 }
 pub fn bpftime_map_storage(fd: i32) -> Data {
-    slab_fields(fd, |m| match m.plan.backend {
-        DEVICE_MAP if m.plan.bytes == 0 => null_mut(),
-        _ => m.data(),
-    })
+    with_map_storage(fd, |map_ref| map_ref.storage.as_ptr().cast_mut().cast()).unwrap_or_default()
+}
+pub fn with_map_storage<T>(fd: i32, read: impl FnOnce(MapRef<'_>) -> T) -> Option<T> {
+    unsafe { map_slab(fd) }
+        .filter(|slab| slab.plan.backend != DEVICE_MAP || slab.plan.bytes != 0)
+        .map(|slab| read(slab.map_ref(fd)))
 }
 pub fn with_map_lock<T>(fd: i32, index: usize, use_lock: impl FnOnce(&ShmLock) -> T) -> Option<T> {
     slab_fields(fd, |m| m.locks().get(index).map(use_lock))
@@ -261,11 +323,11 @@ pub fn ring_view(fd: i32) -> RingView {
 }
 pub fn map_value_size(fd: i32) -> Result<u32, i32> {
     let (h, m) = unsafe { segment::mapped().and_then(|s| s.entry(fd)) }.ok_or(MISSING)?;
-    let (p, fallback) = (m.plan, h.attr.gpu_thread_count);
-    let gpu = device().filter(|_| p.backend == DEVICE_MAP);
-    let n = gpu.map(|d| unsafe { (d.threads)(fd) });
-    let threads = n.filter(|&n| n != 0).unwrap_or(fallback);
-    dispatch::value_size(p.ty, p.size, p.ncpu, threads)
+    let plan = m.plan;
+    if let Some(dev) = backend(true).filter(|_| plan.backend == DEVICE_MAP && plan.bytes != 0) {
+        return u32::try_from(dev.sizes(m.map_ref(fd), plan.key, plan.size).1).map_err(|_| INVALID);
+    }
+    dispatch::value_size(plan.ty, plan.size, plan.ncpu, h.attr.gpu_thread_count)
 }
 pub(crate) fn array_data(fd: i32) -> Data {
     slab_fields(fd, |m| match m.plan.backend {
@@ -282,7 +344,6 @@ pub(crate) unsafe fn lookup(fd: i32, k: Key, sys: bool) -> Key {
 pub(crate) unsafe fn apply(id: i32, op: u32, k: Key, v: Data, f: u64, sys: bool) -> i64 {
     let m = some_or_return!(unsafe { map_slab(id) }, -ENOENT);
     let p = &m.plan;
-    let d = m.data();
     let input = |ptr: Key, n| (!ptr.is_null()).then(|| unsafe { Input::new(ptr, n) });
     let slice = |ptr: Data, n| (!ptr.is_null()).then(|| unsafe { ShmSlice::new(ptr, n) });
     match status!(p.route(op, sys, !v.is_null())) {
@@ -338,23 +399,9 @@ pub(crate) unsafe fn apply(id: i32, op: u32, k: Key, v: Data, f: u64, sys: bool)
             };
             filter.apply(value, (op != 6).then_some(f))
         }
-        KERNEL_USER_ARRAY => unsafe {
-            let o = some_or_return!(kernel(), -EOPNOTSUPP);
-            match op {
-                1 => (o.update)(p.ty, d.cast(), k, v, f),
-                4 => (o.next)(p.ty, d.cast(), k, v).into(),
-                _ => (o.delete)(p.ty, d.cast(), k),
-            }
-        },
-        DEVICE_MAP | EXTENSION => unsafe {
-            let ops = some_or_return!(ops(p), -EOPNOTSUPP);
-            match op {
-                1 => ops.update.map(|fun| fun(id, k, v, f, sys)),
-                4 => ops.next.map(|fun| fun(id, k, v, sys).into()),
-                _ => ops.delete.map(|fun| fun(id, k, sys)),
-            }
-            .unwrap_or(-EOPNOTSUPP)
-        },
+        KERNEL_USER_ARRAY | DEVICE_MAP | EXTENSION => {
+            unsafe { m.backend(id, op, k, v, f) }.map_or_else(|code| code, |_| 0)
+        }
         _ => -EOPNOTSUPP,
     }
 }
@@ -380,47 +427,4 @@ pub unsafe fn map_lookup_copy(fd: i32, k: Key, out: Data, len: usize) -> i32 {
         _ => unsafe { core::ptr::copy(src, out, len) },
     }
     0
-}
-static DEVICE: AtomicPtr<DeviceHooks> = AtomicPtr::new(null_mut());
-/// Returns false if another table already owns device state.
-///
-/// # Safety
-/// Callbacks must remain valid for the process lifetime. Each opaque allocation
-/// must be consumed only by its matching destroy or release callback.
-pub unsafe fn install_device_hooks(hooks: &'static DeviceHooks) -> bool {
-    let ptr = core::ptr::from_ref(hooks).cast_mut();
-    DEVICE
-        .compare_exchange(null_mut(), ptr, Release, Acquire)
-        .err()
-        .is_none_or(|p| p == ptr)
-}
-pub(crate) fn device() -> Option<&'static DeviceHooks> {
-    // The first static table stays installed through context teardown.
-    unsafe { DEVICE.load(Acquire).as_ref() }
-}
-static KERNEL: AtomicPtr<KernelHooks> = AtomicPtr::new(null_mut());
-pub fn install_kernel_hooks(hooks: &'static KernelHooks) {
-    KERNEL.store(core::ptr::from_ref(hooks).cast_mut(), Release)
-}
-pub struct KernelHooks {
-    pub size: unsafe fn(MapAttr) -> usize,
-    pub init: unsafe fn(i32, MapAttr, crate::Ptr),
-    pub drop: unsafe fn(i32, crate::Ptr),
-    pub lookup: unsafe fn(i32, crate::Ptr, Key) -> Data,
-    pub update: unsafe fn(i32, crate::Ptr, Key, Key, u64) -> i64,
-    pub delete: unsafe fn(i32, crate::Ptr, Key) -> i64,
-    pub next: unsafe fn(i32, crate::Ptr, Key, Data) -> i32,
-    pub output: unsafe fn(crate::Ptr, Key, usize) -> i64,
-    pub run: unsafe fn(i32, crate::Ptr, usize, *mut u64) -> i64,
-    pub after_fork: unsafe fn(),
-}
-pub(crate) fn kernel() -> Option<&'static KernelHooks> {
-    // Only install_kernel_hooks publishes a static reference.
-    unsafe { KERNEL.load(Acquire).as_ref() }
-}
-pub unsafe fn bpftime_shared_perf_event_output(fd: i32, data: Key, len: usize) -> i32 {
-    let slab = some_or_return!(unsafe { map_slab(fd) }, INVALID);
-    return_if!(slab.plan.ty != 1004, INVALID);
-    let hooks = some_or_return!(kernel(), -sys::ENOTSUP as i32);
-    unsafe { (hooks.output)(slab.data().cast(), data, len) as i32 }
 }
