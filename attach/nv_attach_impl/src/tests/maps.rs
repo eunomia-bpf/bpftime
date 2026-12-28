@@ -1,6 +1,8 @@
 use super::*;
+#[repr(C, align(8))]
+struct Aligned<const N: usize>([AtomicU8; N]);
 #[cfg(test)]
-fn drain_values(ring: &mut [u64], stride: usize, entries: usize) -> Vec<u64> {
+fn drain_values<const N: usize>(ring: &mut [u64], stride: usize, entries: usize) -> Vec<u64> {
     let (bytes, mut values) = (ring_thread_bytes(stride, entries).unwrap(), vec![]);
     let threads = std::mem::size_of_val(ring) / bytes;
     let map = Map {
@@ -9,8 +11,15 @@ fn drain_values(ring: &mut [u64], stride: usize, entries: usize) -> Vec<u64> {
         threads,
         ..Map::default()
     };
-    let data = unsafe { from_raw_parts(ring.as_ptr().cast(), std::mem::size_of_val(ring)) };
-    drain(&map, data, |rec| {
+    let buf = Aligned([const { AtomicU8::new(0) }; N]);
+    for (dst, byte) in buf
+        .0
+        .iter()
+        .zip(ring.iter().flat_map(|word| word.to_ne_bytes()))
+    {
+        dst.store(byte, Relaxed);
+    }
+    drain(&map, &buf.0, |rec| {
         assert_eq!(rec.len(), stride - 8);
         values.push(match rec.len() {
             4 => u64::from(u32::from_ne_bytes(rec.try_into().unwrap())),
@@ -18,13 +27,16 @@ fn drain_values(ring: &mut [u64], stride: usize, entries: usize) -> Vec<u64> {
             _ => unreachable!(),
         });
     });
+    for (word, chunk) in ring.iter_mut().zip(buf.0.as_chunks::<8>().0) {
+        *word = u64::from_ne_bytes(std::array::from_fn(|idx| chunk[idx].load(Relaxed)));
+    }
     values
 }
 #[test]
 fn ring_wrap_and_dirty_thread() {
     let mut ring = [2, 3, 0, 8, 42, 8, 0, 0, 1, 1, 8, 27, 8, 0];
     assert_eq!(
-        (drain_values(&mut ring, 16, 2), ring[0], ring[7]),
+        (drain_values::<112>(&mut ring, 16, 2), ring[0], ring[7]),
         (vec![42], 3, 0)
     );
 }
@@ -33,7 +45,7 @@ fn ring_drains_every_thread_with_one_four_byte_value() {
     let mut ring = [[0, 1, 0, 4, 11], [0, 1, 0, 4, 22], [0, 1, 0, 4, 33]];
     assert_eq!(
         (
-            drain_values(ring.as_flattened_mut(), 12, 1),
+            drain_values::<120>(ring.as_flattened_mut(), 12, 1),
             ring.map(|t| t[0])
         ),
         (vec![11, 22, 33], [1, 1, 1])
@@ -50,7 +62,7 @@ fn address_during_transfer_and_retirement() {
         threads: 1,
         stride: 8,
         key_size: 4,
-        handle: Handle([0; 64]),
+        handle: Handle::default(),
         retired: AtomicU8::new(0),
         id: 0,
     };

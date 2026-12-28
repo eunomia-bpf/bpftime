@@ -23,13 +23,13 @@ pub fn tracefs_available() -> bool {
 pub fn read_id(path: &CStr, real: bool) -> Option<i32> {
     if !real {
         // lookup() always builds the canonical /sys/kernel/tracing path.
-        let step = |h: u32, &b: &u8| (h ^ u32::from(b)).wrapping_mul(16777619);
+        let step = |hash: u32, &byte: &u8| (hash ^ u32::from(byte)).wrapping_mul(16777619);
         let hash = path.to_bytes().iter().fold(2166136261, step);
         return Some(1024 + (hash % 100_000_000) as i32);
     }
     let mut buf = [0; 16];
-    let n = OwnedFd::open(path, 0)?.read(&mut buf);
-    let text = core::str::from_utf8(buf.get(..n)?).ok()?;
+    let len = OwnedFd::open(path, 0)?.read(&mut buf);
+    let text = core::str::from_utf8(buf.get(..len)?).ok()?;
     text.trim_ascii().parse().ok().filter(|&id| id >= 0)
 }
 
@@ -51,87 +51,68 @@ pub(crate) const DEFAULT: Probe = Probe {
 
 impl Probe {
     pub(super) fn word(self) -> usize {
-        let [a, b, c, d] = self.nr.to_ne_bytes();
-        usize::from_ne_bytes([a, b, c, d, self.enter as u8, self.event, self.abi, 0])
-    }
-    pub(super) fn from_word(word: usize) -> Self {
-        let [a, b, c, d, enter, event, abi, _] = word.to_ne_bytes();
-        Self {
-            nr: i32::from_ne_bytes([a, b, c, d]),
-            enter: enter != 0,
-            event,
-            abi,
-        }
+        let [b0, b1, b2, b3] = self.nr.to_ne_bytes();
+        usize::from_ne_bytes([b0, b1, b2, b3, self.enter as u8, self.event, self.abi, 0])
     }
 }
 
 fn number(name: &str) -> Option<i32> {
-    CALLS.iter().find(|p| p.0 == name).map(|p| p.1)
+    CALLS.iter().find(|pair| pair.0 == name).map(|pair| pair.1)
 }
 
 pub fn synthetic(event: &str) -> i32 {
-    for (i, prefix) in PREFIX.iter().enumerate() {
-        return_if!(event == EVENTS[i], BASE + i as i32);
+    for (idx, prefix) in PREFIX.iter().enumerate() {
+        return_if!(event == EVENTS[idx], BASE + idx as i32);
         if let Some(name) = event.strip_prefix(prefix) {
-            return number(name).map_or(0, |nr| BASE + 2 * (nr + 1) + i as i32);
+            return number(name).map_or(0, |nr| BASE + 2 * (nr + 1) + idx as i32);
         }
     }
     0
 }
 
 fn lookup(id: i32) -> Option<Probe> {
+    const ROOT: &[u8] = b"/sys/kernel/tracing/events/";
     let real = tracefs_available();
-    let matches = |prefix: &str, name: &str| -> Option<bool> {
+    let hit = |prefix: &str, name: &str| {
         let mut path = [0; 128];
-        let p = [
-            b"/sys/kernel/tracing/events/".as_slice(),
-            prefix.as_bytes(),
-            name.as_bytes(),
-            b"/id",
-        ];
-        maps::join(&mut path, &p)?;
-        Some(read_id(CStr::from_bytes_until_nul(&path).ok()?, real) == Some(id))
+        let parts = [ROOT, prefix.as_bytes(), name.as_bytes(), b"/id"];
+        maps::join(&mut path, &parts)?;
+        (read_id(CStr::from_bytes_until_nul(&path).ok()?, real) == Some(id)).then_some(())
     };
     let mut probe = DEFAULT;
-    for (i, name) in EVENTS.iter().enumerate() {
-        if matches("", name)? {
-            (probe.enter, probe.event) = (i != 1, i.saturating_sub(1) as u8);
-            return Some(probe);
-        }
+    if let Some(idx) = EVENTS.iter().position(|name| hit("", name).is_some()) {
+        (probe.enter, probe.event) = (idx != 1, idx.saturating_sub(1) as u8);
+        return Some(probe);
     }
-    for &(name, nr) in CALLS {
-        let enter = matches(PREFIX[0], name)?;
-        if enter || matches(PREFIX[1], name)? {
+    CALLS.iter().find_map(|&(name, nr)| {
+        let enter = hit(PREFIX[0], name).is_some();
+        (enter || hit(PREFIX[1], name).is_some()).then(|| {
             (probe.nr, probe.enter) = (nr, enter);
-            return Some(probe);
-        }
-    }
-    None
+            probe
+        })
+    })
 }
 
-pub fn parse(s: &str) -> Result<Probe, i32> {
+pub fn parse(spec: &str) -> Result<Probe, i32> {
     let mut probe = DEFAULT;
     let prefixes = ["__x64_sys_", "__arm64_sys_", "do_"];
-    let (name, abi) = match s {
+    let (name, abi) = match spec {
         "__sys_connect" => (Some("connect"), 3),
         "__sys_accept4" => (Some("accept4"), 4),
         "do_mmap" => (Some("mmap"), 1),
         "do_munmap" => (Some("munmap"), 2),
-        _ => (prefixes.iter().find_map(|p| s.strip_prefix(p)), 0),
+        _ => (prefixes.iter().find_map(|pfx| spec.strip_prefix(pfx)), 0),
     };
     if let Some(name) = name {
         (probe.nr, probe.abi) = (number(name).ok_or(-ENOENT)?, abi);
         return Ok(probe);
     }
-    return_if!(s.starts_with('+'), Err(-EINVAL));
-    let id = s.parse::<i32>().map_err(|_| -EINVAL)?;
+    return_if!(spec.starts_with('+'), Err(-EINVAL));
+    let id = spec.parse::<i32>().map_err(|_| -EINVAL)?;
     return_if!(id < BASE, lookup(id).ok_or(-EEXIST));
-    probe.nr = (id - BASE) / 2 - 1;
-    return_if!(
-        probe.nr >= 0 && !CALLS.iter().any(|p| p.1 == probe.nr),
-        Err(-EINVAL)
-    );
-    probe.enter = id & 1 == 0;
+    (probe.nr, probe.enter) = ((id - BASE) / 2 - 1, id & 1 == 0);
+    let missing = probe.nr >= 0 && !CALLS.iter().any(|pair| pair.1 == probe.nr);
+    return_if!(missing, Err(-EINVAL));
     Ok(probe)
 }
 

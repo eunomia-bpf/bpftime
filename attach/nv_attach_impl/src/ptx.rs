@@ -7,7 +7,7 @@ use crate::ffi;
 use bpftime_runtime::{return_if, some_or_return};
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::{CString, OsStr};
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::{ffi::OsStrExt, fs::DirBuilderExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::{env, fs};
@@ -46,25 +46,24 @@ pub(crate) fn rewrite(mut ptx: Vec<u8>, sm: &[u8]) -> Vec<u8> {
     let arch = digits.fold(0u32, |n, d| {
         n.saturating_mul(10).saturating_add((d - b'0') as u32)
     });
-    if let Some(v) = match arch {
+    let ver: Option<&[u8]> = match arch {
         120.. => Some(b"8.7"),
         103.. => Some(b"8.8"),
         100.. => Some(b"8.5"),
         _ => None,
-    } {
-        replace(&mut ptx, b".version", v);
-    }
+    };
+    ver.map(|val| replace(&mut ptx, b".version", val));
     replace(&mut ptx, b".target", sm);
     ptx
 }
 
 pub fn set_late_ptx(dir: Option<&[u8]>, disable_cuobjdump: bool) {
     let dir = dir
-        .filter(|d| !d.is_empty())
-        .map(|d| PathBuf::from(OsStr::from_bytes(d)));
-    if let Ok(mut guard) = LATE_PTX.lock() {
-        *guard = (dir, disable_cuobjdump);
-    }
+        .filter(|val| !val.is_empty())
+        .map(|val| PathBuf::from(OsStr::from_bytes(val)));
+    let _ = LATE_PTX
+        .lock()
+        .map(|mut guard| *guard = (dir, disable_cuobjdump));
 }
 
 pub(crate) fn arch() -> String {
@@ -87,10 +86,9 @@ fn dir_entries(dir: &Path) -> impl Iterator<Item = fs::DirEntry> {
 }
 
 fn cuobjdump() -> PathBuf {
-    if let Some(s) =
-        setting("BPFTIME_CUOBJDUMP").filter(|s| !s.contains('/') || Path::new(s).exists())
-    {
-        return s.into();
+    let over = setting("BPFTIME_CUOBJDUMP");
+    if let Some(bin) = over.filter(|path| !path.contains('/') || Path::new(path).exists()) {
+        return bin.into();
     }
     let roots = "BPFTIME_CUDA_ROOT CUDA_HOME CUDA_PATH LLVMBPF_CUDA_PATH CUDAToolkit_ROOT";
     let local = dir_entries(Path::new("/usr/local"))
@@ -116,6 +114,16 @@ fn debug() -> bool {
     bpftime_runtime::log_level(false) <= 1
 }
 
+// Create a private temporary directory with random suffix for cuobjdump extraction.
+fn temp_dir() -> Option<PathBuf> {
+    let mut salt = [0u8; 8];
+    bpftime_attach_common::linux::getrandom(&mut salt);
+    let id = u64::from_ne_bytes(salt);
+    let dir = PathBuf::from(format!("/tmp/bpftime-fatbin-work.{id:016x}"));
+    fs::DirBuilder::new().mode(0o700).create(&dir).ok()?;
+    Some(dir)
+}
+
 pub(crate) fn extract(bytes: &[u8]) -> Sources {
     let (in_proc_dir, in_proc_disable) =
         LATE_PTX.lock().map(|g| g.clone()).unwrap_or((None, false));
@@ -126,7 +134,7 @@ pub(crate) fn extract(bytes: &[u8]) -> Sources {
     let disabled = in_proc_disable
         || setting("BPFTIME_CUDA_DISABLE_CUOBJDUMP").is_some_and(|s| s.starts_with('1'));
     return_if!(bytes.is_empty() || disabled, Sources::new());
-    let dir = some_or_return!(ffi::temp(), Sources::new());
+    let dir = some_or_return!(temp_dir(), Sources::new());
     let ok = fs::write(dir.join("temp.fatbin"), bytes).is_ok()
         && std::process::Command::new(cuobjdump())
             .args(["--extract-ptx", "all", "temp.fatbin"])
@@ -140,9 +148,7 @@ pub(crate) fn extract(bytes: &[u8]) -> Sources {
         ffi::log(4, "PTX extraction failed");
         Sources::new()
     };
-    if !debug() {
-        let _ = fs::remove_dir_all(dir);
-    }
+    (!debug()).then(|| fs::remove_dir_all(dir));
     result
 }
 
@@ -188,10 +194,7 @@ fn trampoline(body: &str) -> String {
             .iter()
             .position(|p| line.starts_with(p))
             .is_some_and(|i| std::mem::replace(&mut seen[i], true));
-        if !dup {
-            out.push_str(line);
-            out.push('\n');
-        }
+        (!dup).then(|| out.extend([line, "\n"]));
     }
     out
 }
@@ -210,23 +213,20 @@ pub(crate) fn select(ty: i32, kernel: &str) -> Option<usize> {
 pub(crate) fn direct(words: &[u64], sm: &str) -> Option<Vec<u8>> {
     let body = ffi::compile_ptx(words, &CString::new(sm).ok()?, c"bpf_main")?;
     let code = rewrite(trampoline(&body).into_bytes(), sm.as_bytes());
-    if debug() {
-        let _ = fs::write("/tmp/directly-run.ptx", &code);
-    }
+    debug().then(|| fs::write("/tmp/directly-run.ptx", &code));
     Some(code)
 }
 
 // Run every registered probe pass over `input` and prepend the trampoline if modified.
 pub(crate) fn patch(probes: &Probes, mut input: String) -> Option<(String, HashSet<String>)> {
     let mut changed = HashSet::new();
-    for p in probes.values() {
-        for k in &p.kernels {
-            let Ok(res) = ffi::run_pass(p.pass, &input, k, &p.words) else {
-                ffi::log(4, &format!("PTX pass failed for {k}"));
-                return None;
+    for probe in probes.values() {
+        for kern in &probe.kernels {
+            let Some(res) = ffi::run_pass(probe.pass, &input, kern, &probe.words) else {
+                return (ffi::log(4, &format!("PTX pass failed for {kern}")), None).1;
             };
             if let Some(out) = res {
-                changed.insert(k.clone());
+                changed.insert(kern.clone());
                 input = out;
             }
         }
@@ -242,7 +242,7 @@ pub(crate) fn compile(
     changed: &mut HashSet<String>,
 ) -> Option<Vec<Vec<u8>>> {
     let arch = arch();
-    let debug_dir = debug().then(ffi::temp).flatten();
+    let debug_dir = debug().then(temp_dir).flatten();
     let count = sources.len();
     let (jobs, results) = (Mutex::new(sources.into_iter()), Mutex::new(BTreeMap::new()));
     let worker = || {
@@ -250,31 +250,25 @@ pub(crate) fn compile(
             let Some((text, kernels)) = transform(bytes, |src| patch(probes, src)) else {
                 continue;
             };
-            if let Some(dir) = &debug_dir {
-                let _ = fs::write(dir.join(format!("patched.{name}")), &text);
-            }
+            debug_dir
+                .as_ref()
+                .map(|dir| fs::write(dir.join(format!("patched.{name}")), &text));
             let elf = ffi::compile_cubin(&rewrite(text, arch.as_bytes()), &arch, true);
             results.lock().unwrap().insert(name, (elf, kernels));
         }
     };
     std::thread::scope(|scope| {
         let cpus = std::thread::available_parallelism().map_or(1, usize::from);
-        for _ in 1..count.min(cpus).min(65) {
-            if std::thread::Builder::new()
+        let spawn = |_| {
+            std::thread::Builder::new()
                 .spawn_scoped(scope, worker)
-                .is_err()
-            {
-                break;
-            }
-        }
+                .map(|_| ())
+        };
+        let _ = (1..count.min(cpus).min(65)).try_for_each(spawn);
         worker();
     });
-    results
-        .into_inner()
-        .unwrap()
-        .into_values()
-        .map(|(elf, ks)| (changed.extend(ks), elf).1)
-        .collect()
+    let vals = results.into_inner().unwrap().into_values();
+    vals.map(|(elf, ks)| (changed.extend(ks), elf).1).collect()
 }
 
 #[test]
@@ -304,7 +298,7 @@ fn rewrites_ptx_with_non_utf8_line_info() {
 
 #[test]
 fn extracted_ptx_preserves_latin1_line_info() {
-    let dir = ffi::temp().unwrap();
+    let dir = temp_dir().unwrap();
     let input = b".file 1 \"/tmp/caf\xe9.cu\"\n.visible .entry k() {}\n";
     fs::write(dir.join("kernel.ptx"), input).unwrap();
     let mut files = sources(&dir);

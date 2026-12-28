@@ -1,39 +1,32 @@
-//! Read section tables on demand. Debug sections and embedded device images
-//! can dwarf the host symbol table, so never read the entire executable.
+#![forbid(unsafe_code)]
+//! Read section tables on demand and copy process-resident fatbins via `vm_read`.
+//! Debug sections and embedded device images dwarf the host symtab, so never read whole files.
 use crate::ffi;
-use bpftime_attach_common::{elf as host, maps};
+use bpftime_attach_common::elf::{self as host, word};
+use bpftime_attach_common::linux::{pid, vm_read};
 use bpftime_runtime::{return_if, some_or_return};
-use host::word;
 use std::borrow::Cow;
 use std::ffi::{CStr, CString, OsStr};
-use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
-use std::os::unix::ffi::OsStrExt;
+use std::{fs::File, os::unix::ffi::OsStrExt};
 
-struct Symbol {
-    start: usize,
-    end: usize,
-    name: CString,
-}
+struct Symbol(usize, usize, CString);
 type Block = Option<Vec<u8>>;
 
 fn lookup(symbols: &[Symbol], addr: usize) -> Option<&CStr> {
-    let n = symbols.partition_point(|s| s.start <= addr);
+    let tail = &symbols[..symbols.partition_point(|sym| sym.0 <= addr)];
     // Skip interior labels, but never extend a zero-sized symbol to the next one.
-    let s = symbols[..n]
-        .iter()
-        .rev()
-        .find(|s| s.start == addr || s.end > s.start)?;
-    (s.start == addr || addr < s.end).then_some(&s.name)
+    let found = tail.iter().rfind(|sym| sym.0 == addr || sym.1 > sym.0)?;
+    (found.0 == addr || addr < found.1).then_some(&found.2)
 }
 
-fn open(
-    mut file: impl Read + Seek,
+fn open<R: Read + Seek>(
+    mut file: R,
 ) -> Option<host::Sections<Vec<u8>, impl FnMut(usize, usize) -> Block>> {
-    let mut h = [0; 64];
-    file.read_exact(&mut h).ok()?;
+    let mut hdr = [0; 64];
+    file.read_exact(&mut hdr).ok()?;
     let size = usize::try_from(file.seek(SeekFrom::End(0)).ok()?).ok()?;
-    host::Sections::open(&h, move |off, len| {
+    host::Sections::open(&hdr, move |off, len| {
         (off.checked_add(len)? <= size).then_some(())?;
         file.seek(SeekFrom::Start(off as u64)).ok()?;
         let mut buf = Vec::new();
@@ -43,42 +36,62 @@ fn open(
     })
 }
 
-fn symbol(base: usize, s: host::Symbol) -> Option<Symbol> {
+fn symbol(base: usize, sym: host::Symbol) -> Option<Symbol> {
     // NOTYPE, OBJECT (CUDA globals), FUNC. Ignore ARM mapping symbols.
-    (s.value != 0 && s.kind <= 2 && !matches!(s.name.first()?, 0 | b'$')).then_some(())?;
-    let name = CStr::from_bytes_until_nul(s.name).ok()?.to_owned();
-    let start = base.checked_add(s.value)?;
-    let end = start.checked_add(s.size)?;
-    Some(Symbol { start, end, name })
-}
-
-/// # Safety
-/// The readable extent at `addr` (up to `max` bytes, stopping once `need` bytes are covered)
-/// must stay live and immutable during `f`.
-#[allow(unsafe_code)]
-pub(crate) unsafe fn with_mapped<R>(
-    addr: usize,
-    need: usize,
-    max: usize,
-    f: impl FnOnce(&[u8]) -> R,
-) -> Option<R> {
-    return_if!(addr == 0 || max == 0 || max > isize::MAX as usize, None);
-    let len = max.min(maps::readable(addr, need as u64, maps::reader())?.1);
-    (len > 0).then(|| f(unsafe { std::slice::from_raw_parts(addr as *const u8, len) }))
+    (sym.value != 0 && sym.kind <= 2 && !matches!(sym.name.first()?, 0 | b'$')).then_some(())?;
+    let name = CStr::from_bytes_until_nul(sym.name).ok()?.to_owned();
+    let start = base.checked_add(sym.value)?;
+    Some(Symbol(start, start.checked_add(sym.size)?, name))
 }
 
 pub(crate) const FATBIN_MAGIC: u32 = 0xba55ed50;
 pub(crate) const MAX_FATBIN: usize = 512 << 20;
-pub(crate) fn fatbin(bytes: &[u8]) -> &[u8] {
-    let mut data = bytes;
-    while data.len() >= 16 && word(data, 0, 4) == FATBIN_MAGIC as usize {
-        let header = word(data, 6, 2);
-        let len = some_or_return!(header.checked_add(word(data, 8, 8)), &[]);
-        return_if!(header < 16 || len > data.len(), &[]);
-        data = &data[len..];
-        return_if!(bytes.len() - data.len() > MAX_FATBIN, &[]);
+// Walk concatenated fatbin chunk headers via `read` and return the bounded byte extent.
+fn fatbin_len(max: usize, mut read: impl FnMut(usize, &mut [u8; 16]) -> bool) -> Option<usize> {
+    let (mut total, mut hdr, limit) = (0usize, [0u8; 16], max.min(MAX_FATBIN));
+    while read(total, &mut hdr) && word(&hdr, 0, 4) == FATBIN_MAGIC as usize {
+        let header = word(&hdr, 6, 2);
+        let step = (header >= 16).then(|| header.checked_add(word(&hdr, 8, 8)))??;
+        total = total.checked_add(step).filter(|&next| next <= limit)?;
     }
-    &bytes[..bytes.len() - data.len()]
+    Some(total)
+}
+
+// Fault-safe, alias-free process-memory reads via Linux `process_vm_readv`.
+pub(crate) fn read_exact(addr: usize, len: usize) -> Option<Vec<u8>> {
+    return_if!(addr == 0 || len == 0 || len > MAX_FATBIN, None);
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(len).ok()?;
+    buf.resize(len, 0);
+    vm_read(pid(), addr as u64, &mut buf).then_some(buf)
+}
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(crate) fn read_word(addr: usize, idx: usize) -> Option<usize> {
+    let mut bytes = [0u8; size_of::<usize>()];
+    let pos = addr.checked_add(idx.checked_mul(bytes.len())?)?;
+    (pos != 0 && vm_read(pid(), pos as u64, &mut bytes)).then(|| usize::from_ne_bytes(bytes))
+}
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(crate) fn read_cstr(addr: usize, max: usize) -> Option<CString> {
+    let mut out = Vec::new();
+    // Clamp each read to a 4 KiB page boundary so short reads at VMA ends never fail early.
+    while addr != 0 && out.len() < max {
+        let (cur, start) = (addr.checked_add(out.len())?, out.len());
+        out.resize(start + (4096 - (cur & 4095)).min(max - start), 0);
+        return_if!(!vm_read(pid(), cur as u64, &mut out[start..]), None);
+        if let Some(nul) = out[start..].iter().position(|&byte| byte == 0) {
+            return (out.truncate(start + nul), CString::new(out).ok()).1;
+        }
+    }
+    None
+}
+pub(crate) fn read_fatbin(addr: usize, max: usize) -> Option<Vec<u8>> {
+    return_if!(addr == 0, None);
+    let total = fatbin_len(max, |off, hdr| {
+        addr.checked_add(off)
+            .is_some_and(|pos| vm_read(pid(), pos as u64, hdr))
+    })?;
+    read_exact(addr, total)
 }
 
 #[derive(Default)]
@@ -89,57 +102,40 @@ pub(crate) struct Images {
 impl Images {
     // Copy the live images before the loader releases their mappings. Never run
     // transformation passes or call the driver under the loader lock.
-    #[allow(unsafe_code)]
     pub(crate) fn scan() -> Self {
         let mut images = Self::default();
-        ffi::for_each_module(|m, name| {
-            let path = if name.is_empty() {
-                c"/proc/self/exe"
-            } else {
-                name
-            };
-            let file = File::open(OsStr::from_bytes(path.to_bytes()))
-                .ok()
-                .and_then(open);
-            let mut elf = some_or_return!(file, false);
-            elf.symbols(|s| images.symbols.extend(symbol(m.bias, s)));
-            return_if!(m.count == 0, false);
-            let mut send = |bytes: &[u8]| {
-                let bin = fatbin(bytes);
-                if !bin.is_empty() {
-                    images.bins.push(bin.to_vec());
-                }
-            };
-            elf.named(|name, offset, len| {
-                return_if!(offset == 0 || (name != c".nv_fatbin" && name != c".nvFatBinSegment"));
-                let addr = some_or_return!(m.bias.checked_add(offset));
-                let inspect = |bytes: &[u8]| {
-                    return_if!(bytes.len() != len);
-                    return_if!(name == c".nv_fatbin", send(bytes));
-                    for w in bytes.windows(24).step_by(8) {
-                        if word(w, 0, 4) == 0x466243b1 {
-                            let target = word(w, 8, 8);
-                            // SAFETY: loader lock keeps the wrapper target mapped and immutable.
-                            unsafe { with_mapped(target, MAX_FATBIN, MAX_FATBIN, &mut send) };
+        ffi::for_each_module(|module, name| {
+            let path = [name, c"/proc/self/exe"][usize::from(name.is_empty())];
+            let file = File::open(OsStr::from_bytes(path.to_bytes())).ok();
+            let mut elf = some_or_return!(file.and_then(open), false);
+            elf.symbols(|sym| images.symbols.extend(symbol(module.bias, sym)));
+            return_if!(module.count == 0, false);
+            let bins = &mut images.bins;
+            elf.named(|sec, offset, len| {
+                let addr = some_or_return!(module.bias.checked_add(offset).filter(|_| offset != 0));
+                if sec == c".nv_fatbin" {
+                    bins.extend(read_fatbin(addr, len));
+                } else if sec == c".nvFatBinSegment" {
+                    let bytes = some_or_return!(read_exact(addr, len));
+                    for entry in bytes.windows(24).step_by(8) {
+                        if word(entry, 0, 4) == 0x466243b1 {
+                            bins.extend(read_fatbin(word(entry, 8, 8), MAX_FATBIN));
                         }
                     }
-                };
-                // SAFETY: loader lock keeps the module section mapped and immutable during `inspect`.
-                unsafe { with_mapped(addr, len, len, inspect) };
+                }
             });
             false
         });
-        images.symbols.sort_unstable_by_key(|s| s.start);
+        images.symbols.sort_unstable_by_key(|sym| sym.0);
         images
     }
 
     pub fn resolve<'a>(&'a self, addr: usize, symbol: Option<&'a CStr>) -> Option<Cow<'a, [u8]>> {
         let name = symbol.or_else(|| lookup(&self.symbols, addr))?.to_bytes();
         let stub = some_or_return!(name.strip_prefix(b"__device_stub__"), Some(name.into()));
-        Some(if stub.is_empty() || stub.starts_with(b"_") {
-            stub.into()
-        } else {
-            [b"_".as_slice(), stub].concat().into()
+        Some(match stub.first() {
+            None | Some(b'_') => stub.into(),
+            _ => [b"_".as_slice(), stub].concat().into(),
         })
     }
 }
@@ -195,16 +191,22 @@ mod tests {
     fn concatenated_fatbins_are_bounded() {
         let hdr = *b"\x50\xed\x55\xba\x01\0\x10\0\0\0\0\0\0\0\0\0";
         let mut data = hdr.repeat(2);
-        assert_eq!(fatbin(&data).len(), 32);
+        let at = |buf: &[u8], off, dst: &mut [u8; 16]| {
+            buf.get(off..off + 16).map(|src| dst.copy_from_slice(src))
+        };
+        let len = |buf: &[u8]| fatbin_len(buf.len(), |off, dst| at(buf, off, dst).is_some());
+        assert_eq!(len(&data), Some(32));
         data[24..].fill(255);
-        assert_eq!(fatbin(&data).len(), 0);
-        assert_eq!(fatbin(&data[..15]).len(), 0);
+        assert_eq!(len(&data), None);
+        assert_eq!(len(&data[..15]), Some(0));
     }
     #[test]
     fn readable_mapping_with_non_utf8_path() {
         let mut input = &b"1000-2000 r--p 00000000 00:01 42 /tmp/\xff\n\
                           2000-3000 r--p 00000000 00:01 43 /next\n"[..];
-        let (_, len) = maps::readable(0x1800, 1, |b| input.read(b).unwrap()).unwrap();
+        let (_, len) =
+            bpftime_attach_common::maps::readable(0x1800, 1, |buf| input.read(buf).unwrap())
+                .unwrap();
         assert_eq!(0x1800 + len, 0x2000);
     }
 }

@@ -1,7 +1,66 @@
 // SPDX-License-Identifier: MIT
 #![allow(unsafe_code)]
-use super::{patch::PatchError, patch::PatchError::*, *};
-use core::{mem::ManuallyDrop, ops::Deref, ops::DerefMut, slice::from_raw_parts as insns};
+use super::patch::{insn, Helpers, Insn, PatchError, PatchError::*};
+use core::{cell::UnsafeCell, ffi::*, mem::*, ops::*, ptr::NonNull, slice, sync::atomic::*};
+use Ordering::*;
+
+type Ptr = *mut c_void;
+type Backend = NonNull<c_void>;
+type OptPtr = Option<Backend>;
+type OptBuf = Option<NonNull<u8>>;
+type OptStr = Option<NonNull<c_char>>;
+type BoundsFn = Option<extern "C" fn(Ptr, u64, u64) -> bool>;
+// A C caller need not initialize the diagnostic slot before passing it in.
+type ErrOut<'a> = Option<&'a mut MaybeUninit<OptStr>>;
+type RetOut<'a> = Option<&'a mut u64>;
+pub type Entry = unsafe extern "C" fn(Ptr, usize) -> u64;
+type Resolve<T = u32> = Option<extern "C" fn(T) -> u64>;
+pub type Helper = extern "C" fn(u64, u64, u64, u64, u64) -> u64;
+pub type Lddw = (Resolve, Resolve, Resolve<u64>, Resolve, Resolve);
+
+#[cfg(all(not(test), not(feature = "std"), panic = "abort"))]
+#[panic_handler]
+fn panic(_info: &core::panic::PanicInfo) -> ! {
+    unsafe { __bpftime_nostd_panic_forbidden() }
+}
+
+// A slot stays reserved from before initialization until its last use.
+// The C owner publishes the handle and serializes destruction with all users.
+struct Slot<T>(AtomicBool, UnsafeCell<T>);
+// SAFETY: Only the successful claimant accesses storage. Release after the
+// last access pairs with the next claim, even when a backend fails to start.
+unsafe impl<T> Sync for Slot<T> {}
+// Skip busy slots with a relaxed read. Only the successful exchange
+// needs to acquire the previous owner's writes.
+fn claim<T>(pool: &'static [Slot<T>]) -> Option<(Claim, NonNull<T>)> {
+    pool.iter().find_map(|Slot(taken, storage)| {
+        (!taken.load(Relaxed) && !taken.swap(true, Acquire)).then_some(())?;
+        Some((Claim(taken), NonNull::new(storage.get())?))
+    })
+}
+struct Claim(&'static AtomicBool);
+impl Drop for Claim {
+    fn drop(&mut self) {
+        self.0.store(false, Release);
+    }
+}
+
+const UNINIT_VM: MaybeUninit<Vm> = MaybeUninit::uninit();
+static VMS: [Slot<MaybeUninit<Vm>>; 1024] =
+    [const { Slot(AtomicBool::new(false), UnsafeCell::new(UNINIT_VM)) }; 1024];
+// uBPF rejects counts >= UBPF_MAX_INSTS. Keep large copies off the host stack.
+const MAX_INSNS: usize = 65_535;
+const EMPTY: Insn = insn(0, 0, 0, 0);
+static LARGE: [Slot<[Insn; MAX_INSNS]>; 4] =
+    [const { Slot(AtomicBool::new(false), UnsafeCell::new([EMPTY; MAX_INSNS])) }; 4];
+
+// Keep dispatch data together ahead of the cold helper table.
+#[repr(C)]
+pub struct Vm {
+    raw: Backend,
+    helpers: Helpers,
+    slot: Claim,
+}
 
 // uBPF returns malloc-owned strings. Only an explicit char ** transfers ownership.
 #[repr(transparent)]
@@ -11,22 +70,27 @@ impl Drop for OwnedError {
         unsafe { free(self.0.as_ptr().cast()) }
     }
 }
+fn cstr(text: &CStr) -> NonNull<c_char> {
+    NonNull::from(text.to_bytes_with_nul()).cast()
+}
 
 extern "C" {
-    pub(super) fn free(p: Ptr);
-    fn ubpf_error(fmt: Str, ...) -> Option<NonNull<c_char>>;
+    #[cfg(all(not(test), not(feature = "std"), panic = "abort"))]
+    fn __bpftime_nostd_panic_forbidden() -> !;
+    pub(super) fn free(ptr: Ptr);
+    fn ubpf_error(fmt: NonNull<c_char>, ...) -> OptStr;
     fn ubpf_create() -> Option<Backend>;
     fn ubpf_destroy(vm: Backend);
     fn ubpf_toggle_bounds_check(vm: Backend, enabled: bool) -> bool;
-    fn ubpf_register_data_bounds_check(vm: Backend, ctx: Ptr, check: BoundsFn) -> i32;
+    fn ubpf_register_data_bounds_check(vm: Backend, ctx: Option<Backend>, check: BoundsFn) -> i32;
     fn ubpf_set_unwind_function_index(vm: Backend, idx: u32) -> i32;
-    fn ubpf_exec(vm: Backend, mem: Ptr, len: usize, out: NonNull<u64>) -> i32;
+    fn ubpf_exec(vm: Backend, mem: Option<Backend>, len: usize, out: &mut u64) -> i32;
     fn ubpf_unload_code(vm: Backend);
-    fn ubpf_register(vm: Backend, id: u32, name: Str, func: Ptr) -> i32;
-    fn ubpf_load(vm: Backend, code: *const Insn, len: u32, error: &mut Option<OwnedError>) -> i32;
+    fn ubpf_register(vm: Backend, id: u32, name: NonNull<c_char>, func: Helper) -> i32;
+    fn ubpf_load(vm: Backend, code: NonNull<Insn>, len: u32, err: &mut Option<OwnedError>) -> i32;
     fn ubpf_set_instruction_limit(vm: Backend, limit: u32, prev: Option<&mut u32>) -> i32;
     fn ubpf_set_jit_code_size(vm: Backend, size: usize) -> i32;
-    fn ubpf_compile(vm: Backend, error: &mut Option<OwnedError>) -> Option<Entry>;
+    fn ubpf_compile(vm: Backend, err: &mut Option<OwnedError>) -> Option<Entry>;
 }
 
 /// Owned slot-backed VM handle with the exact pointer layout of `*mut Vm`.
@@ -43,17 +107,21 @@ impl VmHandle {
         Some(Self(storage.cast()))
     }
 }
-static ERROR_LOG: AtomicPtr<()> = AtomicPtr::new(null_mut());
+static ERROR_LOG: AtomicUsize = AtomicUsize::new(0);
 /// Route uBPF diagnostics into a caller-supplied log sink (e.g. runtime's shared log ring).
 pub fn set_error_log(sink: fn(&[u8])) {
-    ERROR_LOG.store(sink as *mut (), Release);
+    ERROR_LOG.store(sink as usize, Release);
+}
+fn emit_log(bytes: Option<&[u8]>) {
+    // SAFETY: `set_error_log` only stores valid `fn(&[u8])` addresses (or initial 0).
+    let sink = unsafe { transmute::<usize, Option<fn(&[u8])>>(ERROR_LOG.load(Acquire)) };
+    if let Some((log, msg)) = sink.zip(bytes.filter(|buf| !buf.is_empty())) {
+        log(msg.trim_ascii_end());
+    }
 }
 #[no_mangle]
-unsafe extern "C" fn bpftime_ubpf_log(s: *const u8, n: usize) {
-    if let Some(f) = NonNull::new(ERROR_LOG.load(Acquire)).filter(|_| !s.is_null() && n != 0) {
-        let sink: fn(&[u8]) = unsafe { core::mem::transmute(f.as_ptr()) };
-        sink(unsafe { core::slice::from_raw_parts(s, n) }.trim_ascii_end());
-    }
+unsafe extern "C" fn bpftime_ubpf_log(msg: OptBuf, len: usize) {
+    emit_log(msg.map(|buf| unsafe { slice::from_raw_parts(buf.as_ptr(), len) }));
 }
 impl Deref for VmHandle {
     type Target = Vm;
@@ -69,67 +137,71 @@ impl DerefMut for VmHandle {
 impl Drop for VmHandle {
     fn drop(&mut self) {
         // Move ownership out and destroy the backend before the slot claim drops.
-        let vm = unsafe { self.0.read() };
-        unsafe { ubpf_destroy(vm.raw) };
+        unsafe { ubpf_destroy(self.0.read().raw) };
     }
 }
 
 /// # Safety: If non-null, `name` must point to a valid NUL-terminated C string.
 #[no_mangle]
-unsafe extern "C" fn ebpf_create(name: Str) -> *mut Vm {
-    let s = (!name.is_null()).then(|| unsafe { CStr::from_ptr(name) });
-    s.and_then(VmHandle::create)
-        .map_or(null_mut(), |h| ManuallyDrop::new(h).0.as_ptr())
+unsafe extern "C" fn ebpf_create(name: OptStr) -> Option<VmHandle> {
+    VmHandle::create(unsafe { CStr::from_ptr(name?.as_ptr()) })
 }
 /// # Safety: `vm` must be null or a live `ebpf_create` handle with no concurrent users.
 #[no_mangle]
-unsafe extern "C" fn ebpf_destroy(vm: *mut Vm) {
-    drop(NonNull::new(vm).map(VmHandle));
-}
+unsafe extern "C" fn ebpf_destroy(_vm: Option<VmHandle>) {}
 
 // Only an explicit char ** request requires a caller-owned, freeable copy.
-fn fail(out: ErrorOut, reason: Result<&str, PatchError>, rc: i32) -> i32 {
-    if let Some(out) = out {
-        let (fmt, text, pc) = match reason {
-            Ok(text) => (c"%.*s", text, 0),
-            Err(Invalid(pc, text)) => (c"%.*s at PC %zu", text, pc),
-            Err(MissingHelper(pc, id)) => {
-                let fmt = c"call to nonexistent function %u at PC %zu";
-                out.write(unsafe { ubpf_error(fmt.as_ptr(), id, pc) });
-                return rc;
-            }
-        };
-        // Use the backend's own malloc-owned diagnostics for load and patch errors.
-        out.write(unsafe { ubpf_error(fmt.as_ptr(), text.len() as i32, text.as_ptr(), pc) });
-    }
+fn fail(out: ErrOut, reason: Result<&str, PatchError>, rc: i32) -> i32 {
+    const MISSING: &CStr = c"call to nonexistent function %.*s at PC %zu";
+    let Some(slot) = out else { return rc };
+    let mut num = core::fmt::NumBuffer::new();
+    let (fmt, text, pc) = match reason {
+        Ok(text) => (c"%.*s", text, 0),
+        Err(Invalid(pc, text)) => (c"%.*s at PC %zu", text, pc),
+        Err(MissingHelper(pc, id)) => (MISSING, id.format_into(&mut num), pc),
+    };
+    // Use the backend's own malloc-owned diagnostics for load and patch errors.
+    slot.write(unsafe { ubpf_error(cstr(fmt), text.len() as i32, text.as_ptr(), pc) });
     rc
+}
+pub(super) fn load_bytes(vm: Option<&mut Vm>, bytes: Option<&[u8]>, out: ErrOut) -> i32 {
+    // The caller's bytecode need not be aligned for Insn; decode each 8-byte word safely.
+    match (vm, bytes.map(<[u8]>::as_chunks::<8>)) {
+        (None, _) => fail(out, Ok("VM instance is null"), -1),
+        (_, None) => fail(out, Ok("Null bytecode"), -1),
+        (Some(vm), Some((words, []))) => vm.load(words.iter().copied().map(Insn::from_bytes), out),
+        _ => fail(out, Ok("Length of code must be a multiple of 8"), -1),
+    }
 }
 /// # Safety: If non-null, `vm` is exclusively owned and `code` is readable for `len` bytes.
 #[no_mangle]
-pub(super) unsafe extern "C" fn ebpf_load(vm: *mut Vm, p: *const u8, len: u32, e: ErrorOut) -> i32 {
-    let err = match (vm.is_null(), p.is_null(), len as usize) {
-        (true, _, _) => "VM instance is null",
-        (_, true, _) => "Null bytecode",
-        (_, _, n) if !n.is_multiple_of(8) => "Length of code must be a multiple of 8",
-        _ => {
-            // The caller's bytecode need not be aligned for Insn; decode each 8-byte word safely.
-            let raw = unsafe { insns(p.cast(), len as usize / 8) };
-            return unsafe { &mut *vm }.load(raw.iter().copied().map(Insn::from_bytes), e);
-        }
-    };
-    fail(e, Ok(err), -1)
+unsafe extern "C" fn ebpf_load(vm: Option<&mut Vm>, code: OptBuf, len: u32, out: ErrOut) -> i32 {
+    let bytes = code.map(|ptr| unsafe { slice::from_raw_parts(ptr.as_ptr(), len as usize) });
+    load_bytes(vm, bytes, out)
 }
 /// # Safety: If non-null, `vm` must be valid, `out` writable, and `mem` valid for `len` bytes.
 #[no_mangle]
-unsafe extern "C" fn ebpf_exec(vm: *const Vm, mem: Ptr, len: usize, out: *mut u64) -> i32 {
-    unsafe { vm.as_ref().zip(NonNull::new(out)) }
-        .map_or(-1, |(v, o)| unsafe { ubpf_exec(v.raw, mem, len, o) })
+unsafe extern "C" fn ebpf_exec(vm: Option<&Vm>, mem: OptPtr, len: usize, out: RetOut) -> i32 {
+    Option::zip(vm, out).map_or(-1, |(vm, out)| unsafe { ubpf_exec(vm.raw, mem, len, out) })
 }
 /// # Safety: Disabling bounds checking requires verified bytecode before execution.
 #[no_mangle]
 unsafe extern "C" fn ebpf_toggle_bounds_check(vm: Option<&mut Vm>, enable: bool) -> bool {
-    vm.is_some_and(|v| unsafe { ubpf_toggle_bounds_check(v.raw, enable) })
+    vm.is_some_and(|vm| unsafe { ubpf_toggle_bounds_check(vm.raw, enable) })
 }
+
+type JitErr = Option<OwnedError>;
+fn retry_jit(mut run: impl FnMut(usize, &mut JitErr) -> Option<Entry>) -> Option<Entry> {
+    const TOO_SMALL: &CStr = c"Target buffer too small";
+    // Retry only the buffer-size diagnostic, from 64 KiB through 4 MiB.
+    (16..=22).find_map(|shift| {
+        let mut err = None;
+        let jit = run(1 << shift, &mut err);
+        let grow = err.is_some_and(|msg| (unsafe { CStr::from_ptr(msg.0.as_ptr()) }) == TOO_SMALL);
+        (jit.is_some() || shift == 22 || !grow).then_some(jit)
+    })?
+}
+
 impl Vm {
     pub const NAME: &'static CStr = c"ubpf";
     /// Map-value loads resolve the descriptor or index before adding
@@ -147,7 +219,7 @@ impl Vm {
     }
     pub fn register(&mut self, id: u32, name: &'static CStr, func: Helper) -> i32 {
         self.helpers.register(id).map_or(-1, |(slot, target)| {
-            let rc = unsafe { ubpf_register(self.raw, slot, name.as_ptr(), func as Ptr) };
+            let rc = unsafe { ubpf_register(self.raw, slot, cstr(name), func) };
             if rc == 0 {
                 *target = func as usize;
                 if name == c"bpf_tail_call" {
@@ -164,41 +236,39 @@ impl Vm {
     /// `check` may only return `true` for `[addr, addr + len)` ranges valid for reads
     /// and writes during `exec`; admitting arbitrary addresses disables bounds safety.
     pub unsafe fn set_data_bounds_check(&mut self, check: BoundsFn) -> i32 {
-        unsafe { ubpf_register_data_bounds_check(self.raw, null_mut(), check) }
+        unsafe { ubpf_register_data_bounds_check(self.raw, None, check) }
     }
     /// Execute loaded bytecode on the bounds-checked interpreter.
     pub fn exec(&self, mem: &mut [u8]) -> Result<u64, i32> {
         let mut out = 0;
-        let ptr = [null_mut(), mem.as_mut_ptr().cast()][usize::from(!mem.is_empty())];
-        let rc = unsafe { ubpf_exec(self.raw, ptr, mem.len(), NonNull::from(&mut out)) };
+        let ptr = (!mem.is_empty()).then(|| NonNull::from(&mut *mem).cast());
+        let rc = unsafe { ubpf_exec(self.raw, ptr, mem.len(), &mut out) };
         (rc == 0).then_some(out).ok_or(rc)
     }
-    pub(super) fn load<I: ExactSizeIterator<Item = Insn>>(&mut self, code: I, e: ErrorOut) -> i32 {
-        let n = code.len();
-        match n {
-            0 => return fail(e, Ok("Empty program"), -22),
-            n if n > MAX_INSNS => return fail(e, Ok("Too many instructions (max 65535)"), -1),
-            _ => {}
-        }
+    pub(super) fn load<I: ExactSizeIterator<Item = Insn>>(&mut self, code: I, out: ErrOut) -> i32 {
+        let count = code.len();
         // Keep the claim alive until uBPF has copied the patched instructions.
-        let mut large = (n > 256).then(|| claim(&LARGE));
-        let buf: &mut [Insn] = match &mut large {
-            None => &mut [EMPTY; 256],
-            Some(Some((_, storage))) => unsafe { storage.as_mut() },
-            Some(None) => return fail(e, Ok("No large program buffer available"), -1),
+        let (mut stack, mut held) = ([EMPTY; 256], None);
+        let buf: &mut [Insn] = match count {
+            0 => return fail(out, Ok("Empty program"), -22),
+            1..=256 => &mut stack,
+            257..=MAX_INSNS => match held.insert(claim(&LARGE)) {
+                Some((_, storage)) => unsafe { storage.as_mut() },
+                None => return fail(out, Ok("No large program buffer available"), -1),
+            },
+            _ => return fail(out, Ok("Too many instructions (max 65535)"), -1),
         };
-        let Some(words) = buf.get_mut(..n) else {
-            return -22;
-        };
-        words.iter_mut().zip(code).for_each(|(d, s)| *d = s);
-        if let Err(reason) = self.helpers.patch(words) {
-            return fail(e, Err(reason), -22);
-        }
-        let (mut err, bytes) = (None, size_of_val(words) as u32);
-        let rc = unsafe { ubpf_load(self.raw, words.as_ptr(), bytes, &mut err) };
-        e.zip(err)
-            .map(|(o, r)| o.write(Some(ManuallyDrop::new(r).0)));
-        rc
+        buf.get_mut(..count).map_or(-22, |words| {
+            words.iter_mut().zip(code).for_each(|(dst, src)| *dst = src);
+            if let Err(reason) = self.helpers.patch(words) {
+                return fail(out, Err(reason), -22);
+            }
+            let (mut err, bytes) = (None, size_of_val(words) as u32);
+            let rc = unsafe { ubpf_load(self.raw, NonNull::from(&*words).cast(), bytes, &mut err) };
+            out.zip(err)
+                .map(|(slot, msg)| slot.write(Some(ManuallyDrop::new(msg).0)));
+            rc
+        })
     }
     pub fn load_insns(&mut self, code: &[Insn]) -> i32 {
         self.load(code.iter().copied(), None)
@@ -210,17 +280,9 @@ impl Vm {
     /// Callers must serialize `compile` against other `compile`, `unload`, `register`,
     /// and JIT-execution calls, and verify bytecode before invoking the returned `Entry`.
     pub unsafe fn compile(&self) -> Option<Entry> {
-        // Retry only the buffer-size diagnostic, from 64 KiB through 4 MiB.
-        for shift in 16..=22 {
-            let mut err = None;
-            unsafe { ubpf_set_jit_code_size(self.raw, 1 << shift) };
-            let jit = unsafe { ubpf_compile(self.raw, &mut err) };
-            if jit.is_some() || shift == 22 {
-                return jit;
-            }
-            (unsafe { CStr::from_ptr(err?.0.as_ptr()) } == c"Target buffer too small")
-                .then_some(())?;
-        }
-        None
+        retry_jit(|size, err| unsafe {
+            ubpf_set_jit_code_size(self.raw, size);
+            ubpf_compile(self.raw, err)
+        })
     }
 }
