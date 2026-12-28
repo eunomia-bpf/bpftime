@@ -87,7 +87,7 @@ impl View {
         let per_thread = map.kind == PER_THREAD;
         self.imported = true;
         return_if!(!per_thread && cuInit(0) != 0, false);
-        let prev = output(|out| cuCtxGetCurrent(out)).unwrap_or(0);
+        let prev = output(cuCtxGetCurrent).unwrap_or(0);
         let _restore = OnDrop(|| _ = unsafe { cuCtxSetCurrent(prev) });
         let open =
             || output(|p| unsafe { cuIpcOpenMemHandle_v2(p, map.handle, 1) }).filter(|&p| p != 0);
@@ -99,7 +99,7 @@ impl View {
         if self.base == 0 {
             self.ctx = 0;
             let pref = preferred_device();
-            let count = output(|out| cuDeviceGetCount(out)).unwrap_or(0).max(1);
+            let count = output(cuDeviceGetCount).unwrap_or(0).max(1);
             let devs = pref
                 .into_iter()
                 .chain((0..count).filter(|&idx| Some(idx) != pref));
@@ -246,7 +246,7 @@ pub(crate) fn allocate(map: &mut Map) -> bool {
     let (token, size) = (map.token, map.stride * map.entries);
     return_if!(token == 0, false);
     let mut view = View::default();
-    view.ctx = output(|out| cuCtxGetCurrent(out)).unwrap_or(0);
+    view.ctx = output(cuCtxGetCurrent).unwrap_or(0);
     view.base = some_or_return!(output(|p| cuMemAlloc_v2(p, size)), false);
     let fail = unsafe { cuMemsetD8_v2(view.base, 0, size) } != 0
         || unsafe { cuIpcGetMemHandle(&mut map.handle, view.base) } != 0;
@@ -340,7 +340,7 @@ fn dev0() -> Option<i32> {
 
 // Lazily retain and bind the primary context of the preferred device when none is current.
 pub(crate) fn ensure_context() {
-    if output(|out| cuCtxGetCurrent(out)).unwrap_or(0) == 0 && cuInit(0) == 0 {
+    if output(cuCtxGetCurrent).unwrap_or(0) == 0 && cuInit(0) == 0 {
         if let Some((_, ctx)) = primary(preferred_device().unwrap_or(0)) {
             unsafe { cuCtxSetCurrent(ctx) };
         }
@@ -355,14 +355,14 @@ pub(crate) fn map_context() {
         *ctx = dev0()
             .and_then(|d| output(|o| cuCtxCreate_v2(o, 0, d)))
             .unwrap_or(0);
-    } else if output(|out| cuCtxGetCurrent(out)).is_some_and(|cur| cur != *ctx) {
+    } else if output(cuCtxGetCurrent).is_some_and(|cur| cur != *ctx) {
         unsafe { cuCtxPushCurrent_v2(*ctx) };
     }
 }
 
 // CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR (75) and MINOR (76).
 pub(crate) fn compute_capability() -> Option<i32> {
-    let dev = output(|out| cuCtxGetDevice(out)).or_else(dev0)?;
+    let dev = output(cuCtxGetDevice).or_else(dev0)?;
     let attr = |k| output(|o| cuDeviceGetAttribute(o, k, dev));
     Some(10 * attr(75)? + attr(76)?)
 }

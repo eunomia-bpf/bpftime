@@ -556,7 +556,7 @@ fn failures() {
                 assert_eq!(attach_link(2, ev, 0, None, 0), 2);
                 scan(ctx, 2);
                 assert!(!bpftime_program(ctx, 0).is_null() && warnings() == 1);
-                let _ = [ev, 2].map(|fd| bpftime_close(fd));
+                let _ = [ev, 2].map(bpftime_close);
                 assert_eq!(ctx_run(ctx, 5, -1), 0);
                 scan(ctx, 0);
                 assert_eq!(bpftime_attach_ctx_init_from_handlers(ctx, null_mut()), 0);
@@ -578,7 +578,7 @@ fn failures() {
                 assert_eq!(attach_link(2, e, p, None, 0), 2);
                 scan(ctx, 0);
                 assert_eq!(call(1, 2), 4);
-                let _ = [2, e, p].map(|fd| bpftime_close(fd));
+                let _ = [2, e, p].map(bpftime_close);
             }
             close_context(ctx);
             bpftime_destroy_global_shm();
