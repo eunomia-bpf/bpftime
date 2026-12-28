@@ -337,16 +337,7 @@ fn backing_paths() {
                 continue;
             }
             // Deny readlinkat in this child so the uprobe must use /proc/<pid>/maps.
-            let code = [
-                0x20u64,
-                (READLINKAT as u64) << 32 | 0x01000015,
-                0x0005000100000006,
-                0x7fff000000000006,
-            ];
-            let prog = [4, code.as_ptr() as u64];
-            let prctl = PRCTL;
-            assert_eq!(raw(prctl, 38, 1, 0, 0, 0, 0), 0);
-            assert_eq!(raw(prctl, 22, 2, prog.as_ptr() as i64, 0, 0, 0), 0);
+            deny_syscall(READLINKAT);
             let id = check(uprobe(&path, -1));
             assert!(handler_fields(id, 0, |slot| slot.label_cstr().to_bytes()
                 == name.as_bytes())
