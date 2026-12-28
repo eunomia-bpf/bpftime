@@ -1,27 +1,23 @@
 // SPDX-License-Identifier: MIT
 #![no_std]
+#![deny(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 #[cfg(feature = "bpftime_kernel_user_map")]
 use bpftime_kernel_user_map as _;
 
-use bpftime_runtime::{Addr as Ptr, Str as Args};
 use bpftime_runtime::{ACTIVE_PRELOAD_PID as ACTIVE, *};
-use core::ffi::{c_void, CStr};
-use core::ptr::{null_mut, NonNull};
 use core::sync::atomic::{Ordering::*, *};
 
 mod loader;
 use loader::*;
 
-static CTX: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
-
 fn filtered(deny: &[u8], allow: &[u8], argv: &[u8], exe: &[u8]) -> bool {
     let exe = exe.strip_suffix(b" (deleted)").unwrap_or(exe);
-    let names = [argv, exe].map(|s| s.rsplit(|&b| b == b'/').next().unwrap_or_default());
+    let names = [argv, exe].map(|it| it.rsplit(|&ch| ch == b'/').next().unwrap_or_default());
     let matches = |list: &[u8]| {
-        list.split(|&b| b == b',')
+        list.split(|&ch| ch == b',')
             .map(<[u8]>::trim_ascii)
-            .any(|t| !t.is_empty() && names.contains(&t))
+            .any(|tok| !tok.is_empty() && names.contains(&tok))
     };
     matches(deny) || !allow.is_empty() && !matches(allow)
 }
@@ -63,7 +59,9 @@ fn run(owner: u8, apply: impl FnOnce() -> i32) -> i32 {
     pthread_setcancelstate(cfg!(target_os = "linux") as i32, &mut old);
     let result = match cas(if owner == STARTING { IDLE } else { READY }, owner) {
         Ok(prev) => {
-            (prev == IDLE).then(|| OWNER.store(getpid(), Release));
+            if prev == IDLE {
+                OWNER.store(getpid(), Release);
+            }
             // Exit can take the session between the claim and publication.
             let ok = STATE.load(Acquire) == owner;
             let rc = if ok { apply() } else { INVALID };

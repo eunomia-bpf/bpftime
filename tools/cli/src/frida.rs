@@ -7,24 +7,6 @@ use bpftimetool::ffi::{frida_inject, frida_with};
 #[path = "static_loader.rs"]
 pub mod static_loader;
 
-// Dispatch `run` onto Frida's GLib main thread so ptrace ownership stays on one thread.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub(crate) fn on_main_thread<T: Send + 'static>(run: impl FnOnce() -> T + Send + 'static) -> T {
-    static JOB: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> = std::sync::Mutex::new(None);
-    extern "C" fn invoke(_: bpftimetool::ffi::Ptr) -> i32 {
-        if let Some(job) = JOB.lock().unwrap().take() {
-            job();
-        }
-        0
-    }
-    frida_with(|| {
-        let (tx, rx) = std::sync::mpsc::channel();
-        *JOB.lock().unwrap() = Some(Box::new(move || _ = tx.send(run())));
-        bpftimetool::ffi::frida_invoke(invoke);
-        rx.recv().unwrap()
-    })
-}
-
 #[cfg(target_os = "linux")]
 pub(crate) fn bootstrap_bytes() -> &'static [u8] {
     include_bytes!(env!("BPFTIME_FRIDA_BOOTSTRAP"))
@@ -40,39 +22,38 @@ fn wait_thread(pid: i32) -> i32 {
         "aarch64" => &[73, 72, 101, 115, 22, 242, 260, 133, 441],
         _ => return pid,
     };
-    let hit = |(tid, l): (i32, Vec<u8>)| {
-        let w = std::str::from_utf8(&l).ok()?.split_whitespace().next()?;
-        blk.contains(&w.parse().ok()?).then_some(tid)
+    let hit = |(tid, line): (i32, Vec<u8>)| {
+        let word = std::str::from_utf8(&line).ok()?.split_whitespace().next()?;
+        blk.contains(&word.parse().ok()?).then_some(tid)
     };
-    proc_ids(format!("/proc/{pid}/task"), "syscall")
-        .find_map(hit)
-        .unwrap_or(pid)
+    let mut tasks = proc_ids(format!("/proc/{pid}/task"), "syscall");
+    tasks.find_map(hit).unwrap_or(pid)
 }
 
-pub(crate) fn attach(pid: i32, path: &Path, arg: &OsStr) -> CliResult<()> {
+pub(crate) fn attach(pid: i32, path: &Path, arg: impl AsRef<OsStr>) -> CliResult<()> {
     log!(LOG_INFO, "Injecting to {pid}");
-    let b = path.as_os_str().as_bytes();
+    let (bytes, arg) = (path.as_os_str().as_bytes(), arg.as_ref());
     let res = frida_with(|| {
         #[cfg(target_os = "linux")]
         {
-            let h = format!("{}:", b.len());
-            let req = CString::new([h.as_bytes(), b, arg.as_bytes()].concat()).unwrap();
-            let (tid, bs) = (wait_thread(pid), bootstrap_bytes());
-            let go = |id| frida_inject(id, bs, &req, false);
-            match go(tid) {
-                Err(_) if tid != pid && kill_pid(pid, 0) == 0 => go(pid),
-                r => r,
+            let hdr = format!("{}:", bytes.len());
+            let req = CString::new([hdr.as_bytes(), bytes, arg.as_bytes()].concat()).unwrap();
+            let (tid, blob) = (wait_thread(pid), bootstrap_bytes());
+            let inject = |target| frida_inject(target, blob, &req, false);
+            match inject(tid) {
+                Err(_) if tid != pid && kill_pid(pid, 0) == 0 => inject(pid),
+                outcome => outcome,
             }
         }
         #[cfg(target_os = "macos")]
         frida_inject(
             pid,
-            CString::new(b).unwrap().to_bytes_with_nul(),
+            CString::new(bytes).unwrap().to_bytes_with_nul(),
             &CString::new(arg.as_bytes()).unwrap(),
             false,
         )
     });
-    let id = res.map_err(|e| format!("Failed to inject: {e}"))?;
+    let id = res.map_err(|err| format!("Failed to inject: {err}"))?;
     log!(LOG_INFO, "Successfully injected. ID: {id}");
     Ok(())
 }
