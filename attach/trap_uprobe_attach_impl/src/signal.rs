@@ -86,7 +86,9 @@ fn return_slot(regs: &mut arch::Gprs) -> Option<&mut u64> {
     #[cfg(target_arch = "x86_64")]
     {
         let slot = regs[arch::SP] as *mut u64;
-        slot.is_aligned().then(|| unsafe { slot.as_mut() }).flatten()
+        slot.is_aligned()
+            .then(|| unsafe { slot.as_mut() })
+            .flatten()
     }
     #[cfg(not(target_arch = "x86_64"))]
     Some(&mut regs[arch::RA])

@@ -19,9 +19,9 @@
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
+use bpftime_runtime::linux::{proc_file, proc_ids, proc_read, same_uid};
 use bpftime_runtime::sys::abi::{F_ADD_SEALS, MFD_CLOEXEC, POLLIN};
 use bpftime_runtime::sys::{EFAULT, EINVAL, ENOSPC, EOPNOTSUPP};
-use bpftime_runtime::linux::{proc_file, proc_ids, proc_read, same_uid};
 use bpftime_runtime::{btf::ITER_TASK, linux, maps, *};
 use core::ffi::CStr;
 use core::mem::offset_of;

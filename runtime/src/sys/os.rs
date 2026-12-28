@@ -95,7 +95,11 @@ pub(crate) unsafe fn probe_copy(pid: i32, dst: usize, src: usize, size: usize, w
         let target = if pid == 0 { local_pid() } else { pid };
         unsafe { transfer(target, &[[loc, size]], [rem, size], write) == size }
     };
-    if ok { 0 } else { -EFAULT }
+    if ok {
+        0
+    } else {
+        -EFAULT
+    }
 }
 
 // Linux vDSO functions [clock_gettime, getcpu] return negative errors directly.
@@ -105,7 +109,10 @@ pub(crate) static VDSO: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 pub fn cpu() -> (i32, u32) {
     let (mut cpu_id, mut node) = (0u32, 0u32);
     type GetCpu = unsafe extern "C" fn(&mut u32, &mut u32, usize) -> i32;
-    let (cpu_ptr, node_ptr) = (core::ptr::from_mut(&mut cpu_id), core::ptr::from_mut(&mut node));
+    let (cpu_ptr, node_ptr) = (
+        core::ptr::from_mut(&mut cpu_id),
+        core::ptr::from_mut(&mut node),
+    );
     // SAFETY: `VDSO[1]` was populated at startup from the kernel vDSO `__vdso_getcpu`.
     let rc = match VDSO[1].load(Relaxed) {
         0 => unsafe { crate::sys!(SYS_GETCPU, cpu_ptr, node_ptr) as i32 },

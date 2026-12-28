@@ -4,9 +4,7 @@
 //! register conversion, and blocked-thread wall-clock frame recovery.
 
 use super::*;
-pub(super) use bpftime_runtime::linux::{
-    proc_file, proc_ids as ids, proc_read as read, same_uid,
-};
+pub(super) use bpftime_runtime::linux::{proc_file, proc_ids as ids, proc_read as read, same_uid};
 use bpftime_runtime::{linux::vm_read as copy, maps, maps::number};
 
 pub(super) const MASK: u64 = if X86 { 0xff0fff } else { (1 << 33) - 1 };

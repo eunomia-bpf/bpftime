@@ -130,9 +130,13 @@ extern "C" {
 pub unsafe fn flush_icache(addr: usize, len: usize) {
     let _end = some_or_return!(addr.checked_add(len));
     #[cfg(target_arch = "aarch64")]
-    unsafe { __clear_cache(addr, _end) };
+    unsafe {
+        __clear_cache(addr, _end)
+    };
     #[cfg(target_arch = "riscv64")]
-    unsafe { __riscv_flush_icache(addr, _end, 0) };
+    unsafe {
+        __riscv_flush_icache(addr, _end, 0)
+    };
 }
 
 #[repr(transparent)]
@@ -311,10 +315,22 @@ pub fn with_sealed_map<R>(fd: i32, max: usize, visit: impl FnOnce(&[u8]) -> R) -
 fn proc_path<'a>(pid: i32, tid: i32, name: &CStr, buf: &'a mut [u8; 64]) -> Option<&'a CStr> {
     let (mut pid_buf, mut tid_buf) = (core::fmt::NumBuffer::new(), core::fmt::NumBuffer::new());
     let pid_bytes = pid.format_into(&mut pid_buf).as_bytes();
-    let task = (tid > 0).then(|| [b"/task/".as_slice(), tid.format_into(&mut tid_buf).as_bytes()]);
+    let task = (tid > 0).then(|| {
+        [
+            b"/task/".as_slice(),
+            tid.format_into(&mut tid_buf).as_bytes(),
+        ]
+    });
     let [dir, tid_bytes] = task.unwrap_or_default();
     let mut len = 0;
-    for part in [b"/proc/".as_slice(), pid_bytes, dir, tid_bytes, b"/", name.to_bytes()] {
+    for part in [
+        b"/proc/".as_slice(),
+        pid_bytes,
+        dir,
+        tid_bytes,
+        b"/",
+        name.to_bytes(),
+    ] {
         buf.get_mut(len..len + part.len())?.copy_from_slice(part);
         len += part.len();
     }
@@ -359,7 +375,9 @@ pub(crate) fn vdso() -> [usize; 2] {
         let hdr: &[u8; 64] = view(base, 64).first_chunk()?;
         return_if!(!hdr.starts_with(b"\x7fELF") || hdr[54..56] != [56, 0], None);
         let ph_bytes = u16::from_le_bytes([hdr[56], hdr[57]]) as usize * 56;
-        let phdrs = view(base.wrapping_add(at64(hdr, 32)?), ph_bytes).as_chunks::<56>().0;
+        let phdrs = view(base.wrapping_add(at64(hdr, 32)?), ph_bytes)
+            .as_chunks::<56>()
+            .0;
         let is_load = |ph: &&[u8; 56]| at32(*ph, 0) == Some(1) && at64(*ph, 8) == Some(0);
         let load = phdrs.iter().find(is_load)?;
         let dyn_ph = phdrs.iter().find(|ph| at32(*ph, 0) == Some(2))?;

@@ -18,11 +18,20 @@ fn pack(lo: u32, hi: u32) -> u64 {
     u64::from(lo) | (u64::from(hi) << 32)
 }
 fn retry_eagain(cmd: usize, mut step: impl FnMut() -> i32) -> i32 {
-    let tries = if matches!(cmd, 0 | 5 | 13 | 14 | 18) { 5 } else { 1 };
-    (0..tries).map(|_| step()).find(|&ret| ret != -11).unwrap_or(-11)
+    let tries = if matches!(cmd, 0 | 5 | 13 | 14 | 18) {
+        5
+    } else {
+        1
+    };
+    (0..tries)
+        .map(|_| step())
+        .find(|&ret| ret != -11)
+        .unwrap_or(-11)
 }
 unsafe fn bpf_call(cmd: usize, attr: &mut [u64]) -> i32 {
-    retry_eagain(cmd, || unsafe { sys!(SYS_BPF, cmd, attr.as_mut_ptr(), size_of_val(attr)) as i32 })
+    retry_eagain(cmd, || unsafe {
+        sys!(SYS_BPF, cmd, attr.as_mut_ptr(), size_of_val(attr)) as i32
+    })
 }
 unsafe fn bpf_fd(cmd: usize, attr: &mut [u64]) -> Result<Fd, i32> {
     let fd = unsafe { bpf_call(cmd, attr) };
@@ -417,7 +426,11 @@ impl MapBackend for KernelMaps {
                 (4, key_addr.unwrap_or(0), out.as_mut_ptr() as u64, 0)
             }
             MapOp::Update(val, flags) => {
-                let need = if ty == PERCPU { ent.width } else { elem as usize };
+                let need = if ty == PERCPU {
+                    ent.width
+                } else {
+                    elem as usize
+                };
                 let src = val.filter(|buf| buf.len() >= need).ok_or(EINV)?.as_ptr();
                 (2, key_addr.ok_or(EINV)?, src as u64, flags)
             }
@@ -458,7 +471,9 @@ impl MapBackend for KernelMaps {
         (ret >= 0).then_some(attr[0] >> 32).ok_or(ret)
     }
     fn prog_id(&self, fd: i32) -> Result<i32, i64> {
-        obj_info::<4>(fd).map(|info| info[1] as i32).map_err(i64::from)
+        obj_info::<4>(fd)
+            .map(|info| info[1] as i32)
+            .map_err(i64::from)
     }
     fn prog_fd(&self, id: u32) -> i64 {
         i64::from(unsafe { bpf_call(13, &mut [u64::from(id), 0]) })

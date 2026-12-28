@@ -161,7 +161,10 @@ impl<T> Drop for Table<T> {
 impl<T> Table<T> {
     const EMPTY: Self = Self(None, 0, 0, PhantomData);
     fn base(&self) -> ptr::NonNull<T> {
-        let raw = self.0.as_ref().and_then(|reg| ptr::NonNull::new(reg.as_ptr()));
+        let raw = self
+            .0
+            .as_ref()
+            .and_then(|reg| ptr::NonNull::new(reg.as_ptr()));
         raw.map_or(ptr::NonNull::dangling(), ptr::NonNull::cast)
     }
     fn items_mut(&mut self) -> &mut [T] {
