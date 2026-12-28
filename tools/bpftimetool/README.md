@@ -137,10 +137,11 @@ To remove a single program instead, pass its id (see `bpftimetool export`):
 bpftimetool remove --prog 4
 ```
 
-This also removes the program's links and the perf events they attach to; maps
-stay. Program ids are the loader's file descriptors, so it refuses while a
-bpftime loader is still running. Agents that already attached the program keep
-running it until they restart.
+This also removes the program's links. Independently owned perf events and maps
+stay available until their own handles or the entire session are removed.
+Program ids are the loader's file descriptors, so it refuses while a bpftime
+loader is still running. Agents that already attached the program keep running
+it until they restart.
 
 ## Round-trip example
 

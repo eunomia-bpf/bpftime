@@ -272,9 +272,6 @@ impl Mapped {
         let h = unsafe { &*self.slot(fd) };
         self.dispose(h);
         return_if!(!cascade);
-        if h.kind == 2 && is_perf_event(h.id) {
-            unpublish(h.id, true, None)
-        }
         return_if!(!matches!(h.kind, 3 | 4));
         let program = h.kind == 3;
         let target = |l: &&Handler| (if program { l.ty } else { l.id }) == fd;
