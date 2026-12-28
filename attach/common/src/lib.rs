@@ -25,7 +25,7 @@ pub mod elf {
     pub struct Module {
         pub bias: usize,
         pub name: Str,
-        pub headers: *const Phdr,
+        pub headers: Option<core::ptr::NonNull<Phdr>>,
         pub count: u16,
     }
 
@@ -58,16 +58,16 @@ pub mod uprobe {
 /// Long mode has the same displacement widths with 32-bit addresses.
 #[cfg(target_arch = "x86_64")]
 #[inline]
-pub fn modrm_end(code: &[u8], i: usize) -> Option<usize> {
-    let m = *code.get(i)?;
-    let mode = m >> 6;
-    let sib = mode != 3 && m & 7 == 4;
-    let base = if sib { *code.get(i + 1)? } else { m } & 7;
+pub fn modrm_end(code: &[u8], offset: usize) -> Option<usize> {
+    let modrm = *code.get(offset)?;
+    let mode = modrm >> 6;
+    let sib = mode != 3 && modrm & 7 == 4;
+    let base = if sib { *code.get(offset + 1)? } else { modrm } & 7;
     let disp = match (mode, base) {
         (0, 5) | (2, _) => 4,
         (1, _) => 1,
         _ => 0,
     };
-    let end = i + 1 + usize::from(sib) + disp;
+    let end = offset + 1 + usize::from(sib) + disp;
     (end <= code.len()).then_some(end)
 }

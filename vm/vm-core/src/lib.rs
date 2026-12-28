@@ -4,90 +4,15 @@
 #![no_std]
 // The opaque handle contract applies to the complete native interface.
 #![allow(clippy::missing_safety_doc)]
-#![deny(clippy::unwrap_used, clippy::expect_used)]
-
-use core::{
-    cell::UnsafeCell,
-    ffi::{c_char, c_void, CStr},
-    mem::MaybeUninit,
-    ptr::{null_mut, NonNull},
-    sync::atomic::{AtomicBool, AtomicPtr, Ordering::*},
-};
+#![deny(clippy::unwrap_used, clippy::expect_used, unsafe_code)]
 
 #[cfg(any(feature = "std", panic = "unwind"))]
 extern crate std;
 
-#[cfg(all(not(test), not(feature = "std"), panic = "abort"))]
-#[panic_handler]
-#[allow(unsafe_code)]
-fn panic(_info: &core::panic::PanicInfo) -> ! {
-    extern "C" {
-        fn __bpftime_nostd_panic_forbidden() -> !;
-    }
-
-    unsafe { __bpftime_nostd_panic_forbidden() }
-}
 mod patch;
 mod ubpf;
-use patch::Helpers;
 pub use patch::{insn, Insn};
 pub use ubpf::*;
-
-type Ptr = *mut c_void;
-type Str = *const c_char;
-type Backend = NonNull<c_void>;
-type BoundsFn = Option<extern "C" fn(Ptr, u64, u64) -> bool>;
-// A C caller need not initialize the diagnostic slot before passing it in.
-type ErrorOut<'a> = Option<&'a mut MaybeUninit<Option<NonNull<c_char>>>>;
-pub type Entry = unsafe extern "C" fn(Ptr, usize) -> u64;
-type Resolve<T = u32> = Option<extern "C" fn(T) -> u64>;
-pub type Helper = extern "C" fn(u64, u64, u64, u64, u64) -> u64;
-pub type Lddw = (Resolve, Resolve, Resolve<u64>, Resolve, Resolve);
-
-// A slot stays reserved from before initialization until its last use.
-// The C owner publishes the handle and serializes destruction with all users.
-struct Slot<T>(AtomicBool, UnsafeCell<T>);
-// SAFETY: Only the successful claimant accesses storage. Release after the
-// last access pairs with the next claim, even when a backend fails to start.
-#[allow(unsafe_code)]
-unsafe impl<T> Sync for Slot<T> {}
-
-// Skip busy slots with a relaxed read. Only the successful exchange
-// needs to acquire the previous owner's writes.
-fn claim<T>(pool: &'static [Slot<T>]) -> Option<(Claim, NonNull<T>)> {
-    pool.iter().find_map(|Slot(taken, storage)| {
-        (!taken.load(Relaxed)).then_some(())?;
-        taken.compare_exchange(false, true, Acquire, Relaxed).ok()?;
-        Some((Claim(taken), NonNull::new(storage.get())?))
-    })
-}
-struct Claim(&'static AtomicBool);
-impl Drop for Claim {
-    fn drop(&mut self) {
-        self.0.store(false, Release);
-    }
-}
-
-static VMS: [Slot<MaybeUninit<Vm>>; 1024] = [const {
-    Slot(
-        AtomicBool::new(false),
-        UnsafeCell::new(MaybeUninit::uninit()),
-    )
-}; 1024];
-
-// uBPF rejects counts >= UBPF_MAX_INSTS. Keep large copies off the host stack.
-const MAX_INSNS: usize = 65_535;
-const EMPTY: Insn = insn(0, 0, 0, 0);
-static LARGE: [Slot<[Insn; MAX_INSNS]>; 4] =
-    [const { Slot(AtomicBool::new(false), UnsafeCell::new([EMPTY; MAX_INSNS])) }; 4];
-
-// Keep dispatch data together ahead of the cold helper table.
-#[repr(C)]
-pub struct Vm {
-    raw: Backend,
-    helpers: Helpers,
-    slot: Claim,
-}
 
 #[cfg(all(test, feature = "native-tests"))]
 fn with_vm(run: impl FnOnce(&mut Vm)) {
@@ -98,9 +23,12 @@ fn with_vm(run: impl FnOnce(&mut Vm)) {
 #[allow(unsafe_code)]
 mod tests {
     extern crate std;
+    use super::ubpf::{free, load_bytes};
     use super::*;
+    use core::{ffi::CStr, mem::MaybeUninit, ptr::null_mut, sync::atomic::*};
     use std::io::{self, Read};
     use std::os::fd::{AsFd, AsRawFd};
+    use Ordering::*;
 
     extern "C" {
         fn dup2(old: i32, new: i32) -> i32;
@@ -164,18 +92,16 @@ mod tests {
         for jump in [insn(0x05, 0, -2, 0), insn(0x06, 0, 0, -2)] {
             let (mut reader, writer) = io::pipe()?;
             let saved = io::stderr().as_fd().try_clone_to_owned()?;
-            unsafe {
-                assert_eq!(dup2(writer.as_raw_fd(), 2), 2);
-                let outcome = std::panic::catch_unwind(|| {
-                    with_vm(|vm| {
-                        assert_eq!(vm.load_insns(&[insn(0x07, 0, 0, 1), jump, EXIT]), 0);
-                        assert!(vm.exec(&mut []).is_err());
-                    })
-                });
-                assert_eq!(dup2(saved.as_raw_fd(), 2), 2);
-                if let Err(err) = outcome {
-                    std::panic::resume_unwind(err)
-                }
+            assert_eq!(unsafe { dup2(writer.as_raw_fd(), 2) }, 2);
+            let outcome = std::panic::catch_unwind(|| {
+                with_vm(|vm| {
+                    assert_eq!(vm.load_insns(&[insn(0x07, 0, 0, 1), jump, EXIT]), 0);
+                    assert!(vm.exec(&mut []).is_err());
+                })
+            });
+            assert_eq!(unsafe { dup2(saved.as_raw_fd(), 2) }, 2);
+            if let Err(err) = outcome {
+                std::panic::resume_unwind(err)
             }
             drop(writer);
             assert_eq!(reader.read(&mut [0])?, 0);
@@ -224,7 +150,7 @@ mod tests {
         with_vm(|vm| {
             let code = [insn(0x85, 0, 0, 64), EXIT];
             assert!(vm.load(code.iter().copied(), Some(&mut first)) < 0);
-            assert!(unsafe { ebpf_load(vm, core::ptr::null(), 0, Some(&mut second)) } < 0);
+            assert!(load_bytes(Some(vm), None, Some(&mut second)) < 0);
             register_helper(vm, 64);
             assert_eq!(vm.load_insns(&code), 0);
             assert_eq!(code[0].imm, 64);
