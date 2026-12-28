@@ -20,7 +20,7 @@ fn caller(mut prefix: Vec<u64>, pa: i32, relocation: Option<i32>) -> i32 {
 
 fn session(jit: bool) -> Session {
     let session = Session::new("");
-    unsafe { (*bpftime_config()).jit_enabled = jit };
+    unsafe { (*config_ptr()).jit_enabled = jit };
     session
 }
 
@@ -90,18 +90,12 @@ fn bounded_entry_alias_and_replacement_contexts() {
         let mut ctx = Box::new([0x11111111u32, 0x22222222]);
         assert_eq!(c.run(alias, &mut *ctx), expected);
     }
+    drop(c);
     let code = [ins(0x79, 0, 1, 248, 0), ins(0x62, 1, 0, 0, 0x1357), EXIT];
     put(pa, 0, prog(c"large", 7, &code));
     for jit in [false, true] {
-        unsafe {
-            let config = bpftime_config();
-            (*config).jit_enabled = jit;
-            let p = c.program(entry);
-            assert_eq!(bpftime_rs_prog_unload(p, false), 0);
-            let name = (*config).vm_name.as_ptr();
-            let vm = if jit { name } else { null() };
-            assert_eq!(bpftime_rs_load(p, false, vm), 0);
-        }
+        unsafe { (*config_ptr()).jit_enabled = jit };
+        let c = Collector::default();
         let mut large = [0u64; 32];
         large[31] = 0x12345678;
         assert_eq!((c.run(entry, &mut large), large[0]), (0x12345678, 0x1357));
@@ -174,7 +168,7 @@ fn kernel_target() {
     let _session = session(false);
     let pa = map(3, 10);
     put(pa, 0, target.as_raw_fd());
-    assert!(unsafe { (*bpftime_config()).enable_kernel_helper_group });
+    assert!(with_config(|cfg| cfg.enable_kernel_helper_group));
     let mut code = pair(-64, -60);
     code.extend([copy(1, 10), add(1, -64)]);
     let entry = caller(code, pa, None);

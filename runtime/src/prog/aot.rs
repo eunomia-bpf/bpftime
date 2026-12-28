@@ -1,109 +1,106 @@
 // SPDX-License-Identifier: MIT
-#![allow(unsafe_code)]
+#![forbid(unsafe_code)]
 use super::vm::{program_error, ProgState};
-use crate::*;
+#[cfg(target_os = "linux")]
+use crate::linux::MappedRegion;
+use crate::sys::Input;
 use bpftime_vm::Vm;
 
-/// Owned AOT code mapping with the exact `(void *, size_t)` C layout; all-zero is empty.
-#[repr(C)]
-pub struct AotMap(Ptr, #[allow(dead_code)] usize);
-pub(crate) const EMPTY_AOT: AotMap = AotMap(null_mut(), 0);
-
+// Platform-specific backing allocation for relocated AOT executable text.
 #[cfg(target_os = "linux")]
-impl Drop for AotMap {
-    fn drop(&mut self) {
-        let _ = unsafe { crate::linux::MappedRegion::take(&mut self.0, &mut self.1) };
-    }
-}
+pub(super) type AotMap = crate::linux::MappedRegion;
+#[cfg(not(target_os = "linux"))]
+pub(super) type AotMap = ();
 
 // Slots are never reused. Replacing a helper invalidates its old slot.
-pub(crate) fn signal_safe(p: &ProgState, vm: &Vm, ok: fn(u32, *const c_void) -> bool) -> bool {
+pub(crate) fn signal_safe(prog: &ProgState, vm: &Vm, ok: fn(u32, usize) -> bool) -> bool {
     // The bit above the slots marks the map-value callback, unsafe in a signal handler.
     let slots = vm.helper_slots();
-    let good = |(i, &(id, a)): (usize, &(Option<u32>, usize))| {
-        p.aot_mask & (1 << i) == 0 || id.is_some_and(|n| ok(n, a as Ptr))
+    let good = |(idx, &(id, addr)): (usize, &(Option<u32>, usize))| {
+        prog.aot_mask & (1 << idx) == 0 || id.is_some_and(|num| ok(num, addr))
     };
-    !p.aot_map.0.is_null() && p.aot_mask >> slots.len() == 0 && slots.iter().enumerate().all(good)
+    prog.aot_map.is_some()
+        && prog.aot_mask >> slots.len() == 0
+        && slots.iter().enumerate().all(good)
 }
 
 #[cfg(target_os = "linux")]
-fn load(p: &mut ProgState, data: Key, len: usize) -> Option<usize> {
+fn load(prog: &mut ProgState, input: Input<'_>) -> Option<usize> {
     use crate::elf::Object;
-    use crate::linux::{flush_icache, mprotect, MappedRegion as Map};
-    use core::slice;
     const RISCV: bool = cfg!(target_arch = "riscv64");
     const VENEER: usize = if RISCV { 24 } else { 16 };
-    fn at<const N: usize>(b: &mut [u8], o: usize) -> Option<&mut [u8; N]> {
-        b.get_mut(o..)?.first_chunk_mut()
+    fn at<const N: usize>(buf: &mut [u8], off: usize) -> Option<&mut [u8; N]> {
+        buf.get_mut(off..)?.first_chunk_mut()
     }
-    let slice = |m: &mut Map, n| unsafe { slice::from_raw_parts_mut(m.as_ptr(), n) };
 
     // Invalidate the entry on failure, but keep the old mapping alive through the copy.
-    p.aot_mask = 0;
-    let _prev = core::mem::replace(&mut p.aot_map, EMPTY_AOT);
-    let vm = p.vm.as_deref()?;
-    let bad = data.is_null() || !(64..=isize::MAX as usize).contains(&len);
-    return_if!(bad, None);
+    prog.aot_mask = 0;
+    let _prev = prog.aot_map.take();
+    let vm = prog.vm.as_deref()?;
+    let len = input.len();
+    return_if!(!(64..=isize::MAX as usize).contains(&len), None);
     // Never re-read shared bytes after checking their structure.
-    let mut copy_map = Map::writable(len).ok()?;
-    let input = slice(&mut copy_map, len);
-    unsafe { crate::sys::atomic_load_bytes(data, input.as_mut_ptr(), len) };
-    let obj = Object::parse(input)?;
-
-    let mut next = obj.text.len().checked_next_multiple_of(8)?;
-    // Validate and apply each relocation just once, including on branch targets.
-    let size = next.checked_add(obj.veneers().checked_mul(VENEER)?)?;
-    return_if!(size > isize::MAX as usize, None);
-    let mut region = Map::writable(size).ok()?;
-    // Only this private mapping is writable, and only until publication.
-    let bytes = slice(&mut region, size);
-    bytes.get_mut(..obj.text.len())?.copy_from_slice(obj.text);
-    let mut mask = 0u64;
-    let offset = obj.relocate(|off, id, branch| {
-        let (slot, addr) = vm.helper(id)?;
-        mask |= 1 << slot;
-        let mut dest = off;
-        if branch {
-            let delta = next.checked_sub(off)?;
-            if RISCV {
-                return_if!(delta >= 0x7fff_f800, None);
-                // auipc t0,0; ld t0,16(t0); jr t0; nop; destination
-                *at(bytes, next)? = 0x0000_0013_0002_8067_0102_b283_0000_0297u128.to_le_bytes();
-                let pair = at(bytes, off)?;
-                let imm = ((delta as u64 + 0x800) & !0xfff) | ((delta as u64) << 52);
-                *pair = (u64::from_le_bytes(*pair) | imm).to_le_bytes();
-            } else {
-                // AArch64 B/BL has a 26-bit word displacement.
-                return_if!(delta >= 1 << 27, None);
-                *at(bytes, next)? = 0xd61f0200_58000050u64.to_le_bytes();
-                let insn = at(bytes, off)?;
-                *insn = (u32::from_le_bytes(*insn) | (delta >> 2) as u32).to_le_bytes();
-            }
-            next += VENEER;
-            dest = next - 8;
-        }
-        *at(bytes, dest)? = (addr as u64).to_le_bytes();
-        Some(())
-    })?;
-    let start = region.as_ptr();
-    // Flush icache and drop write access (PROT_READ | PROT_EXEC) before publication.
-    unsafe { flush_icache(start as usize, size) };
-    return_if!(unsafe { mprotect(start.cast(), size, 5) } != 0, None);
-    (p.aot_map, p.aot_mask) = (AotMap(region.leak() as Ptr, size), mask);
-    Some(start.wrapping_add(offset) as usize)
+    let loaded = crate::linux::with_anon(len, |copy| {
+        input.read(0, copy);
+        let obj = Object::parse(copy)?;
+        let mut next = obj.text.len().checked_next_multiple_of(8)?;
+        // Validate and apply each relocation just once, including on branch targets.
+        let size = next.checked_add(obj.veneers().checked_mul(VENEER)?)?;
+        let mut mask = 0u64;
+        // Only this private mapping is writable, and only until publication.
+        let (region, entry) = MappedRegion::build_exec(size, |bytes| {
+            bytes.get_mut(..obj.text.len())?.copy_from_slice(obj.text);
+            obj.relocate(|off, id, branch| {
+                let (slot, addr) = vm.helper(id)?;
+                mask |= 1 << slot;
+                let mut dest = off;
+                if branch {
+                    let delta = next.checked_sub(off)?;
+                    if RISCV {
+                        return_if!(delta >= 0x7fff_f800, None);
+                        // auipc t0,0; ld t0,16(t0); jr t0; nop; destination
+                        *at(bytes, next)? =
+                            0x0000_0013_0002_8067_0102_b283_0000_0297u128.to_le_bytes();
+                        let pair = at(bytes, off)?;
+                        let imm = ((delta as u64 + 0x800) & !0xfff) | ((delta as u64) << 52);
+                        *pair = (u64::from_le_bytes(*pair) | imm).to_le_bytes();
+                    } else {
+                        // AArch64 B/BL has a 26-bit word displacement.
+                        return_if!(delta >= 1 << 27, None);
+                        *at(bytes, next)? = 0xd61f0200_58000050u64.to_le_bytes();
+                        let insn = at(bytes, off)?;
+                        *insn = (u32::from_le_bytes(*insn) | (delta >> 2) as u32).to_le_bytes();
+                    }
+                    next += VENEER;
+                    dest = next - 8;
+                }
+                *at(bytes, dest)? = (addr as u64).to_le_bytes();
+                Some(())
+            })
+        })?;
+        Some((region, mask, entry))
+    })
+    .ok()??;
+    (prog.aot_map, prog.aot_mask) = (Some(loaded.0), loaded.1);
+    Some(loaded.2)
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
-pub unsafe fn bpftime_rs_prog_aot(prog: &mut ProgState, data: Key, len: usize) -> i32 {
+pub(crate) fn load_input(prog: &mut ProgState, input: Input<'_>) -> i32 {
     prog.reset(true);
     #[cfg(target_os = "linux")]
-    let entry = load(prog, data, len);
+    let entry = load(prog, input);
     #[cfg(not(target_os = "linux"))]
     let entry: Option<usize> = None;
     prog.set_native(entry);
     prog.loaded = entry.is_some();
     return_if!(prog.loaded, 0);
     program_error(prog, c"Program %s AOT load failed", -1, false)
+}
+
+/// Load a relocated AOT ELF object from caller-owned bytes into `prog`.
+pub fn load_aot_bytes(prog: &mut ProgState, bytes: &[u8]) -> i32 {
+    load_input(prog, Input::Local(bytes))
 }
 
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
@@ -145,24 +142,23 @@ fn load_text_and_large_text() {
     extern "C" fn helper(_: u64, num: u64, _: u64, _: u64, _: u64) -> u64 {
         num + 1
     }
-    let run = |bytes: &[u8]| unsafe {
-        let mut prog: ProgState = core::mem::zeroed();
+    let run = |bytes: &[u8]| {
+        let mut prog = ProgState::default();
         prog.init_vm(&[], &mut [], Some(c"ubpf"));
         assert_eq!(register_helper(&mut prog, 14, c"helper", helper), 0);
-        assert_eq!(
-            bpftime_rs_prog_aot(&mut prog, bytes.as_ptr(), bytes.len()),
-            0
-        );
+        assert_eq!(load_aot_bytes(&mut prog, bytes), 0);
         let Some(vm) = prog.vm.as_deref() else {
             panic!()
         };
-        assert!(signal_safe(&prog, vm, |id, addr| id == 14 && addr == helper as Ptr));
+        assert!(signal_safe(&prog, vm, |id, addr| id == 14
+            && addr == helper as *const () as usize));
         assert!(!signal_safe(&prog, vm, |_, _| false));
-        let entry: unsafe extern "C" fn(Ptr, usize) -> u64 =
-            core::mem::transmute(prog.native.load(core::sync::atomic::Ordering::Acquire));
-        assert_eq!(entry(null_mut(), 41), 42);
-        assert!(bpftime_rs_prog_aot(&mut prog, bytes.as_ptr(), 1) < 0);
-        assert!(prog.aot_map.0.is_null());
+        let mut mem = [0u8; 41];
+        let mut out = 0u64;
+        assert_eq!(crate::tests::exec_aot(&prog, &mut mem, &mut out), 0);
+        assert_eq!(out, 42);
+        assert!(load_aot_bytes(&mut prog, &bytes[..1]) < 0);
+        assert!(prog.aot_map.is_none());
         rs_prog_unload(&mut prog, true);
     };
     run(&elf);

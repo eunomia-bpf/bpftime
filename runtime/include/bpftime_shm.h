@@ -2,7 +2,6 @@
 #ifndef BPFTIME_SHM_H
 #define BPFTIME_SHM_H
 
-#include <stdalign.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -41,50 +40,6 @@ typedef enum shm_open_type bpftime_shm_open_type;
 typedef int bpftime_map_type_id;
 enum { BPFTIME_BPF_PERF_EVENT_ATTACH_TYPE = 41 };
 
-/* struct used by BPF_LINK_CREATE command */
-struct bpf_link_create_args {
-	union {
-		uint32_t prog_fd; /* eBPF program to attach */
-		uint32_t map_fd; /* struct_ops to attach */
-	};
-	union {
-		uint32_t target_fd; /* object to attach to */
-		uint32_t target_ifindex; /* target ifindex */
-	};
-	uint32_t attach_type; /* attach type */
-	uint32_t flags; /* extra flags */
-	union {
-		uint32_t target_btf_id; /* btf_id of target to attach to */
-		struct {
-			alignas(8) uint64_t iter_info;
-			uint32_t iter_info_len; /* iter_info length */
-		};
-		struct {
-			/* User cookie returned by bpf_get_attach_cookie(). */
-			uint64_t bpf_cookie;
-		} perf_event;
-		struct {
-			uint32_t flags;
-			uint32_t cnt;
-			alignas(8) uint64_t syms;
-			uint64_t addrs;
-			uint64_t cookies;
-		} kprobe_multi;
-		struct {
-			/* this is overlaid with the target_btf_id above. */
-			uint32_t target_btf_id;
-			/* User cookie returned by bpf_get_attach_cookie(). */
-			uint64_t cookie;
-		} tracing;
-		struct {
-			uint32_t pf;
-			uint32_t hooknum;
-			int32_t priority;
-			uint32_t flags;
-		} netfilter;
-	};
-};
-
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -95,8 +50,6 @@ extern "C" {
 int bpftime_import_global_shm_from_json(const char *filename);
 // export the global shared memory to json file
 int bpftime_export_global_shm_to_json(const char *filename);
-// import a handler to global shared memory from json string
-int bpftime_import_shm_handler_from_json(int fd, const char *json_string);
 #ifdef __cplusplus
 }
 #endif

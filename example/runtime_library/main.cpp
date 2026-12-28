@@ -59,19 +59,23 @@ static uint64_t read_counter(int fd)
 static uint64_t run_lifecycle(uint32_t events, bool jit)
 {
 	constexpr int event_type = 2001;
-	bpftime_simple source{ event_type, -1, nullptr, nullptr, nullptr };
+	struct link {
+		int id = -1;
+		bpftime_attach_run_fn run = nullptr;
+		void *ctx = nullptr;
+	} source;
 	session s;
+	require(setenv("BPFTIME_VM_NAME", "ubpf", 1) == 0 &&
+			setenv("BPFTIME_HELPER_GROUPS", "shm_map", 1) == 0,
+		"setting helper groups failed");
+	require((jit ? unsetenv("BPFTIME_DISABLE_JIT")
+		     : setenv("BPFTIME_DISABLE_JIT", "1", 1)) == 0,
+		"setting JIT mode failed");
 	// Never open or remove an existing session, even on a name collision.
 	bpftime_initialize_global_shm(SHM_CREATE_ONLY);
 	require(bpftime_global_shm_is_initialized(),
 		"SHM initialization failed");
 	s.owns_shm = true;
-	auto config = bpftime_rs_config_defaults("ubpf", "");
-	config.jit_enabled = jit;
-	config.enable_kernel_helper_group = false;
-	config.enable_ufunc_helper_group = false;
-	config.enable_shm_maps_helper_group = true;
-	*bpftime_config() = config;
 
 	// 1. Create and initialize a one-entry userspace counter map.
 	bpf_map_attr attr {};
@@ -117,15 +121,27 @@ static uint64_t run_lifecycle(uint32_t events, bool jit)
 	void *counter_memory = bpftime_get_array_map_raw_data(s.map_fd);
 	require(counter_memory != nullptr, "array value memory unavailable");
 	bpftime_attach_ops ops{};
-	ops.create_attach_with_ebpf_callback = bpftime_simple_attach;
-	ops.detach_by_id = bpftime_simple_remove;
+	ops.create_attach_with_ebpf_callback = [](void *self, bpftime_attach_run_fn run,
+						  void *ctx, const void *data, int type) {
+		auto *s = static_cast<link *>(self);
+		if (s->id != -1 || type != event_type) return -1;
+		if (!run || !data) return -EINVAL;
+		*s = { 1, run, ctx };
+		return 1;
+	};
+	ops.detach_by_id = [](void *self, int id) {
+		auto *s = static_cast<link *>(self);
+		if (id == -1 || s->id != id) return -1;
+		*s = {};
+		return 0;
+	};
 	// This event has no payload. Use the source itself as its marker.
 	ops.parse_private_data = [](void *self, const char *, void **out) {
 		*out = self;
 		return 0;
 	};
 	ops.free_private_data = [](void *) {};
-	ops.destroy = bpftime_simple_destroy;
+	ops.destroy = [](void *self) { *static_cast<link *>(self) = {}; };
 	require(s.ctx && bpftime_attach_ctx_register_ops(
 				 s.ctx.get(), &event_type, 1, &ops, &source) == 0,
 		"registration failed");
@@ -140,18 +156,15 @@ static uint64_t run_lifecycle(uint32_t events, bool jit)
 	require(trigger() == 1, "unattached event executed");
 	s.event_fd = bpftime_add_custom_perf_event(event_type, "counter");
 	require(s.event_fd >= 0, "event creation failed");
-	bpf_link_create_args link {};
-	link.prog_fd = s.prog_fd;
-	link.target_fd = s.event_fd;
-	link.attach_type = BPFTIME_BPF_PERF_EVENT_ATTACH_TYPE;
-	s.link_fd = bpftime_link_create(-1, &link);
+	s.link_fd = bpftime_link_create(-1, s.prog_fd, s.event_fd,
+					BPFTIME_BPF_PERF_EVENT_ATTACH_TYPE, 0);
 	require(s.link_fd >= 0, "link creation failed");
 
 	// 4. Instantiate the VM, register map helpers, load and attach.
 	require(bpftime_attach_ctx_init_from_handlers(s.ctx.get(), nullptr) == 0,
 		"attach context initialization failed");
 	// Initialization can return zero after an individual handler failure.
-	require(bpftime_simple_attached(source.id), "event was not attached");
+	require(source.id != -1, "event was not attached");
 
 	// 5. Trigger real BPF execution, then read the map.
 	require(read_counter(s.map_fd) == 0, "new counter was not zero");
@@ -163,7 +176,7 @@ static uint64_t run_lifecycle(uint32_t events, bool jit)
 	// 6. Detach before releasing programs/maps and prove it stops execution.
 	require(bpftime_attach_ctx_detach_all(s.ctx.get()) == 0,
 		"detach failed");
-	require(!bpftime_simple_attached(source.id), "event remained attached");
+	require(source.id == -1, "event remained attached");
 	require(trigger() == 1, "detached event executed");
 	require(read_counter(s.map_fd) == count, "counter changed after detach");
 	return count; // session releases context, handlers, fds and SHM.

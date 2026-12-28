@@ -79,7 +79,7 @@ pub fn shm_path() -> std::result::Result<PathBuf, &'static str> {
 
 pub fn open_shm(create: bool) -> Result<()> {
     ffi::shm_ctl(if create { 3 } else { 1 });
-    return_if!(bpftime_global_shm_is_initialized(), Ok(()));
+    return_if!(is_shm_initialized(), Ok(()));
     let dir = shm_path().unwrap_or_else(|_| PathBuf::from("/dev/shm"));
     let disp = dir.display();
     Err(format!("Failed to access {disp}. Ensure the server is running.").into())
@@ -199,7 +199,7 @@ fn tool_cmd(bin: &str, args: &[impl AsRef<OsStr>]) -> Result<i32> {
         }
         ("remove", []) => {
             let Some(fd) = fd else {
-                bpftime_remove_global_shm();
+                remove_global_shm();
                 return Ok(0);
             };
             open_shm(false)?;
@@ -207,7 +207,7 @@ fn tool_cmd(bin: &str, args: &[impl AsRef<OsStr>]) -> Result<i32> {
             let busy = with_pid_slots(true, |slots| live_pids(slots).any(up)).unwrap_or(false);
             ensure!(!busy, "loader running");
             ensure!(is_program(fd), "{fd} is not a program id");
-            bpftime_close(fd);
+            unpublish(fd, true, None);
             Ok(0)
         }
         ("run", [id, data]) => {
@@ -283,11 +283,11 @@ mod tests {
         impl Drop for Session {
             fn drop(&mut self) {
                 ffi::shm_ctl(-2);
-                bpftime_remove_global_shm();
+                remove_global_shm();
             }
         }
         ffi::shm_ctl(4);
-        assert!(bpftime_global_shm_is_initialized());
+        assert!(is_shm_initialized());
         let _sess = Session;
         let array = concat!(
             r#"{"type":"bpf_map_handler","name":"ordinary-array","#,

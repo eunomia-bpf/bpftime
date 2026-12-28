@@ -35,7 +35,7 @@ mod hooks_tests;
 
 pub fn bpftime_cuda_run(name: &std::ffi::CStr, dims: &[i32; 7]) -> i32 {
     use bpftime_runtime::*;
-    let ctx = bpftime_attach_ctx_create();
+    let ctx = create_context();
     return_if!(ctx.is_null(), 1);
     let _owner = OnDrop(|| _ = close_context(ctx));
     // The context owns both the registered backend and its handlers.

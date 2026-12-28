@@ -40,14 +40,14 @@ pub(super) fn with_iter_fd(make: impl FnOnce(i32) -> i32) -> i32 {
 }
 pub(super) fn dispose(fd: i32) {
     local_epoll::on_replace(fd, null_mut());
-    bpftime_close(fd)
+    unpublish(fd, true, None)
 }
 // Direct hooks and notifications both finish bookkeeping locally. A fork
 // child must leave the parent's table alone, even with an inherited filter.
 pub(super) fn pass_through() -> bool {
     // A plain close or dup must never wait for startup or drain the log.
     STATE.load(Acquire) != 2
-        || !bpftime_global_shm_is_initialized()
+        || !is_shm_initialized()
         || (LISTENER.load(Acquire) >= 3 && getpid() != OWNER.load(Acquire))
 }
 #[cfg(any(native_tests, feature = "context"))]

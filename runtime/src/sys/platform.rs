@@ -26,8 +26,8 @@ pub struct Tls {
     pub(crate) slot: Cell<i32>,
     hint: Cell<u32>,
     pub(crate) hits: Cell<[u8; TC_HITS]>,
-    pub(crate) entry: Cell<(u64, usize, *const c_void)>,
     pub(crate) tail: Cell<Option<u64>>,
+    pub(crate) entry: Cell<(u64, usize, *const c_void)>,
 }
 const _: () = assert!(size_of::<Tls>() <= 80 && align_of::<Tls>() <= 16);
 pub use super::task::execution as tls;

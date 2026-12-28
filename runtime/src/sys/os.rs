@@ -102,6 +102,13 @@ pub(crate) unsafe fn probe_copy(pid: i32, dst: usize, src: usize, size: usize, w
     }
 }
 
+/// Fault-safe copy from `src` in the current process into an exclusively owned byte slice.
+pub fn probe_read_into(dst: &mut [u8], src: usize) -> i64 {
+    return_if!(dst.is_empty(), 0);
+    // SAFETY: `dst` is exclusively borrowed and writable; kernel validates `src`.
+    unsafe { probe_copy(0, dst.as_mut_ptr() as usize, src, dst.len(), false) }
+}
+
 // Linux vDSO functions [clock_gettime, getcpu] return negative errors directly.
 #[cfg(target_os = "linux")]
 pub(crate) static VDSO: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];

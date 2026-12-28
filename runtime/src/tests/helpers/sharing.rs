@@ -186,13 +186,13 @@ fixture!(
         env::set_var("BPFTIME_ASYNC_EXEC", "*:1");
         bpftime_initialize_global_shm(0);
         bpftime_remove_global_shm();
-        let mut p: ProgState = core::mem::zeroed();
+        let mut p = ProgState::default();
         let mut code = 0x95u64;
         let ctx = &raw mut code;
         p.fd = bpftime_progs_create(7, ctx.cast(), 1, c"tail".as_ptr(), 2);
         assert_eq!(p.fd, 7);
         p.ticket = fd_ticket(7);
-        p.name = c"tail".as_ptr();
+        p.name = core::ptr::NonNull::new(c"tail".as_ptr().cast_mut());
         let exec = execution_tls().unwrap();
         assert!(exec.enter(true));
         let enqueue = || crate::prog::tail::offload(&p, b"tail", &code.to_ne_bytes(), Some(1), 4);
@@ -211,15 +211,14 @@ fixture!(
             attach_cookie: 123,
             ..Default::default()
         };
-        let t = tls();
-        assert!(!t.is_null());
-        (*t).sample = &sample;
+        let state = thread_state().unwrap();
+        state.sample.set(&sample);
         assert!(exec.enter(true));
         assert!(!enqueue());
         assert_eq!(get_current_pid_tgid(0, 0, 0, 0, 0), (42 << 32) | 77);
         assert_eq!(callback(false), Some(123));
         exec.leave();
-        (*t).sample = core::ptr::null();
+        state.sample.set(core::ptr::null());
         bpftime_epoch(true);
         assert_eq!(frame.ready.load(Acquire), 0);
         bpftime_destroy_global_shm();
@@ -437,31 +436,39 @@ fixture!(shared, signal_backend_helper_admission, || {
     assert_eq!(register_attach(ctx, &[42], &BACKEND), 0);
     for (id, label, func) in HELPERS {
         let mut code = [u64::from(id) << 32 | 0x85, 0x95];
-        let mut prog: ProgState = unsafe { core::mem::zeroed() };
-        (prog.name, prog.data, prog.count) =
-            (c"test".as_ptr(), code.as_mut_ptr().cast(), code.len());
+        let mut prog = ProgState::default();
+        (prog.name, prog.data, prog.count) = (
+            core::ptr::NonNull::new(c"test".as_ptr().cast_mut()),
+            core::ptr::NonNull::new(code.as_mut_ptr().cast()),
+            code.len(),
+        );
         let ptr = func as Ptr;
         unsafe {
             let vm = CStr::from_ptr((*config_ptr()).vm_name.as_ptr());
-            let insns = core::slice::from_raw_parts_mut(prog.data.cast(), prog.count);
+            let insns = core::slice::from_raw_parts_mut(code.as_mut_ptr().cast(), prog.count);
             prog.init_vm(b"test", insns, Some(vm));
             let bad_fn = core::mem::transmute::<Ptr, Helper>(trace_printk as Ptr);
             assert_eq!(register_helper(&mut prog, id, label, bad_fn), 0);
-            assert_eq!(bpftime_rs_load(&mut prog, false, null_mut()), 0);
-            assert_eq!(
-                bpftime_rs_load(&mut prog, true, null_mut()),
-                -ENOTSUP as i32
-            );
+            assert_eq!(prog::vm::load_prog(Ok(&mut prog), false), 0);
+            assert_eq!(prog::vm::load_prog(Err(&prog), false), -ENOTSUP as i32);
             // A replacement invalidates the previous load before readmission.
             assert_eq!(register_helper(&mut prog, id, label, func), 0);
-            assert_eq!(bpftime_rs_load(&mut prog, true, null_mut()), INVALID);
+            assert_eq!(prog::vm::load_prog(Err(&prog), false), INVALID);
             rs_prog_unload(&mut prog, true);
         }
-        assert!(signal_safe(id, ptr) && !signal_safe(id, trace_printk as _));
+        assert!(
+            signal_safe(id, ptr as usize) && !signal_safe(id, trace_printk as *const () as usize)
+        );
     }
-    assert!(!signal_safe(183, get_attach_cookie as _) && signal_safe(173, get_func_ip as _));
+    assert!(
+        !signal_safe(183, get_attach_cookie as *const () as usize)
+            && signal_safe(173, get_func_ip as *const () as usize)
+    );
     assert_eq!(close_context(ctx), 0);
-    assert!(!signal_safe(183, get_func_ip as _) && !signal_safe(205, get_func_ip as _));
+    assert!(
+        !signal_safe(183, get_func_ip as *const () as usize)
+            && !signal_safe(205, get_func_ip as *const () as usize)
+    );
 });
 
 fixture!(isolated, concurrent_registration, || unsafe {
