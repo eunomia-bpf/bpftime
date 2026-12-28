@@ -53,6 +53,8 @@ structure FFISafety : Prop where
   encoding : type_of% link_encoding
   exports : type_of% export_targets
   arithmetic : type_of% export_arithmetic
+  length : type_of% dispatch_length
+  program : type_of% @program_before_link
   rejected : type_of% rejected_inputs
   exits : type_of% @exit_path
   validation : BufferOrder
@@ -72,4 +74,4 @@ theorem bpftime_safety_boundaries : SafetyBoundaries :=
     span_safe, @end_safe, scan_range, scan_bounds, query_values, query_available, stride_aligned,
     map_width, @plan_extent, ring_extent, allocationOrder, viewOrder⟩,
    ⟨valid_buffer_iff, link_fields, link_round_trip, link_encoding, export_targets, export_arithmetic,
-    rejected_inputs, @exit_path, bufferOrder, dispatchOrder⟩⟩
+    dispatch_length, @program_before_link, rejected_inputs, @exit_path, bufferOrder, dispatchOrder⟩⟩

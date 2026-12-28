@@ -86,7 +86,11 @@ def graphs(charon):
         visible = f["def_id"] in exported
         named = any({"NoMangle", "ExportName"}.intersection(a.get("Builtin", {}))
                     for a in meta["attr_info"]["attributes"])
-        export = named or (visible and src == "runtime/src/ffi.rs")
+        # Public FFI types also export Rust trait methods (COps::clone).
+        # Keep their bodies, but require symbols only for the free functions.
+        rust_method = f["signature"]["abi"] == "Rust" and any(
+            "Trait" in part.get("Impl", {}) for part in meta["name"])
+        export = named or (visible and src == "runtime/src/ffi.rs" and not rust_method)
         if export and (not visible or not named or src != "runtime/src/ffi.rs"
                        or not is_c_abi(f["signature"]["abi"])):
             raise ValueError(f"invalid C export {ident} in {src}")

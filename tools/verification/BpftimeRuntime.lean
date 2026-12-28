@@ -20,6 +20,9 @@ run_cmd do
   let mut covered : NameSet := {}
   for mod in env.header.moduleNames, data in env.header.moduleData do
     unless (`BpftimeRuntime).isPrefixOf mod do continue
+    let orders ← IO.mkRef (0 : Nat)
+    let exclusions ← IO.mkRef (0 : Nat)
+    let operands ← IO.mkRef (0 : Nat)
     for name in data.constNames do
       let some info := env.find? name | throwError "missing declaration {name}"
       declarations := declarations + 1
@@ -30,6 +33,17 @@ run_cmd do
       for a in ← collectAxioms name do
         unless #[``propext, ``Classical.choice, ``Quot.sound].contains a do
           throwError "{name} depends on {a}"
+      -- Count the propositions in the order definitions and theorem statements.
+      -- robust_before_init also proves a local Requires before splitting paths.
+      if (`BpftimeRuntime.Verification).isPrefixOf mod && name.getPrefix == `Flow then
+        let prop := match info with
+          | .defnInfo d => d.value
+          | .thmInfo t => if name == ``Flow.robust_before_init then t.value else t.type
+          | _ => info.type
+        prop.forEach fun e => do
+          if e.isAppOfArity ``Flow.Requires 6 then orders.modify (· + 1)
+          if e.isAppOfArity ``Flow.Excludes 4 then exclusions.modify (· + 1)
+          if e.isAppOfArity ``Flow.ops 2 then operands.modify (· + 1)
       if mod == `BpftimeRuntime.Extraction.Funs then
         if let .defnInfo d := info then
           if !name.isInternal && (`bpftime_runtime).isPrefixOf name then
@@ -42,6 +56,8 @@ run_cmd do
           #[`Flow, `bpftime_runtime, Name.anonymous].contains name.getPrefix then
         theorems := theorems + 1
         for c in info.type.getUsedConstants do covered := covered.insert c
+    if (← orders.get) + (← exclusions.get) + (← operands.get) > 0 then
+      logInfo m!"{mod}: {← orders.get} ordering obligations, {← exclusions.get} exclusions, {← operands.get} operand equalities."
   let missing := functions.toArray.filter fun n => !covered.contains n
   -- Also check dependency reachability of constants and trait dictionaries.
   let mut reachable := covered

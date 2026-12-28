@@ -31,7 +31,7 @@ any certificates. Lake needs no network dependencies.
   The audit finds 23/23 emitted functions, including closure bodies, directly
   in theorem statements. All 47 named definitions, including constants,
   match helpers and dictionaries, are reachable from those statements.
-* **Control flow.** `flow.py` lowers all 2,261 local bodies (21,531 blocks)
+* **Control flow.** `flow.py` lowers all 2,261 local bodies (21,533 blocks)
   including closures, cleanup paths and initializers. Each successor set must
   match the targets in the printed terminator. The operation strings
   retain the disassembly apart from storage markers, fake reads,
@@ -41,14 +41,16 @@ any certificates. Lake needs no network dependencies.
   path and proves every walk to the target visits the guard first. A
   nonzero start selects a branch. `Excludes` checks the target event and
   rules out all walks from the selected start. The kernel checks the
-  regions without a trace-length cutoff. `RuntimeOrder.lean` has 197
-  ordering obligations, 92 exclusion obligations and 394 operand equalities.
-  `link_encoding` in `Exports.lean` checks seven operand equalities.
-  `Retry.lean` adds two ordering obligations for owner death.
-* **Audit.** The build checks 5,621 declarations. It rejects axiom and
+  regions without a trace-length cutoff. `RuntimeOrder.lean` has 207
+  ordering obligations, 92 exclusions and 451 operand equalities.
+  `Retry.lean` adds two ordering obligations and four operand equalities
+  for owner death. `Exports.lean` checks 18 operand equalities, including
+  seven for link encoding. The totals are 209 ordering obligations,
+  92 exclusions and 473 operand equalities.
+* **Audit.** The build checks 5,630 declarations. It rejects axiom and
   opaque declarations in the imported proof modules and permits only
   `propext`, `Classical.choice` and `Quot.sound` as axiom dependencies.
-  There are 58 named theorems in `Verification/` and five in `Flow.lean`.
+  There are 60 named theorems in `Verification/` and five in `Flow.lean`.
   Generated equation lemmas and structure projections do not count
   toward function coverage.
 
@@ -97,7 +99,9 @@ counts. Uprobe scope requires a supported type and positive PID. The paths
 here are `pin`, `with_lease` and `scope`. The proofs cover conditional TLS
 publication and restoration, decrement, frozen dispatch, slot and ticket
 checks, PID and stale-link rejection, withdrawal, rollback and reader checks
-before teardown. On detach failure the release store writes the pointer
+before teardown. Device attachment selects a non-null pointer and zero
+count for missing code before constructing the instruction slice.
+On detach failure the release store writes the pointer
 returned by the withdrawal swap back to the same slot. Unsafe clear and
 reclaim still require external exclusion of native readers. The caller
 remains responsible for memory ordering across threads, counter exhaustion
@@ -108,7 +112,10 @@ a checked header of 88 + 48 × locks bytes and an in-range payload. The
 allocator validates alignment, nonzero bytes and span geometry. On the
 split branch the tail store precedes the busy word. Guard release precedes
 zeroing. Separate obligations cover entry and slab views, hash slots, trie
-nodes and plan sizing. The value proofs cover rounding, per-CPU stride and
+nodes and plan sizing. Instruction reads check the byte count against
+the handler length. Object views go through the mapped payload and span
+checks for size, offset, base pointer and alignment.
+The value proofs cover rounding, per-CPU stride and
 width, checked array/queue extents and the doubled ring extent under the
 stated page and alignment bounds. Ring results cover power-of-two capacity,
 8-byte records, rejection at 2³⁰ bytes, span, end, query and two-lap scan.
@@ -117,15 +124,22 @@ Use positive capacity, slack within capacity, a reservation length below
 ordered, capacity-consistent snapshots. Flag zero otherwise uses
 wrapping subtraction.
 
-**C ABI.** The visibility flag covers 506 local definitions, including
+**C ABI.** The visibility flag covers 502 local definitions, including
 Rust APIs and seven mangled C-ABI callbacks outside `ffi.rs`. The
 extraction checks each explicitly named symbol for a C ABI and origin
-in `runtime/src/ffi.rs`. It also requires each visible definition there
-to have an explicit symbol. The proofs cover direct targets for all 41
-exports and three arithmetic assertions (two errno negations and a Boolean
-offset). They also cover buffer arithmetic, ticket packing, unpacking, slice
-construction, program and output checks, handler fallback, registration
-and rejected dispatch. Rejection certificates identify the assignment and
+in `runtime/src/ffi.rs`. Visible functions there require an explicit
+symbol except for Rust-ABI trait methods. The derived `COps::clone`
+body remains in the graph. The proofs bind all 21 exports to their
+individual block events and check the sole direct arithmetic assertion,
+the Boolean uprobe offset. Dispatch multiplies the input length by zero
+or one without overflow and selects a dangling pointer for an empty slice.
+The proofs also cover ticket packing and unpacking, program and output
+checks, map fallback, registration and rejected dispatch.
+
+Link validation now runs in `handler::table::create_link`. After a failed
+perf check, block 4 sets `bad` and block 8 reads it. Excluding the
+inconsistent path 4 → 8 → 11 proves that every path to link creation
+checks the program. Rejection certificates identify the assignment and
 unconditional jumps to return. Null and length checks cannot establish the
 validity of arbitrary non-null pointers. Callers supply readable strings,
 live and suitably aligned objects, writable outputs and valid slice extents.

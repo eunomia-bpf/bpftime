@@ -42,7 +42,7 @@ def attach.generation_busy
   else ok false
 
 /-- [bpftime_runtime::ffi::link_fits]:
-    Source: 'runtime/src/ffi.rs', lines 39:0-41:1 -/
+    Source: 'runtime/src/ffi.rs', lines 31:0-33:1 -/
 def ffi.link_fits (fd : Std.I32) (ticket : Std.U64) : RustM Bool := do
   let i ← lift (IScalar.hcast .U32 fd)
   if i <= 65535
