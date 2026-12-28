@@ -77,7 +77,7 @@ fixture!(in_shm, replay_map_operations, || unsafe {
 fixture!(in_shm, preempted_scratch_and_helper_bounds, || {
     static ACTIVE: AtomicU32 = AtomicU32::new(0);
     static OVERLAP: AtomicBool = AtomicBool::new(false);
-    unsafe extern "C" fn scratch(token: u64, _: u64, _: u64, _: u64, _: u64) -> u64 {
+    extern "C" fn scratch(token: u64, _: u64, _: u64, _: u64, _: u64) -> u64 {
         let p = unsafe { lookup(FD, &0, false).cast::<AtomicU64>() };
         return_if!(p.is_null(), 0);
         if ACTIVE.fetch_add(1, Relaxed) > 0 {

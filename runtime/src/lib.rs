@@ -159,15 +159,13 @@ pub use attach::owner::*;
 pub use bpftime_vm::Helper;
 pub use config::{apply as apply_config, bootstrap, BootstrapConfig, RuntimeConfig};
 pub use ffi::*;
-pub use handler::{ring::*, storage::*, table::*};
+pub use handler::{ring::*, table::*};
 pub use helper::{adapters::*, valid_buffer};
 pub(crate) use logger::log_named;
 pub use logger::{level as log_threshold, log_level, LogRecord, LogRing, LOG_LEVELS};
-pub use map::dispatch::{
-    is_gpu as map_is_gpu, ARRAY as ARRAY_MAP, GPU_KERNEL_SHARED_ARRAY_MAP, PROG_ARRAY, RINGBUF,
-};
+pub use map::dispatch::{is_gpu as map_is_gpu, ARRAY as ARRAY_MAP};
 pub use map::hash::{hash_bytes, next_prime as hash_next_prime};
-pub use map::MapAttr;
+pub use map::*;
 pub use prog::vm::*;
 pub use shm::{
     async_ring::*,
@@ -192,7 +190,6 @@ pub use sys::{errno_slot, host_errno, process_attach_callbacks_suppressed};
 use core::ffi::{c_char, c_void, CStr};
 use core::ptr::null_mut;
 use core::sync::atomic::Ordering::Release;
-use map::MapPlan;
 use shm::hash::BloomFilter;
 #[cfg(test)]
 use shm::perf::PerfRing;
@@ -228,17 +225,16 @@ pub(crate) unsafe fn name_bytes<'a>(p: Name) -> &'a [u8] {
     return_if!(p.is_null(), &[]);
     unsafe { CStr::from_ptr(p) }.to_bytes()
 }
+#[allow(unsafe_code)]
 #[cfg(not(test))]
 #[used]
 #[cfg_attr(target_os = "linux", link_section = ".init_array.00101")]
 #[cfg_attr(target_os = "macos", link_section = "__DATA,__mod_init_func")]
+static START: extern "C" fn() = startup;
 #[allow(unsafe_code)]
-static START: unsafe extern "C" fn() = startup;
-#[allow(unsafe_code)]
-unsafe extern "C" fn startup() {
+extern "C" fn startup() {
     extern "C" {
-        fn pthread_atfork(a: extern "C" fn(), b: extern "C" fn(), c: unsafe extern "C" fn())
-            -> i32;
+        fn pthread_atfork(_: extern "C" fn(), _: extern "C" fn(), _: extern "C" fn()) -> i32;
     }
     #[cfg(target_os = "linux")]
     for (slot, addr) in sys::os::VDSO.iter().zip(sys::linux::vdso()) {

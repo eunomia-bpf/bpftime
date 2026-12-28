@@ -38,10 +38,8 @@ fn isolated(body: impl FnOnce()) {
         "BPFTIME_GLOBAL_SHM_NAME",
         std::format!("bpf-test-{}", process::id()),
     );
-    unsafe {
-        startup();
-        assert!(PROCESS.fork_ready.load(Acquire));
-    }
+    startup();
+    assert!(PROCESS.fork_ready.load(Acquire));
     body()
 }
 
