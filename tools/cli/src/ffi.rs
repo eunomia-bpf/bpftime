@@ -8,6 +8,7 @@ use std::os::unix::{ffi::OsStrExt, process::CommandExt};
 use std::{io, process::Command, ptr::*, sync::atomic::*};
 
 pub use bpftime_runtime::{Addr as Ptr, Str as Text};
+#[cfg(frida)]
 #[repr(C)]
 struct GErr(u32, i32, Text);
 pub static ACTIVE_PID: AtomicI32 = AtomicI32::new(0);

@@ -9,6 +9,7 @@ mkdir -p third_party/frida
 # Keep these versions in sync with tools/build/frida.rs.
 for spec in gum:17.27.6 core:16.1.2; do
     kind=${spec%:*} version=${spec#*:}
+    [ "$#" -eq 0 ] || case " $* " in *" $kind "*) ;; *) continue ;; esac
     kit=frida-$kind-devkit-$version-$os-$arch.tar.xz
     path=third_party/frida/$kit
     if [ ! -s "$path" ]; then

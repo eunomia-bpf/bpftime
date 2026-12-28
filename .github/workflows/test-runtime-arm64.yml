@@ -90,7 +90,7 @@ jobs:
           df -h /dev/shm
       - name: Build and exercise the runtime and preload libraries
         run: |
-          make build
+          make build FRIDA=1
           for file in target/debug/libbpftime-agent*.so target/debug/libbpftime-syscall-server.so; do
             readelf -d "$file" >link.log
             if grep -F '[libgcc_s.so.1]' link.log; then echo "Unexpected dependency in $file"; exit 1; fi
