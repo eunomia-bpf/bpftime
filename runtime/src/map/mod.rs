@@ -47,6 +47,12 @@ pub trait MapBackend: Sync {
     fn run_prog(&self, _fd: i32, _ctx: &[u8]) -> Result<u64, i32> {
         Err(-crate::sys::ENOTSUP as i32)
     }
+    fn prog_id(&self, _fd: i32) -> Result<i32, i64> {
+        Err(-i64::from(crate::sys::EBADF))
+    }
+    fn prog_fd(&self, _id: u32) -> i64 {
+        -i64::from(crate::sys::EBADF)
+    }
     fn after_fork(&self) {}
 }
 
