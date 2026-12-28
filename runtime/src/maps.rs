@@ -235,8 +235,37 @@ pub fn scan_range(w: (u64, u64), o: &mut [u8], f: impl FnMut(&mut [u8]) -> usize
 #[cfg(target_os = "linux")]
 mod proc_maps {
     use super::*;
-    use crate::sys::linux::{getpid, id, LongPath, OwnedFd, EXE};
+    use crate::sys::abi::AT_FDCWD;
+    use crate::sys::linux::{getpid, id, stat, LongPath, OwnedFd, EXE};
     use crate::Path;
+
+    fn proc_path<'a>(pid: i32, tid: i32, name: &CStr, buf: &'a mut [u8; 64]) -> Option<&'a CStr> {
+        let (mut pbuf, mut tbuf) = (core::fmt::NumBuffer::new(), core::fmt::NumBuffer::new());
+        let pid_s = pid.format_into(&mut pbuf).as_bytes();
+        let task = (tid > 0).then(|| [b"/task/".as_slice(), tid.format_into(&mut tbuf).as_bytes()]);
+        let [dir, tid_s] = task.unwrap_or_default();
+        join(buf, &[b"/proc/", pid_s, dir, tid_s, b"/", name.to_bytes()])?;
+        CStr::from_bytes_until_nul(buf).ok()
+    }
+    pub fn proc_file(pid: i32, tid: i32, name: &CStr) -> Option<OwnedFd> {
+        return_if!(pid == 0, OwnedFd::open(c"/proc", 0));
+        OwnedFd::open(proc_path(pid, tid, name, &mut [0; 64])?, 0)
+    }
+    pub fn proc_read<'a>(pid: i32, tid: i32, name: &CStr, out: &'a mut [u8]) -> &'a [u8] {
+        let len = proc_file(pid, tid, name).map_or(0, |fd| fd.read(out));
+        out.get(..len).unwrap_or_default()
+    }
+    pub fn proc_ids<R>(pid: i32, mut visit: impl FnMut(i32) -> R) {
+        some_or_return!(proc_file(pid, 0, c"task")).entries(|entry| {
+            let id = some_or_return!(number(entry.to_bytes(), 10).filter(|&val| val > 0));
+            let _ = visit(id as i32);
+        });
+    }
+    pub fn same_uid(pid: i32, uid: u32) -> bool {
+        let mut buf = [0; 64];
+        let dir = some_or_return!(proc_path(pid, 0, c"", &mut buf), false);
+        stat(AT_FDCWD as i32, dir).is_some_and(|meta| meta[4] as u32 == uid)
+    }
 
     /// Keep the descriptor alive for exactly one scan, including early returns.
     pub fn reader() -> impl FnMut(&mut [u8]) -> usize {

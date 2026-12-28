@@ -4,10 +4,10 @@ use crate::perf::{self, Btf, EPERM};
 use bpftime_runtime::bpftime_possible_cpus as possible_cpus;
 use bpftime_runtime::{
     linux::{OwnedFd as Fd, *},
-    return_if, some_or_return, Alloc, MapAttr as Attr, MapBackend, MapOp, MapRef, MapResult,
+    return_if, some_or_return, sys, Alloc, MapAttr as Attr, MapBackend, MapOp, MapRef, MapResult,
 };
 use core::ptr::from_ref;
-use core::slice::from_raw_parts;
+use core::slice::{from_raw_parts, from_raw_parts_mut};
 use core::sync::atomic::{Ordering::*, *};
 const ARRAY: i32 = 1002;
 const PERF: i32 = 1004;
@@ -17,23 +17,24 @@ use tests::{bpf_map_lookup_elem, open, possible_cpus};
 fn pack(lo: u32, hi: u32) -> u64 {
     u64::from(lo) | (u64::from(hi) << 32)
 }
+fn retry_eagain(cmd: usize, mut step: impl FnMut() -> i32) -> i32 {
+    let tries = [1, 5][usize::from(matches!(cmd, 0 | 5 | 13 | 14 | 18))];
+    let mut iter = (0..tries).map(|_| step());
+    iter.find(|&ret| ret != -11).unwrap_or(-11)
+}
 unsafe fn bpf_call(cmd: usize, attr: &mut [u64]) -> i32 {
-    let tries = if matches!(cmd, 0 | 5 | 13 | 14 | 18) {
-        5
-    } else {
-        1
-    };
-    let call =
-        |_| unsafe { bpftime_runtime::sys!(SYS_BPF, cmd, attr.as_mut_ptr(), size_of_val(attr)) }
-            as i32;
-    (0..tries).map(call).find(|&ret| ret != -11).unwrap_or(-11)
+    let (ptr, len) = (attr.as_mut_ptr(), size_of_val(attr));
+    retry_eagain(cmd, || unsafe { sys!(SYS_BPF, cmd, ptr, len) as i32 })
 }
 unsafe fn bpf_fd(cmd: usize, attr: &mut [u64]) -> Result<Fd, i32> {
     let fd = unsafe { bpf_call(cmd, attr) };
     unsafe { Fd::from_raw(fd) }.ok_or(fd)
 }
-unsafe fn elem_op(cmd: usize, fd: i32, key: u64, val: u64, flags: u64) -> i32 {
-    unsafe { bpf_call(cmd, &mut [u64::from(fd as u32), key, val, flags]) }
+fn obj_info<const N: usize>(fd: i32) -> Result<[u32; N], i32> {
+    let mut info = [0u32; N];
+    let mut attr = [pack(fd as u32, (N * 4) as u32), info.as_mut_ptr() as u64];
+    let rc = unsafe { bpf_call(15, &mut attr) };
+    (rc == 0).then_some(info).ok_or(rc)
 }
 fn load_btf() -> Result<Fd, i32> {
     let mut attr = [from_ref(&perf::BTF) as u64, 0, size_of::<Btf>() as u64, 0];
@@ -55,7 +56,8 @@ fn perf_setup(slot: u32, map_id: i32) -> Option<i32> {
     let ring_id = query(ring_fd.as_raw())?[1] as i32;
     // PERF_COUNT_SW_CPU_CLOCK, period 10,000, raw samples, CLOEXEC.
     let ev_attr = [1u64 | (64 << 32), 0, 10000, 1 << 10, 0, 0, 0, 0];
-    let ev = unsafe { Fd::from_raw(perf_event_open(&ev_attr, 0, -1, -1, 8) as i32) }?;
+    let ev_fd = unsafe { sys!(SYS_PERF_EVENT_OPEN, ev_attr.as_ptr(), 0, -1i32, -1i32, 8) };
+    let ev = unsafe { Fd::from_raw(ev_fd as i32) }?;
     let btf = load_btf().ok()?;
     let code = perf::program(ring_fd.as_raw(), perf_fd.as_raw());
     let info = [[0u32, 9], [perf::CALLBACK, 7]];
@@ -108,12 +110,10 @@ impl RingSlot {
         let cap = info[4] as usize;
         return_if!(info[0] != 31 || !cap.is_power_of_two(), Err(-EINVAL));
         let page = getpagesize().max(1) as usize;
-        let span = cap
-            .checked_mul(2)
-            .and_then(|val| val.checked_add(page))
-            .ok_or(-7)?;
-        let cons = unsafe { MappedRegion::try_map(0, page, 1, 1, fd.as_raw(), 0) }?;
-        let prod = unsafe { MappedRegion::try_map(0, span, 3, 1, fd.as_raw(), page) }?;
+        let double_cap = cap.checked_mul(2).ok_or(-7)?;
+        let span = double_cap.checked_add(page).ok_or(-7)?;
+        let cons = MappedRegion::shared(&fd, page, 1, 0)?;
+        let prod = MappedRegion::shared(&fd, span, 3, page)?;
         for (idx, val) in [prod.leak(), page, cap - 1].into_iter().enumerate() {
             self.meta[idx + 1].store(val, Relaxed);
         }
@@ -127,24 +127,19 @@ impl RingSlot {
         let total = ((rec_len as usize) + 15) & !7;
         return_if!(rec_len & 0xc000_0000 != 0 || total > max_size, Err(-7));
         let cons = unsafe { &*(cons_addr as *const AtomicU64) }.load(Acquire);
-        let prod_ptr = prod_addr as *mut u8;
-        let prod_atom = unsafe { &*prod_ptr.cast::<AtomicU64>() };
+        let prod_atom = unsafe { &*(prod_addr as *const AtomicU64) };
         let prod = prod_atom.load(Acquire);
         let avail = max_size.saturating_sub(prod.wrapping_sub(cons) as usize);
         return_if!(avail < total, Err(-ENOSPC));
-        let hdr = unsafe { prod_ptr.add(page + ((prod as usize) & mask)) };
-        let hdr_len = unsafe { &*hdr.cast::<AtomicU32>() };
+        let hdr_addr = prod_addr + page + ((prod as usize) & mask);
+        let hdr_len = unsafe { &*(hdr_addr as *const AtomicU32) };
         hdr_len.store(rec_len | (1 << 31), Relaxed);
-        unsafe { hdr.add(4).cast::<u32>().write(0) };
+        // SAFETY: slot lock is held and BUSY bit hides [hdr+4..hdr+16+len) from the consumer.
+        let body = unsafe { from_raw_parts_mut((hdr_addr + 4) as *mut u8, 12 + data.len()) };
+        body[..4].fill(0);
         prod_atom.store(prod.wrapping_add(total as u64), Release);
-        let dst = unsafe { hdr.add(8) };
-        unsafe { dst.cast::<u64>().write_unaligned(data.len() as u64) };
-        if !data.is_empty() {
-            unsafe {
-                dst.add(8)
-                    .copy_from_nonoverlapping(data.as_ptr(), data.len())
-            };
-        }
+        body[4..12].copy_from_slice(&(data.len() as u64).to_ne_bytes());
+        body[12..].copy_from_slice(data);
         hdr_len.swap(rec_len, AcqRel);
         Ok(())
     }
@@ -169,9 +164,7 @@ fn query(fd: i32) -> Option<Info> {
     if let Some(info) = tests::stand_in(fd) {
         return Some(info);
     }
-    let mut info = [0u32; 6];
-    let mut attr = [pack(fd as u32, 24), info.as_mut_ptr() as u64];
-    (unsafe { bpf_call(15, &mut attr) } == 0).then_some(info)
+    obj_info::<6>(fd).ok()
 }
 // Shared header followed by dense array elements or rotating lookup copies.
 #[repr(C)]
@@ -315,7 +308,7 @@ impl Map {
                 let (ro, prot) = (flags & 128 != 0, if flags & 128 != 0 { 1 } else { 3 });
                 let ok = |&nb: &usize| (1..=isize::MAX as usize).contains(&nb);
                 let len = stride(sz).checked_mul(cnt as usize).filter(ok);
-                let reg = len.and_then(|nb| unsafe { MappedRegion::map(0, nb, prot, 1, raw) });
+                let reg = len.and_then(|nb| MappedRegion::shared(&fd, nb, prot, 0).ok());
                 let non_null = reg.filter(|item| !item.as_ptr().is_null());
                 let base = non_null.map_or(0, MappedRegion::leak);
                 let tagged = base | usize::from(base != 0 && ro);
@@ -414,24 +407,21 @@ impl MapBackend for KernelMaps {
             let mapped = unsafe { from_raw_parts(base, step * count as usize) };
             return dense(mapped, elem, count, step, raw & 1 != 0);
         }
-        let ksz = ent.key_size as usize;
+        let (ksz, raw_fd) = (ent.key_size as usize, u64::from(fd as u32));
         let ok_key = key.filter(|buf| buf.len() >= ksz);
         let key_addr = ok_key.map(|buf| buf.as_ptr() as u64);
-        let rc = match op {
+        let (cmd, key_arg, val_arg, flags) = match op {
             MapOp::NextKey(out) => {
                 return_if!(out.is_empty() || out.len() < ksz, Err(EINV));
                 return_if!(key.is_some() && key_addr.is_none(), Err(EINV));
-                unsafe { elem_op(4, fd, key_addr.unwrap_or(0), out.as_mut_ptr() as u64, 0) }
+                (4, key_addr.unwrap_or(0), out.as_mut_ptr() as u64, 0)
             }
             MapOp::Update(val, flags) => {
-                let need = if ty == PERCPU {
-                    ent.width
-                } else {
-                    elem as usize
-                };
+                let need = [elem as usize, ent.width][usize::from(ty == PERCPU)];
                 let src = val.filter(|buf| buf.len() >= need).ok_or(EINV)?.as_ptr();
-                unsafe { elem_op(2, fd, key_addr.ok_or(EINV)?, src as u64, flags) }
+                (2, key_addr.ok_or(EINV)?, src as u64, flags)
             }
+            MapOp::Delete => (3, key_addr.ok_or(EINV)?, 0, 0),
             MapOp::Lookup => {
                 let copies = ent.copies as usize;
                 let need = stride(elem).saturating_mul(ent.cpus as usize);
@@ -444,15 +434,15 @@ impl MapBackend for KernelMaps {
                 #[cfg(test)]
                 let rc = unsafe { bpf_map_lookup_elem(fd, key_ptr, dst) };
                 #[cfg(not(test))]
-                let rc = unsafe { elem_op(1, fd, key_ptr, dst.as_ptr() as u64, 0) };
+                let rc = unsafe { bpf_call(1, &mut [raw_fd, key_ptr, dst.as_ptr() as u64, 0]) };
                 return_if!(rc == 0, Ok(dst));
                 // Roll back only if no other reader moved on.
                 let next = cur.wrapping_add(1);
                 let _ = ent.cursor.compare_exchange(next, cur, Relaxed, Relaxed);
                 return Err(i64::from(rc));
             }
-            MapOp::Delete => unsafe { elem_op(3, fd, key_addr.ok_or(EINV)?, 0, 0) },
         };
+        let rc = unsafe { bpf_call(cmd, &mut [raw_fd, key_arg, val_arg, flags]) };
         (rc >= 0).then_some(&[][..]).ok_or(i64::from(rc))
     }
     fn output(&self, storage: &[AtomicU8], data: &[u8]) -> i32 {
@@ -463,6 +453,12 @@ impl MapBackend for KernelMaps {
         let mut attr = [prog, 0, 0, 0, 0, len, ctx.as_ptr() as u64];
         let ret = unsafe { bpf_call(10, &mut attr) };
         (ret >= 0).then_some(attr[0] >> 32).ok_or(ret)
+    }
+    fn prog_id(&self, fd: i32) -> Result<i32, i64> {
+        Ok(obj_info::<4>(fd).map_err(i64::from)?[1] as i32)
+    }
+    fn prog_fd(&self, id: u32) -> i64 {
+        i64::from(unsafe { bpf_call(13, &mut [u64::from(id), 0]) })
     }
     fn after_fork(&self) {
         // No other thread survives. Forget interrupted writes without dropping them.

@@ -28,25 +28,22 @@ fn head() -> Option<&'static Code> {
 }
 
 pub(super) fn code_for(pc: usize) -> Option<&'static Code> {
-    core::iter::successors(head(), |c| c.older).find(|c| {
-        let slot = c.slot.as_ref();
-        pc == c.addr || slot.is_some_and(|m| pc == m.as_ptr() as usize + c.insn.len)
+    core::iter::successors(head(), |code| code.older).find(|code| {
+        let end = |reg: &MappedRegion| pc == reg.as_ptr() as usize + code.insn.len;
+        pc == code.addr || code.slot.as_ref().is_some_and(end)
     })
 }
 
 // Slots hold position-independent bytes only. Finish each mapping before
 // publishing it so no running instruction ever loses execute permission.
 fn slot(insn: Instruction) -> Result<MappedRegion, i32> {
-    let page = MappedRegion::writable(8)?;
-    let p = page.as_ptr();
     // Both words fit in the fresh page; the breakpoint need not be aligned.
     let words = u64::from(insn.orig) | (u64::from(arch::BREAK) << (insn.len * 8));
-    let ok = unsafe {
-        p.cast::<u64>().write(words);
-        // SAFETY: `p` points to the 8-byte mapped continuation page.
-        os::flush_icache(p as usize, 8);
-        mprotect(p.cast(), 8, PROT_READ | PROT_EXEC) == 0
-    };
+    let (page, ()) = MappedRegion::init_anon(8, |buf| buf.copy_from_slice(&words.to_ne_bytes()))?;
+    let ptr = page.as_ptr();
+    // SAFETY: `ptr` points to the 8-byte mapped continuation page.
+    unsafe { os::flush_icache(ptr as usize, 8) };
+    let ok = unsafe { mprotect(ptr.cast(), 8, PROT_READ | PROT_EXEC) == 0 };
     ok.then_some(page).ok_or(-EIO)
 }
 
@@ -108,9 +105,9 @@ impl Code {
         let split = (self.addr & (self.size - 1)) + self.insn.len > self.size;
         let pages = 1 + usize::from(!cfg!(target_arch = "x86_64") && split);
         let change = arm != self.armed.get();
-        let w = |&i: &usize| !change || self.set(i, PROT_WRITE);
-        let n = (0..pages).take_while(w).count();
-        let mut failed = n != pages;
+        let open_wr = |&idx: &usize| !change || self.set(idx, PROT_WRITE);
+        let count = (0..pages).take_while(open_wr).count();
+        let mut failed = count != pages;
         if change && !failed {
             let (addr, len) = (self.addr, self.insn.len);
             let data = if arm { arch::BREAK } else { self.insn.orig };
@@ -124,38 +121,34 @@ impl Code {
                 let c = len == 2 && data == arch::BREAK;
                 let lo = if c { arch::COMPRESSED } else { data };
                 let seq = [(addr, arch::COMPRESSED), (addr + 2, data >> 16), (addr, lo)];
-                for &(q, v) in &seq[usize::from(len != 4) * 2..] {
+                for &(half_addr, half_val) in &seq[usize::from(len != 4) * 2..] {
                     // SAFETY: `[addr, addr + len)` is the decoded mapped instruction range.
-                    unsafe {
-                        AtomicU16::from_ptr(q as *mut u16).store(v as u16, Release);
-                        os::flush_icache(addr, len);
-                    }
+                    let cell = unsafe { AtomicU16::from_ptr(half_addr as *mut u16) };
+                    cell.store(half_val as u16, Release);
+                    unsafe { os::flush_icache(addr, len) };
                 }
             }
             if !cfg!(target_arch = "riscv64") || (len != 2 && addr & 3 == 0) {
                 // SAFETY: `[addr, addr + len)` is the decoded mapped instruction range.
-                unsafe {
-                    arch::Word::from_ptr(addr as *mut _).store(data as _, SeqCst);
-                    os::flush_icache(addr, len);
-                }
+                unsafe { arch::Word::from_ptr(addr as *mut _).store(data as _, SeqCst) };
+                unsafe { os::flush_icache(addr, len) };
             }
             self.armed.set(arm);
         }
         // Restore the opened prefix in acquisition order. Report even a retried failure.
-        for i in 0..n {
-            if !self.set(i, 0) {
+        for idx in 0..count {
+            if !self.set(idx, 0) {
                 failed = true;
-                self.set(i, 0);
+                self.set(idx, 0);
             }
         }
         self.dirty.set(failed);
-        if !failed {
-            let p = calls.map_or(null_mut(), |c| from_ref(c).cast_mut());
-            self.calls.store(p, Release);
-        } else if arm && self.armed.get() {
-            let _ = self.write(None);
+        if failed {
+            let _ = (arm && self.armed.get()).then(|| self.write(None));
+            return -EIO;
         }
-        return_if!(failed, -EIO);
+        let ptr = calls.map_or(null_mut(), |cb| from_ref(cb).cast_mut());
+        self.calls.store(ptr, Release);
         0
     }
 }
@@ -166,7 +159,7 @@ pub(crate) fn decode(addr: usize) -> Result<(Instruction, [i32; 2]), i32> {
     let (prot, limit) = maps::readable(addr, 4, maps::reader()).ok_or(-EIO)?;
     let bad = addr == 0 || !addr.is_multiple_of(arch::ALIGN);
     return_if!(bad, Err(-EOPNOTSUPP));
-    let byte = |i| unsafe { ((addr + i) as *const u8).read() };
+    let byte = |idx| unsafe { ((addr + idx) as *const u8).read() };
     Ok((arch::instruction(limit, byte).ok_or(-EOPNOTSUPP)?, prot))
 }
 
