@@ -66,7 +66,7 @@ fn run(owner: u8, apply: impl FnOnce() -> i32) -> i32 {
             // Exit cannot wait on a partially initialized context. Finish
             // any publication that raced shutdown on the owning thread.
             let next = if rc == 0 { READY } else { prev };
-            cas(owner, next).is_err().then(|| fini());
+            cas(owner, next).is_err().then(fini);
             rc
         }
         Err(IDLE | STARTING | EXITING) => INVALID,

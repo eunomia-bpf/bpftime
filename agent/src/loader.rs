@@ -227,7 +227,7 @@ fn forward(data: Option<&CStr>) -> bool {
     return_if!(other.addr().get() == current, false);
     let arg = data.map(|txt| NonNull::from(txt.to_bytes_with_nul()).cast());
     // Only the matching control symbol from another loaded object is callable.
-    unsafe { core::mem::transmute::<_, Ctrl>(other)(arg) };
+    unsafe { core::mem::transmute::<NonNull<c_void>, Ctrl>(other)(arg) };
     true
 }
 
