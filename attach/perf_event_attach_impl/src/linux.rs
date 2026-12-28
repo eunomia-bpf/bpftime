@@ -64,6 +64,7 @@ fn drain_async() -> usize {
                     has_cookie: s.has_cookie != 0,
                     attach_cookie: s.attach_cookie,
                     func_ip: s.func_ip,
+                    ..PerfSample::default()
                 };
                 let prev = unsafe { (&raw mut (*tls).depth).replace(s.tail_call_depth.into()) };
                 unsafe { exec_sample(s.target_prog_fd, s.target_ticket, &sample, &mut data[..n]) };
@@ -204,10 +205,10 @@ impl<T> Table<T> {
             None => self.push(value),
         }
     }
-    fn retain(&mut self, mut keep: impl FnMut(&T) -> bool) {
+    fn retain(&mut self, mut keep: impl FnMut(&mut T) -> bool) {
         let items = self.items_mut();
         let n = (0..items.len()).fold(0, |n, i| {
-            return_if!(!keep(&items[i]), n);
+            return_if!(!keep(&mut items[i]), n);
             items.swap(i, n);
             n + 1
         });
@@ -273,7 +274,12 @@ fn open_entry(mut task: Task, page: usize, mut pages: usize, stack: u32) -> Resu
 }
 
 fn emit(tls: &mut Tls, (task, regs, ktime_ns, stack): Frame, name: &Comm) {
-    let Task { pid, tid, .. } = task;
+    let Task {
+        pid,
+        tid,
+        meta: (task_flags, nr_threads),
+        ..
+    } = task;
     let mut data = registers(regs, if task.freq { 0 } else { task.rate });
     let sample = PerfSample {
         pid,
@@ -284,6 +290,8 @@ fn emit(tls: &mut Tls, (task, regs, ktime_ns, stack): Frame, name: &Comm) {
         stack_len: stack.len(),
         comm: cstr_ptr(name),
         ktime_ns,
+        task_flags,
+        nr_threads,
         ..PerfSample::default()
     };
     unsafe { exec_sample(task.event.0, 0, &sample, &mut data) };

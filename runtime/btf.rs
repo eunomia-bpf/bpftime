@@ -32,9 +32,9 @@ pub(crate) fn vmlinux(arch: &str) -> Vec<u8> {
     structure!("thread_struct", 16, fsbase: 2 @ 0, uw: 6 @ 8);
     structure!("sched_entity", 8, sum_exec_runtime: 2 @ 0);
     record("", 2 << 24, 10, &[]); // 9 task_struct *
-    structure!("task_struct", 96,
+    structure!("task_struct", 104,
         stack: 4 @ 0, pid: 1 @ 8, tgid: 1 @ 12, thread: 7 @ 16, group_leader: 9 @ 32,
-        start_time: 2 @ 40, comm: 5 @ 48, __state: 1 @ 64, nvcsw: 2 @ 72, nivcsw: 2 @ 80, se: 8 @ 88);
+        start_time: 2 @ 40, comm: 5 @ 48, __state: 1 @ 64, flags: 1 @ 68, nvcsw: 2 @ 72, nivcsw: 2 @ 80, se: 8 @ 88, signal: 29 @ 96);
     structure!("vm_area_struct", 16, vm_file: 4 @ 0, vm_flags: 2 @ 8);
     structure!("seq_file", 0,);
     record("", 2 << 24, 12, &[]);
@@ -55,13 +55,19 @@ pub(crate) fn vmlinux(arch: &str) -> Vec<u8> {
     structure!("trace_event_raw_sys_exit", 24, id: 21 @ 8, ret: 21 @ 16);
     structure!("syscall_trace_enter", 16, nr: 18 @ 8, args: 23 @ 16);
     structure!("syscall_trace_exit", 24, nr: 18 @ 8, ret: 21 @ 16);
+    structure!("signal_struct", 8, nr_threads: 1 @ 4); // 28
+    record("", 2 << 24, 28, &[]); // 29 signal_struct *
     if arch == "aarch64" {
-        record("", 3 << 24, 0, &[2, 1, 31]); // 28 u64[31]
-        structure!("pt_regs", 272, regs: 28 @ 0, sp: 2 @ 248, pc: 2 @ 256, pstate: 2 @ 264);
+        record("", 3 << 24, 0, &[2, 1, 31]); // 30 u64[31]
+        structure!("pt_regs", 272, regs: 30 @ 0, sp: 2 @ 248, pc: 2 @ 256, pstate: 2 @ 264);
     } else {
         let names = match arch {
-            "x86_64" => "r15 r14 r13 r12 bp bx r11 r10 r9 r8 ax cx dx si di orig_ax ip cs flags sp ss",
-            "riscv64" => "epc ra sp gp tp t0 t1 t2 s0 s1 a0 a1 a2 a3 a4 a5 a6 a7 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 t3 t4 t5 t6",
+            "x86_64" => {
+                "r15 r14 r13 r12 bp bx r11 r10 r9 r8 ax cx dx si di orig_ax ip cs flags sp ss"
+            }
+            "riscv64" => {
+                "epc ra sp gp tp t0 t1 t2 s0 s1 a0 a1 a2 a3 a4 a5 a6 a7 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 t3 t4 t5 t6"
+            }
             _ => unreachable!(),
         };
         let n = names.split_whitespace().count() as u32;

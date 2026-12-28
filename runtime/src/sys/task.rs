@@ -53,7 +53,7 @@ unsafe impl Sync for Process {}
 pub(crate) static PROCESS: Process = unsafe { core::mem::zeroed() };
 record!(PerfSample {
     pid: i32, tid: i32, fsbase: u64, stack_rsp: usize, stack_data: *const u8, stack_len: usize, comm: *const c_char, ktime_ns: u64,
-    has_cookie: bool, attach_cookie: u64, func_ip: u64,
+    has_cookie: bool, attach_cookie: u64, func_ip: u64, task_flags: u32, nr_threads: u32,
 }, Default);
 #[cfg(target_os = "linux")]
 record!(StackBounds {
@@ -68,6 +68,7 @@ record!(ProbeWindow {
 });
 pub struct ThreadState {
     pub task: TaskStruct,
+    pub signal: crate::btf::SignalStruct,
     pub sample: *const PerfSample,
     pub caller: u32,
     pub depth: u32,
@@ -197,14 +198,18 @@ pub fn current() -> u64 {
     // The active callback owns both the task bytes and the optional sample.
     unsafe {
         return_if!((*crate::config_ptr()).external_btf, 0);
-        let t = some_or_return!(tls().as_mut(), 0);
-        let (id, p) = (crate::identity(), &mut t.task);
-        let base = t.sample.as_ref().map_or_else(tp, |s| s.fsbase);
-        (p.pid, p.tgid) = (id as u32, (id >> 32) as u32);
-        (p.thread.fsbase, p.thread.uw.tp_value) = (base, base);
-        (p.stack, p.group_leader) = (ZERO_STACK.as_ptr() as usize, from_mut(p) as usize);
-        crate::comm(p.comm.as_mut_ptr().cast(), 16);
-        p.group_leader as u64
+        let state = some_or_return!(tls().as_mut(), 0);
+        let (id, sample) = (crate::identity(), state.sample.as_ref());
+        let base = sample.map_or_else(tp, |ev| ev.fsbase);
+        let (flags, threads) = sample.map_or((0, 0), |ev| (ev.task_flags, ev.nr_threads));
+        state.signal.nr_threads = threads;
+        let (task, sig) = (&mut state.task, from_ref(&state.signal) as usize);
+        (task.pid, task.tgid, task.flags) = (id as u32, (id >> 32) as u32, flags);
+        (task.thread.fsbase, task.thread.uw.tp_value) = (base, base);
+        (task.stack, task.group_leader) = (ZERO_STACK.as_ptr() as usize, from_mut(task) as usize);
+        task.signal = if threads != 0 { sig } else { 0 };
+        crate::comm(task.comm.as_mut_ptr().cast(), 16);
+        task.group_leader as u64
     }
 }
 pub fn execution() -> Option<&'static platform::Tls> {

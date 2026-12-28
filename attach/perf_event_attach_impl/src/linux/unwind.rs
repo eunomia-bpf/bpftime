@@ -20,10 +20,13 @@ pub(super) fn stack_bytes() -> u32 {
     nonzero(v.unwrap_or(0), 32768).clamp(1024, 65528) as u32 & !7
 }
 
-pub(super) fn ticks(s: &[u8]) -> Option<u64> {
-    let rest = s.get(s.iter().rposition(|&b| b == b')')? + 1..)?;
-    let mut fields = rest.split(|&b| b == b' ').filter(|v| !v.is_empty());
-    Some(number(fields.nth(11)?, 10)?.wrapping_add(number(fields.next()?, 10)?))
+pub(super) fn task_stat(stat: &[u8]) -> Option<(u64, (u32, u32))> {
+    let tail = stat.get(stat.iter().rposition(|&byte| byte == b')')? + 1..)?;
+    let mut cols = core::str::from_utf8(tail).ok()?.split_ascii_whitespace();
+    let mut col = |skip| number(cols.nth(skip)?.as_bytes(), 10);
+    let (flags, cpu) = (u32::try_from(col(6)?).ok()?, col(4)?.wrapping_add(col(0)?));
+    let threads = u32::try_from(col(4)?).ok().filter(|&cnt| cnt != 0)?;
+    Some((cpu, (flags, threads)))
 }
 
 fn path<'a>(pid: i32, tid: i32, file: &CStr, buf: &'a mut [u8; 64]) -> Option<&'a CStr> {
@@ -300,9 +303,12 @@ pub(super) fn wall<'a>(
 
 #[test]
 fn comm_and_cpu_ticks() {
-    let line = b"4242 (worker (pool) 0:0) R 1 2 3 4 5 6 7 8 9 10 123 456 0 0";
-    assert_eq!(ticks(line), Some(579));
-    assert_eq!(ticks(b"broken_stat_line"), None);
+    let line = b"4242 (worker (pool) 0:0) R 1 2 3 4 5 6 7 8 9 10 123 456 0 0 0 0 4";
+    assert_eq!(task_stat(line), Some((579, (6, 4))));
+    assert_eq!(task_stat(b"broken_stat_line"), None);
+    let (_, (flags, threads)) =
+        task_stat(read(sys::pid(), sys::pid(), c"stat", &mut [0; 512])).unwrap();
+    assert!(flags & 0x00200000 == 0 && threads > 0); // PF_KTHREAD
 }
 
 #[test]
