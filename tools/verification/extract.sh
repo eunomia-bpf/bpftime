@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+unset CI
 cd "$(dirname "$0")"
 case ${1:-} in
     ""|--write) ;;
