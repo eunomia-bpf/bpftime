@@ -12,7 +12,7 @@ local prefix:75 "-. " => I64.neg
 namespace bpftime_runtime
 
 /-- [bpftime_runtime::attach::UPROBE_TYPES]
-    Source: 'runtime/src/attach.rs', lines 125:0-125:54
+    Source: 'runtime/src/attach.rs', lines 243:0-243:54
     Visibility: public -/
 def attach.UPROBE_TYPES : Array Std.I32 4 :=
   Array.make 4 [ 6, 7, 1008, 1009 ]
@@ -29,7 +29,7 @@ def attach.owner.uprobe_pid (ev : handler.table.Handler) : RustM Std.I32 := do
   else ok 0
 
 /-- [bpftime_runtime::attach::generation_busy]:
-    Source: 'runtime/src/attach.rs', lines 49:0-51:1 -/
+    Source: 'runtime/src/attach.rs', lines 171:0-173:1 -/
 def attach.generation_busy
   (old : Std.U64) (gen : Std.U64) (exclusive : Bool) : RustM Bool := do
   let i ← old >>? 32

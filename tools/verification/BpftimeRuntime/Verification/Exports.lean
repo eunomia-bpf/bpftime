@@ -97,8 +97,9 @@ theorem rejected_inputs :
 
 theorem rejected_links :
     exits attach_owner_run_link 2 "_0 = Result::Err { _0: read MISSING }; " [5] ∧
-    exits attach_owner_run_link_call_once 7 "_0 = Result::Err { _0: read MISSING }; " [51,52] ∧
-    exits attach_owner_run_link_call_once 21 "_0 = Result::Err { _0: read MISSING }; " [43,47,51,52] ∧
+    exits attach_owner_run_link_call_once 70 "_0 = Result::Err { _0: read MISSING }; " [71,74,75] ∧
+    exits attach_owner_run_link_call_once 64 "_0 = Result::Err { _0: read MISSING }; " [65,68,71,74,75] ∧
+    exits attach_owner_run_link_call_once 37 "_0 = Result::Err { _0: read MISSING }; " [62,65,68,71,74,75] ∧
     ops MISSING 1 = some "_1 = wrap.-(read bpftime_runtime::sys::abi::ENOENT); _0 = cast<i32>(move _1); return;" ∧
     ops sys_abi_ENOENT 0 = some "_0 = const 2i64; return;" := by decide +kernel
 

@@ -31,7 +31,7 @@ any certificates. Lake needs no network dependencies.
   The audit finds 23/23 emitted functions, including closure bodies, directly
   in theorem statements. All 47 named definitions, including constants,
   match helpers and dictionaries, are reachable from those statements.
-* **Control flow.** `flow.py` lowers all 2,229 local bodies (21,248 blocks)
+* **Control flow.** `flow.py` lowers all 2,261 local bodies (21,531 blocks)
   including closures, cleanup paths and initializers. Each successor set must
   match the targets in the printed terminator. The operation strings
   retain the disassembly apart from storage markers, fake reads,
@@ -41,11 +41,11 @@ any certificates. Lake needs no network dependencies.
   path and proves every walk to the target visits the guard first. A
   nonzero start selects a branch. `Excludes` checks the target event and
   rules out all walks from the selected start. The kernel checks the
-  regions without a trace-length cutoff. `RuntimeOrder.lean` has 172
-  ordering obligations, 89 exclusion obligations and 331 operand equalities.
+  regions without a trace-length cutoff. `RuntimeOrder.lean` has 197
+  ordering obligations, 92 exclusion obligations and 394 operand equalities.
   `link_encoding` in `Exports.lean` checks seven operand equalities.
   `Retry.lean` adds two ordering obligations for owner death.
-* **Audit.** The build checks 5,534 declarations. It rejects axiom and
+* **Audit.** The build checks 5,621 declarations. It rejects axiom and
   opaque declarations in the imported proof modules and permits only
   `propext`, `Classical.choice` and `Quot.sound` as axiom dependencies.
   There are 58 named theorems in `Verification/` and five in `Flow.lean`.
@@ -117,7 +117,7 @@ Use positive capacity, slack within capacity, a reservation length below
 ordered, capacity-consistent snapshots. Flag zero otherwise uses
 wrapping subtraction.
 
-**C ABI.** The visibility flag covers 498 local definitions, including
+**C ABI.** The visibility flag covers 506 local definitions, including
 Rust APIs and seven mangled C-ABI callbacks outside `ffi.rs`. The
 extraction checks each explicitly named symbol for a C ABI and origin
 in `runtime/src/ffi.rs`. It also requires each visible definition there
