@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 use super::platform;
 use crate::TaskStruct;
+use core::mem::{replace, DropGuard};
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering::*};
 use core::{cell::*, ffi::*, ptr::*};
 
@@ -35,6 +36,16 @@ pub static ZERO_STACK: &[u64; SIZE / 8] = &STACK.0;
 
 // C layout in attach_callback.h.
 record! { Callbacks { ip: usize, depth: u32, suppressed: bool, generation: u64, signal_depth: u32 } }
+// Per-field cells keep `#[repr(C)]` ABI without signal-handler RMW races on `signal_depth`.
+#[repr(C)]
+pub(crate) struct CallbackCells {
+    pub ip: Cell<usize>,
+    pub depth: Cell<u32>,
+    pub suppressed: Cell<bool>,
+    pub generation: Cell<u64>,
+    pub signal_depth: Cell<u32>,
+}
+const _: () = assert!(size_of::<CallbackCells>() == size_of::<Callbacks>());
 
 pub(crate) struct Process {
     pub pid: AtomicU32,
@@ -87,7 +98,7 @@ pub(crate) struct Local {
     pub(crate) helpers: UnsafeCell<ThreadState>,
     scratch: UnsafeCell<i32>,
     execution: platform::Tls,
-    pub(crate) callbacks: UnsafeCell<Callbacks>,
+    pub(crate) callbacks: CallbackCells,
     pub(crate) ctx: Cell<CallbackCtx>,
     override_val: Cell<(u8, u64)>,
     pub(crate) leases: AtomicPtr<c_void>,
@@ -182,9 +193,10 @@ fn claim(guard: &AtomicPtr<ThreadSlot>) -> *mut ThreadSlot {
 pub(crate) fn fill_slots() {
     let guards = [const { AtomicPtr::new(null_mut()) }; THREADS.len()];
     for guard in &guards {
-        let p = claim(guard);
-        assert!(!p.is_null(), "early slot exhaustion");
-        unsafe { (*(*(*p).state.get()).callbacks.get()).depth = 1 };
+        let Some(slot) = (unsafe { claim(guard).as_ref() }) else {
+            panic!("early slot exhaustion");
+        };
+        unsafe { (*slot.state.get()).callbacks.depth.set(1) };
     }
     let exhausted = AtomicPtr::new(null_mut());
     assert!(claim(&exhausted).is_null());
@@ -219,27 +231,43 @@ pub(crate) fn scratch() -> *mut i32 {
     local().map_or(null_mut(), |t| t.scratch.get())
 }
 pub(crate) fn active() -> bool {
-    local().is_some_and(|t| unsafe { (*t.callbacks.get()).depth != 0 })
+    local().is_some_and(|loc| loc.callbacks.depth.get() != 0)
 }
 // Only the native fixture calls bpftime_enter_callback().
 #[cfg_attr(all(test, map_fixtures), no_mangle)]
 pub extern "C" fn bpftime_callback_state() -> *mut Callbacks {
-    local().map_or(null_mut(), |t| t.callbacks.get())
+    local().map_or(null_mut(), |loc| from_ref(&loc.callbacks).cast_mut().cast())
 }
 /// Run `f` inside the outermost callback guard, returning `Err(arg)` if already active.
 pub fn with_callback<A, R>(arg: A, f: impl FnOnce(A) -> R) -> Result<R, A> {
     let off = super::process_attach_callbacks_suppressed.load(Acquire);
-    let Some(t) = (!off).then(local).flatten() else {
-        return Err(arg);
-    };
-    let state = t.callbacks.get();
-    unsafe {
-        return_if!((*state).suppressed || (*state).depth != 0, Err(arg));
-        ((*state).depth, (*state).generation) = (1, (*state).generation.wrapping_add(1));
-    }
+    let cb = &some_or_return!((!off).then(local).flatten(), Err(arg)).callbacks;
+    return_if!(cb.suppressed.get() || cb.depth.get() != 0, Err(arg));
+    cb.depth.set(1);
+    cb.generation.set(cb.generation.get().wrapping_add(1));
     let out = f(arg);
-    unsafe { (*state).depth = 0 };
+    cb.depth.set(0);
     Ok(out)
+}
+pub(crate) fn edit_tls<R>(edit: impl FnOnce(&mut ThreadState) -> R) -> Option<R> {
+    // SAFETY: `tls()` returns this thread's exclusive `ThreadState`; callers only swap fields.
+    Some(edit(unsafe { tls().as_mut() }?))
+}
+pub type IterSlot<'a> = (&'a mut [u8], &'a mut usize, [u64; 2]);
+/// Bind a stack-local iterator buffer for `run` and pass its token ID.
+pub fn with_iter_buf<R>(slot: &mut IterSlot<'_>, run: impl FnOnce(u64) -> R) -> Option<R> {
+    let ptr = from_mut(slot).cast();
+    let prev = edit_tls(|st| (replace(&mut st.sample, null()), replace(&mut st.iter, ptr)))?;
+    let _guard = DropGuard::new(prev, |old| _ = edit_tls(|st| (st.sample, st.iter) = old));
+    Some(run(ptr as u64))
+}
+/// Borrow the active thread-local iterator buffer exclusively (rejecting reentrant calls).
+pub fn with_active_iter<R>(run: impl FnOnce(u64, &mut IterSlot<'_>) -> R) -> Option<R> {
+    let busy = without_provenance_mut(1);
+    let ptr = edit_tls(|st| (st.iter.addr() > 1).then(|| replace(&mut st.iter, busy)))??;
+    let _guard = DropGuard::new(ptr, |old| _ = edit_tls(|st| st.iter = old));
+    let slot = unsafe { ptr.cast::<IterSlot<'_>>().as_mut() }?;
+    Some(run(ptr as u64, slot))
 }
 pub fn with_callback_context<C: 'static, R>(f: impl FnOnce(&C) -> R) -> Option<R> {
     let (ptr, tag) = local()?.ctx.get();
@@ -247,11 +275,9 @@ pub fn with_callback_context<C: 'static, R>(f: impl FnOnce(&C) -> R) -> Option<R
     (tag?() == core::any::TypeId::of::<C>()).then(|| f(unsafe { &*ptr.cast::<C>() }))
 }
 pub fn set_override(value: u64) -> i32 {
-    let t = some_or_return!(
-        local().filter(|t| t.override_val.get().0 != 0),
-        -super::EINVAL as i32
-    );
-    t.override_val.set((2, value));
+    let slot = local().filter(|loc| loc.override_val.get().0 != 0);
+    let loc = some_or_return!(slot, -super::EINVAL as i32);
+    loc.override_val.set((2, value));
     0
 }
 pub fn with_override(run: impl FnOnce()) -> Option<u64> {
@@ -263,7 +289,7 @@ pub fn with_override(run: impl FnOnce()) -> Option<u64> {
 }
 /// Return the previous suppression flag for restoration after loading.
 pub fn suppress_callbacks(value: bool) -> bool {
-    local().is_none_or(|t| unsafe { (&raw mut (*t.callbacks.get()).suppressed).replace(value) })
+    local().is_none_or(|loc| loc.callbacks.suppressed.replace(value))
 }
 // Called only by the child fork handler.
 /// # Safety
