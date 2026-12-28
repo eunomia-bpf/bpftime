@@ -24,10 +24,14 @@ pub use maps::poll_ringbuf;
 pub use ptx::set_late_ptx;
 pub use runtime::factory as bpftime_cuda_factory;
 
-use bpftime_runtime::{Addr, Str};
+use bpftime_runtime::Addr;
 
 #[cfg(all(test, native))]
 mod native;
+
+#[cfg(test)]
+#[path = "tests/hooks.rs"]
+mod hooks_tests;
 
 pub fn bpftime_cuda_run(name: &std::ffi::CStr, dims: &[i32; 7]) -> i32 {
     use bpftime_runtime::*;
