@@ -10,10 +10,6 @@ use std::{
     thread,
 };
 
-extern "C" {
-    fn bpf_prog_load(ty: i32, name: Name, lic: Name, code: *const u64, n: usize, opts: Ptr) -> i32;
-}
-
 // User callers pass a raw handle. Async eligibility needs a map relocation.
 fn caller(mut prefix: Vec<u64>, pa: i32, relocation: Option<i32>) -> i32 {
     let map = ins(0x18, 2, u8::from(relocation.is_some()), 0, pa);
@@ -41,8 +37,7 @@ fn user_tail_calls_and_thread_local_slots() {
         fd
     });
     let entry = caller(vec![], pa, None);
-    let c = Collector::default();
-    assert_eq!(c.run(entry, &mut 0u32), 0x1234);
+    assert_eq!(Collector::default().run(entry, &mut 0u32), 0x1234);
     let start = std::sync::Barrier::new(2);
     let check = |i: usize| {
         let key = i as i32;
@@ -62,7 +57,7 @@ fn user_tail_calls_and_thread_local_slots() {
     };
     missing(4, -22);
     missing(2, -2);
-    unsafe { bpftime_close(targets[0]) };
+    bpftime_close(targets[0]);
     assert!(element(pa, 0).is_null());
     missing(0, -2);
     delete(pa, 1);
@@ -109,8 +104,7 @@ fn bounded_entry_alias_and_replacement_contexts() {
         }
         let mut large = [0u64; 32];
         large[31] = 0x12345678;
-        assert_eq!(c.run(entry, &mut large), 0x12345678);
-        assert_eq!(large[0], 0x1357);
+        assert_eq!((c.run(entry, &mut large), large[0]), (0x12345678, 0x1357));
     }
 }
 
@@ -132,14 +126,14 @@ fn foreground_and_collector_depth() {
             pid: std::process::id() as i32,
             ..Default::default()
         };
-        for ptr in [null(), &sample as *const _] {
-            for (hops, expected) in [(32, 32), (33, 33), (128, 128), (129, u64::MAX)] {
-                let mut ctx = [0u64; 10];
-                ctx[0] = hops;
-                unsafe { (*helper_tls()).sample = ptr };
-                assert_eq!((c.run(chain, &mut ctx), ctx[1]), (expected, hops));
-            }
-            unsafe { (*helper_tls()).sample = null() };
+        for ptr in [None, Some(&sample)] {
+            with_sample(ptr, || {
+                for (hops, expected) in [(32, 32), (33, 33), (128, 128), (129, u64::MAX)] {
+                    let mut ctx = [0u64; 10];
+                    ctx[0] = hops;
+                    assert_eq!((c.run(chain, &mut ctx), ctx[1]), (expected, hops));
+                }
+            });
         }
     }
 }
@@ -164,14 +158,19 @@ fn kernel_target() {
     code.extend([copy(2, 10), add(2, -4), copy(3, 10), add(3, -8)]);
     let load_map = ins(0x18, 1, 1, 0, kernel.as_raw_fd());
     code.extend([load_map, 0, mov(4, 0), call(2), EXIT]);
-    let (name, license) = (c"target".as_ptr(), c"GPL".as_ptr());
-    let p = unsafe { bpf_prog_load(17, name, license, code.as_ptr(), code.len(), null_mut()) };
-    if p < 0 && !required && unsafe { *__errno_location() } == 1 {
+    let mut attr = [0u64; 10];
+    attr[0] = 17 | ((code.len() as u64) << 32);
+    attr[1] = code.as_ptr() as u64;
+    attr[2] = c"GPL".as_ptr() as u64;
+    attr[6] = u64::from_ne_bytes(*b"target\0\0");
+    let prog_fd =
+        unsafe { bpftime_runtime::sys!(SYS_BPF, 5, attr.as_mut_ptr(), size_of_val(&attr)) } as i32;
+    if prog_fd < 0 && !required && prog_fd == -1 {
         eprintln!("kernel program load denied");
         return;
     }
-    assert!(p >= 0, "load: {}", std::io::Error::last_os_error());
-    let target = unsafe { OwnedFd::from_raw_fd(p) };
+    assert!(prog_fd >= 0, "load: {prog_fd}");
+    let target = unsafe { OwnedFd::from_raw_fd(prog_fd) };
     let _session = session(false);
     let pa = map(3, 10);
     put(pa, 0, target.as_raw_fd());
@@ -179,23 +178,27 @@ fn kernel_target() {
     let mut code = pair(-64, -60);
     code.extend([copy(1, 10), add(1, -64)]);
     let entry = caller(code, pa, None);
-    let c = Collector::default();
-    assert_eq!(c.run(entry, &mut [111u32, 222]), 0);
-    assert_eq!(unsafe { kernel_value(&kernel, 111) }, 222);
+    assert_eq!(Collector::default().run(entry, &mut [111u32, 222]), 0);
+    assert_eq!(kernel_value(&kernel, 111), 222);
 }
 
 fn sum(fd: i32) -> u64 {
     let p = element(fd, 0).cast::<u64>();
     assert!(!p.is_null());
-    let cpus = bpftime_possible_cpus() as usize;
-    unsafe { std::slice::from_raw_parts(p, cpus) }.iter().sum()
+    unsafe { std::slice::from_raw_parts(p, bpftime_possible_cpus() as usize) }
+        .iter()
+        .sum()
 }
 fn leaf_code(pc: i32, out: i32) -> Vec<u64> {
     let mut last = lookup(pc, 0).to_vec();
     last.extend([ins(0x15, 0, 0, 9, 0), ins(0x79, 7, 0, 0, 0)]);
     last.extend(lookup(out, 0));
-    last.extend([ins(0x15, 0, 0, 1, 0), ins(0xdb, 0, 7, 0, 0)]);
-    last.extend([mov(0, 0), EXIT]);
+    last.extend([
+        ins(0x15, 0, 0, 1, 0),
+        ins(0xdb, 0, 7, 0, 0),
+        mov(0, 0),
+        EXIT,
+    ]);
     last
 }
 fn pipeline(n: i32) -> (i32, i32, i32, i32) {
@@ -227,15 +230,13 @@ fn queued_target(ring: &AsyncRing, pa: i32, key: i32) -> (i32, u64) {
 
 #[test]
 fn rules_audit_second_hop_and_transitive_invalidation() {
-    let text = c"#4:2, unwind*:1, entry_prog";
-    let rules: Vec<_> = async_rules(text.to_bytes()).collect();
+    let rules: Vec<_> = async_rules(c"#4:2, unwind*:1, entry_prog".to_bytes()).collect();
     assert_eq!(rules.len(), 3);
     assert!(rules[0].is_index);
     assert_eq!((rules[0].prog_index, rules[0].nth), (4, 2));
     for (i, name, nth) in [(1, c"unwind*", 1), (2, c"entry_prog", 0)] {
-        assert!(!rules[i].is_index);
-        let pattern = unsafe { CStr::from_ptr(rules[i].pattern.as_ptr()) };
-        assert_eq!((pattern, rules[i].nth), (name, nth));
+        let pat = unsafe { CStr::from_ptr(rules[i].pattern.as_ptr()) };
+        assert!(!rules[i].is_index && (pat, rules[i].nth) == (name, nth));
     }
     let session = Session::new("*:2");
     let (fd, pa, pc, out) = pipeline(2);
@@ -248,9 +249,8 @@ fn rules_audit_second_hop_and_transitive_invalidation() {
     c.run(fd, &mut 77u64);
     assert_eq!(ring.enqueued.load(Acquire), 2);
     let (leaf, _) = queued_target(ring, pa, 2);
-    unsafe { bpftime_close(leaf) };
-    let code = leaf_code(pc, out);
-    assert_eq!(prog_at(leaf, c"replacement", 2, &code), leaf);
+    bpftime_close(leaf);
+    assert_eq!(prog_at(leaf, c"replacement", 2, &leaf_code(pc, out)), leaf);
     assert_eq!(c.poll(true), 1);
     assert_eq!(get(out, 0), 77);
 
@@ -276,8 +276,7 @@ fn entry_offload_and_unmatched_percpu_visibility() {
     let mut code = lookup(count, 0).to_vec();
     code.extend([ins(0x15, 0, 0, 2, 0), mov(3, 1), ins(0xdb, 0, 3, 0, 0)]);
     let light = returning_zero(c"async_light", 2, code);
-    let asynchronous = counter(a, c"async_counter");
-    let sync = counter(b, c"sync_counter");
+    let (asynchronous, sync) = (counter(a, c"async_counter"), counter(b, c"sync_counter"));
     let entry = caller(count_calls(pc), pa, Some(0));
     put(pa, 0, prog(c"other", 2, &[mov(0, 7), EXIT]));
     let (c, ring) = (Collector::default(), session.ring());
@@ -291,8 +290,7 @@ fn entry_offload_and_unmatched_percpu_visibility() {
     assert_eq!(get(count, 0), 1);
     c.repeat(asynchronous, 12, 0);
     drain_stackless(12);
-    assert_eq!(sum(a), 12);
-    assert_eq!(ring.enqueued.load(Acquire), 13);
+    assert_eq!((sum(a), ring.enqueued.load(Acquire)), (12, 13));
     for _ in 0..100 {
         c.run(sync, &mut 0u64);
         assert_eq!(c.run(entry, &mut 0u64), 7);
@@ -321,19 +319,16 @@ fn stack_snapshot_time_and_function_ip() {
             fd = caller(vec![], pa, Some(1));
         }
         let c = Collector::default();
-        let mut regs = [0u64; 32];
-        let mut marker = 0x1122334455667788u64;
+        let (mut regs, mut marker) = ([0u64; 32], 0x1122334455667788u64);
         regs[sp as usize] = (&raw mut marker) as u64;
         let state = bpftime_callback_state();
         unsafe { (*state).ip = 0xdeadbeef };
         c.run(fd, &mut regs);
         unsafe { (*state).ip = 0 };
         *std::hint::black_box(&mut marker) = 0;
-        assert_eq!(get(out, 0), 0);
-        assert_eq!(c.poll(true), 1);
-        assert_eq!(get(out, 0), 0x1122334455667788);
+        assert_eq!((get(out, 0), c.poll(true)), (0, 1));
+        assert_eq!((get(out, 0), get(out, 2)), (0x1122334455667788, 0xdeadbeef));
         assert!(get(out, 1) > 0);
-        assert_eq!(get(out, 2), 0xdeadbeef);
     }
 }
 
@@ -351,8 +346,7 @@ fn saturation_and_concurrent_handoff() {
     pause_ms(50);
     c.repeat(fd, 5, 5);
     assert!(ring.sync_fallbacks.load(Acquire) >= fallbacks + 5);
-    assert_eq!(get(out, 0), 25);
-    assert_eq!(c.poll(true), 16);
+    assert_eq!((get(out, 0), c.poll(true)), (25, 16));
     assert_eq!((ring.dead_skipped.load(Acquire), get(out, 0)), (0, 41));
     let workers = bpftime_possible_cpus().clamp(1, 8);
     let produce = |_| {
@@ -393,12 +387,10 @@ fn fork_and_owner_death() {
     })
     .finish();
     let (leaf, ticket) = queued_target(ring, pa, 0);
-    assert_eq!(c.poll(true), 1);
-    assert_eq!(get(out, 0), 1234);
+    assert_eq!((c.poll(true), get(out, 0)), (1, 1234));
     let lock = |i| {
         let slot = ring_slot(bpftime_async_ring(), i);
-        let held = unsafe { slot.as_ref() }.unwrap().lock.take().unwrap();
-        (slot, held)
+        (slot, unsafe { slot.as_ref() }.unwrap().lock.take().unwrap())
     };
     drop(Child::stopped(|| {
         reopen();
@@ -406,11 +398,10 @@ fn fork_and_owner_death() {
         stop();
     }));
     // Leave the mutex owned when the worker exits.
-    let owner = thread::spawn(move || std::mem::forget(lock(1)));
-    owner.join().unwrap();
-    for i in [0, 1] {
-        drop(lock(i));
-    }
+    thread::spawn(move || std::mem::forget(lock(1)))
+        .join()
+        .unwrap();
+    [0, 1].into_iter().for_each(|i| drop(lock(i)));
     let prepare = |frame: &mut AsyncFrame, executing| {
         frame.ctx_len = 8;
         frame.target_prog_fd = leaf;
@@ -430,15 +421,11 @@ fn fork_and_owner_death() {
         frame.ready.store(1, Release);
     });
     pause_ms(250);
-    for _ in 0..32 {
-        c.run(fd, &mut 10u64);
-        c.poll(true);
-    }
+    (0..32).for_each(|_| _ = (c.run(fd, &mut 10u64), c.poll(true)));
     assert_eq!(get(out, 0), 1554);
     producer.signal(18);
     producer.finish();
-    assert_eq!(c.poll(true), 1);
-    assert_eq!(get(out, 0), 2109);
+    assert_eq!((c.poll(true), get(out, 0)), (1, 2109));
     drop(Child::stopped(|| {
         reopen();
         let (slot, _held) = lock(2);
@@ -452,6 +439,5 @@ fn fork_and_owner_death() {
     assert_eq!(ring.dead_skipped.load(Acquire), dead + 1);
     let slot = ring_slot(bpftime_async_ring(), 2);
     let frame = unsafe { &slot.as_ref().expect("async ring slot").frame };
-    assert_eq!(frame.ready.load(Acquire), 0);
-    assert_eq!(get(out, 0), 2109);
+    assert_eq!((frame.ready.load(Acquire), get(out, 0)), (0, 2109));
 }

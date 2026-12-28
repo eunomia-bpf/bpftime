@@ -11,30 +11,40 @@ fn snapshot(slots: &[AtomicI32]) -> BTreeSet<i32> {
 }
 
 fn with_links(test: impl FnOnce(Ptr, &Points<i32>)) {
+    struct TestBackend(Points<i32>);
+    impl Attach for TestBackend {
+        fn parse(&self, _: &CStr) -> Result<usize, i32> {
+            Ok(0)
+        }
+        fn attach(
+            &self,
+            g: &mut AttachGuard,
+            cb: Callback,
+            event: usize,
+            ty: i32,
+        ) -> Result<i32, i32> {
+            self.0.attach(g, (event, ty), ty, cb, |id, _, _| {
+                *id = ty;
+                (ty, false)
+            })
+        }
+        fn detach(&self, g: &mut AttachGuard, id: i32) -> i32 {
+            self.0.detach(g, id, |ty, _, _| {
+                // Close the earlier link after refresh has already visited it.
+                if *ty == 9 {
+                    bpftime_close(7);
+                }
+                0
+            })
+        }
+        fn destroy(&self, g: &mut AttachGuard, _: bool) {
+            unsafe { self.0.reclaim(g) };
+        }
+    }
+    static BACKEND: TestBackend = TestBackend(Points::new());
     shared(|| unsafe {
-        extern "C" fn parse(_: Ptr, _: Name, _: *mut Ptr) -> i32 {
-            0
-        }
-        extern "C" fn free(_: Ptr) {}
-        extern "C" fn attach(_: Ptr, _: Run, _: Ptr, _: Ptr, ty: i32) -> i32 {
-            ty
-        }
-        extern "C" fn detach(_: Ptr, ty: i32) -> i32 {
-            // Close the earlier link after refresh has already visited it.
-            if ty == 9 {
-                bpftime_close(7);
-            }
-            0
-        }
         let ctx = create_context();
-        let ops = Ops {
-            parse: Some(parse),
-            free: Some(free),
-            attach: Some(attach),
-            detach: Some(detach),
-            ..Ops::default()
-        };
-        assert_eq!(ops.register(ctx, &[8, 9], null_mut()), 0);
+        assert_eq!(register_attach(ctx, &[8, 9], &BACKEND), 0);
         let code = [0xb7u64, 0x95];
         assert_eq!(
             bpftime_progs_create(4, code.as_ptr().cast(), 2, c"test".as_ptr(), 2),
@@ -44,10 +54,9 @@ fn with_links(test: impl FnOnce(Ptr, &Points<i32>)) {
             assert_eq!(custom_event(fd, fd + 3, c"test"), fd);
             assert_eq!(attach_link(fd + 2, fd, 4, None, 0), fd + 2);
         }
-        let points = backend(8).unwrap().points.as_ref().unwrap();
         assert_eq!(ctx_run(ctx, 0, -1), 0);
-        assert_eq!(points.link_count(), 2);
-        test(ctx, points);
+        assert_eq!(with_attach_writer(|g| BACKEND.0.link_count(g)), Some(2));
+        test(ctx, &BACKEND.0);
         assert_eq!(close_context(ctx), 0);
     });
 }
@@ -55,11 +64,11 @@ fn with_links(test: impl FnOnce(Ptr, &Points<i32>)) {
 fixture!(
     with_links,
     close_during_refresh_detaches_both_links,
-    |ctx, points| unsafe {
+    |ctx, points| {
         bpftime_close(8);
         assert_eq!(ctx_run(ctx, 0, -1), 0);
         assert_eq!(ctx_run(ctx, 0, -1), 0);
-        assert_eq!(points.link_count(), 0);
+        assert_eq!(with_attach_writer(|g| points.link_count(g)), Some(0));
     }
 );
 
@@ -78,12 +87,84 @@ fixture!(
     }
 );
 
+fixture!(shared, perf_link_close_preserves_target, || unsafe {
+    let code = [0xb7u64, 0x95];
+    let add_prog =
+        |fd, name: &CStr| bpftime_progs_create(fd, code.as_ptr().cast(), 2, name.as_ptr(), 2);
+    assert_eq!((add_prog(4, c"close"), add_prog(7, c"sibling")), (4, 7));
+    assert_eq!(bpftime_uprobe_create(5, -1, c"".as_ptr(), 0, false, 0), 5);
+    assert_eq!(
+        (
+            attach_link(6, 5, 4, Some(0), 0),
+            attach_link(8, 5, 7, Some(0), 0)
+        ),
+        (6, 8)
+    );
+    bpftime_close(6);
+    assert!(is_perf_event(5) && is_program(4) && has_handler(8, 2));
+    assert_eq!(attach_link(6, 5, 4, Some(0), 0), 6);
+    bpftime_close(4);
+    assert!(!has_handler(6, 2) && is_perf_event(5) && has_handler(8, 2) && is_program(7));
+    bpftime_close(5);
+    assert!(!is_perf_event(5) && !has_handler(8, 2) && is_program(7));
+    bpftime_close(7);
+});
+
+fixture!(
+    shared,
+    uprobe_target_pid_filters_all_uprobe_types,
+    || unsafe {
+        struct Count(AtomicUsize);
+        impl Attach for Count {
+            fn parse(&self, _: &CStr) -> Result<usize, i32> {
+                Ok(0)
+            }
+            fn attach(
+                &self,
+                _: &mut AttachGuard,
+                _: Callback,
+                _: usize,
+                _: i32,
+            ) -> Result<i32, i32> {
+                Ok(self.0.fetch_add(1, SeqCst) as i32)
+            }
+            fn detach(&self, _: &mut AttachGuard, _: i32) -> i32 {
+                self.0.fetch_sub(1, SeqCst);
+                0
+            }
+        }
+        static COUNT: Count = Count(AtomicUsize::new(0));
+        let ctx = create_context();
+        assert_eq!(register_attach(ctx, &UPROBE_TYPES, &COUNT), 0);
+        let code = [0x0000_002a_0000_00b7u64, 0x95];
+        assert_eq!(
+            bpftime_progs_create(4, code.as_ptr().cast(), 2, c"pid".as_ptr(), 2),
+            4
+        );
+        let cur = local_pid();
+        for (pid, want) in [(if cur == 1 { 2 } else { 1 }, 0), (cur, UPROBE_TYPES.len())] {
+            for (idx, &ty) in UPROBE_TYPES.iter().enumerate() {
+                let (ev_fd, lnk_fd) = (10 + idx as i32, 20 + idx as i32);
+                assert_eq!(probe_event(ev_fd, pid, &[], 0, ty, 0), ev_fd);
+                assert_eq!(attach_link(lnk_fd, ev_fd, 4, None, 0), lnk_fd);
+            }
+            assert_eq!((ctx_run(ctx, 0, -1), COUNT.0.load(SeqCst)), (0, want));
+            for idx in 0..UPROBE_TYPES.len() as i32 {
+                bpftime_close(20 + idx);
+                bpftime_close(10 + idx);
+            }
+        }
+        assert_eq!(close_context(ctx), 0);
+    }
+);
+
 fixture!(shared, reused_descriptor_and_abandoned_install, || unsafe {
     let slots = segment::table();
-    let open = || probe_event(7, 1, core::ptr::null(), 1, 2, 0);
+    let open = || probe_event(7, 1, &[], 1, 2, 0);
     assert_eq!(open(), 7);
     let old = fd_ticket(7);
     let bindings = [(7, old); 3];
+    let valid = |b: &[(i32, u64); 3]| b.iter().all(|&(fd, t)| t == fd_ticket(fd));
     assert!(valid(&bindings));
     bpftime_close(7);
     assert!(!valid(&bindings));
@@ -114,7 +195,7 @@ fixture!(
         p.name = c"tail".as_ptr();
         let exec = execution_tls().unwrap();
         assert!(exec.enter(true));
-        let enqueue = || crate::prog::tail::offload(&p, ctx.cast(), 8, Some(1), 4);
+        let enqueue = || crate::prog::tail::offload(&p, b"tail", &code.to_ne_bytes(), Some(1), 4);
         assert!(enqueue());
         let frame = &ring_slot(bpftime_async_ring(), exec.slot.get())
             .as_ref()
@@ -218,10 +299,10 @@ mod linux {
         for _ in 0..2 {
             assert!(bpftime_agent_pid(getpid(), true));
         }
-        assert!(pid_slots(false)
-            .unwrap()
-            .iter()
-            .any(|slot| slot.load(Acquire) == getpid()));
+        assert!(with_pid_slots(false, |slots| {
+            slots.iter().any(|slot| slot.load(Acquire) == getpid())
+        })
+        .unwrap());
         assert!(bpftime_agent_pid(getpid(), false));
     });
 
@@ -321,51 +402,125 @@ mod linux {
 }
 
 fixture!(shared, fork_excludes_writers, || unsafe {
-    child(|| !WRITER.busy() && bpftime_global_shm_is_initialized());
+    child(|| !CTX.writer.busy() && bpftime_global_shm_is_initialized());
     before_fork();
     assert!(create_context().is_null());
     let inert = || {
-        FROZEN.load(Acquire) && !bpftime_global_shm_is_initialized() && create_context().is_null()
+        CTX.frozen.load(Acquire)
+            && !bpftime_global_shm_is_initialized()
+            && create_context().is_null()
     };
     thread::spawn(move || child(inert)).join().unwrap();
-    assert!(WRITER.busy());
+    assert!(CTX.writer.busy());
     parent_fork();
-    assert!(!WRITER.busy());
+    assert!(!CTX.writer.busy());
+});
+
+fixture!(shared, signal_backend_helper_admission, || {
+    const HELPERS: [(u32, &CStr, Helper); 4] = [
+        (183, c"a", get_func_ip),
+        (184, c"b", get_attach_cookie),
+        (186, c"c", get_current_pid_tgid),
+        (205, c"d", get_func_ip),
+    ];
+    struct SignalBackend;
+    impl Attach for SignalBackend {
+        fn flags(&self) -> u8 {
+            ATTACH_SIGNAL
+        }
+        fn helpers(&self) -> &'static [(u32, &'static CStr, Helper)] {
+            &HELPERS
+        }
+    }
+    static BACKEND: SignalBackend = SignalBackend;
+    let ctx = create_context();
+    assert_eq!(register_attach(ctx, &[42], &BACKEND), 0);
+    for (id, label, func) in HELPERS {
+        let mut code = [u64::from(id) << 32 | 0x85, 0x95];
+        let mut prog: ProgState = unsafe { core::mem::zeroed() };
+        (prog.name, prog.data, prog.count) =
+            (c"test".as_ptr(), code.as_mut_ptr().cast(), code.len());
+        let ptr = func as Ptr;
+        unsafe {
+            let vm = CStr::from_ptr((*config_ptr()).vm_name.as_ptr());
+            let insns = core::slice::from_raw_parts_mut(prog.data.cast(), prog.count);
+            prog.init_vm(b"test", insns, Some(vm));
+            let bad_fn = core::mem::transmute::<Ptr, Helper>(trace_printk as Ptr);
+            assert_eq!(register_helper(&mut prog, id, label, bad_fn), 0);
+            assert_eq!(bpftime_rs_load(&mut prog, false, null_mut()), 0);
+            assert_eq!(
+                bpftime_rs_load(&mut prog, true, null_mut()),
+                -ENOTSUP as i32
+            );
+            // A replacement invalidates the previous load before readmission.
+            assert_eq!(register_helper(&mut prog, id, label, func), 0);
+            assert_eq!(bpftime_rs_load(&mut prog, true, null_mut()), INVALID);
+            rs_prog_unload(&mut prog, true);
+        }
+        assert!(signal_safe(id, ptr) && !signal_safe(id, trace_printk as _));
+    }
+    assert!(!signal_safe(183, get_attach_cookie as _) && signal_safe(173, get_func_ip as _));
+    assert_eq!(close_context(ctx), 0);
+    assert!(!signal_safe(183, get_func_ip as _) && !signal_safe(205, get_func_ip as _));
 });
 
 fixture!(isolated, concurrent_registration, || unsafe {
-    let ops: Ops = core::mem::zeroed();
+    struct Slot;
+    impl Attach for Slot {
+        fn parse(&self, _: &CStr) -> Result<usize, i32> {
+            Ok(0)
+        }
+        fn attach(&self, _: &mut AttachGuard, _: Callback, _: usize, _: i32) -> Result<i32, i32> {
+            Ok(0)
+        }
+        fn detach(&self, _: &mut AttachGuard, _: i32) -> i32 {
+            0
+        }
+    }
+    static SLOTS: [Slot; 8] = [Slot, Slot, Slot, Slot, Slot, Slot, Slot, Slot];
     let ctx = create_context();
     assert!(!ctx.is_null());
     crate::tests::parallel(8, |i| {
         let ptr = context();
         let ty = i as i32;
-        let obj = core::ptr::without_provenance_mut(i as usize + 1);
-        let publish = || ops.publish(ptr, &[ty, ty + 10], obj, None::<fn()>);
+        let publish = || register_attach(ptr, &[ty, ty + 10], &SLOTS[i as usize]);
         while publish() == -EBUSY as i32 {
             thread::yield_now();
         }
-        assert_eq!(bpftime_backend(ptr, ty + 10), obj);
+        assert!(has_backend(ptr, ty + 10));
     });
     assert_eq!((*ctx.cast::<Context>()).backends().count(), 8);
 });
 
 #[cfg(map_fixtures)]
-fixture!(isolated, destroy_excludes_attached_program, || unsafe {
-    extern "C" fn destroy(_: Ptr) {
-        READERS.with_lease(|| assert!(context().is_null()));
+fixture!(isolated, destroy_excludes_attached_program, || {
+    struct DestroyCheck;
+    impl Attach for DestroyCheck {
+        fn parse(&self, _: &CStr) -> Result<usize, i32> {
+            Ok(0)
+        }
+        fn attach(&self, _: &mut AttachGuard, _: Callback, _: usize, _: i32) -> Result<i32, i32> {
+            Ok(0)
+        }
+        fn detach(&self, _: &mut AttachGuard, _: i32) -> i32 {
+            0
+        }
+        fn destroy(&self, _: &mut AttachGuard, close: bool) {
+            if close {
+                CTX.readers.with_lease(|| assert!(context().is_null()));
+            }
+        }
     }
+    static CHECK: DestroyCheck = DestroyCheck;
     let ctx = create_context();
-    let mut ops: Ops = core::mem::zeroed();
-    ops.destroy = Some(destroy);
-    assert_eq!(ops.publish(ctx, &[2], null_mut(), None::<fn()>), 0);
-    READERS.with_lease(|| {
+    assert_eq!(register_attach(ctx, &[2], &CHECK), 0);
+    CTX.readers.with_lease(|| {
         let close = || bpftime_attach_ctx_destroy(context());
         assert_eq!(thread::spawn(close).join().unwrap(), -EBUSY as i32);
-        bpftime_ctx_destroy(ctx);
+        close_context(ctx);
         assert_eq!(context(), ctx);
         assert_eq!(CTX.backends().count(), 1);
     });
-    bpftime_ctx_destroy(ctx);
+    close_context(ctx);
     assert!(context().is_null());
 });

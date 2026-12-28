@@ -1,17 +1,16 @@
 // SPDX-License-Identifier: MIT
+#![cfg_attr(not(test), forbid(unsafe_code))]
 //! Only the consumer owns output descriptors. Producers never wait for it.
 use super::*;
 use core::sync::atomic::{AtomicBool, Ordering::*};
 
 const CAP: usize = 5 << 20;
-const NONBLOCK: i64 = 0o4000;
+const NONBLOCK: i64 = bpftime_runtime::sys::abi::O_NONBLOCK as i64;
 const PIPE: u32 = 0o010000;
 const TTY: u32 = 0o020000;
 const REG: u32 = 0o100000;
 const SOCKET: u32 = 0o140000;
 
-use bpftime_runtime::LogRecord as Record;
-static BUSY: AtomicBool = AtomicBool::new(false);
 pub(super) static ENABLED: AtomicBool = AtomicBool::new(false);
 
 pub struct Output<const N: usize> {
@@ -22,23 +21,7 @@ pub struct Output<const N: usize> {
     standalone: bool,
     minimum: i32,
     staged: usize,
-    batch: [Record; N],
-}
-static mut OUTPUT: Output<64> = Output::EMPTY;
-#[allow(unsafe_code)]
-fn with_output(f: impl FnOnce(&mut Output<64>)) {
-    // Nested writes skip the batch. Only the winner borrows the buffer.
-    let output = &raw mut OUTPUT;
-    try_with(&BUSY, || f(unsafe { &mut *output }))
-}
-
-// The compiled logger probes stdout before accepting the configured sink.
-// Only references within the preload library bind here. The host keeps its
-// own isatty, including normal errno reporting.
-#[export_name = "__wrap_isatty"]
-#[allow(unsafe_code)]
-extern "C" fn terminal(fd: i32) -> i32 {
-    i32::from(io(Io::Terminal(fd, &mut [0; 8])) == 0)
+    batch: [LogRecord; N],
 }
 
 fn writable(fd: i64) -> bool {
@@ -55,7 +38,7 @@ impl<const N: usize> Output<N> {
         standalone: false,
         minimum: 0,
         staged: 0,
-        batch: [Record::EMPTY; N],
+        batch: [LogRecord::EMPTY; N],
     };
 
     fn open_log(&mut self, required: usize) -> Option<()> {
@@ -70,9 +53,10 @@ impl<const N: usize> Output<N> {
         // WRONLY | CREAT | APPEND | NONBLOCK | NOFOLLOW
         let fd = sys::open_cstr(path, 1 | 0o100 | 0o2000 | NONBLOCK | NOFOLLOW, 0o666).ok()?;
         return_if!(io(Io::Lock(fd.0)) != 0, None);
-        let st = Stat::fd(fd.0).filter(|s| s.kind() == REG)?;
-        return_if!(!st.same(&Stat::path(path, 0x100).ok()?), None);
-        self.remaining = CAP.saturating_sub(st.size());
+        let st = stat(fd.0 as i32, c"", 0).ok().filter(|&s| kind(s) == REG)?;
+        let cur = stat(AT_FDCWD as i32, path, 0x100).ok()?;
+        return_if!(st[..2] != cur[..2], None);
+        self.remaining = CAP.saturating_sub(st[5] as usize);
         return_if!(self.remaining < required, None);
         self.file = Some(fd);
         Some(())
@@ -83,18 +67,16 @@ impl<const N: usize> Output<N> {
         if target == b"console" {
             return_if!(N == 0, None);
             return_if!(self.standalone, Some(()));
-            self.kind = Stat::fd(2)?.kind();
+            self.kind = kind(stat(2, c"", 0).ok()?);
             let supported = matches!(self.kind, SOCKET | REG | PIPE);
             return (supported || (self.kind == TTY && terminal(2) != 0)).then_some(());
         }
         self.file = None;
         let [path, first, second] = &mut self.paths;
         let n = match target {
-            [b'~', tail @ ..] if tail.starts_with(b"/") => {
-                env(c"HOME", |h| join(path, &[h?, tail]))?
-            }
+            [b'~', b'/', ..] => env(c"HOME", |h| join(path, &[h?, &target[1..]]))?,
             [b'~', ..] => return None,
-            _ => append(path, 0, target)?,
+            _ => join(path, &[target])?,
         };
         join(first, &[&path[..n], b".1"])?;
         join(second, &[&path[..n], b".2"])?;
@@ -110,17 +92,14 @@ impl<const N: usize> Output<N> {
 
     // The launcher writes full lines directly and observes changes since open.
     pub fn write_file(&mut self, bytes: &[u8]) -> Option<()> {
-        let fd = self.file.as_ref()?.0;
         let n = bytes.len();
         return_if!(n > CAP, None);
         if N == 0 {
-            self.remaining = CAP.saturating_sub(Stat::fd(fd)?.size());
+            self.remaining =
+                CAP.saturating_sub(stat(self.file.as_ref()?.0 as i32, c"", 0).ok()?[5] as usize);
         }
-        if n > self.remaining {
-            self.open_log(n)?;
-        }
-        let fd = self.file.as_ref()?.0;
-        (io(Io::Write(fd, bytes)) == n as i64).then_some(())?;
+        return_if!(n > self.remaining && self.open_log(n).is_none(), None);
+        (io(Io::Write(self.file.as_ref()?.0, bytes)) == n as i64).then_some(())?;
         self.remaining -= n;
         Some(())
     }
@@ -129,13 +108,12 @@ impl<const N: usize> Output<N> {
     // after ppoll cannot raise SIGPIPE, and stderr's flags never change.
     fn private_fd(&self) -> Option<Fd> {
         return_if!(self.kind == PIPE && !writable(2), None);
-        let fd = if self.kind == REG {
-            Fd::new(io(Io::Dup(2))).ok()?
-        } else {
-            let access = if self.kind == PIPE { 2 } else { 1 };
-            sys::open_cstr(c"/proc/self/fd/2", access | NONBLOCK | 0o400, 0).ok()?
+        let acc = if self.kind == PIPE { 2 } else { 1 };
+        let fd = match self.kind {
+            REG => Fd::new(io(Io::DupFd(2, true, 3))).ok()?,
+            _ => sys::open_cstr(c"/proc/self/fd/2", acc | NONBLOCK | 0o400, 0).ok()?,
         };
-        (Stat::fd(fd.0)?.kind() == self.kind).then_some(fd)
+        (kind(stat(fd.0 as i32, c"", 0).ok()?) == self.kind).then_some(fd)
     }
     fn flush(&mut self, count: usize, minimum: i32) {
         return_if!(count == 0);
@@ -151,14 +129,12 @@ impl<const N: usize> Output<N> {
                 ..0 => data,
                 level if (minimum..LOG_LEVELS.len() as i32).contains(&level) => {
                     let label = LOG_LEVELS[level as usize].as_bytes();
-                    let parts = [b"[".as_slice(), label, b"] ", data, b"\n"];
                     // A bounded record plus the longest label fits in line.
-                    let len = join(&mut line, &parts).unwrap_or_default();
+                    let len = join(&mut line, &[b"[", label, b"] ", data, b"\n"]).unwrap_or(0);
                     &line[..len]
                 }
                 _ => continue,
             };
-            let n = bytes.len();
             if self.file.is_some() {
                 return_if!(self.write_file(bytes).is_none(), self.disable());
                 continue;
@@ -169,7 +145,7 @@ impl<const N: usize> Output<N> {
                 PIPE | TTY if !writable(fd) => return,
                 _ => io(Io::Write(fd, bytes)),
             };
-            if written != n as i64 {
+            if written != bytes.len() as i64 {
                 return_if!(written >= 0 || matches!(written, -11 | -4));
                 return self.disable();
             }
@@ -181,12 +157,9 @@ impl<const N: usize> Output<N> {
         self.file = None;
     }
 }
-#[allow(unsafe_code)]
 pub fn message(level: i32, bytes: &[u8]) {
     return_if!(!ENABLED.load(Acquire));
-    if bpftime_global_shm_is_initialized() {
-        return unsafe { log_emit(level, bytes) };
-    }
+    return_if!(bpftime_global_shm_is_initialized(), log_emit(level, bytes));
     with_output(|out| {
         return_if!(out.staged >= out.batch.len());
         let record = &mut out.batch[out.staged];
@@ -216,8 +189,8 @@ extern "C" fn finish() {
 
 pub(super) fn setup_from_env(standalone: bool) -> i32 {
     env(c"BPFTIME_LOG_OUTPUT", |value| {
-        let default = option_env!("DEFAULT_LOGGER_OUTPUT_PATH").unwrap_or_default();
-        let target = value.unwrap_or(default.as_bytes());
+        let def = option_env!("DEFAULT_LOGGER_OUTPUT_PATH").unwrap_or("");
+        let target = value.unwrap_or(def.as_bytes());
         let level = log_level(target == b"console");
         setup(target, level, standalone);
         return_if!(!ENABLED.load(Acquire), 6);
@@ -232,14 +205,10 @@ pub fn bpftime_setup_cli_logging() -> i32 {
 pub(super) fn setup(target: &[u8], minimum: i32, standalone: bool) {
     with_output(|out| {
         out.disable();
-        (out.staged, out.kind) = (0, 0);
-        out.standalone = standalone;
-        out.minimum = minimum;
+        (out.staged, out.kind, out.standalone, out.minimum) = (0, 0, standalone, minimum);
         let enabled = out.setup(target).is_some();
         ENABLED.store(enabled, Release);
-        if enabled && standalone {
-            atexit(finish);
-        }
+        (enabled && standalone).then(|| atexit(finish));
     });
 }
 #[cfg(all(test, native_tests))]

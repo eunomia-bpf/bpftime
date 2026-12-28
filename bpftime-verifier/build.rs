@@ -1,15 +1,12 @@
 // SPDX-License-Identifier: MIT
 
 fn main() {
-    println!("cargo:rustc-check-cfg=cfg(provider)");
-    let mut sources = vec![
-        "native/bridge.cpp".into(),
-        "ebpf-verifier/src/linux/linux_platform.cpp".into(),
-    ];
+    let mut sources = vec!["native/bridge.cpp".into()];
     for dir in [
         "src",
         "src/crab",
         "src/crab_utils",
+        "src/linux",
         "src/linux/gpl",
         "external/libbtf/libbtf",
     ] {

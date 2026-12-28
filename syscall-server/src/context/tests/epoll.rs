@@ -11,7 +11,7 @@ fn source(rb: bool) -> i32 {
         return ring();
     }
     unsafe {
-        let fd = check(probe_event(-1, 0, core::ptr::null(), 0, 1, 0));
+        let fd = check(probe_event(-1, 0, b"", 0, 1, 0));
         assert!(perf_mapping(bpftime_perf_data(fd), 2 * getpagesize() as usize).is_ok());
         fd
     }

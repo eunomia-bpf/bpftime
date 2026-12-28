@@ -3,9 +3,9 @@ extern crate std;
 
 use super::*;
 use crate::syscall_table::*;
+use core::cell::Cell;
 use std::{cell::RefCell, ffi::CString, format, string::ToString, thread, vec::Vec};
 
-use bpftime_runtime::bpftime_callback_state as state;
 fn event(name: &str) -> Probe {
     let id = synthetic(name);
     assert!(id > 0);
@@ -36,8 +36,7 @@ fn resolve_tracepoints_and_probes() {
             assert_eq!((p.nr, p.enter), (nr, enter));
         }
         let path = CString::new(format!("/sys/kernel/tracing/events/{name}/id")).unwrap();
-        let id = read_id(&path, tracefs_available()).unwrap();
-        let p = parse(&id.to_string()).unwrap();
+        let p = parse(&read_id(&path, tracefs_available()).unwrap().to_string()).unwrap();
         assert_eq!((p.nr, p.enter, p.event), (nr, enter, kind));
     }
     for (name, abi) in [
@@ -50,15 +49,16 @@ fn resolve_tracepoints_and_probes() {
         let call = name.rsplit('_').next().unwrap();
         assert_eq!((p.nr, p.abi), (number(call), abi));
     }
-    for bad in ["", "not-a-tracepoint", "123suffix"] {
-        assert!(matches!(parse(bad), Err(-22)));
-    }
+    let bad = ["", "not-a-tracepoint", "123suffix"];
+    assert!(bad.into_iter().all(|s| matches!(parse(s), Err(-22))));
 }
 
+static WRITER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 struct Fixture<'a, F> {
     trace: Trace,
     next: Cell<usize>,
     links: std::boxed::Box<[(usize, &'a F)]>,
+    _lock: std::sync::MutexGuard<'static, ()>,
 }
 impl<F> core::ops::Deref for Fixture<'_, F> {
     type Target = Trace;
@@ -68,43 +68,38 @@ impl<F> core::ops::Deref for Fixture<'_, F> {
 }
 impl<F> Drop for Fixture<'_, F> {
     fn drop(&mut self) {
-        unsafe {
-            let _ = self.points.clear(None, |_| {});
-            assert_eq!(self.points.reclaim(|_| 0), 0);
-        }
+        let _ = with_attach_writer(|g| unsafe {
+            let _ = self.points.clear(g, None, |_| {});
+            self.points.reclaim(g);
+        });
     }
 }
 fn trace<R, F: Fn(usize, &[u8]) -> R>(callback: &F) -> Fixture<'_, F> {
+    let _lock = WRITER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     Fixture {
-        trace: unsafe { core::mem::zeroed() },
+        trace: Trace::new(),
         next: Cell::new(0),
         links: (0..=CAPACITY).map(|i| (i, callback)).collect(),
+        _lock,
     }
 }
 fn attach<R, F: Fn(usize, &[u8]) -> R>(t: &Fixture<'_, F>, kind: i32, p: Probe) -> i32 {
-    unsafe extern "C" fn run<R, F: Fn(usize, &[u8]) -> R>(
-        data: Addr,
-        ctx: Addr,
-        len: usize,
-        _: *mut u64,
-    ) -> i32 {
-        let (index, callback) = unsafe { *data.cast::<(usize, &F)>() };
-        callback(index, unsafe {
-            core::slice::from_raw_parts(ctx.cast(), len)
-        });
-        0
+    fn run<R, F: Fn(usize, &[u8]) -> R>(data: usize, buf: &mut [u8]) -> Result<u64, i32> {
+        let (index, callback) = unsafe { *(data as *const (usize, &F)) };
+        callback(index, buf);
+        Ok(0)
     }
     let index = t.next.get();
     t.next.set(index + 1);
-    let data = core::ptr::from_ref(&t.links[index]).cast_mut().cast();
-    let id = unsafe { t.attach(kind, p, (run::<R, F>, data)) };
+    let data = core::ptr::from_ref(&t.links[index]) as usize;
+    let id = t.attach(kind, p, Callback::Fn(run::<R, F>, data));
     assert!(id > 0);
     id
 }
 
 // Each fixture owns a separate table, as the context writer does in production.
 fn detach(t: &Trace, id: i32) {
-    assert_eq!(t.remove(id), 0);
+    assert_eq!(t.detach(id), 0);
 }
 
 fn words(bytes: &[u8]) -> Vec<i64> {
@@ -165,16 +160,14 @@ fn direct_arguments_and_accept_alias() {
         let record = |i, b: &[u8]| frames.borrow_mut().push((i, words(b)));
         let t = trace(&record);
         let ids = [8, 9].map(|kind| attach(&t, kind, p));
-        let numbers = [p.nr, ACCEPT];
-        let calls = &numbers[..if p.abi == 4 && ACCEPT >= 0 { 2 } else { 1 }];
+        let calls = &[p.nr, ACCEPT][..if p.abi == 4 && ACCEPT >= 0 { 2 } else { 1 }];
         let mut originals = 0;
         for (i, &nr) in calls.iter().enumerate() {
             let result = t.dispatch(&call(nr), || {
                 originals += 1;
                 originals
             });
-            assert_eq!(result, i as i64 + 1);
-            assert_eq!(originals, result);
+            assert_eq!((result, originals), (i as i64 + 1, result));
             let frames = frames.take();
             let [(enter, r), (exit, ret)] = frames.as_array::<2>().unwrap();
             assert_eq!((*enter, *exit), (0, 1));
@@ -192,16 +185,14 @@ fn direct_arguments_and_accept_alias() {
             }
         }
         ids.into_iter().for_each(|id| detach(&t, id));
-        for &nr in calls {
-            t.dispatch(&call(nr), || 0);
-        }
+        calls.iter().for_each(|&nr| _ = t.dispatch(&call(nr), || 0));
         assert!(frames.take().is_empty());
     }
 }
 
 #[test]
 fn lifecycle_contexts_and_errno() {
-    let errno = unsafe { &*__errno_location() };
+    let errno = bpftime_runtime::errno_slot();
     let events = RefCell::new(Vec::new());
     let record = |i, b: &[u8]| {
         events.borrow_mut().push((i, b.to_vec()));
@@ -229,7 +220,7 @@ fn lifecycle_contexts_and_errno() {
 
 #[test]
 fn overrides_and_failed_exit_preserve_errno() {
-    let errno = unsafe { &*__errno_location() };
+    let errno = bpftime_runtime::errno_slot();
     for phase in [Some(true), Some(false), None] {
         let calls = RefCell::new(Vec::new());
         let mut originals = 0;
@@ -237,10 +228,9 @@ fn overrides_and_failed_exit_preserve_errno() {
             calls.borrow_mut().push(index);
             errno.set(5);
             if phase.is_some() {
-                unsafe {
-                    let state = bpftime_runtime::some_or_return!(state().as_ref(), -22);
-                    let cb = &state.override_cb;
-                    cb.set.unwrap()(cb.data, 0, 42);
+                let rc = bpftime_runtime::set_override(42);
+                if rc != 0 {
+                    return rc;
                 }
             } else if index == 0 {
                 return -5;
@@ -259,12 +249,11 @@ fn overrides_and_failed_exit_preserve_errno() {
             originals += 1;
             1
         });
-        assert_eq!(errno.get(), 16);
-        assert_eq!(result, phase.map_or(1, |_| 42));
+        assert_eq!((errno.get(), result), (16, phase.map_or(1, |_| 42)));
         assert_eq!(originals, i32::from(phase != Some(true)));
         let expected: &[usize] = if phase.is_some() { &[0] } else { &[0, 1] };
         assert_eq!(calls.take(), expected);
-        assert!(unsafe { state().as_ref().unwrap().override_cb.set.is_none() });
+        assert_eq!(bpftime_runtime::set_override(1), -22);
     }
 }
 
@@ -283,27 +272,22 @@ fn detach_reports_busy_while_callback_is_pinned() {
     thread::scope(|scope| {
         scope.spawn(move || {
             start.recv().unwrap();
-            assert_eq!(slots.remove(id), -linux::EBUSY);
+            assert_eq!(slots.detach(id), -linux::EBUSY);
             checked.send(()).unwrap();
         });
         t.dispatch(&call(11), || 0);
     });
     let ids: Vec<_> = (1..CAPACITY).map(|_| attach(&t, 2, DEFAULT)).collect();
-    assert_eq!(t.remove(id), 0);
-    assert_eq!(t.remove(id), -linux::ENOENT);
+    assert_eq!(t.detach(id), 0);
+    assert_eq!(t.detach(id), -linux::ENOENT);
     let next = attach(&t, 2, DEFAULT);
     assert_eq!((next - id) as usize, CAPACITY);
-    assert_eq!(t.remove(id), -linux::ENOENT);
-    extern "C" fn extra(_: Addr, _: Addr, _: usize, _: *mut u64) -> i32 {
-        0
+    assert_eq!(t.detach(id), -linux::ENOENT);
+    fn extra(_: usize, _: &mut [u8]) -> Result<u64, i32> {
+        Ok(0)
     }
-    assert_eq!(
-        unsafe { t.attach(2, DEFAULT, (extra, null_mut())) },
-        -linux::ENOSPC
-    );
-    for id in ids {
-        detach(&t, id);
-    }
+    assert_eq!(t.attach(2, DEFAULT, Callback::Fn(extra, 0)), -linux::ENOSPC);
+    ids.into_iter().for_each(|id| detach(&t, id));
     detach(&t, next);
 }
 
@@ -324,12 +308,14 @@ fn reentry_detach_and_trampoline_teardown() {
         nested.borrow_mut().push(n);
         if n == 3 {
             let key = id.get();
-            with_current(|t| assert_eq!(t.unwrap().detach(key), -linux::EBUSY));
-            thread::spawn(move || {
-                with_current(|t| assert_eq!(t.unwrap().detach(key), -linux::EBUSY))
-            })
-            .join()
-            .unwrap();
+            let check = move || unsafe {
+                assert_eq!(
+                    CURRENT.load(Acquire).as_ref().unwrap().detach(key),
+                    -linux::EBUSY
+                );
+            };
+            check();
+            thread::spawn(check).join().unwrap();
         }
     };
     assert!(CURRENT.load(Acquire).is_null());
@@ -337,8 +323,7 @@ fn reentry_detach_and_trampoline_teardown() {
     id.set(attach(&t, 2, DEFAULT));
     CURRENT.store(&raw mut t.trace, Release);
     assert_eq!(CURRENT.load(Acquire), &raw mut t.trace);
-    assert_eq!(dispatch(), 2);
-    assert_eq!(CALLS.load(Relaxed), 2);
+    assert_eq!((dispatch(), CALLS.load(Relaxed)), (2, 2));
     assert_eq!(*nested.borrow(), [1]);
     assert_eq!(dispatch(), 4);
     detach(&t, id.get());
@@ -346,8 +331,7 @@ fn reentry_detach_and_trampoline_teardown() {
     assert_eq!(nested.take(), [1, 3]);
     bpftime_trace_end();
     assert!(CURRENT.load(Acquire).is_null());
-    assert_eq!(dispatch(), 6);
-    assert_eq!(CALLS.load(Relaxed), 6);
+    assert_eq!((dispatch(), CALLS.load(Relaxed)), (6, 6));
     ORIGINAL.store(null_mut(), Release);
     assert_eq!(dispatch(), -38);
 }

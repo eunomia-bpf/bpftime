@@ -5,7 +5,7 @@
 // separate shared library. Runs unprivileged on macOS (Apple Silicon) and Linux.
 #include "bpftime_shm.h"
 #include <bpftime_attach_ops.h>
-#include <ebpf_inst.h>
+#include <ebpf-vm.h>
 #include <linux/bpf.h>
 #include <bpftime_pt_regs.h>
 #include <frida_entry.h>

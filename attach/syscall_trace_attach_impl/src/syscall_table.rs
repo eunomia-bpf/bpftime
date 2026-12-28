@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
+#![forbid(unsafe_code)]
 
-use crate::syscall_ffi::{read_id, tracefs_available};
-use bpftime_attach_common::linux::{EEXIST, EINVAL, ENOENT};
-use bpftime_runtime::return_if;
+use bpftime_runtime::linux::{OwnedFd, EEXIST, EINVAL, ENOENT};
+use bpftime_runtime::{maps, return_if, sys::abi::O_DIRECTORY};
 use core::ffi::CStr;
 
 include!(concat!(env!("OUT_DIR"), "/syscalls.rs"));
@@ -15,6 +15,23 @@ const EVENTS: [&str; 5] = [
     "sched/sched_process_exec",
     "sched/sched_process_exit",
 ];
+
+pub fn tracefs_available() -> bool {
+    OwnedFd::open(c"/sys/kernel/tracing/events/syscalls", O_DIRECTORY).is_some()
+}
+
+pub fn read_id(path: &CStr, real: bool) -> Option<i32> {
+    if !real {
+        // lookup() always builds the canonical /sys/kernel/tracing path.
+        let step = |h: u32, &b: &u8| (h ^ u32::from(b)).wrapping_mul(16777619);
+        let hash = path.to_bytes().iter().fold(2166136261, step);
+        return Some(1024 + (hash % 100_000_000) as i32);
+    }
+    let mut buf = [0; 16];
+    let n = OwnedFd::open(path, 0)?.read(&mut buf);
+    let text = core::str::from_utf8(buf.get(..n)?).ok()?;
+    text.trim_ascii().parse().ok().filter(|&id| id >= 0)
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -66,26 +83,26 @@ fn lookup(id: i32) -> Option<Probe> {
     let real = tracefs_available();
     let matches = |prefix: &str, name: &str| -> Option<bool> {
         let mut path = [0; 128];
-        let mut rest = path.as_mut_slice();
-        for part in ["/sys/kernel/tracing/events/", prefix, name, "/id"] {
-            rest.split_off_mut(..part.len())?
-                .copy_from_slice(part.as_bytes());
-        }
+        let p = [
+            b"/sys/kernel/tracing/events/".as_slice(),
+            prefix.as_bytes(),
+            name.as_bytes(),
+            b"/id",
+        ];
+        maps::join(&mut path, &p)?;
         Some(read_id(CStr::from_bytes_until_nul(&path).ok()?, real) == Some(id))
     };
     let mut probe = DEFAULT;
     for (i, name) in EVENTS.iter().enumerate() {
         if matches("", name)? {
-            probe.enter = i != 1;
-            probe.event = i.saturating_sub(1) as u8;
+            (probe.enter, probe.event) = (i != 1, i.saturating_sub(1) as u8);
             return Some(probe);
         }
     }
     for &(name, nr) in CALLS {
         let enter = matches(PREFIX[0], name)?;
         if enter || matches(PREFIX[1], name)? {
-            probe.nr = nr;
-            probe.enter = enter;
+            (probe.nr, probe.enter) = (nr, enter);
             return Some(probe);
         }
     }
@@ -94,20 +111,16 @@ fn lookup(id: i32) -> Option<Probe> {
 
 pub fn parse(s: &str) -> Result<Probe, i32> {
     let mut probe = DEFAULT;
+    let prefixes = ["__x64_sys_", "__arm64_sys_", "do_"];
     let (name, abi) = match s {
-        "__sys_connect" => ("connect", 3),
-        "__sys_accept4" => ("accept4", 4),
-        "do_mmap" => ("mmap", 1),
-        "do_munmap" => ("munmap", 2),
-        _ => {
-            let prefixes = ["__x64_sys_", "__arm64_sys_", "do_"];
-            let name = prefixes.iter().find_map(|p| s.strip_prefix(p));
-            (name.unwrap_or(""), 0)
-        }
+        "__sys_connect" => (Some("connect"), 3),
+        "__sys_accept4" => (Some("accept4"), 4),
+        "do_mmap" => (Some("mmap"), 1),
+        "do_munmap" => (Some("munmap"), 2),
+        _ => (prefixes.iter().find_map(|p| s.strip_prefix(p)), 0),
     };
-    if !name.is_empty() {
-        probe.nr = number(name).ok_or(-ENOENT)?;
-        probe.abi = abi;
+    if let Some(name) = name {
+        (probe.nr, probe.abi) = (number(name).ok_or(-ENOENT)?, abi);
         return Ok(probe);
     }
     return_if!(s.starts_with('+'), Err(-EINVAL));
@@ -120,4 +133,11 @@ pub fn parse(s: &str) -> Result<Probe, i32> {
     );
     probe.enter = id & 1 == 0;
     Ok(probe)
+}
+
+#[test]
+fn linux_open_flags() {
+    assert_eq!(bpftime_runtime::linux::O_CLOEXEC, 0x80000);
+    let arm = cfg!(any(target_arch = "aarch64", target_arch = "arm"));
+    assert_eq!(O_DIRECTORY, if arm { 0x4000 } else { 0x10000 });
 }

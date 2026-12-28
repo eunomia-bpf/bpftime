@@ -22,8 +22,7 @@ pub fn level<const CLI: bool>(spec: &[u8], console: bool) -> i32 {
     let mut global = None;
     for entry in spec.rsplit(|&b| b == b',') {
         let mut parts = entry.splitn(2, |&b| b == b'=');
-        let first = parts.next().unwrap_or_default();
-        let value = parts.next();
+        let (first, value) = (parts.next().unwrap_or_default(), parts.next());
         let name = core::str::from_utf8(first).map(trim);
         let local = value.is_some() && name.is_ok_and(|s| s.eq_ignore_ascii_case(logger));
         if !local && value.is_some() && (CLI || name != Ok("")) {
@@ -32,12 +31,12 @@ pub fn level<const CLI: bool>(spec: &[u8], console: bool) -> i32 {
         let Ok(value) = core::str::from_utf8(value.unwrap_or(first)).map(trim) else {
             continue;
         };
-        let matches = |s: &str| value.eq_ignore_ascii_case(s);
-        let n = match LOG_LEVELS.into_iter().position(matches) {
+        let eq = |s: &str| value.eq_ignore_ascii_case(s);
+        let n = match LOG_LEVELS.into_iter().position(eq) {
             Some(i) => i as i32,
-            None if matches("warn") => 3,
-            None if matches("err") => 4,
-            None if matches("off") => 6,
+            None if eq("warn") => 3,
+            None if eq("err") => 4,
+            None if eq("off") => 6,
             None if CLI => 2,
             None => continue,
         };
@@ -45,6 +44,31 @@ pub fn level<const CLI: bool>(spec: &[u8], console: bool) -> i32 {
         global.get_or_insert(n);
     }
     global.unwrap_or(2)
+}
+
+pub fn log_level(console: bool) -> i32 {
+    let parse = |s: &[u8]| level::<false>(s, console);
+    let get = |k| crate::env(k, |v| v.filter(|s| !s.is_empty()).map(parse));
+    [c"SPDLOG_LEVEL", c"BPFTIME_LOG_LEVEL"]
+        .into_iter()
+        .find_map(get)
+        .unwrap_or_else(|| parse(b""))
+}
+
+pub(crate) fn log_named(ring: &LogRing, lvl: i32, fmt: &core::ffi::CStr, name: &[u8], val: u64) {
+    let mut buf = [0; MAX];
+    let mut out = buf.iter_mut();
+    let put_str = |_: u64, scratch: &mut [u8]| {
+        scratch.iter_mut().zip(name).for_each(|(d, s)| *d = *s);
+        name.len().min(scratch.len())
+    };
+    let put = |b, n| out.by_ref().take(n).for_each(|dst| *dst = b);
+    let fmt = fmt.to_bytes_with_nul().iter().copied();
+    let res = crate::helper::render(fmt, [0, val].into_iter(), false, put_str, put);
+    let n = MAX - out.len();
+    if let (Ok(()), Some(msg)) = (res, buf.get(..n)) {
+        ring.push(lvl, msg);
+    }
 }
 
 #[cfg(test)]

@@ -1,138 +1,115 @@
 // SPDX-License-Identifier: MIT
+#![forbid(unsafe_code)]
+//! Perf event dispatch and software sampler lifecycle.
+//! All ABI pointer reads stay behind `sys::Call` and `sys::PerfAttr`.
 use super::*;
 
 // Only the Linux x86_64 and arm64 backends provide a software sampler.
 #[cfg(not(linux_sampler))]
-pub(super) fn poll(_: bool) {}
-
+pub(super) fn perf_poll(_: bool) {}
 #[cfg(linux_sampler)]
 static CLOCK: AtomicBool = AtomicBool::new(false);
-
 #[cfg(linux_sampler)]
-pub(super) fn poll(only_async: bool) {
-    let running = || STATE.load(Acquire) == 2;
-    return_if!(!running());
-    let only_async = only_async || !CLOCK.load(Acquire);
-    return_if!(only_async && bpftime_async_ring().is_null());
-    unsafe { SAMPLER.poll_if(only_async, running) };
-    // Exit never waits for a poller. A busy poller completes teardown.
-    return_if!(!running(), SAMPLER.finish());
+pub(super) fn sampler(create: bool) -> Option<&'static bpftime_perf_event::Sampler> {
+    static USED: AtomicBool = AtomicBool::new(false);
+    static SLOT: bpftime_perf_event::Sampler = bpftime_perf_event::Sampler::empty();
+    (create && !USED.load(Relaxed)).then(|| USED.store(true, Release));
+    USED.load(Acquire).then_some(&SLOT)
 }
-
 #[cfg(linux_sampler)]
-pub(super) static SAMPLER: bpftime_perf_event::Sampler = bpftime_perf_event::Sampler::empty();
-
-fn resolve(name: &CStr, out: &mut [Path; 2]) -> Name {
+pub(super) fn perf_poll(only_async: bool) {
+    let running = || STATE.load(Acquire) == 2;
+    let only_async = only_async || !CLOCK.load(Acquire);
+    return_if!(!running() || (only_async && bpftime_async_ring().is_null()));
+    let s = some_or_return!(sampler(true));
+    s.poll_if(only_async, running);
+    // Exit never waits for a poller. A busy poller completes teardown.
+    (!running()).then(|| s.finish());
+}
+fn resolve_probe<'a>(name: &'a CStr, out: &'a mut [Path; 2]) -> &'a CStr {
     let bytes = name.to_bytes();
-    let link = maps::parse(bytes);
-    let path = name.as_ptr();
-    return_if!(link.is_none() && !bytes.starts_with(utils::PROC_FD), path);
-    match io(Io::Link(name, &mut out[0][..4095])) {
+    let link = maps::link(bytes);
+    return_if!(link.is_none() && !bytes.starts_with(utils::PROC_FD), name);
+    match bpftime_runtime::linux::readlink(name, &mut out[0][..4095]) as i64 {
         1.. if out[0][0] == b'/' => {}
         -1 | -13 if link.is_some_and(|l| rootless_map_files::resolve(l, out).is_some()) => {}
-        _ => return path,
+        _ => return name,
     }
-    out[0].as_ptr().cast()
+    cstr(&out[0]).unwrap_or(name)
 }
-syscall_attrs! {
-    Attr {
-        ty: i32, size: u32, config: u64, rate: u64, sample: u64, read_format: u64,
-        bits: u64, wakeup: u32, bp_type: u32, name: Name, offset: u64, tail: [u64; 9],
-    }
-}
-pub(super) unsafe fn event(p: Ptr, pid: i32, cpu: i32, group: i32, flags: u64) -> i32 {
-    let flags = flags as i64;
-    let forward = |p: Ptr| {
-        let args = [p as i64, pid.into(), cpu.into(), group.into(), flags, 0];
-        (unsafe { original(PERF_EVENT_OPEN, args) }) as i32
-    };
-    return_if!(!active() || p.is_null(), forward(p));
-    let mut a = Attr::default();
-    let size = (unsafe { p.cast::<u32>().add(1).read_unaligned() }) as usize;
-    let base = core::mem::offset_of!(Attr, tail);
-    let len = if size == 0 { base } else { size };
-    unsafe { copy_attr(p, len, &mut a) };
-    let counter = (a.config >> 32) as usize;
-    let uprobe = a.ty == utils::UPROBE.read();
-    return_if!(uprobe && kernel(), forward(p));
-    if uprobe || a.ty == utils::KPROBE.read() {
-        let name = some_or_return!(unsafe { optional_cstr(a.name) }, -EFAULT);
+pub(super) fn open(call: Call) -> i32 {
+    let forward = || call.forward() as i32;
+    return_if!(!active(), forward());
+    let (a, sz) = some_or_return!(call.perf_open(), forward());
+    let (_, [_, pid, cpu, ..]) = call.parts();
+    let (p32, c32, uprobe) = (pid as i32, cpu as i32, a.ty == utils::UPROBE.read());
+    return_if!(uprobe && kernel(), forward());
+    let name = (uprobe || a.ty == utils::KPROBE.read()).then(|| a.name());
+    return_if!(name == Some(None), -EFAULT);
+    if let Some(s) = name.flatten() {
+        let cnt = (a.config >> 32) as usize;
         let bit = if uprobe { &utils::URET } else { &utils::KRET };
         let is_ret = a.config & 1u64.wrapping_shl(bit.read() as u32) != 0;
         if uprobe {
             let mut path = [[0; 4096]; 2];
-            let name = resolve(name, &mut path);
-            return fd::with_fd(|fd| unsafe {
-                bpftime_uprobe_create(fd, pid, name, a.offset, is_ret, counter)
-            });
+            let p = resolve_probe(s, &mut path);
+            return probe_event(-1, p32, p.to_bytes(), a.offset, 6 + i32::from(is_ret), cnt);
         }
-        let name = name.to_bytes();
         #[cfg(feature = "rocm")]
-        if let Some(symbol) = name.strip_prefix(b"rocm__") {
+        if let Some(symbol) = s.to_bytes().strip_prefix(b"rocm__") {
             let prefix = if is_ret { "rocm:exit:" } else { "rocm:entry:" };
             let mut buf = [0; 2048];
-            let len = join(&mut buf, &[prefix.as_bytes(), symbol]);
-            let name = some_or_return!(len.and_then(|_| cstr(&buf)), -36);
-            return fd::with_fd(|fd| custom_event(fd, 1018, name));
+            let l = join(&mut buf, &[prefix.as_bytes(), symbol]).and_then(|_| cstr(&buf));
+            return l.map_or(-36, |l| custom_event(-1, 1018, l));
         }
-        let ty = 8 + i32::from(is_ret);
-        let offset = a.offset;
-        let create = |fd, probe| unsafe { probe_event(fd, 0, probe, offset, ty, counter) };
-        return_if!(!kernel(), fd::with_fd(|fd| create(fd, a.name)));
-        let cuda = name.starts_with(b"cuda_") && size <= size_of::<Attr>();
-        return_if!(!cuda, forward(p));
-        let probe = a.name.wrapping_add(5);
-        (a.name, a.offset) = (c"do_exit".as_ptr(), 0);
-        return fd::create(forward((&raw mut a).cast()), |fd| create(fd, probe));
+        let kind = 8 + i32::from(is_ret);
+        let create = |fd, text: &CStr| probe_event(fd, 0, text.to_bytes(), a.offset, kind, cnt);
+        return_if!(!kernel(), create(-1, s));
+        let sym = s.to_bytes_with_nul().strip_prefix(b"cuda_").and_then(cstr);
+        let sym = some_or_return!(sym.filter(|_| sz <= size_of::<PerfAttr>()), forward());
+        return fd::create(a.fwd_as(call, c"do_exit", 0), |fd| create(fd, sym));
+    }
+    if matches!(a.ty, 1008 | 1009) {
+        let label = a.name().map_or(&[][..], CStr::to_bytes);
+        return probe_event(-1, p32, label, a.offset, a.ty, 0);
     }
     let enabled = a.bits & 1 == 0;
-    let make =
-        |fd, target, name, value, aux| unsafe { probe_event(fd, target, name, value, a.ty, aux) };
-    match a.ty {
-        2 if !kernel() => fd::with_fd(|fd| {
-            let id = utils::tracepoint_id(a.config as u32);
-            let rc = make(fd, pid, null(), id as i32 as u64, 0);
-            if rc >= 0 && id == utils::BPF_ENTRY && enabled {
-                set_event_enabled(fd, true);
-            }
-            rc
-        }),
-        1 if matches!(a.config, 0 | 1 | 10) => {
-            let args = [0, (CLOEXEC | 0o4000).into(), 0, 0, 0, 0];
-            let fd = unsafe { original(EVENTFD2, args) } as i32;
-            let sample = a.sample as i32 as usize;
-            let fd = fd::create(fd, |fd| make(fd, cpu, null(), a.config, sample));
-            return_if!(fd < 0, fd);
-            unsafe { configure_perf(fd, a.rate, a.bits & (1 << 10) != 0, pid, enabled) };
-            #[cfg(linux_sampler)]
-            if a.config <= 1 {
-                CLOCK.store(true, Release)
-            }
-            fd
-        }
-        1008 | 1009 => fd::with_fd(|fd| make(fd, pid, a.name, a.offset, 0)),
-        _ => forward(p),
+    if a.ty == 2 && !kernel() {
+        let id = utils::tracepoint_id(a.config as u32);
+        let fd = probe_event(-1, p32, &[], id as i32 as u64, a.ty, 0);
+        (fd >= 0 && id == utils::BPF_ENTRY && enabled).then(|| set_event_enabled(fd, true));
+        return fd;
     }
+    return_if!(a.ty != 1 || !matches!(a.config, 0 | 1 | 9 | 10), forward());
+    if a.config == 9 {
+        let fd = call.perf_raw();
+        return_if!(kernel() || !matches!(fd, -1 | -13), fd);
+    }
+    let fd = fd::create(fd::bounded(io(Io::EventFd()) as i32, 3), |fd| {
+        probe_event(fd, c32, &[], a.config, a.ty, a.sample as i32 as usize)
+    });
+    return_if!(fd < 0, fd);
+    configure_perf(fd, a.rate, a.bits & (1 << 10) != 0, p32, enabled);
+    #[cfg(linux_sampler)]
+    (a.config <= 1).then(|| CLOCK.store(true, Release));
+    fd
 }
-pub(super) unsafe fn control(fd: i32, request: u64, arg: u64) -> i32 {
-    if active() {
-        let perf = is_perf_event(fd);
-        match request {
-            0x2400 | 0x2401 if !kernel() || perf => {
-                let rc = set_event_enabled(fd, request == 0x2400);
-                return_if!(rc >= 0, rc);
-            }
-            0x40042408 if perf => {
-                let attach = |link| attach_link(link, fd, arg as i32, None, getpid());
-                return bpf::attach(attach).min(0);
-            }
-            0x80082407 if !bpftime_perf_data(fd).is_null() => {
-                return_if!(arg == 0, -EFAULT);
-                unsafe { (arg as *mut u64).write_unaligned(fd as u64) };
-                return 0;
-            }
-            _ => {}
+pub(super) fn control(call: Call) -> i32 {
+    return_if!(!active(), call.forward() as i32);
+    let (_, [fd, req, arg, ..]) = call.parts();
+    let (fd, req, perf) = (fd as i32, req as u64, is_perf_event(fd as i32));
+    let dummy = || handler_fields(fd, 4, |item| item.ty == 1 && item.value == 9) == Some(true);
+    match req {
+        0x2400 | 0x2401 if !kernel() || perf => {
+            let rc = set_event_enabled(fd, req == 0x2400);
+            return_if!(rc >= 0, rc);
         }
+        0x2403 | 0x40042409 if perf && dummy() => return 0,
+        0x40042408 if perf => {
+            return bpf::attach(attach_link(-1, fd, arg as i32, None, getpid())).min(0);
+        }
+        0x80082407 if !bpftime_perf_data(fd).is_null() => return call.ioctl_u64(fd as u64),
+        _ => {}
     }
-    native(unsafe { ioctl::call(fd, request, arg) })
+    call.forward() as i32
 }

@@ -53,10 +53,7 @@ fn dup3_equal_fd() {
 fn memfd() {
     session(|| unsafe {
         let make = |flags| {
-            let fd = check(call(
-                fd::MEMFD,
-                [c"data".as_ptr() as i64, flags, 0, 0, 0, 0],
-            ));
+            let fd = check(call(MEMFD, [c"data".as_ptr() as i64, flags, 0, 0, 0, 0]));
             assert!(backing(fd).contains("memfd:"));
             let f = File::from_raw_fd(fd);
             f.set_len(4096).unwrap();
@@ -123,7 +120,7 @@ fn mappings() {
         unmap(consumer, page);
         unmap(producer, 3 * page);
         release(rb);
-        let sw = check(probe_event(-1, 0, core::ptr::null(), 0, 1, 0));
+        let sw = check(probe_event(-1, 0, b"", 0, 1, 0));
         let perf = map(sw, 2 * page, 3, 0);
         assert!(perf > 0);
         unmap(perf, 2 * page);
@@ -304,10 +301,9 @@ fn backing_paths() {
             drop(file);
             let h = bpftime_handler(fd, 4).cast::<Handler>().as_ref().unwrap();
             assert_eq!((h.id, h.value), (getpid(), 16));
-            assert_eq!(
-                CStr::from_ptr(bpftime_handler_name(fd)).to_bytes(),
-                real.as_bytes()
-            );
+            assert!(handler_fields(fd, 0, |slot| slot.label_cstr().to_bytes()
+                == real.as_bytes())
+            .unwrap());
             release(fd);
         }
         let name = format!("/tmp/bpftime-map-{}", getpid());
@@ -325,7 +321,7 @@ fn backing_paths() {
             }
             let path = CString::new(path).unwrap();
             let mut out = [[0; 4096]; 2];
-            let link = maps::parse(path.as_bytes()).unwrap();
+            let link = maps::link(path.as_bytes()).unwrap();
             let (logical, accessible) = rootless_map_files::resolve(link, &mut out).unwrap();
             assert_eq!(logical.to_bytes(), name.as_bytes());
             let a = fs::metadata(accessible.to_str().unwrap()).unwrap();
@@ -341,25 +337,15 @@ fn backing_paths() {
                 continue;
             }
             // Deny readlinkat in this child so the uprobe must use /proc/<pid>/maps.
-            let code = [
-                0x20u64,
-                (READLINKAT as u64) << 32 | 0x01000015,
-                0x0005000100000006,
-                0x7fff000000000006,
-            ];
-            let prog = [4, code.as_ptr() as u64];
-            let prctl = if X86 { 157 } else { 167 };
-            assert_eq!(raw(prctl, 38, 1, 0, 0, 0, 0), 0);
-            assert_eq!(raw(prctl, 22, 2, prog.as_ptr() as i64, 0, 0, 0), 0);
+            deny_syscall(READLINKAT);
             let id = check(uprobe(&path, -1));
-            assert_eq!(
-                CStr::from_ptr(bpftime_handler_name(id)).to_bytes(),
-                name.as_bytes()
-            );
+            assert!(handler_fields(id, 0, |slot| slot.label_cstr().to_bytes()
+                == name.as_bytes())
+            .unwrap());
             release(id);
         }
         for bad in [c"/etc/hostname", c"/proc/999999/map_files/1-2"] {
-            assert!(maps::parse(bad.to_bytes())
+            assert!(maps::link(bad.to_bytes())
                 .is_none_or(|link| rootless_map_files::open_backing(link, 0, 0) < 0))
         }
         assert_eq!(munmap::call(p, page), 0);
@@ -373,22 +359,22 @@ fn tracepoint_ids() {
     use bpftime_syscall_trace::{syscall_ffi::*, Probe};
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     unsafe fn dispatch(probe: &Probe) {
-        unsafe extern "C" fn count(p: Ptr, _: Ptr, _: usize, _: *mut u64) -> i32 {
-            unsafe { *p.cast::<i32>() += 1 };
-            0
+        fn count(p: usize, _: &mut [u8]) -> Result<u64, i32> {
+            unsafe { *(p as *mut i32) += 1 };
+            Ok(0)
         }
         let ctx = bpftime_attach_ctx_create();
         assert!(!ctx.is_null());
-        assert_eq!(unsafe { bpftime_trace_register(ctx) }, 0);
-        let t = unsafe { bpftime_backend(ctx, 2).cast::<Trace>().as_ref() }.unwrap();
+        assert_eq!(bpftime_trace_register(ctx), 0);
+        let t = bpftime_syscall_trace::syscall_ffi::trace();
         let mut calls = 0i32;
-        let id = check(unsafe { t.attach(2, *probe, (count, (&raw mut calls).cast())) });
+        let id = check(t.attach(2, *probe, Callback::Fn(count, (&raw mut calls) as usize)));
         let mut args = [0; 10];
         args[0] = READ;
         t.dispatch(&args, || -38);
         assert_eq!(calls, 1);
         assert_eq!(t.detach(id), 0);
-        bpftime_ctx_destroy(ctx);
+        close_context(ctx);
     }
 
     let base = 0x40000000;
@@ -468,26 +454,26 @@ fn tracepoint_ids() {
 fn trace_callbacks_refresh_snapshots_and_preserve_errno() {
     use bpftime_syscall_trace::{syscall_ffi::*, Probe};
     bpftime_attach_common::syscall_entry! { success(_args) { 0 } }
-    unsafe extern "C" fn probe(data: Ptr, _: Ptr, _: usize, _: *mut u64) -> i32 {
-        let src = data.cast::<u64>();
+    fn probe(data: usize, _: &mut [u8]) -> Result<u64, i32> {
+        let src = data as *mut u64;
         let mut dst = 0u64;
         let addr = (&raw mut dst) as usize;
         let read = |p| unsafe { bpftime_runtime::probe(addr, 8, p) };
         if read(src as usize) == 0 && dst == unsafe { *src } && read(1) == -i64::from(EFAULT) {
             unsafe { *src += 1 };
         }
-        0
+        Ok(0)
     }
     return_if!(option_env!("BPFTIME_CHECK_READ") == Some("0"));
     session(|| unsafe {
         let ctx = bpftime_attach_ctx_create();
         assert_eq!(bpftime_trace_register(ctx), 0);
-        let t = &*bpftime_backend(ctx, 2).cast::<Trace>();
+        let t = bpftime_syscall_trace::syscall_ffi::trace();
         let mut hook: Hook = Some(success);
         install_syscall_hook(&mut hook);
         bpftime_trace_start();
         let mut value = 1u64;
-        let cb = (probe as Run, (&raw mut value).cast());
+        let cb = Callback::Fn(probe, (&raw mut value) as usize);
         for enter in [true, false] {
             // Native syscall probe: number, entry flag, event and ABI.
             let spec = Probe {
@@ -501,6 +487,6 @@ fn trace_callbacks_refresh_snapshots_and_preserve_errno() {
         assert_eq!(*__errno_location(), saved);
         assert_eq!(value, 3);
         bpftime_trace_end();
-        bpftime_ctx_destroy(ctx);
+        close_context(ctx);
     });
 }

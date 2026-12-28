@@ -17,8 +17,6 @@ pub(crate) const LAZY_UNSET: i32 = -1;
 const MAX_CPU_COUNT: isize = 1024; // BPFTIME_MAX_CPU_COUNT, kept in lockstep.
 pub(crate) const TC_HITS: usize = 16; // async_tail_call_ring::MAX_RULES.
 
-// _SC_NPROCESSORS_CONF on glibc and Darwin.
-const SC_NPROCESSORS_CONF: i32 = if cfg!(target_os = "linux") { 83 } else { 57 };
 static POSSIBLE_CPUS: AtomicI32 = AtomicI32::new(0);
 pub struct Tls {
     pub(crate) cpu: Cell<i32>,
@@ -36,7 +34,7 @@ pub use super::task::execution as tls;
 pub fn bpftime_possible_cpus() -> i32 {
     let cached = POSSIBLE_CPUS.load(Ordering::Relaxed);
     return_if!(cached > 0, cached);
-    let n = super::os::sysconf(SC_NPROCESSORS_CONF).clamp(1, MAX_CPU_COUNT) as i32;
+    let n = super::os::sysconf(super::abi::SC_NPROCESSORS_CONF).clamp(1, MAX_CPU_COUNT) as i32;
     POSSIBLE_CPUS.store(n, Ordering::Relaxed);
     n
 }

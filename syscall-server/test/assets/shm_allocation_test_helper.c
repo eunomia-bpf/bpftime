@@ -4,20 +4,19 @@
  * All rights reserved.
  */
 #define _GNU_SOURCE
+#include <pthread.h>
 #include <dlfcn.h>
 #include <dirent.h>
 #include <stddef.h>
 #include <sys/socket.h>
-#include <sys/file.h>
 #include <sys/un.h>
 #include <sys/time.h>
-#include <fcntl.h>
 #include "preload_test.h"
+#ifdef __x86_64__
+#include "raw_syscall.h"
+#endif
 #include <limits.h>
 #include <signal.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <sys/mman.h>
 
 enum fd_kind { SYNTHETIC, EVENTFD };
 
@@ -106,22 +105,30 @@ static int trigger_synthetic_file_caching(void)
 	REQUIRE_IO(fgets(buf, sizeof(buf), fp) || !ferror(fp), "fgets", 18);
 	fclose(fp);
 	// LFS callers such as libbpf use the 64-bit names.
-	fd = open64(type, flags);
-	REQUIRE(fd >= 0 && fd_matches(fd, SYNTHETIC), 19);
-	close(fd);
-	fd = openat64(AT_FDCWD, type, flags);
-	REQUIRE(fd >= 0 && fd_matches(fd, SYNTHETIC), 20);
-	close(fd);
+	int fds[] = { open64(type, flags), openat64(AT_FDCWD, type, flags) };
+	for (int i = 0; i < 2; i++) {
+		REQUIRE(fds[i] >= 0 && fd_matches(fds[i], SYNTHETIC), 19 + i);
+		close(fds[i]);
+	}
 	return 0;
 }
 
 static int check_perf_dummy_passthrough(void)
 {
 	int fd = software_event(.config = PERF_COUNT_SW_DUMMY, .ksymbol = 1);
-	if (fd >= 0) {
-		REQUIRE(!fd_matches(fd, EVENTFD), 21, close(fd));
-		close(fd);
-	}
+	REQUIRE(fd >= 0, 21);
+#ifdef __x86_64__
+	struct perf_event_attr dummy = {
+		.type = PERF_TYPE_SOFTWARE, .size = sizeof(dummy),
+		.config = PERF_COUNT_SW_DUMMY, .ksymbol = 1,
+	};
+	long host = kernel_call(__NR_perf_event_open, (long)&dummy, -1, 0, -1, 0, 0);
+	if (host >= 0)
+		close((int)host);
+	REQUIRE(host >= 0 || host == -EPERM || host == -EACCES, 24, close(fd));
+	REQUIRE(fd_matches(fd, EVENTFD) == (host < 0), 21, close(fd));
+#endif
+	close(fd);
 
 	fd = software_event(.config = PERF_COUNT_SW_BPF_OUTPUT, .sample_type = PERF_SAMPLE_RAW);
 	REQUIRE(fd >= 0, 22);
@@ -132,14 +139,12 @@ static int check_perf_dummy_passthrough(void)
 
 static int trigger_perf_mmap(void)
 {
-	int fd = software_event(.config = PERF_COUNT_SW_CPU_CLOCK,
-				    .sample_type = PERF_SAMPLE_RAW);
+	int fd = software_event(.config = PERF_COUNT_SW_CPU_CLOCK, .sample_type = PERF_SAMPLE_RAW);
 	REQUIRE_IO(fd >= 0, "perf_event_open", 2);
 	size_t length = (size_t)getpagesize() + 8 * 1024 * 1024;
 	/* The interposer must not leak the caller's stale errno on failure. */
 	errno = E2BIG;
-	void *buffer =
-		mmap(NULL, length, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	void *buffer = mmap(NULL, length, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
 	REQUIRE(buffer == MAP_FAILED && errno == ENOMEM, 3,
 		fprintf(stderr, "mmap=%p errno=%d\n", buffer, errno));
 	return 0;
@@ -158,10 +163,7 @@ static int check_agent_dlopen(void)
 	REQUIRE(path, 107);
 	/* Resolve every dependency now, as a profiler loading a tool would. */
 	void *agent = dlopen(path, RTLD_NOW | RTLD_LOCAL);
-	if (agent == NULL) {
-		fprintf(stderr, "dlopen agent: %s\n", dlerror());
-		return 108;
-	}
+	REQUIRE(agent, 108, fprintf(stderr, "dlopen agent: %s\n", dlerror()));
 	REQUIRE(dlsym(agent, "bpftime_agent_main"), 109);
 	REQUIRE(check_sigusr1_default() == 100, 110);
 	REQUIRE(!dlclose(agent), 111);
@@ -179,30 +181,14 @@ __attribute__((constructor)) static void install_host_signal(void)
 		signal(SIGUSR1, host_signal);
 }
 
-// A NULL request only probes connectivity. Include the NUL for an exact reply.
-static int ipc(const char *req, const char *expected, size_t length)
+static int agent_control(const char *cmd)
 {
-	int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-	REQUIRE(fd >= 0, req ? 0 : -1);
-	struct timeval timeout = { 2, 0 };
-	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
-	struct sockaddr_un addr = { .sun_family = AF_UNIX };
-	int len = snprintf(addr.sun_path + 1, sizeof(addr.sun_path) - 1,
-			   "bpftime-agent-%d", getpid());
-	int connected =
-		connect(fd, (struct sockaddr *)&addr,
-			offsetof(struct sockaddr_un, sun_path) + 1 + len) == 0;
-	char resp[32] = { 0 };
-	if (connected && req &&
-	    (send(fd, req, strlen(req), MSG_NOSIGNAL) != (ssize_t)strlen(req) ||
-	     shutdown(fd, SHUT_WR) != 0 ||
-	     recv(fd, resp, sizeof(resp) - 1, MSG_WAITALL) <= 0))
-		resp[0] = '\0';
-	close(fd);
-	return connected && (!req || !strncmp(resp, expected, length));
+	void (*ctrl)(const char *) = dlsym(RTLD_DEFAULT, "bpftime_agent_control");
+	if (!ctrl)
+		return 0;
+	ctrl(cmd);
+	return 1;
 }
-
-#define ipc_ok(req) ipc(req, "ok\n", sizeof("ok\n"))
 
 static int check_agent_policy(void)
 {
@@ -221,8 +207,6 @@ static int check_agent_policy(void)
 		raise(SIGUSR1);
 		REQUIRE(host_signal_seen == SIGUSR1, 2);
 	}
-	const char *opt = getenv("BPFTIME_ENABLE_AGENT_IPC");
-	int enabled = frida || (opt && *opt && strcmp(opt, "0"));
 	DIR *tasks = opendir("/proc/self/task");
 	REQUIRE(tasks, 3);
 	int threads = 0;
@@ -230,39 +214,32 @@ static int check_agent_policy(void)
 	while ((entry = readdir(tasks)))
 		threads += entry->d_name[0] != '.';
 	closedir(tasks);
-	REQUIRE(threads == 1 + enabled, 4);
-	int connected = ipc(NULL, NULL, 0);
-	REQUIRE(connected >= 0, 5);
-	if (!enabled || !connected)
-		return connected != enabled;
-	// A refresh fails open while a server holds the lifecycle lock,
-	// then succeeds on release.
-	char lock_path[PATH_MAX];
-	snprintf(lock_path, sizeof(lock_path), "/tmp/bpftime-shm-%s.lock",
-		 getenv("BPFTIME_GLOBAL_SHM_NAME"));
-	int lock_fd = open(lock_path, O_CREAT | O_RDWR | O_CLOEXEC, 0666);
-	int locked = lock_fd >= 0 && !flock(lock_fd, LOCK_EX);
-	int rejected = ipc("refresh ", "err refresh", 11);
-	if (lock_fd >= 0)
-		close(lock_fd);
-	int refreshed = ipc_ok("refresh ");
-	int detached = ipc_ok("detach");
-	REQUIRE(locked, 9);
-	REQUIRE(rejected, 10);
-	REQUIRE_IO(refreshed, "open", 11);
-	return detached ? 0 : 7;
+	// Agent must never spawn background threads inside target processes.
+	REQUIRE(threads == 1, 4);
+	REQUIRE(agent_control("force_reinit=1"), 11);
+	return agent_control("detach") ? 0 : 7;
 }
 
 static int detach_wait(void)
 {
 	char byte;
-	REQUIRE(ipc_ok("detach") && write(1, "x", 1) == 1, 1);
+	REQUIRE(agent_control("detach") && write(1, "x", 1) == 1, 1);
 	ssize_t n = read(0, &byte, 1);
-	return n != 0 && (n != 1 || !ipc_ok("refresh "));
+	return n != 0 && (n != 1 || !agent_control("force_reinit=1"));
+}
+
+static void *idle_worker(void *arg)
+{
+	(void)arg;
+	pause();
+	return NULL;
 }
 
 static int fork_wait(void)
 {
+	// Spawn a background worker so fork_wait exercises a multi-threaded parent.
+	pthread_t worker;
+	REQUIRE(!pthread_create(&worker, NULL, idle_worker, NULL), 1);
 	// Only the parent reads stdin until it exits and closes the pipe.
 	int gate[2];
 	char byte;

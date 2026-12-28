@@ -1,20 +1,15 @@
 // SPDX-License-Identifier: MIT
 #![allow(unsafe_code)]
-use crate::{Addr, Str};
+#[cfg(target_arch = "x86_64")]
+use crate::{executable, x86_decode::*};
+use bpftime_attach_common::{linux, preload_main, syscall_entry};
 use bpftime_runtime::*;
-use core::ffi::{c_void, CStr};
-use core::mem::transmute;
-use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering::*};
+use core::{ffi::*, mem::*, sync::atomic::*};
 
 #[cfg(target_arch = "x86_64")]
-#[path = "x86.rs"]
-mod x86;
-
 extern "C" {
-    fn getenv(name: Str) -> Str;
-    fn dlsym(handle: Addr, name: Str) -> Addr;
-    fn dlopen(name: Str, flags: i32) -> Addr;
-    fn dlmopen(ns: isize, name: Str, flags: i32) -> Addr;
+    fn syscall_hooker_asm();
+    fn syscall_addr();
 }
 
 // Keep the two exported TLS slots even on architectures without a trampoline.
@@ -35,82 +30,69 @@ core::arch::global_asm!(
 
 // Ordinary calls can use the same kernel ABI as the other Linux backends.
 #[cfg(target_arch = "x86_64")]
-bpftime_attach_common::syscall_entry! {
+syscall_entry! {
     #[no_mangle]
     call_orig_syscall(call) {
         let [nr, a, b, c, d, e, f, ..] = call;
-        let args = [a, b, c, d, e, f].map(|v| v as usize);
-        unsafe { bpftime_attach_common::sys::raw(nr as usize, args) as i64 }
+        unsafe { linux::raw(nr as usize, [a, b, c, d, e, f].map(|v| v as usize)) as i64 }
     }
 }
 
-#[cfg(target_arch = "x86_64")]
-static HOOK: AtomicPtr<c_void> = AtomicPtr::new(call_orig_syscall as Addr);
-#[cfg(not(target_arch = "x86_64"))]
+// Zero-initialized in .bss; null resolves lazily to call_orig_syscall on x86_64.
 static HOOK: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 
 // Retain the existing LP64 exports for consumers of the original header.
 #[export_name = "_ZN7bpftime13get_call_hookEv"]
 extern "C" fn get_call_hook() -> Addr {
-    HOOK.load(Acquire)
+    let hook = HOOK.load(Ordering::Acquire);
+    #[cfg(target_arch = "x86_64")]
+    return_if!(hook.is_null(), call_orig_syscall as Addr);
+    hook
 }
 
 #[export_name = "_ZN7bpftime13set_call_hookEPFlllllllllllE"]
 extern "C" fn set_call_hook(hook: Addr) {
-    HOOK.store(hook, Release);
+    HOOK.store(hook, Ordering::Release);
 }
 
-#[cfg(not(target_arch = "x86_64"))]
-#[export_name = "_ZN7bpftime20setup_syscall_tracerEv"]
-extern "C" fn setup_syscall_tracer() -> bool {
-    false
-}
-
-bpftime_attach_common::syscall_entry! {
+syscall_entry! {
     #[no_mangle]
     syscall_hooker_cxx(call) {
-        unsafe { bpftime_attach_common::linux::invoke(get_call_hook().cast(), &call) }
+        unsafe { linux::invoke(get_call_hook().cast(), &call) }
     }
 }
 
-bpftime_attach_common::preload_main!(dlsym, main = MAIN, |_| false, unsafe {
-    bpftime_agent_main(c"".as_ptr(), &mut 0)
-});
-
-// The environment is stable during loader setup. Never retain its storage.
-fn variable(name: &CStr) -> Str {
-    unsafe { getenv(name.as_ptr()) }
-}
+preload_main!(linux::dlsym, main = MAIN, |_| false, init_agent(None, None));
 
 fn log(level: i32, message: &[u8]) {
-    let output = variable(c"BPFTIME_LOG_OUTPUT");
-    if !output.is_null() && unsafe { *output } != 0 {
-        unsafe { log_emit(level, message) };
+    if env(c"BPFTIME_LOG_OUTPUT", |v| v.is_some_and(|b| !b.is_empty())) {
+        log_emit(level, message);
     }
 }
 
-#[no_mangle]
-unsafe extern "C" fn bpftime_agent_main(data: Str, resident: *mut i32) {
-    if !resident.is_null() {
-        unsafe { resident.write(1) };
-    }
-    let path = match variable(c"AGENT_SO") {
-        p if !p.is_null() => p,
-        _ if !data.is_null() && unsafe { *data } != 0 => data,
-        _ => return log(4, b"Missing AGENT_SO"),
-    };
+fn agent_so<'a>(buf: &'a mut Path, fallback: Option<&'a CStr>) -> Option<&'a CStr> {
+    env(c"AGENT_SO", |val| match val {
+        Some(b) => maps::join(buf, &[b]).and_then(|n| CStr::from_bytes_with_nul(&buf[..=n]).ok()),
+        None => fallback.filter(|s| !s.is_empty()),
+    })
+}
+
+fn init_agent(fallback: Option<&CStr>, resident: Option<&mut MaybeUninit<i32>>) {
+    let _ = resident.map(|flag| flag.write(1));
+    let mut buf = [0; 4096];
+    let path = some_or_return!(agent_so(&mut buf, fallback), log(4, b"Missing AGENT_SO"));
     // Preload must share libc with the host to preserve its pthread key slots.
-    let injected = MAIN.load(Acquire).is_null();
-    let handle = if injected && variable(c"BPFTIME_AGENT_USE_DLOPEN").is_null() {
-        unsafe { dlmopen(-1, path, 2) } // LM_ID_NEWLM, RTLD_NOW | RTLD_LOCAL
+    let injected = MAIN.load(Ordering::Acquire).is_null();
+    let handle = if injected && env(c"BPFTIME_AGENT_USE_DLOPEN", |v| v.is_none()) {
+        unsafe { linux::dlmopen(-1, path.as_ptr(), 2) } // LM_ID_NEWLM, RTLD_NOW | RTLD_LOCAL
     } else {
-        unsafe { dlopen(path, 2) }
+        unsafe { linux::dlopen(path.as_ptr(), 2) }
     };
     return_if!(handle.is_null(), log(4, b"Failed to open agent"));
-    let symbol = |name: &CStr| unsafe { dlsym(handle, name.as_ptr()) };
+    let symbol = |name: &CStr| unsafe { linux::dlsym(handle, name.as_ptr()) };
     let flag = symbol(c"bpftime_agent_injected").cast::<AtomicBool>();
-    if let Some(flag) = unsafe { flag.as_ref() } {
-        flag.store(injected, Release);
+    if let Some(f) = unsafe { flag.as_ref() } {
+        f.store(injected, Ordering::Release);
     }
     let setup = symbol(c"_bpftime__setup_syscall_trace_callback");
     let mut hook = get_call_hook();
@@ -121,11 +103,84 @@ unsafe extern "C" fn bpftime_agent_main(data: Str, resident: *mut i32) {
         unsafe { transmute::<Addr, unsafe extern "C" fn(&mut Addr)>(setup)(&mut hook) };
     }
     set_call_hook(hook);
-    if !variable(c"BPFTIME_SKIP_TEXT_SEGMENT_TRACER").is_null() {
-        log(2, b"Rootless opt-out: skipping text-segment syscall tracer");
-    } else {
-        #[cfg(target_arch = "x86_64")]
-        return_if!(unsafe { x86::setup_syscall_tracer() });
-        log(4, b"Syscall tracing unavailable");
+    if env(c"BPFTIME_SKIP_TEXT_SEGMENT_TRACER", |v| v.is_some()) {
+        return log(2, b"Rootless opt-out: skipping text-segment syscall tracer");
     }
+    #[cfg(target_arch = "x86_64")]
+    return_if!(patch_segments(Some(path)));
+    log(4, b"Syscall tracing unavailable");
+}
+
+/// # Safety
+/// If non-null, `data` must point to a valid NUL-terminated library path string and
+/// `resident` must be aligned and writable for an `i32`.
+#[no_mangle]
+unsafe extern "C" fn bpftime_agent_main(data: Str, resident: Option<&mut MaybeUninit<i32>>) {
+    let fallback = (!data.is_null()).then(|| unsafe { CStr::from_ptr(data) });
+    init_agent(fallback, resident);
+}
+
+#[cfg(target_arch = "x86_64")]
+fn patch_segments(excluded: Option<&CStr>) -> bool {
+    let mprotect = |p: *mut u8, n, prot| unsafe { linux::mprotect(p.cast(), n, prot) == 0 };
+    // push %rax; movabs $handler, %rax; jmp *%rax
+    let mut jump = [0x50u8, 0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xe0];
+    jump[3..11].copy_from_slice(&(syscall_hooker_asm as Addr as usize).to_le_bytes());
+    // Older kernels may ignore MAP_FIXED_NOREPLACE.
+    let exact = |addr, len, prot, flags| {
+        unsafe { linux::MappedRegion::map(addr, len, prot, flags, -1) }
+            .filter(|m| m.as_ptr() as usize == addr)
+    };
+    let (map, len, perm, message): (_, _, _, &[u8]) = if let Some(page) = exact(0, PAGE, 7, 0x32) {
+        unsafe { linux::write_page(page.as_ptr(), COUNT, &jump) };
+        (page, PAGE, 4, b"Page zero setted up..")
+    } else {
+        let mut addrs = (0x10000..0x10000000usize).step_by(0x10000);
+        let low = some_or_return!(addrs.find_map(|a| exact(a, LOW_SIZE, 3, 0x100022)), false);
+        // Fresh, private, zero-filled RW mapping. Publish only after both writes.
+        fill_slots(unsafe { &mut *low.as_ptr().cast() }, &jump);
+        (low, LOW_SIZE, 5, b"Using rootless low syscall trampoline")
+    };
+    return_if!(!mprotect(map.as_ptr(), len, perm), false);
+    log(2, message);
+    let base = map.leak(); // Rewritten calls need the trampoline for process lifetime.
+    let own = setup_syscall_tracer as Addr as usize;
+    let skip = syscall_addr as *const u8;
+    executable::scan(excluded, |range, perm| {
+        let overlaps = base != 0 && range.start < base + LOW_SIZE && range.end > base;
+        return_if!(range.contains(&own) || overlaps);
+        let p = range.start as *mut u8;
+        if !mprotect(p, range.len(), 7) {
+            return log(4, b"Skipping syscall rewrite of segment");
+        }
+        // End the read borrow before either store. Only the decoded operands
+        // may be modified, never claim exclusive access to the entire segment.
+        let mut offset = 0;
+        let write = |at, b: &[u8]| {
+            return_if!(at > range.len() || b.len() > range.len() - at, false);
+            unsafe { p.add(at).copy_from_nonoverlapping(b.as_ptr(), b.len()) };
+            true
+        };
+        let window = |i| unsafe { core::slice::from_raw_parts(p.add(i), range.len() - i) };
+        while let Some((pc, target)) = next_patch(window(offset), base, skip) {
+            // The decoder checked both operands within this window.
+            let ok = target.is_none_or(|(imm, slot)| write(offset + imm, &slot.to_le_bytes()));
+            if !ok || !write(offset + pc, &[0xff, 0xd0]) {
+                break; // call *%rax
+            }
+            offset += pc + 2;
+        }
+        return_if!(mprotect(p, range.len(), perm));
+        log(4, b"Failed to restore executable segment permissions");
+    });
+    true
+}
+
+// The loader must keep the mappings stable and quiescent during patching.
+#[export_name = "_ZN7bpftime20setup_syscall_tracerEv"]
+extern "C" fn setup_syscall_tracer() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    return patch_segments(agent_so(&mut [0; 4096], None));
+    #[cfg(not(target_arch = "x86_64"))]
+    false
 }

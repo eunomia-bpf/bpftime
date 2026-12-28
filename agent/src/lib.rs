@@ -1,38 +1,37 @@
 // SPDX-License-Identifier: MIT
 #![no_std]
+#![deny(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 #[cfg(feature = "bpftime_kernel_user_map")]
 use bpftime_kernel_user_map as _;
 
-use bpftime_attach_common::{Addr as Ptr, Str as Args};
 use bpftime_runtime::{ACTIVE_PRELOAD_PID as ACTIVE, *};
-use core::ffi::{c_void, CStr};
-use core::ptr::null_mut;
 use core::sync::atomic::{Ordering::*, *};
-#[cfg(target_os = "linux")]
-use {bpftime_attach_common::linux, bpftime_syscall_trace::*, dlopen::*, ipc::*};
 
-#[cfg(target_os = "linux")]
-mod dlopen;
-#[cfg(target_os = "linux")]
-mod ipc;
 mod loader;
 use loader::*;
 
-static CTX: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
-
-fn join<'a>(buf: &'a mut [u8], parts: [&[u8]; 3]) -> Option<&'a [u8]> {
-    let mut len = 0;
-    for part in parts {
-        buf.get_mut(len..len + part.len())?.copy_from_slice(part);
-        len += part.len();
-    }
-    Some(&buf[..len])
+fn filtered(deny: &[u8], allow: &[u8], argv: &[u8], exe: &[u8]) -> bool {
+    let exe = exe.strip_suffix(b" (deleted)").unwrap_or(exe);
+    let names = [argv, exe].map(|it| it.rsplit(|&ch| ch == b'/').next().unwrap_or_default());
+    let matches = |list: &[u8]| {
+        list.split(|&ch| ch == b',')
+            .map(<[u8]>::trim_ascii)
+            .any(|tok| !tok.is_empty() && names.contains(&tok))
+    };
+    matches(deny) || !allow.is_empty() && !matches(allow)
 }
 
-fn message<'a>(buf: &'a mut [u8], prefix: &str, n: i32, suffix: &str) -> &'a [u8] {
-    let mut digits = core::fmt::NumBuffer::new();
-    let parts = [prefix, n.format_into(&mut digits), suffix];
-    join(buf, parts.map(str::as_bytes)).unwrap_or_default()
+#[test]
+fn process_filter() {
+    let skip =
+        |deny: &[u8], allow: &[u8]| filtered(deny, allow, b"/bin/sh", b"/bin/dash (deleted)");
+    assert!(!skip(b"", b""));
+    assert!(!skip(b"", b" sh , ,"));
+    assert!(!skip(b"", b"bash,\tdash"));
+    assert!(skip(b"dash", b"sh"));
+    assert!(skip(b"sh", b"dash"));
+    assert!(skip(b"", b"ash"));
 }
 
 // Startup and refresh both have a single publisher. Exit takes the session
@@ -43,34 +42,33 @@ const READY: u8 = 2;
 const UPDATING: u8 = 3;
 const EXITING: u8 = 4;
 const BUSY: i32 = 1;
-const INVALID: i32 = -22;
 
 static STATE: AtomicU8 = AtomicU8::new(IDLE);
 static OWNER: AtomicI32 = AtomicI32::new(0);
 
-fn child(pid: i32) -> bool {
+fn child() -> bool {
     let owner = OWNER.load(Acquire);
-    owner != 0 && owner != pid && STATE.load(Acquire) != IDLE
+    owner != 0 && owner != getpid() && STATE.load(Acquire) != IDLE
 }
 
 // Both entry points publish through the same claim. Exit always wins the release.
 fn run(owner: u8, apply: impl FnOnce() -> i32) -> i32 {
-    let transition = |from, to| STATE.compare_exchange(from, to, AcqRel, Acquire);
-    let from = if owner == STARTING { IDLE } else { READY };
+    let cas = |from, to| STATE.compare_exchange(from, to, AcqRel, Acquire);
     let mut old = 0;
-    const PTHREAD_CANCEL_DISABLE: i32 = cfg!(target_os = "linux") as i32;
-    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &mut old);
-    let result = match transition(from, owner) {
-        Ok(previous) => {
-            if previous == IDLE {
+    // PTHREAD_CANCEL_DISABLE is 1 on Linux and 0 on Darwin.
+    pthread_setcancelstate(cfg!(target_os = "linux") as i32, &mut old);
+    let result = match cas(if owner == STARTING { IDLE } else { READY }, owner) {
+        Ok(prev) => {
+            if prev == IDLE {
                 OWNER.store(getpid(), Release);
             }
             // Exit can take the session between the claim and publication.
-            let claimed = STATE.load(Acquire) == owner;
-            let rc = if claimed { apply() } else { INVALID };
-            if transition(owner, if rc == 0 { READY } else { previous }).is_err() {
-                // Exit cannot wait on a partially initialized context. Finish
-                // any publication that raced shutdown on the owning thread.
+            let ok = STATE.load(Acquire) == owner;
+            let rc = if ok { apply() } else { INVALID };
+            // Exit cannot wait on a partially initialized context. Finish
+            // any publication that raced shutdown on the owning thread.
+            let next = if rc == 0 { READY } else { prev };
+            if cas(owner, next).is_err() {
                 fini();
             }
             rc

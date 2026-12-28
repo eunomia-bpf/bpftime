@@ -30,6 +30,16 @@ fixture! { isolated, task_probes_read_the_calling_thread, || unsafe {
             assert_eq!((task.thread.fsbase, task.thread.uw.tp_value), (tp, tp));
             assert_eq!(task.group_leader, address as usize);
             assert_eq!(task.stack, crate::ZERO_STACK.as_ptr() as usize);
+            assert_eq!(task.stack % crate::tests::getpagesize() as usize, 0);
+            let sample_ref = (*tls()).sample.as_ref();
+            assert_eq!(task.flags, sample_ref.map_or(0, |row| row.task_flags));
+            if let Some(row) = sample_ref.filter(|row| row.nr_threads > 0) {
+                let mut count = 0u32;
+                assert_eq!((read(core::ptr::from_mut(&mut count) as usize, task.signal + 4, 4), count), (0, row.nr_threads));
+                assert_eq!(write(task.signal, core::ptr::from_ref(&count) as usize, 4), -sys::EPERM);
+            } else {
+                assert_eq!(task.signal, 0);
+            }
         }
     };
     // Fill the entire table with live claims, then force every worker
@@ -59,7 +69,8 @@ fixture! { isolated, task_probes_read_the_calling_thread, || unsafe {
         override_vcpu(i as i32);
         check(sys::os::tid(), process::id(), sys::task::tp());
         let sample = PerfSample {
-            pid: 123, tid: i as i32 + 1, fsbase: 0x12345678 + i as u64, ..Default::default()
+            pid: 123, tid: i as i32 + 1, fsbase: 0x12345678 + i as u64,
+            task_flags: 0x400000, nr_threads: i + 1, ..Default::default()
         };
         let t = tls();
         assert!(!t.is_null());

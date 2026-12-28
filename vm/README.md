@@ -6,7 +6,7 @@ produced by the syscall server. See [example/main.c](example/main.c).
 
 ## Build
 
-The core uses stable Rust and shares ELF readers with `bpftime_attach_common`.
+The core uses stable Rust with no workspace dependencies; AOT ELF loading lives in `runtime/`.
 From the repository root, build the standalone uBPF configuration with
 
 ```sh
@@ -50,7 +50,7 @@ architectures, programs with local calls and loads without a compatible
 shared library fall back to bytecode for uBPF.
 `BPFTIME_DISABLE_JIT` selects interpreted execution.
 
-On Linux x86-64, AArch64 and RISC-V 64, `ebpf_load_aot_object` checks ELF64 headers,
+On Linux x86-64, AArch64 and RISC-V 64, `bpftime_rs_prog_aot` checks ELF64 headers,
 section and symbol ranges, the `bpf_main` entry and helper relocations on a
 private snapshot. The loader sizes branch stubs from the relocation table,
 then resolves each symbol once per relocation. It binds process-local

@@ -69,8 +69,9 @@ make deps
 
 `make deps` caches the two prebuilt Frida devkits in `third_party/frida`.
 Copy this directory and the initialized submodules when preparing an offline build.
-The lockfiles contain only local packages. The default build does not require
-`vm/llvm-jit` or `third_party/bpftime-inline-hook`.
+The lockfiles use local packages only. Default builds omit `vm/llvm-jit`.
+Linux x86-64 and AArch64 require `third_party/bpftime-inline-hook` by default
+(see [Linux inline probes](attach/README.md#linux-inline-probes)).
 
 ### Build and install all things
 

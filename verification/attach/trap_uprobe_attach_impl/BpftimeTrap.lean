@@ -1,2 +1,0 @@
-import BpftimeTrap.Extraction.Funs
-import BpftimeTrap.Verification.ProofObligations

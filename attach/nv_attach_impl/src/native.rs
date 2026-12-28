@@ -1,12 +1,7 @@
 #![allow(unsafe_code)]
 //! Integration tests linked to the configured runtime and bundled plugins.
-use crate::{
-    device,
-    mailbox::*,
-    maps,
-    passes::{self, Compiler},
-};
-use bpftime_attach_common::elf::MAGIC;
+use crate::{ffi, maps, ptx};
+use bpftime_runtime::elf::MAGIC;
 use bpftime_runtime::{
     bpftime_close, bpftime_destroy_global_shm, bpftime_global_shm_is_initialized,
     bpftime_initialize_global_shm, bpftime_map_delete_elem_with_origin as delete_elem,
@@ -65,24 +60,14 @@ const SIMPLE: &CStr =
     c".version 7.0\n.target sm_75\n.address_size 64\n.visible .entry probe() { ret; }\n";
 #[test]
 fn compiler_recovers_from_invalid_input() {
-    unsafe {
-        let api = Compiler::load().unwrap();
-        let h = (api.create)();
-        assert_ne!(h, 0);
-        let _compiler = crate::OnDrop(|| (api.destroy)(h));
-        for src in [SIMPLE, c"invalid", SIMPLE] {
-            let ok = src == SIMPLE;
-            let rc = (api.compile)(h, src.as_ptr(), [c"--gpu-name=sm_75".as_ptr()].as_ptr(), 1);
-            let (mut p, mut n) = (null(), 0);
-            assert_eq!((api.program)(h, &mut p, &mut n), 0);
-            assert_eq!(rc == 0, ok);
-            assert_eq!(CStr::from_ptr((api.error)(h)).is_empty(), ok);
-            if ok {
-                assert!(n >= MAGIC.len());
-                assert_eq!(std::slice::from_raw_parts(p, MAGIC.len()), MAGIC)
-            } else {
-                assert_eq!(n, 0)
-            }
+    for src in [SIMPLE, c"invalid", SIMPLE] {
+        let elf = ffi::compile_cubin(src.to_bytes(), "sm_75", false);
+        if src == SIMPLE {
+            let bytes = elf.unwrap();
+            assert!(bytes.len() >= MAGIC.len());
+            assert_eq!(&bytes[..MAGIC.len()], MAGIC);
+        } else {
+            assert!(elf.is_none());
         }
     }
 }
@@ -106,12 +91,11 @@ fn compile_map_lookup_program() {
         0xb7,
         0x95,
     ];
-    let code = passes::direct(&words, "sm_75").unwrap();
+    let code = ptx::direct(&words, "sm_75").unwrap();
     let ptx = std::str::from_utf8(&code).unwrap();
     assert!(ptx.contains(".visible .entry bpf_main"));
     assert!(!ptx.contains(".visible .func bpf_main"));
-    let compiler = Compiler::load().unwrap();
-    assert!(compiler.build(&code, "sm_75", false).is_some());
+    assert!(ffi::compile_cubin(&code, "sm_75", false).is_some());
 }
 
 fn create(fd: i32, attr: MapAttr) -> i32 {
@@ -172,7 +156,7 @@ unsafe_shm_test!(host_array_reopen_and_reuse, state, {
         assert!(pid >= 0);
         if pid == 0 {
             bpftime_destroy_global_shm();
-            if crate::kernel::mmap(base.cast(), 1, 0, 0x22, -1, 0) != base.cast() {
+            if ffi::mmap(base.cast(), 1, 0, 0x22, -1, 0) != base.cast() {
                 _exit(1)
             }
             bpftime_initialize_global_shm(1);
@@ -207,12 +191,6 @@ fn array() -> MapAttr {
     }
 }
 unsafe_shm_test!(gpu_ring_polls_the_published_map, _state, {
-    unsafe extern "C" fn emit(data: *const u8, len: u64, ctx: *mut ()) {
-        if len == 8 {
-            unsafe { *ctx.cast::<u64>() += data.cast::<u64>().read_unaligned() };
-        }
-    }
-
     let a = MapAttr {
         ty: 1527,
         gpu_thread_count: 1,
@@ -226,8 +204,13 @@ unsafe_shm_test!(gpu_ring_polls_the_published_map, _state, {
     ring.add(4).write(42);
     ring.add(1).write(1);
     let mut sum = 0u64;
-    let poll =
-        |sum: &mut u64| maps::bpftime_gpu_poll_ringbuf(7, std::ptr::from_mut(sum).cast(), emit);
+    let poll = |sum: &mut u64| {
+        maps::poll_ringbuf(7, |rec| {
+            if let Ok(word) = rec.try_into() {
+                *sum += u64::from_ne_bytes(word);
+            }
+        })
+    };
     for _ in 0..2 {
         assert_eq!(poll(&mut sum), 0);
         assert_eq!(sum, 42);
@@ -243,7 +226,7 @@ fn available() -> usize {
 }
 fn live(p: u64) -> bool {
     let mut owner = 0usize;
-    unsafe { cuPointerGetAttribute((&raw mut owner).cast(), 1, p) == 0 }
+    unsafe { ffi::cuPointerGetAttribute((&raw mut owner).cast(), 1, p) == 0 }
 }
 unsafe_shm_test!(gpu_watcher_stops_before_unmap, _state, {
     let ctx = crate::mailbox::create().unwrap();
@@ -262,10 +245,10 @@ unsafe_shm_test!(gpu_watcher_stops_before_unmap, _state, {
     (*host).request.store(1, Release);
     std::thread::sleep(Duration::from_millis(5));
     assert_eq!((*host).response.load(Acquire), 0);
-    release(Box::into_raw(ctx).cast());
+    drop(ctx);
 });
 unsafe_shm_test!(gpu_context_and_descriptor_reuse, _state, {
-    assert_eq!(device::cuInit(0), 0);
+    assert_eq!(ffi::cuInit(0), 0);
     let a = array();
     assert_eq!(create(7, a), 7);
     let key = std::ptr::from_ref(&0u32).cast();
@@ -289,7 +272,9 @@ unsafe_shm_test!(gpu_context_and_descriptor_reuse, _state, {
         bpftime_close(fd)
     }
 });
-unsafe_shm_test!(gpu_close_releases_device_buffer, _state, {
+#[test]
+fn gpu_close_releases_device_buffer() {
+    let _state = State::new();
     let a = MapAttr {
         value_size: 1 << 20,
         max_ents: 256,
@@ -299,7 +284,7 @@ unsafe_shm_test!(gpu_close_releases_device_buffer, _state, {
     let before = available();
     bpftime_close(7);
     assert!(available() >= before + (128 << 20));
-});
+}
 #[test]
 fn gpu_import_lives_until_final_close() {
     unsafe {
@@ -307,9 +292,9 @@ fn gpu_import_lives_until_final_close() {
         let mut primary = 0;
         let _state = if importer {
             bpftime_initialize_global_shm(1);
-            assert_eq!(device::cuInit(0), 0);
-            assert_eq!(device::cuDevicePrimaryCtxRetain(&mut primary, 0), 0);
-            assert_eq!(device::cuCtxSetCurrent(primary), 0);
+            assert_eq!(ffi::cuInit(0), 0);
+            assert_eq!(ffi::cuDevicePrimaryCtxRetain(&mut primary, 0), 0);
+            assert_eq!(ffi::cuCtxSetCurrent(primary), 0);
             None
         } else {
             let state = State::new();
@@ -324,7 +309,7 @@ fn gpu_import_lives_until_final_close() {
             assert!(live(p));
             bpftime_close(8);
             assert!(!live(p));
-            assert_eq!(device::cuDevicePrimaryCtxRelease_v2(0), 0);
+            assert_eq!(ffi::cuDevicePrimaryCtxRelease_v2(0), 0);
             return;
         }
         assert!(std::process::Command::new("/proc/self/exe")
@@ -341,20 +326,20 @@ fn gpu_import_lives_until_final_close() {
 unsafe_shm_test!(gpu_retirement_invalidates_cached_address, _state, {
     assert_eq!(create(7, array()), 7);
     let map = &*bpftime_map_storage(7).cast::<maps::Map>();
-    let p = map.device_address(false);
+    let p = map.view(false, |v| v.base).unwrap_or(0);
     assert!(live(p));
     maps::release(map, true);
-    assert_eq!(map.device_address(false), 0);
+    assert_eq!(map.view(false, |v| v.base).unwrap_or(0), 0);
     assert!(!live(p));
-    assert_eq!(map.device_address(false), 0);
+    assert_eq!(map.view(false, |v| v.base).unwrap_or(0), 0);
     bpftime_close(7);
 });
 
 #[test]
 fn bundled_passes_select_and_patch_only_matching_kernels() {
-    use passes::{Pipeline, Probe};
-    let mut pipeline = Pipeline::new(Compiler::load().unwrap());
-    let select = |ty, name| pipeline.select(ty, name).unwrap();
+    use ptx::{Probe, Probes};
+    let mut probes = Probes::new();
+    let select = |ty, name| ptx::select(ty, name).unwrap();
     let (entry, ret, capture) = (select(8, "k"), select(9, "k"), select(8, "__memcapture"));
     assert_ne!(entry, capture);
     assert_ne!(entry, ret);
@@ -367,7 +352,7 @@ fn bundled_passes_select_and_patch_only_matching_kernels() {
     ret;
 }\n";
     let mut run = |pass, kernel: &str, words: Vec<u64>| {
-        pipeline.probes.insert(
+        probes.insert(
             1,
             Probe {
                 program: c"probe".to_owned(),
@@ -376,7 +361,7 @@ fn bundled_passes_select_and_patch_only_matching_kernels() {
                 pass,
             },
         );
-        pipeline.patch(ptx.into())
+        ptx::patch(&probes, ptx.into())
     };
     for (pass, function) in [(entry, "__probe_func__k"), (ret, "__retprobe_func__k")] {
         assert!(run(pass, "missing", vec![u64::MAX]).is_none());

@@ -4,6 +4,7 @@ build = "../../tools/build/native_tests.rs"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+autotests = false
 
 [lib]
 crate-type = ["rlib", "staticlib"]
@@ -11,13 +12,6 @@ crate-type = ["rlib", "staticlib"]
 [features]
 native-tests = ["dep:bpftime_kernel_user_map", "bpftime_runtime/std"]
 
-[[test]]
-name = "software"
-path = "tests/software_test.rs"
-required-features = ["native-tests"]
-
-[target.'cfg(target_os = "linux")'.dependencies]
-bpftime_attach_common = { path = "../common" }
 
 [dependencies]
 bpftime_kernel_user_map = { path = "../kernel_user_map_impl", optional = true }

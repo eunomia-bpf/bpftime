@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 use super::*;
+use abi::{SYS_PRCTL as PRCTL, SYS_READ as READ};
+pub(crate) const X86: bool = cfg!(target_arch = "x86_64");
 use std::{
     env,
     ffi::CString,
@@ -27,6 +29,7 @@ unsafe extern "C" {
     pub(crate) fn alarm(n: u32) -> u32;
     fn epoll_wait(fd: i32, event: *mut Event, n: i32, t: i32) -> i32;
     fn __real_dlsym(h: Ptr, s: Name) -> Ptr;
+    pub(crate) fn __errno_location() -> *mut i32;
 }
 
 // Re-exec just this test for process-wide effects (startup, signals, stdio,
@@ -106,6 +109,14 @@ pub(crate) fn ring() -> i32 {
 pub(crate) fn fd_count() -> usize {
     fs::read_dir("/proc/self/fd").unwrap().count()
 }
+pub(crate) fn deny_syscall(nr: i64) {
+    let eq = (nr as u64) << 32 | 0x100_0015;
+    let prog = [0x20, eq, 0x5_0001_0000_0006, 0x7fff_0000_0000_0006];
+    let spec = [4, prog.as_ptr() as u64];
+    let arg = spec.as_ptr() as i64;
+    assert_eq!(unsafe { raw(PRCTL, 38, 1, 0, 0, 0, 0) }, 0);
+    assert_eq!(unsafe { raw(PRCTL, 22, 2, arg, 0, 0, 0) }, 0);
+}
 pub(super) fn backing(fd: i32) -> String {
     fs::read_link(format!("/proc/self/fd/{fd}"))
         .unwrap()
@@ -115,7 +126,7 @@ pub(super) fn backing(fd: i32) -> String {
 }
 pub(crate) fn reserved(fd: i32) {
     assert!(fd >= 3);
-    assert_eq!(fd::fcntl(fd, 1, 0), 1);
+    assert_eq!(io(Io::GetFd(fd)), 1);
     assert_eq!(backing(fd), "/dev/null");
     for f in fs::read_dir("/proc/self/fd").unwrap().flatten() {
         if let Ok(path) = fs::read_link(f.path()) {
@@ -145,10 +156,10 @@ pub(crate) unsafe fn probe_syscall(n: i64, a: i64, b: i64, c: i64, d: i64, e: i6
         return if fd < 0 {
             -2
         } else {
-            unsafe { bpftime_perf_event::raw(if X86 { 32 } else { 23 }, fd.into(), 0, 0, 0, 0, 0) }
+            unsafe { crate::sys::raw_syscall(DUP, fd.into(), 0, 0, 0, 0, 0) }
         };
     }
-    unsafe { bpftime_perf_event::raw(n, a, b, c, d, e, f) }
+    unsafe { crate::sys::raw_syscall(n, a, b, c, d, e, f) }
 }
 static INTERRUPT: AtomicI32 = AtomicI32::new(0);
 static MAP_FD: AtomicI32 = AtomicI32::new(-1);

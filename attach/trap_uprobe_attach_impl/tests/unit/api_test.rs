@@ -3,20 +3,13 @@
 use super::probes::common;
 use super::*;
 use bpftime_attach_common::{elf, linux::symbol, uprobe};
-use bpftime_runtime::bpftime_callback_state;
-use std::{
-    cell::{Cell, RefCell},
-    ffi::{CStr, CString},
-    format,
-    prelude::v1::*,
-    rc::Rc,
-};
-extern "C" {
-    fn dlsym(handle: Ptr, s: Str) -> Ptr;
-}
+use std::cell::{Cell, RefCell};
+use std::ffi::{CStr, CString};
+use std::{format, prelude::v1::*, rc::Rc};
 
+std::thread_local! { static ACTIVE: Cell<Ptr> = const { Cell::new(null_mut()) }; }
 fn active() -> Ptr {
-    unsafe { bpftime_callback_state().as_ref() }.map_or(null_mut(), |s| s.signal)
+    ACTIVE.with(Cell::get)
 }
 type Hook = dyn Fn(u64, u64, u64, usize, Option<&mut u64>) -> i32;
 struct Probe {
@@ -27,24 +20,27 @@ struct Probe {
 
 // These API cases invoke probes on their registering thread. Keep the active
 // callback alive even if it drops the last manager reference during dispatch.
-unsafe extern "C" fn run(data: Ptr, regs: Ptr, n: usize, out: *mut u64) -> i32 {
-    let state = bpftime_callback_state();
-    return_if!(
-        state.is_null() || data.is_null() || regs.is_null(),
-        -os::EINVAL
-    );
-    let probe = unsafe { &*data.cast::<Probe>() };
-    let hook = some_or_return!(probe.hook.borrow().clone(), -os::ENOENT);
-    unsafe { (*state).signal = data };
-    let regs = unsafe { &*regs.cast::<arch::Regs>() };
-    let arg = |i| arch::arg(regs, i).unwrap();
-    let out = unsafe { out.as_mut() };
-    let rc = hook(arg(0), arg(1), arch::retval(regs), n, out);
-    if rc < 0 {
-        FAILURES.fetch_add(1, Relaxed);
+fn run(data: usize, buf: &mut [u8]) -> Result<u64, i32> {
+    unsafe {
+        let probe = some_or_return!((data as *const Probe).as_ref(), Err(-os::EINVAL));
+        let regs = some_or_return!(buf.as_ptr().cast::<arch::Regs>().as_ref(), Err(-os::EINVAL));
+        let hook = some_or_return!(probe.hook.borrow().clone(), Err(-os::ENOENT));
+        ACTIVE.with(|s| s.set(data as Ptr));
+        let arg = |i| arch::arg(regs, i).unwrap();
+        let mut out = 0u64;
+        let rc = hook(
+            arg(0),
+            arg(1),
+            arch::retval(regs),
+            buf.len(),
+            Some(&mut out),
+        );
+        if rc < 0 {
+            FAILURES.fetch_add(1, Relaxed);
+        }
+        ACTIVE.with(|s| s.set(null_mut()));
+        (rc >= 0).then_some(out).ok_or(rc)
     }
-    unsafe { (*state).signal = null_mut() };
-    rc
 }
 
 #[derive(Default)]
@@ -88,21 +84,20 @@ impl Manager {
     ) -> i32 {
         return_if!(!active().is_null(), -os::EOPNOTSUPP);
         if let Some(s) = spec.filter(|_| addr.is_null()) {
-            addr = match parse(s) {
+            let pc = match parse(s) {
+                Ok(v) => v,
                 Err(rc) => return rc,
-                Ok(_) if !matches!(kind, ENTRY | RETURN | OVERRIDE | REPLACE) => {
-                    return -os::EOPNOTSUPP
-                }
-                Ok((pc, _)) => pc as Ptr,
             };
+            return_if!(!UPROBE_TYPES.contains(&kind), -os::EOPNOTSUPP);
+            addr = pc as Ptr;
         }
         let p = Rc::new(Probe {
             addr,
             id: Cell::new(0),
             hook: RefCell::new(Some(Rc::new(hook))),
         });
-        let data = Rc::as_ptr(&p).cast_mut().cast();
-        let rc = unsafe { bpftime_trap_arm(null_mut(), run, data, addr, kind) };
+        let data = Rc::as_ptr(&p) as usize;
+        let rc = probes::attach_cb(addr as usize, kind, Callback::Fn(run, data));
         if rc >= 0 {
             p.id.set(rc);
             self.probes.borrow_mut().push(p);
@@ -241,14 +236,11 @@ fn recursive_returns() {
         }
     }
     let _guard = REGISTRY.lock().unwrap();
-    let m = Manager::default();
-    let [a, b] = <[Rc<Capture>; 2]>::default();
+    let (m, [a, b]) = (Manager::default(), <[Rc<Capture>; 2]>::default());
     a.watch(&m, recurse as Ptr, ENTRY);
     b.watch(&m, recurse as Ptr, RETURN);
     assert_eq!(recurse(20), 210);
-    assert_eq!(a.hits.get(), 21);
-    assert_eq!(b.hits.get(), 21);
-    assert_eq!(b.rc.get(), 210);
+    assert_eq!((a.hits.get(), b.hits.get(), b.rc.get()), (21, 21, 210));
 }
 
 fn noop(_: u64, _: u64, _: u64, _: usize, _: Option<&mut u64>) -> i32 {
@@ -272,19 +264,23 @@ fn override_and_conflicts() {
                 set_result(x + y);
             }
         });
-        assert_eq!(trap_filter(1, 2), 1 << 32 | 2);
-        assert_eq!(indirect(a, b), a + b);
-        assert_eq!(trap_filter(a, b), a + b);
+        assert_eq!(
+            (trap_filter(1, 2), indirect(a, b), trap_filter(a, b)),
+            (1 << 32 | 2, a + b, a + b)
+        );
         for kind in [ENTRY, RETURN] {
             assert_eq!(m.attach(p, kind, None, noop), -17);
         }
-        if by_id {
-            m.remove(id)
+        let rc = if by_id {
+            m.remove_id(id)
         } else {
-            assert_eq!(m.detach(|probe| probe.addr == p), 0);
-        }
-        assert_eq!(trap_filter(1, 2), 1 << 32 | 2);
-        assert_eq!(trap_filter(a, b), a << 32 | b);
+            m.detach(|probe| probe.addr == p)
+        };
+        assert_eq!(rc, 0);
+        assert_eq!(
+            (trap_filter(1, 2), trap_filter(a, b)),
+            (1 << 32 | 2, a << 32 | b)
+        );
     }
     let id = m.probe(p, ENTRY, |_, _, _| {});
     assert_eq!(m.attach(p, OVERRIDE, None, noop), -17);
@@ -295,17 +291,13 @@ fn override_and_conflicts() {
         *out.unwrap() = value;
         set_result(value) as i32
     });
-    assert!(id > 0);
-    assert_eq!(trap_filter(7, 9), 7009);
+    assert!(id > 0 && trap_filter(7, 9) == 7009);
     m.remove(id);
     assert_eq!(trap_filter(7, 9), 7 << 32 | 9);
 }
 
-fn parse(spec: &CStr) -> Result<(usize, String), i32> {
-    let mut path = [0; 4096];
-    let pc = uprobe::target(spec, &mut path)?;
-    let module = CStr::from_bytes_until_nul(&path).unwrap().to_str().unwrap();
-    Ok((pc, module.into()))
+fn parse(spec: &CStr) -> Result<usize, i32> {
+    uprobe::parse(spec)
 }
 
 #[test]
@@ -314,15 +306,17 @@ fn unified_interface() {
     let m = Manager::default();
     let p = sum as Ptr;
     let spec = CString::new((p as usize).to_string()).unwrap();
-    assert_eq!(parse(&spec).unwrap().0, p as usize);
+    assert_eq!(parse(&spec).unwrap(), p as usize);
     for kind in [ENTRY, RETURN, REPLACE] {
         let seen = Rc::new(Cell::new(0));
         let hits = seen.clone();
         let id = m.attach(null_mut(), kind, Some(&spec), move |a, b, rc, n, out| {
-            let words = match std::env::consts::ARCH {
-                "x86_64" => 21,
-                "aarch64" => 34,
-                _ => 32,
+            let words = if cfg!(target_arch = "x86_64") {
+                21
+            } else if cfg!(target_arch = "aarch64") {
+                34
+            } else {
+                32
             };
             let valid = match kind {
                 ENTRY => (a, b, n) == (1, 2, 8 * words),
@@ -339,8 +333,7 @@ fn unified_interface() {
         assert_eq!(sum(1, 2), if kind == REPLACE { 42 } else { 3 });
         assert_eq!(seen.get(), 1);
         m.remove(id);
-        assert_eq!(sum(1, 2), 3);
-        assert_eq!(seen.get(), 1);
+        assert_eq!((sum(1, 2), seen.get()), (3, 1));
     }
     assert_eq!(m.attach(null_mut(), ENTRY, Some(c""), noop), -22);
     assert_eq!(m.attach(null_mut(), 12345, Some(&spec), noop), -95);
@@ -352,12 +345,9 @@ fn manager_lifetime() {
     let _guard = REGISTRY.lock().unwrap();
     let p = sum as Ptr;
     let m = Rc::<Manager>::default();
-    for kind in [ENTRY, RETURN, OVERRIDE] {
-        assert_eq!(
-            unsafe { bpftime_trap_arm(null_mut(), run, null_mut(), p, kind) },
-            -22
-        );
-    }
+    assert!([ENTRY, RETURN, OVERRIDE]
+        .into_iter()
+        .all(|k| probes::attach_cb(0, k, Callback::Fn(run, 0)) == -22));
     assert_eq!(sum(41, 1), 42);
     let owner = Rc::downgrade(&m);
     let result = Rc::new(Cell::new(0));
@@ -367,8 +357,7 @@ fn manager_lifetime() {
         let id = m.probes.borrow().last().unwrap().id.get();
         error.set(m.remove_id(id));
     });
-    assert_eq!(sum(41, 1), 42);
-    assert_eq!(result.get(), -95);
+    assert_eq!((sum(41, 1), result.get()), (42, -95));
     m.remove(id);
     let id = m.probe(p, ENTRY, |_, _, _| {});
     assert_eq!(probes::remove(id), 0);
@@ -386,15 +375,11 @@ fn callback_errors_and_self_teardown() {
     let before = errors();
     let m = Rc::<Manager>::default();
     let id = m.attach(addr, ENTRY, Some(c""), |_, _, _, _, _| -5);
-    assert!(id > 0);
-    assert_eq!(target(41), 42);
-    assert_eq!(errors(), before + 1);
+    assert!(id > 0 && target(41) == 42 && errors() == before + 1);
     m.remove(id);
     let ok = Rc::new(Capture::default());
     let id = ok.watch(&m, addr, ENTRY);
-    assert_eq!(target(7), 8);
-    assert_eq!(ok.hits.get(), 1);
-    assert_eq!(errors(), before + 1);
+    assert_eq!((target(7), ok.hits.get(), errors()), (8, 1, before + 1));
     m.remove(id);
 
     // Self-destruction retires this site without disarming it.
@@ -411,11 +396,9 @@ fn callback_errors_and_self_teardown() {
     });
     let data = m.probes.borrow()[0].clone();
     drop(m);
-    assert_eq!(target(41), 42);
-    assert_eq!(OBSERVED.load(Relaxed), 42);
+    assert_eq!((target(41), OBSERVED.load(Relaxed)), (42, 42));
     assert!(weak.upgrade().is_none());
-    assert_eq!(target(42), 43);
-    assert_eq!(HITS.load(Relaxed), 1);
+    assert_eq!((target(42), HITS.load(Relaxed)), (43, 1));
     // Unlink the retired entry before other tests reuse this probe site.
     assert_eq!(probes::remove(data.id.get()), 0);
 }
@@ -426,7 +409,7 @@ fn targets_and_symbols() {
     let exe = std::env::current_exe().unwrap();
     let path = exe.to_str().unwrap();
     let name = CString::new(path).unwrap();
-    assert_eq!(parse(c"123456").unwrap(), (123456, String::new()));
+    assert_eq!(parse(c"123456").unwrap(), 123456);
     for (spec, err) in [
         (c"/bin/ls:", -22),
         (c"not-a-number", -22),
@@ -440,17 +423,16 @@ fn targets_and_symbols() {
     assert_eq!(uprobe::module_base(&name), base);
     let addr = trap_add as Ptr as usize;
     let spec = CString::new(format!("{path}:{}", addr - base)).unwrap();
-    let (pc, module) = parse(&spec).unwrap();
-    assert_eq!((pc, module.as_str()), (addr, path));
+    assert_eq!(parse(&spec).unwrap(), addr);
     assert_eq!(symbol(&name, base, c"trap_add"), Some(addr));
     assert_eq!(symbol(&name, base, c"__trap_does_not_exist"), None);
     let alloc = c"malloc";
-    let p = unsafe { dlsym(null_mut(), alloc.as_ptr()) } as usize;
     let mut info = elf::DlInfo::default();
-    let file = unsafe {
+    let (p, file) = unsafe {
+        let p = bpftime_attach_common::linux::dlsym(null_mut(), alloc.as_ptr()) as usize;
         assert_ne!(elf::dladdr(p as Ptr, &mut info), 0);
         assert!(!info.file.is_null());
-        CStr::from_ptr(info.file)
+        (p, CStr::from_ptr(info.file))
     };
     assert!(!info.base.is_null());
     assert_eq!(uprobe::module_base(file), info.base as usize);

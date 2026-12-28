@@ -1,117 +1,129 @@
 // SPDX-License-Identifier: MIT
 #![no_std]
-use bpftime_runtime::{return_if, Dispatch, Ops, Points, Run};
+use bpftime_attach_common::UprobeRead;
+use bpftime_runtime::{
+    bpftime_config, maps, register_attach_locked, return_if, some_or_return, with_attach_writer,
+    with_callback_context, Addr as Ptr, Attach, AttachGuard, Bss, Callback, Dispatch, HelperList,
+    Points, ATTACH_UPROBE, UPROBE_TYPES,
+};
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
-mod darwin;
+#[path = "darwin.rs"]
+mod platform;
 #[cfg(target_os = "linux")]
 use bpftime_attach_common::uprobe as platform;
-#[cfg(target_os = "macos")]
-use darwin as platform;
-pub use platform::bpftime_uprobe_parse;
+pub use platform::{is_module_mapped, parse};
 #[allow(unsafe_code)]
 mod entry;
-use bpftime_attach_common::Addr as Ptr;
-use bpftime_runtime::UPROBE_TYPES as TYPES;
-use core::mem::MaybeUninit;
+#[cfg(target_os = "macos")]
+use core::ffi::CStr;
 use core::ptr::{null_mut, NonNull};
-use entry::Object;
-const OVERRIDE: i32 = 1008;
+use entry::{Hooks, Object};
+const ENTRY: i32 = UPROBE_TYPES[0];
+const LEAVE: i32 = UPROBE_TYPES[1];
+const OVERRIDE: i32 = UPROBE_TYPES[2];
 
-#[derive(Default)]
-struct Hooks {
-    listeners: [Option<Object>; 2],
-    replacement: Ptr,
-}
 pub struct Manager {
     tracer: Option<Object>,
     gum: Object,
     points: Points<Hooks>,
 }
 
-/// # Safety
-/// Register once with a live attachment context.
-#[export_name = "bpftime_frida_uprobe_register"]
-#[allow(unsafe_code)]
-pub unsafe extern "C" fn register(ctx: Ptr) -> i32 {
-    unsafe extern "C" fn arm(m: Ptr, run: Run, data: Ptr, addr: Ptr, ty: i32) -> i32 {
-        unsafe { (*m.cast::<Manager>()).attach(addr, ty, run, data) }.unwrap_or_else(|e| e)
-    }
-    unsafe extern "C" fn detach(m: Ptr, id: i32) -> i32 {
-        unsafe { (*m.cast::<Manager>()).detach(id).err().unwrap_or(0) }
-    }
-    unsafe extern "C" fn destroy(m: Ptr) {
-        unsafe { m.cast::<Manager>().drop_in_place() };
-    }
-    let manager =
-        unsafe { Manager::new((*bpftime_runtime::bpftime_config()).enable_frida_fuzzy_backtracer) };
-    static mut MANAGER: MaybeUninit<Manager> = MaybeUninit::uninit();
-    let m = (&raw mut MANAGER).cast::<Manager>();
-    #[cfg(target_os = "linux")]
-    unsafe {
-        // Probe PROCMAP_QUERY before late attachment can leak ENOTTY.
-        extern "C" {
-            fn gum_memory_query_protection(address: Ptr, protection: &mut i32) -> i32;
-            #[cfg(target_arch = "aarch64")]
-            fn gum_module_registry_obtain() -> Ptr;
-        }
-        gum_memory_query_protection(ctx, &mut 0);
-        #[cfg(target_arch = "aarch64")]
-        gum_module_registry_obtain();
-    }
-    let ops = Ops {
-        attach: Some(arm),
-        detach: Some(detach),
-        parse: Some(bpftime_uprobe_parse),
-        free: None,
-        mapped: Some(platform::bpftime_uprobe_mapped),
-        destroy: Some(destroy),
-        signal: false,
-        helpers: Some(entry::helpers),
-        stack: Some(entry::stack),
-    };
-    unsafe { ops.install(ctx, &TYPES, m.cast(), Some(|| m.write(manager))) }
-}
+// Decision: single uninitialized ELF .bss slot for the process-wide Frida
+// manager; initialized once in register() and torn down by Attach::destroy so no
+// static constructor or heap wrapper is emitted.
+struct Frida(Bss<Option<Manager>>);
+static MANAGER: Frida = Frida(Bss::new(None));
 
 #[allow(unsafe_code)]
+fn manager() -> Option<&'static Manager> {
+    unsafe { (*MANAGER.0 .0.get()).as_ref() }
+}
+
+impl UprobeRead for Frida {
+    fn read_uprobe(arg: Option<u32>) -> Option<u64> {
+        entry::uprobe(arg)
+    }
+}
+
+impl Attach for Frida {
+    #[cfg(target_os = "macos")]
+    fn parse(&self, arg: &CStr) -> Result<usize, i32> {
+        platform::parse(arg)
+    }
+    #[cfg(target_os = "macos")]
+    fn is_mapped(&self, module: &CStr) -> bool {
+        platform::is_module_mapped(module)
+    }
+    fn attach(&self, g: &mut AttachGuard, cb: Callback, pc: usize, ty: i32) -> Result<i32, i32> {
+        manager().ok_or(-22)?.arm(g, pc as Ptr, ty, cb)
+    }
+    fn detach(&self, g: &mut AttachGuard, id: i32) -> i32 {
+        manager().map_or(-2, |m| m.disarm(g, id))
+    }
+    #[allow(unsafe_code)]
+    fn destroy(&self, g: &mut AttachGuard, close: bool) {
+        return_if!(!close);
+        let _ = unsafe { (*self.0 .0.get()).take() }.map(|m| m.clear(g, None));
+    }
+    fn flags(&self) -> u8 {
+        ATTACH_UPROBE
+    }
+    fn helpers(&self) -> HelperList {
+        Self::HELPERS
+    }
+    fn stack(&self, frames: &mut [u64]) -> Option<i32> {
+        manager().map(|m| m.stack(frames) as i32)
+    }
+}
+
+#[export_name = "bpftime_frida_uprobe_register"]
+#[allow(unsafe_code)]
+pub extern "C" fn register(ctx: Ptr) -> i32 {
+    let fuzzy = unsafe { (*bpftime_config()).enable_frida_fuzzy_backtracer };
+    let (status, _rollback) = with_attach_writer(|guard| {
+        let slot = unsafe { &mut *MANAGER.0 .0.get() };
+        return_if!(slot.is_some(), (-17, None));
+        *slot = Some(Manager::new(fuzzy));
+        let rc = register_attach_locked(guard, ctx, &UPROBE_TYPES, &MANAGER);
+        (rc, if rc < 0 { slot.take() } else { None })
+    })
+    .unwrap_or((-16, None));
+    status
+}
+
 impl Manager {
-    /// # Safety
-    /// Serialize updates and keep the function, callback and data live through
-    /// detach. Exclude other callers during detach_address and drop.
-    pub unsafe fn attach(&mut self, addr: Ptr, ty: i32, run: Run, data: Ptr) -> Result<i32, i32> {
+    fn arm(&self, g: &mut AttachGuard, addr: Ptr, ty: i32, cb: Callback) -> Result<i32, i32> {
         return_if!(addr.is_null(), Err(-22));
-        let unsupported = if cfg!(target_os = "macos") { -45 } else { -95 };
-        return_if!(!TYPES.contains(&ty), Err(unsupported));
-        let arm = |h: &mut Hooks, d: &Dispatch, previous: Option<i32>| {
-            let replaced = !h.replacement.is_null();
-            let conflict = previous.is_some() && (ty >= OVERRIDE) != replaced;
-            return_if!(conflict, (-17, false));
-            return_if!(replaced, (0, false));
-            (h.arm(self.gum.0, NonNull::from(d).cast(), addr, ty), false)
-        };
-        unsafe { self.points.attach((addr, 0), ty, (run, data), arm) }
+        let unsup = if cfg!(target_os = "macos") { -45 } else { -95 };
+        return_if!(!UPROBE_TYPES.contains(&ty), Err(unsup));
+        self.points
+            .attach(g, (addr as usize, 0), ty, cb, |h, d, prev| {
+                if let Some(p) = prev {
+                    return_if!((p >= OVERRIDE) != (ty >= OVERRIDE), (-17, false));
+                    return_if!(ty >= OVERRIDE, (0, false));
+                }
+                (h.arm(self.gum.0, d, addr, ty), false)
+            })
+    }
+    fn disarm(&self, g: &mut AttachGuard, id: i32) -> i32 {
+        self.points.detach(g, id, |h, ty, last| {
+            h.disarm(self.gum.0, (!last).then_some(ty))
+        })
+    }
+    pub fn attach(&mut self, addr: Ptr, ty: i32, cb: Callback) -> Result<i32, i32> {
+        with_attach_writer(|g| self.arm(g, addr, ty, cb)).unwrap_or(Err(-16))
     }
     pub fn detach(&mut self, id: i32) -> Result<(), i32> {
-        let disarm = |h: &mut Hooks, ty, last: bool| {
-            h.disarm(self.gum.0, (!last).then_some(ty));
-            0
-        };
-        let rc = unsafe { self.points.detach(id, disarm) };
+        let rc = with_attach_writer(|g| self.disarm(g, id)).unwrap_or(-16);
         (rc == 0).then_some(()).ok_or(rc)
     }
     pub fn detach_address(&mut self, addr: Ptr) -> Result<(), i32> {
-        let gum = self.gum.0;
-        unsafe { self.points.clear(Some(addr), |h| h.disarm(gum, None)) }
+        with_attach_writer(|g| self.clear(g, Some(addr as usize))).unwrap_or(Err(-16))
     }
 }
-#[allow(unsafe_code)]
 impl Drop for Manager {
     fn drop(&mut self) {
-        unsafe {
-            let _ = self.points.clear(None, |h| h.disarm(self.gum.0, None));
-            if entry::gum_interceptor_flush(self.gum.0) != 0 {
-                self.points.reclaim(|_| 0);
-            }
-        }
+        let _ = with_attach_writer(|g| self.clear(g, None));
     }
 }

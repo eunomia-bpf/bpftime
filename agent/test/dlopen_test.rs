@@ -2,13 +2,10 @@
 // Copyright (c) 2026, eunomia-bpf org
 use super::*;
 use std::fs;
-use std::io::{self, BufRead, BufReader, Write};
-use std::net::Shutdown;
+use std::io::{BufRead, BufReader, Write};
 use std::os::fd::OwnedFd;
-use std::os::linux::net::SocketAddrExt;
-use std::os::unix::net::{SocketAddr, UnixStream};
+use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::sync::atomic::Ordering::Acquire;
 use std::time::Duration;
 
 const HELPER: &str = env!("agent_dlopen_helper");
@@ -18,7 +15,7 @@ const TARGET: &str = env!("agent_dlopen_target");
 // from its file offset, in particular for the test executable itself.
 fn module(addr: Ptr) -> (CString, u64) {
     let maps = fs::read("/proc/self/maps").unwrap();
-    let (v, path) = bpftime_attach_common::maps::find(&maps, addr as usize).unwrap();
+    let (v, path) = bpftime_runtime::maps::find(&maps, addr as usize).unwrap();
     (CString::new(path).unwrap(), v.offset + (addr as u64 - v.lo))
 }
 
@@ -106,10 +103,8 @@ fn reply(socket: &mut BufReader<UnixStream>) -> String {
 struct Helper(process::Child, BufReader<UnixStream>);
 
 impl Helper {
-    fn launch(ipc: Option<&str>) -> Self {
-        let mut cmd = preloaded(HELPER, PRELOAD);
-        cmd.envs(ipc.map(|enabled| (IPC, enabled)));
-        Self::start(cmd, TARGET)
+    fn launch() -> Self {
+        Self::start(preloaded(HELPER, PRELOAD), TARGET)
     }
 
     fn start(mut cmd: Command, path: impl AsRef<OsStr>) -> Self {
@@ -141,18 +136,6 @@ impl Helper {
         assert!(self.command(b'q').is_empty());
         self.wait();
     }
-
-    fn connect(&self) -> io::Result<UnixStream> {
-        let name = format!("bpftime-agent-{}", self.0.id());
-        UnixStream::connect_addr(&SocketAddr::from_abstract_name(name)?)
-    }
-
-    fn request(&self, command: &[u8]) {
-        let mut stream = self.connect().unwrap();
-        stream.write_all(command).unwrap();
-        stream.shutdown(Shutdown::Write).unwrap();
-        assert_eq!(reply(&mut reader(stream, 2)), "ok\n");
-    }
 }
 
 impl Drop for Helper {
@@ -165,15 +148,16 @@ impl Drop for Helper {
 #[test]
 fn refresh_after_missing_segment() {
     drop(session());
-    let mut child = Helper::launch(Some("1"));
+    let mut child = Helper::launch();
     child.step(b'l');
-    child.request(b"detach");
+    child.step(b'd');
     assert_eq!(child.command(b'u'), "unset\n");
 
     let _session = session();
     A.target();
-    child.request(b"refresh ");
-    assert_eq!(child.command(b'u'), "1\n");
+    child.step(b'r');
+    // Post-startup control refresh must not mutate process env via setenv.
+    assert_eq!(child.command(b'u'), "unset\n");
     assert_eq!(A.hits(), 0);
     child.step(b'c');
     assert_eq!(A.hits(), 1);
@@ -181,45 +165,28 @@ fn refresh_after_missing_segment() {
 }
 
 #[test]
-fn truncated_segment_has_no_listener() {
-    let path = session();
-    unsafe { bpftime_destroy_global_shm() };
-    let shm = fs::File::options().write(true).open(&*path).unwrap();
-    shm.set_len(1).unwrap();
-    drop(shm);
-    let child = Helper::launch(Some("1"));
-    let error = child.connect().unwrap_err();
-    assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
-    child.finish();
-}
-
-#[test]
 fn forked_probes() {
     let pid = process::id() as i32;
-    for (ipc, active) in [("0", true), ("1", false)] {
-        let path = named_session("fork");
-        assert_eq!(unsafe { open_server_shm(pid, false) }, Ok(true));
-        A.attach("libc.so.6", c"getpgid");
-        B.target();
-        let mut child = Helper::launch(Some(ipc));
-        assert_eq!((A.hits(), B.hits()), (1, 0));
+    let path = named_session("fork");
+    assert_eq!(unsafe { open_server_shm(pid, false) }, Ok(true));
+    A.attach("libc.so.6", c"getpgid");
+    B.target();
+    let mut child = Helper::launch();
+    assert_eq!((A.hits(), B.hits()), (1, 0));
 
-        child.step(b'f');
-        child.wait();
-        assert!(child.connect().is_err(), "inherited IPC listener");
-        leave_shm(pid, true);
+    child.step(b'f');
+    child.wait();
+    leave_shm(pid, true);
 
-        let clients = unsafe { pid_slots(false) }.unwrap();
-        let peers = || clients.iter().filter(|s| s.load(Acquire) > 0).count();
-        assert_eq!(peers(), usize::from(active));
-        assert_eq!(path.exists(), active);
-        assert_eq!(A.hits(), if active { 2 } else { 1 });
-        child.step(b'n');
-        assert_eq!((A.hits(), B.hits()), if active { (3, 1) } else { (1, 0) });
-        child.finish();
-        assert_eq!(peers(), 0);
-        assert!(!path.exists());
-    }
+    let peers = || with_pid_slots(false, |slots| live_pids(slots).count()).unwrap();
+    assert_eq!(peers(), 1);
+    assert!(path.exists());
+    assert_eq!(A.hits(), 2);
+    child.step(b'n');
+    assert_eq!((A.hits(), B.hits()), (3, 1));
+    child.finish();
+    assert_eq!(peers(), 0);
+    assert!(path.exists());
 }
 
 #[test]
@@ -227,7 +194,7 @@ fn unmapped_probe_preserves_active_links() {
     let _session = session();
     A.attach("libc.so.6", c"getpgid");
     B.target();
-    let mut child = Helper::launch(None);
+    let mut child = Helper::launch();
     assert_eq!((A.hits(), B.hits()), (1, 0));
     child.step(b'l');
     assert_eq!((A.hits(), B.hits()), (2, 1));
@@ -237,12 +204,43 @@ fn unmapped_probe_preserves_active_links() {
 }
 
 #[test]
+fn pid_scoped_probes() {
+    let _session = session();
+    let mut first = Helper::launch();
+    let mut second = Helper::launch();
+    first.step(b'l');
+    second.step(b'l');
+    for (counter, pid) in [(A, first.0.id()), (B, second.0.id())] {
+        counter.create(2);
+        with_symbol(TARGET, c"bpftime_dlopen_target_func", |addr| {
+            let (path, offset) = module(addr);
+            counter.link(unsafe {
+                bpftime_uprobe_create(-1, pid as i32, path.as_ptr(), offset, false, 0)
+            });
+        });
+    }
+    first.step(b'r');
+    second.step(b'r');
+    first.step(b'c');
+    assert_eq!((A.hits(), B.hits()), (1, 0));
+    second.step(b'c');
+    assert_eq!((A.hits(), B.hits()), (1, 1));
+    first.step(b't');
+    assert_eq!((A.hits(), B.hits()), (2, 1));
+    second.step(b't');
+    assert_eq!((A.hits(), B.hits()), (2, 2));
+    first.finish();
+    second.finish();
+}
+
+#[test]
 fn link_registered_after_startup() {
     let _session = session();
     A.attach("libc.so.6", c"getpgid");
-    let mut child = Helper::launch(None);
+    let mut child = Helper::launch();
     assert_eq!(A.hits(), 1);
     B.target();
+    child.step(b'r');
     child.step(b'l');
     assert_eq!((A.hits(), B.hits()), (2, 1));
     child.finish();
@@ -280,19 +278,38 @@ fn pending_main_program_probe() {
         std::hint::black_box(value) + 1
     }
 
+    extern "C" {
+        fn fork() -> i32;
+        fn waitpid(pid: i32, status: &mut i32, flags: i32) -> i32;
+        fn _exit(rc: i32) -> !;
+    }
+
     let _session = session();
     A.create(2);
-    let ctx = bpftime_attach_ctx_create();
-    assert!(!ctx.is_null());
-    assert!(unsafe { bpftime_frida::register(ctx) } >= 0);
-    assert_eq!(ctx_run(ctx, 0, -1), 0);
-    A.probe(c"", module(target as Ptr).1);
-    assert_eq!(bpftime_attach_ctx_attach_uninstantiated(ctx), 0);
-    assert_eq!(target(1), 2);
+    let off = module(target as Ptr).1;
+    // Fork a single-threaded child so default inline hooks patch without RT-signal quiesce.
+    let pid = unsafe { fork() };
+    if pid == 0 {
+        let ctx = bpftime_attach_ctx_create();
+        assert!(!ctx.is_null());
+        #[cfg(uprobe = "frida")]
+        assert!(bpftime_frida::register(ctx) >= 0);
+        #[cfg(uprobe = "inline")]
+        assert!(bpftime_inline_hook::register(ctx) >= 0);
+        #[cfg(uprobe = "trap")]
+        assert!(bpftime_trap::register(ctx) >= 0);
+        assert_eq!(ctx_run(ctx, 0, -1), 0);
+        A.probe(c"", off);
+        assert_eq!(bpftime_attach_ctx_attach_uninstantiated(ctx), 0);
+        assert_eq!(target(1), 2);
+        assert_eq!(bpftime_attach_ctx_detach_all(ctx), 0);
+        assert_eq!(bpftime_attach_ctx_destroy_all(ctx), 0);
+        close_context(ctx);
+        unsafe { _exit(0) };
+    }
+    let mut status = 0;
+    assert!(pid > 0 && unsafe { waitpid(pid, &mut status, 0) } == pid && status == 0);
     assert_eq!(A.hits(), 1);
-    assert_eq!(bpftime_attach_ctx_detach_all(ctx), 0);
-    assert_eq!(bpftime_attach_ctx_destroy_all(ctx), 0);
-    bpftime_ctx_destroy(ctx);
 }
 
 #[test]
@@ -331,7 +348,7 @@ fn bare_name_uses_caller_runpath_twice() {
 #[cfg(target_arch = "x86_64")]
 mod transformer {
     use super::*;
-    use std::{os::unix::process::CommandExt, ptr::null};
+    use std::os::unix::process::CommandExt;
 
     fn transform(exe: &str) -> Command {
         let mut cmd = preloaded(exe, env!("TRANSFORMER"));
@@ -357,7 +374,7 @@ mod transformer {
         A.create(5); // BPF_PROG_TYPE_TRACEPOINT
         const SYS_GETPGID: u64 = 121;
         let enter = 0x40000000 + 2 * (SYS_GETPGID + 1);
-        A.link(unsafe { probe_event(-1, -1, null(), enter, 2, 0) });
+        A.link(probe_event(-1, -1, &[], enter, 2, 0));
         let mut cmd = transform(HELPER);
         cmd.env_remove("BPFTIME_SKIP_TEXT_SEGMENT_TRACER");
         unsafe {
@@ -371,4 +388,52 @@ mod transformer {
         assert!(A.hits() >= 1);
         child.finish();
     }
+}
+
+#[test]
+fn dso_origin_runpath_dlopen() {
+    let _session = session();
+    let dir = env::temp_dir().join(format!("bpftime-origin-{}", process::id()));
+    let sub = dir.join("sub");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&sub).unwrap();
+    let _cleanup = DropGuard::new(dir.clone(), |d| {
+        let _ = fs::remove_dir_all(d);
+    });
+    let leaf = sub.join("libbpftime_origin_leaf.so");
+    fs::copy(TARGET, &leaf).unwrap();
+    let caller_c = dir.join("caller.c");
+    let caller_so = dir.join("libbpftime_origin_caller.so");
+    fs::write(
+        &caller_c,
+        r#"#define _GNU_SOURCE
+#include <dlfcn.h>
+__attribute__((constructor)) static void init_caller(void) {
+    (void)dlsym(RTLD_DEFAULT, "malloc");
+    (void)dlopen("libbpftime_nonexistent_origin_probe.so", RTLD_NOW | RTLD_LOCAL);
+}
+int bpftime_open_relative_target(void) {
+    void *h = dlopen("libbpftime_origin_leaf.so", RTLD_NOW | RTLD_LOCAL);
+    if (!h) return -1;
+    int (*fn)(int) = (int (*)(int))dlsym(h, "bpftime_dlopen_target_func");
+    return fn ? fn(10) : -2;
+}
+"#,
+    )
+    .unwrap();
+    let status = process::Command::new("cc")
+        .args(["-shared", "-fPIC", "-Wl,-rpath,$ORIGIN/sub", "-o"])
+        .arg(&caller_so)
+        .arg(&caller_c)
+        .arg("-ldl")
+        .status()
+        .unwrap();
+    assert!(status.success(), "cc failed building $ORIGIN caller DSO");
+
+    A.attach(leaf.to_str().unwrap(), c"bpftime_dlopen_target_func");
+    let mut child = Helper::start(preloaded(HELPER, PRELOAD), &caller_so);
+    assert_eq!(A.hits(), 0);
+    child.step(b'o');
+    assert_eq!(A.hits(), 1);
+    child.finish();
 }

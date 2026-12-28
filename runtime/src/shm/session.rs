@@ -1,53 +1,31 @@
 // SPDX-License-Identifier: MIT
-use crate::sys::{self, shm};
+use super::{pid_set, segment};
 use crate::AsyncRule;
 use core::ffi::CStr;
-use core::sync::atomic::{AtomicBool, AtomicU64};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::Acquire};
 pub static GENERATION: AtomicU64 = AtomicU64::new(0);
 pub static INITIALIZED: AtomicBool = AtomicBool::new(false);
-#[cfg(target_os = "linux")]
-pub fn lock_path(name: &[u8]) -> [u8; 256] {
-    let name = if name.is_empty() { b"default" } else { name };
-    let prefix = b"/tmp/bpftime-shm-";
-    let suffix = b".lock";
-    let n = 255 - prefix.len() - suffix.len();
-    let clean = name.iter().take(n).map(|&c| match c {
-        b'_' | b'-' | b'.' | b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' => c,
-        _ => b'_',
-    });
-    path(prefix.iter().copied().chain(clean).chain(*suffix))
-}
-fn path<const N: usize>(bytes: impl Iterator<Item = u8>) -> [u8; N] {
-    let mut dst = [0; N];
-    dst.iter_mut().zip(bytes).for_each(|(d, b)| *d = b);
-    dst
-}
-
-// Accept one POSIX SHM component, with or without a leading slash.
-pub fn file(name: &[u8], op: impl FnOnce(&CStr) -> i32) -> i32 {
+// Decision: runtime only names /dev/shm/<name>; no /tmp lock files.
+pub fn path<'a>(buf: &'a mut [u8; 265], name: &[u8]) -> Result<&'a CStr, i32> {
     let name = name.strip_prefix(b"/").unwrap_or(name);
     let invalid = matches!(name, b"" | b"." | b"..") || name.contains(&b'/');
-    return_if!(invalid || name.len() > 255, -sys::EINVAL as i32);
-    #[cfg(target_os = "linux")]
-    let prefix = b"/dev/shm/";
-    #[cfg(not(target_os = "linux"))]
-    let prefix = b"/";
-    let path = path::<265>(prefix.iter().chain(name).copied());
-    CStr::from_bytes_until_nul(&path).map_or(-sys::EINVAL as i32, op)
+    return_if!(invalid || name.len() > 255, Err(crate::INVALID));
+    let prefix: &[u8] = if cfg!(target_os = "linux") {
+        b"/dev/shm/"
+    } else {
+        b"/"
+    };
+    buf.iter_mut()
+        .zip(prefix.iter().chain(name).chain(&[0]))
+        .for_each(|(d, b)| *d = *b);
+    CStr::from_bytes_until_nul(buf).map_err(|_| crate::INVALID)
+}
+pub fn shm_status(name: &[u8]) -> i32 {
+    let fd = crate::sys::shm::segment(status!(path(&mut [0; 265], name)), false, true);
+    return_if!(fd < 0, fd);
+    crate::sys::shm::close(fd)
 }
 
-// Only the exclusive creator sizes or rolls back a mapping. Mode 2 is
-// used for read-only status checks and never reaches mapping setup.
-pub fn acquire(name: &[u8], mode: i32) -> (i32, bool) {
-    let mut create = !matches!(mode, 1 | 2);
-    let fd = file(name, |path| {
-        let fd = shm::segment(path, create, mode == 2);
-        return_if!(mode != 3 || fd != -sys::EEXIST as i32, fd);
-        create = false;
-        shm::segment(path, false, false)
-    });
-    (fd, create && fd >= 0)
-}
 pub fn rules(spec: &[u8]) -> impl Iterator<Item = AsyncRule> + '_ {
     spec.split(|&b| b == b',')
         .filter_map(|part| {
@@ -92,4 +70,41 @@ impl AsyncRule {
         }
         true
     }
+}
+
+pub fn bpftime_generation() -> u64 {
+    GENERATION.load(Acquire)
+}
+pub fn read_agent_epoch() -> Option<u64> {
+    segment::mapped().map(|h| h.epoch.load(Acquire))
+}
+pub fn bpftime_agent_pid(pid: i32, add: bool) -> bool {
+    segment::mapped().is_none_or(|h| {
+        return_if!(add, pid_set::add(&h.clients, pid));
+        pid_set::remove(&h.clients, pid);
+        true
+    })
+}
+#[cfg(target_os = "linux")]
+impl segment::Header {
+    pub(crate) fn idle(&self) -> bool {
+        !self.servers.iter().chain(&self.clients).any(|slot| {
+            let pid = slot.load(Acquire);
+            pid > 0 && !crate::sys::shm::dead(pid)
+        })
+    }
+}
+// Decision: neither agent nor syscall-server unlinks /dev/shm on exit;
+// open_server_shm (when idle) or bpftime remove owns cleanup.
+pub fn leave_shm(pid: i32, server: bool) {
+    if let Some(h) = segment::mapped() {
+        pid_set::remove(if server { &h.servers } else { &h.clients }, pid);
+    }
+}
+pub fn bpftime_capacity() -> usize {
+    segment::table().len()
+}
+pub fn in_shm(p: *const core::ffi::c_void) -> bool {
+    crate::state_mapping()
+        .is_some_and(|(base, n)| (1..n).contains(&p.addr().wrapping_sub(base.addr())))
 }

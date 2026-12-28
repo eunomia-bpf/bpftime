@@ -1,32 +1,37 @@
 // SPDX-License-Identifier: MIT
-use bpftime_attach_common::maps;
+#![forbid(unsafe_code)]
+use bpftime_runtime::maps::{self, lines};
 use core::ops::Range;
 
 pub fn mappings<'a>(
     excluded: &'a [u8],
+    excluded_id: Option<[u64; 3]>,
     mut visit: impl FnMut(Range<usize>, i32) + 'a,
 ) -> impl FnMut(&mut [u8]) -> bool + 'a {
     // Only the first window contains the header. Compare the pathname
     // incrementally so even a very long excluded path needs no allocation.
     let mut rest = None;
-    maps::records(move |v, offset, chunk| {
+    maps::records(move |vma, offset, chunk| {
         let line = chunk.strip_suffix(b"\n");
         let bytes = line.unwrap_or(chunk);
-        if offset == 0 {
-            rest = Some(excluded);
-        }
-        rest = rest.and_then(|path| path.strip_prefix(bytes));
-
-        if line.is_some()
-            && !matches!(rest, Some([]))
-            && v.lo != 0
-            && v.perms[2] == b'x'
-            && !(offset == 0 && matches!(bytes, b"" | b"[stack]" | b"[vsyscall]"))
-        {
-            visit(v.lo as usize..v.hi as usize, maps::prot(v.perms));
+        rest = if offset == 0 { Some(excluded) } else { rest }.and_then(|p| p.strip_prefix(bytes));
+        let skip = offset == 0 && matches!(bytes, b"" | b"[stack]" | b"[vsyscall]");
+        let keep = line.is_some() && excluded_id != Some(vma.id) && !matches!(rest, Some([]));
+        if keep && vma.lo != 0 && vma.perms[2] == b'x' && !skip {
+            visit(vma.lo as usize..vma.hi as usize, maps::prot(vma.perms));
         }
         false
     })
+}
+
+#[cfg(not(test))]
+pub fn scan(excluded: Option<&core::ffi::CStr>, visit: impl FnMut(Range<usize>, i32)) {
+    // Match AGENT_SO by inode/device id (handles symlinks without realpath) and path.
+    let bytes = excluded.map_or(&b""[..], core::ffi::CStr::to_bytes);
+    let id = excluded
+        .filter(|p| !p.is_empty())
+        .and_then(bpftime_runtime::linux::id);
+    lines::<8192>(maps::reader(), mappings(bytes, id, visit));
 }
 
 #[test]
@@ -45,14 +50,14 @@ fn executable_mapping_across_windows() {
     for (excluded, records) in [(&b"/other"[..], &expected[..]), (path, &expected[1..])] {
         let mut remaining = &input[..];
         let mut expected = records.iter().cloned();
-        bpftime_attach_common::lines::<8192>(
+        lines::<8192>(
             |buf| {
                 let n = buf.len().min(remaining.len()).min(317);
                 buf[..n].copy_from_slice(&remaining[..n]);
                 remaining = &remaining[n..];
                 n
             },
-            mappings(excluded, |range, perm| {
+            mappings(excluded, None, |range, perm| {
                 assert_eq!(expected.next(), Some((range, perm)))
             }),
         );

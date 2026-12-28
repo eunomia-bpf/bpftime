@@ -223,7 +223,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          make -j"$(nproc)" install FEATURES=cuda,llvm-aot
+          make -j"$(nproc)" install FEATURES=cuda,llvm-aot FRIDA=1
 
       - name: Run the GPU examples
         shell: bash

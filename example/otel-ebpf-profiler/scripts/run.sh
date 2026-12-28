@@ -83,7 +83,7 @@ reset_phase() {
 		wait "${pid}" 2>/dev/null || true
 		rm -rf "${TMPDIR:-/tmp}"/bpftime-synthetic-fs-"${pid}"-* 2>/dev/null || true
 	done
-	[[ -n "${SHM_NAME}" ]] && rm -f "/dev/shm/${SHM_NAME}" "/dev/shm/sem.${SHM_NAME}" "/tmp/bpftime-shm-${SHM_NAME}.lock"
+	[[ -n "${SHM_NAME}" ]] && rm -f "/dev/shm/${SHM_NAME}" "/dev/shm/sem.${SHM_NAME}"
 	PIDS=()
 	SHM_NAME=""
 }

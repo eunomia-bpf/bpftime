@@ -45,6 +45,13 @@ the maintainer verbatim; changing a decision means adding a new entry.
 
   Formal verification follows the source-bound Rust-to-Lean 4 unbounded proof approach consistently across all code, including FFI and platform adapter layers, rather than leaving an unverified FFI split.
 
+- **2026-12-23: default to inline hooks on Linux x86-64 and AArch64 (#1419 Phase 3)**
+  > inline hook 默认也要做
+  >
+  > 然后以后目录布局也不允许大改。
+
+  The agent defaults to `bpftime_inline_hook` (`verihook@c810276f`, with AArch64 `IH_LIVE` fixed by #1960 / #1900 and safe Rust API adopted in #1992) for entry, return, override and replacement probes on Linux x86-64 and AArch64. Default `IH_LIVE` only attaches to atomic prologues or single-threaded processes and returns `-EOPNOTSUPP` on multi-threaded non-atomic prologues so it never installs RT signal handlers or parks sibling threads, preserving the 2026-11-26 `Signals:` rule; `BPFTIME_INLINE_HOOK_QUIESCENT=1` remains fallback-only. Frida Gum stays opt-in on Linux (`--no-default-features --features bpftime_frida`) and remains the macOS default; Linux RISC-V defaults to trap probes. Both backend directories stay in place, and the CLI still uses Frida Core for injection.
+
 - **2026-12-23: keep directory layout stable, keep ROCm, keep lock-free LPM trie, and keep single-purpose PRs**
   > 然后以后目录布局也不允许大改。
   > 我觉得不改目录布局但是每一个文件夹里面的都得清晰啊
@@ -1426,3 +1433,35 @@ the maintainer verbatim; changing a decision means adding a new entry.
   - Supersedes the 100 ms `pthread_mutex_timedlock` / Darwin `sched_yield` deadline in #1589.
   - Every SHM mutex acquisition in `runtime/src/sys/lock.rs` uses `pthread_mutex_trylock` on `PTHREAD_PROCESS_SHARED | PTHREAD_MUTEX_ROBUST` with `EOWNERDEAD` recovery via `pthread_mutex_consistent` and zero poisoning.
   - `runtime/src/shm/lock.rs` (`#![forbid(unsafe_code)]`) enforces bounded retries via `u8` (1–255 attempts, default 16); missed acquisitions skip and increment `SHM_TRYLOCK_SKIPS` without blocking.
+
+- **2026-12-25: fold `tools/object/`, `attach/simple_attach_impl/`, and `vm/compat/` into their callers and owning headers (#1956)**.
+
+  > 把 bug 和压缩拆分开
+
+  - Supersedes the 2026-12-19 `#1405` placement entry keeping `tools/object/` and the `bpftime-object` crate: its sole callers (`example/attach_implementation/controller/controller.cpp` and `example/attach_implementation/benchmark/ebpf_controller/controller.cpp`) now call libbpf (`bpf_object__open`, `bpf_object__next_program`, `bpf_program__insns`, `bpf_program__insn_cnt`, `bpf_object__close`) directly, removing the `bpftime-object` workspace member, `Cargo.lock` entry, and `cargo rustc --emit=obj` step.
+  - Folds `attach/simple_attach_impl/include/simple_attach.h` into `runtime/include/bpftime_attach_ops.h` and `vm/compat/include/ebpf_inst.h` into `vm/vm-core/include/ebpf-vm.h`.
+  - `attach/rocm_attach_impl/{CMakeLists.txt,rocm_probe.hpp}` updates only the include directory and header name (`<ebpf_inst.h>` to `<ebpf-vm.h>`), keeping ROCm behavior and targets functionally intact.
+- **2026-12-25: forbid exit-time SHM unlink and delete `/tmp/bpftime-shm-*.lock` lifecycle lock files**.
+
+  > 非常建议把 agent 禁止自 unlink 写死（架构边界更干净，1 行生效）；如果要再删 leave_shm 里整段退出 flock+unlink（~15 行）立刻去, 写进 decision.
+  >
+  > /tmp/bpftime-shm-*.lock 不需要, rename 也不需要, 把类似的一大串东西都删掉. 必须 runtime 也要确保不会创建别的文件, 只是 open shm, close shm? 去做, 大幅度的减少代码, 越多越发
+
+  - Neither `agent` nor `syscall-server` unlinks `/dev/shm/<name>` on process exit; `leave_shm` only removes the exiting process's own PID slot (zero `SeqCst` fence, zero `h.idle()` scan, zero `flock`, zero `unlink`).
+  - `/tmp/bpftime-shm-*.lock`, `FileLock`, `lifecycle_lock`, `with_shm_lock`, and `rename()` are removed; `runtime/` creates no files other than `/dev/shm/<name>` (open/close SHM only).
+  - SHM cleanup happens only at the next `syscall-server` startup (`open_server_shm` resets an idle managed segment via `O_CREAT | O_EXCL`) or via explicit `bpftime remove` (`bpftime_remove_global_shm`).
+  - Supersedes the lifecycle file-lock and exit-time `TRY_EXCLUSIVE` unlink decisions in #597, #639, #935, #1950, and the 2026-11-26 L0–L3 lock inventory above (all preserved verbatim).
+
+- **2026-12-26: delete in-process agent IPC socket/thread, `dlopen` symbol interposition, and multithreaded runtime `setenv` (#1967)**.
+
+  > 合并一个个小 PR，每个小 PR 如果真减少了机制，那也不用在于说一定要达到 200 行的净减少，总之这个机制必须删掉。
+  >
+  > 但是如果不要再减少了，PR 必须一定是净减少，可以不是 200 行，但也必须减少。
+  >
+  > 禁止任何中转
+
+  - Supersedes the opt-in `BPFTIME_ENABLE_AGENT_IPC` socket/thread entries (`DECISIONS.md` macOS preload constructor / `refresh_attach_session` agent IPC `refresh`) and the `#970` `dlopen` symbol-interposition retry mechanism (all prior entries preserved verbatim above).
+  - `agent/src/ipc.rs` (`pthread_create` listener thread, abstract Unix socket `bpftime-agent-<pid>`, `pthread_atfork` teardown, and `BPFTIME_ENABLE_AGENT_IPC` / `enable_agent_ipc`) is deleted; external `bpftime detach` and `bpftime trace` refresh/detach invoke `bpftime_agent_control` through the external injector bootstrap (`tools/cli/bootstrap/lib.rs`) with zero background threads in target processes.
+  - `agent/src/dlopen.rs` and the exported `dlopen` symbol in `agent/agent.version` are deleted; deferred-library uprobe attachment hooks native `dlopen` return via the registered uprobe backend only when uninstantiated handlers remain (`failed > 0`), and disarms it on detach.
+  - Multithreaded runtime `setenv` / `env::set_var` mutations are removed: detected CUDA SM architecture caches in `OnceLock<String>`, late-PTX overrides pass directly in-process via `bpftime_nv_attach_impl::set_late_ptx()`, and `setenv("BPFTIME_USED", "1", 0)` runs only during single-threaded `LD_PRELOAD` startup.
+  - When the CLI launches a target via `bpftime start` on Linux (and only `bpftime start`, never bare `LD_PRELOAD` or `bpftime attach` targets), `tools/cli/src/ffi.rs::spawn_setup` calls `prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY)` before `exec` so same-UID `bpftime detach` (including child helpers such as `trap-uprobe-bench`) works under Yama `ptrace_scope = 1` without a background IPC thread; `agent/src/loader.rs::update_session(None)` restores default Yama posture via `prctl(PR_SET_PTRACER, 0)` on explicit detach.

@@ -2,7 +2,6 @@
 #include "../controller/request_filter.h"
 #include <bpftime_shm.h>
 #include <bpftime_attach_ops.h>
-#include <simple_attach.h>
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>

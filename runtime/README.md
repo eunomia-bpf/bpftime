@@ -70,12 +70,13 @@ Keep GPU/CUDA hooks, map IDs and symbol conventions out of the generic core.
 One attachment context owns backend registrations and merged dispatch.
 The software sampler uses the program table directly, without creating a context.
 
-The first static `DeviceHooks` table owns device state through teardown.
-The NVIDIA backend registers at load time and accepts repeated registration
-of that same table. Static map-only consumers link with `-u bpftime_nv_init`
-to pull the initializer from the archive before map creation. Device maps
-share `MapOps` element dispatch with external maps and keep their own slab
-lifetime. CPU-only builds reject device map creation with `-EOPNOTSUPP`.
+The first static `MapBackend` installed in the device slot owns device state
+through teardown. The NVIDIA backend registers at load time and accepts
+repeated registration of that same backend. Static map-only consumers link with
+`-u bpftime_nv_init` to pull the initializer from the archive before map
+creation. Device, kernel-shared, and external maps share `MapBackend` element
+dispatch and keep their own slab lifetime. CPU-only builds reject device map
+creation with `-EOPNOTSUPP`.
 
 ## Shared memory and lock policy
 
@@ -119,7 +120,7 @@ and payload. Keep the descriptor live or retain the allocation through use.
 Per-CPU scratch may require a vCPU lease across execution and nested tail
 calls. Perf output has its own writer lock, distinct from array access.
 Segment allocation and release share the header lock. Keep these cases
-separate from lifecycle file locks and process-local attach synchronization.
+separate from process-local attach synchronization.
 
 **Every SHM mutex acquisition uses `pthread_mutex_trylock`** since
 [#1798](https://github.com/eunomia-bpf/bpftime/pull/1798).
@@ -153,7 +154,7 @@ change between events. `THREADS[16384]` holds each thread’s TIDs, task,
 callbacks, execution state, sample and scratch. The active callback lends
 its 512-byte probe window to nested calls.
 
-On Linux x86-64 the table reserves 5,767,168 bytes (5.5 MiB, 352 bytes per
+On Linux x86-64 the table reserves 5,898,240 bytes (5.6 MiB, 360 bytes per
 slot) in demand-paged `.bss`. It adds zero data bytes to the binary.
 Untouched pages contribute zero RSS. Slots share pages, so a page can
 remain resident after a thread exits.
@@ -175,20 +176,24 @@ the child drops the mapping and stays inert until `execve`.
 ### Userspace BTF
 
 The syscall server serves [built-in BTF](src/btf.rs) at `/sys/kernel/btf/vmlinux`
-(1,541 bytes on x86-64, including `pt_regs` and both `trace_event_raw_sys_*`
+(1,639 bytes on x86-64, including `pt_regs` and both `trace_event_raw_sys_*`
 and `syscall_trace_*` syscall contexts). `BPFTIME_RUN_WITH_KERNEL=1`
 or `true` keeps the host file. `BPFTIME_BTF_PATH` takes precedence over both.
-Task iterator overrides must match the [96-byte C layout](./src/btf.rs) and
+Task iterator overrides must match the [104-byte C layout](./src/btf.rs) and
 `bpf_iter_task` type ID 20. Rebuild native clients and start a fresh shared
 session when upgrading from the layout with published task offsets.
 
 With host BTF or a path override, helpers 35 and 158 return zero because
-external CO-RE offsets can exceed the 96-byte task. With built-in BTF on
+external CO-RE offsets can exceed the 104-byte task. With built-in BTF on
 Linux x86-64 and AArch64, they return the calling slot’s `TaskStruct`.
 Direct loads and helper 113 see the same thread or replay
 sample, including the thread pointer. The stack points to a shared read-only
-64 KiB `ZERO_STACK`. [Instruction windows](src/helper/mod.rs) encode the
+64 KiB `ZERO_STACK`, aligned to 64 KiB for page-aligned stack discovery on
+4 KiB, 16 KiB and 64 KiB hosts. [Instruction windows](src/helper/mod.rs) encode the
 fixed thread-pointer offsets. Task iterators fill the same layout from procfs.
+Replayed perf samples also expose cached procfs `flags` and a read-only
+slot-local `task.signal` (`signal_struct` with `nr_threads` at offset 4, null
+when absent); local and async callbacks keep zero flags with no procfs reads.
 
 ### Asynchronous logging
 

@@ -81,7 +81,6 @@ fn process_filter() {
             .arg0(argv)
             .env("LD_PRELOAD", &preload)
             .env_remove("BPFTIME_USED")
-            .env_remove("BPFTIME_ENABLE_AGENT_IPC")
             .env("BPFTIME_AGENT_ALLOW_PROCESS", allow)
             .env("BPFTIME_AGENT_DENY_PROCESS", deny)
             .env("BPFTIME_TEST_ADMITTED", expected)

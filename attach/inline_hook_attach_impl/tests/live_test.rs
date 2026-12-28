@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MIT
 extern crate std;
 use super::*;
-use core::{
-    ptr::null_mut,
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering::*},
-};
+use bpftime_attach_common::uprobe;
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering::*};
 use std::{ffi::CString, format, thread, vec::Vec};
+const FILTER: i32 = 1008;
+const REPLACE: i32 = 1009;
 static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 // Keep aligned patch windows on a page with no unrelated code. The jump
@@ -13,7 +13,7 @@ static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 core::arch::global_asm!(
     r#"
     .pushsection .text.inline_sum,"ax"; .balign 65536
-    .global inline_sum, inline_nested, inline_invoke, inline_sites, jump_test
+    .global inline_sum, inline_nested, inline_invoke, inline_sites, jump_test, stack_call_arg
     .global stack_entry, stack_caller, stack_recursive, stack_inner, stack_outer
     .type inline_sum,%function
     "#,
@@ -51,6 +51,10 @@ stack_caller:    patch_window
     push rbp; mov rbp,rsp
     call inline_nested
 stack_inner:     pop rbp; ret
+    .balign 16
+stack_call_arg:  patch_window
+    call 1f; ret
+1:  mov rax,[rsp+16]; ret
     .purgem patch_window
 
 jump_test:       sub rsp,520
@@ -109,6 +113,10 @@ stack_caller:    nop
     stp x29,x30,[sp,#-16]!; mov x29,sp
     bl inline_nested
 stack_inner:     ldp x29,x30,[sp],#16; ret
+    .balign 16
+stack_call_arg:  nop
+    str x30,[sp,#-16]!; bl 1f; ldr x30,[sp],#16; ret
+1:  ldr x0,[sp,#16]; ret
 
 jump_test:       str x30,[sp,#-16]!; sub sp,sp,#512
     mov x0,sp; bl _setjmp
@@ -145,7 +153,11 @@ unsafe extern "C" {
     fn alarm(seconds: u32);
     fn waitpid(pid: i32, status: &mut i32, flags: i32) -> i32;
     fn _exit(rc: i32) -> !;
+    safe fn stack_call_arg(_: W, _: W, _: W, _: W, _: W, _: W, _: W, _: W, _: W) -> W;
+    safe fn _Unwind_Backtrace(v: extern "C" fn(Addr, usize) -> i32, arg: usize) -> i32;
+    safe fn _Unwind_GetIP(ctx: Addr) -> usize;
 }
+type W = i64;
 #[cfg(target_arch = "x86_64")]
 unsafe extern "C" {
     safe fn inline_short();
@@ -179,27 +191,22 @@ struct Probe {
 }
 impl Probe {
     fn link(&self, pc: Addr, kind: i32) -> i32 {
-        unsafe extern "C" fn run(ctx: Addr, mem: Addr, len: usize, out: *mut u64) -> i32 {
-            let p = &*ctx.cast::<Probe>();
-            let words = if cfg!(target_arch = "x86_64") { 21 } else { 34 };
-            return_if!(len != words * 8, -22);
-            if p.remove != 0 {
-                assert_eq!(detach(null_mut(), p.remove), -16);
+        fn run(ctx: usize, buf: &mut [u8]) -> Result<u64, i32> {
+            unsafe {
+                let p = &*(ctx as *const Probe);
+                let words = if cfg!(target_arch = "x86_64") { 21 } else { 34 };
+                return_if!(buf.len() != words * 8, Err(-22));
+                (p.remove != 0).then(|| assert_eq!(try_detach(p.remove), -16));
+                *p.regs.lock().unwrap() =
+                    core::slice::from_raw_parts(buf.as_ptr().cast(), buf.len() / 8).to_vec();
+                p.calls.fetch_add(1, Release);
+                wait_while(|| p.hold.load(Acquire));
+                p.zero.load(Relaxed).then(|| assert_eq!(set_override(0), 0));
+                Ok(42)
             }
-            *p.regs.lock().unwrap() = core::slice::from_raw_parts(mem.cast(), len / 8).to_vec();
-            p.calls.fetch_add(1, Release);
-            while p.hold.load(Acquire) {
-                thread::yield_now();
-            }
-            if p.zero.load(Relaxed) {
-                let cb = &(*bpftime_callback_state()).override_cb;
-                cb.set.unwrap()(cb.data, 0, 0);
-            }
-            *out = 42;
-            0
         }
-        let data = core::ptr::from_ref(self).cast_mut().cast();
-        let id = unsafe { attach(null_mut(), run, data, pc, kind) };
+        let cb = Callback::Fn(run, core::ptr::from_ref(self) as usize);
+        let id = try_attach(pc, kind, cb);
         assert!(id > 0, "attach: {id}");
         id
     }
@@ -209,12 +216,27 @@ impl Probe {
     fn count(&self) -> usize {
         self.calls.load(Acquire)
     }
-    fn unlink(&self, id: i32) {
-        assert_eq!(detach(null_mut(), id), 0);
+    fn reg(&self, i: usize) -> u64 {
+        self.regs.lock().unwrap()[i]
+    }
+}
+fn try_attach(pc: Addr, kind: i32, cb: Callback) -> i32 {
+    let r = with_attach_writer(|g| InlineHook.attach(g, cb, pc as usize, kind));
+    r.unwrap_or(Err(-16)).unwrap_or_else(|e| e)
+}
+fn try_detach(id: i32) -> i32 {
+    with_attach_writer(|g| InlineHook.detach(g, id)).unwrap_or(-16)
+}
+fn unlink(ids: &[i32]) {
+    ids.iter().for_each(|&id| assert_eq!(try_detach(id), 0));
+}
+fn wait_while(f: impl Fn() -> bool) {
+    while f() {
+        thread::yield_now();
     }
 }
 fn reclaim(expected: i32) {
-    assert_eq!(unsafe { crate::reclaim_quiescent() }, expected);
+    assert_eq!(crate::reclaim_quiescent(), expected);
 }
 const RET: usize = if cfg!(target_arch = "x86_64") { 10 } else { 0 };
 
@@ -229,35 +251,29 @@ fn shared_site_arguments_filters_and_detach() {
         assert_eq!(*__errno_location(), 33);
     }
     assert_eq!([a.count(), b.count(), leave.count()], [1, 1, 1]);
-    {
-        let entry = a.regs.lock().unwrap();
-        let exit = leave.regs.lock().unwrap();
-        assert_eq!(exit[RET], 21);
-        #[cfg(target_arch = "x86_64")]
-        let (args, ip, sp) = ([14, 13, 12, 11, 9, 8], 16, 19);
-        #[cfg(target_arch = "aarch64")]
-        let (args, ip, sp) = ([0, 1, 2, 3, 4, 5], 32, 31);
-        assert_eq!(args.map(|i| entry[i]), [1, 2, 3, 4, 5, 6]);
-        assert_eq!(entry[ip], inline_sum as Addr as u64);
-        assert_eq!(entry[sp], exit[sp]);
-        #[cfg(target_arch = "x86_64")]
-        assert_eq!([entry[17], entry[20]], [0x33, 0x2b]);
-        #[cfg(target_arch = "aarch64")]
-        assert_eq!(entry[33] & 15, 0);
-    }
-    a.unlink(first);
-    leave.unlink(last);
+    let entry = a.regs.lock().unwrap();
+    #[cfg(target_arch = "x86_64")]
+    let (args, ip, sp) = ([14, 13, 12, 11, 9, 8], 16, 19);
+    #[cfg(target_arch = "aarch64")]
+    let (args, ip, sp) = ([0, 1, 2, 3, 4, 5], 32, 31);
+    assert_eq!(args.map(|i| entry[i]), [1, 2, 3, 4, 5, 6]);
+    let (ip_v, sp_v) = (inline_sum as Addr as u64, leave.reg(sp));
+    assert_eq!((leave.reg(RET), entry[ip], entry[sp]), (21, ip_v, sp_v));
+    #[cfg(target_arch = "x86_64")]
+    assert_eq!([entry[17], entry[20]], [0x33, 0x2b]);
+    #[cfg(target_arch = "aarch64")]
+    assert_eq!(entry[33] & 15, 0);
+    drop(entry);
+    unlink(&[first, last]);
     let id = filter.add(FILTER);
     assert_eq!(sum(), 21);
     filter.zero.store(true, Relaxed);
-    assert_eq!(sum(), 0);
-    assert_eq!([a.count(), b.count()], [1, 3]);
-    filter.unlink(id);
-    b.unlink(second);
+    assert_eq!((sum(), [a.count(), b.count()]), (0, [1, 3]));
+    unlink(&[id, second]);
     assert_eq!(sum(), 21);
     let id = replace.add(REPLACE);
     assert_eq!(sum(), 42);
-    replace.unlink(id);
+    unlink(&[id]);
     reclaim(0);
     assert_eq!(sum(), 21);
 }
@@ -268,7 +284,21 @@ fn entry_only_allows_unwind_and_longjmp() {
     extern "C-unwind" fn unwind() {
         std::panic::panic_any(42);
     }
-    extern "C-unwind" fn normal() {}
+    static UNWIND: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
+    extern "C" fn visit(ctx: Addr, caller: usize) -> i32 {
+        let ip = _Unwind_GetIP(ctx);
+        UNWIND[0].fetch_add(1, Relaxed);
+        UNWIND[1].fetch_add(usize::from(ip > caller && ip < caller + 256), Relaxed);
+        0
+    }
+    extern "C-unwind" fn backtrace() {
+        _Unwind_Backtrace(visit, call_probed as *const () as usize);
+    }
+    #[inline(never)]
+    fn call_probed() -> usize {
+        inline_invoke(backtrace);
+        core::hint::black_box(1)
+    }
     let exits = || {
         let err = std::panic::catch_unwind(|| inline_invoke(unwind)).unwrap_err();
         assert_eq!(err.downcast_ref::<i32>(), Some(&42));
@@ -279,12 +309,35 @@ fn entry_only_allows_unwind_and_longjmp() {
     exits();
     assert_eq!(a.count(), 2);
     let ret = b.link(inline_invoke as Addr, LEAVE);
-    inline_invoke(normal);
-    assert_eq!(b.count(), 1);
-    b.unlink(ret);
+    UNWIND.iter().for_each(|u| u.store(0, Relaxed));
+    assert_eq!(call_probed(), 1);
+    assert!(b.count() == 1 && UNWIND[0].load(Relaxed) > 5 && UNWIND[1].load(Relaxed) == 1);
+    unlink(&[ret]);
     exits();
     assert_eq!([a.count(), b.count()], [5, 1]);
-    a.unlink(id);
+    unlink(&[id]);
+    reclaim(0);
+}
+
+#[test]
+fn direct_call_stack_arg_fails_closed() {
+    let _guard = SERIAL.lock().unwrap();
+    let ok = |c: &[u8], a| vh::engine::stack_args::register_only(c, 0, a);
+    // verihook#26 counterexamples (x86 call+ret, call+ud2; arm64 bl) fail closed.
+    assert!(!ok(b"\xe8\x01\0\0\0\xc3\x48\x8b\x44\x24\x10\xc3", false));
+    assert!(!ok(
+        b"\xe8\x02\0\0\0\x0f\x0b\x48\x8b\x44\x24\x10\xc3",
+        false
+    ));
+    let arm =
+        b"\xfe\x0f\x1f\xf8\x03\0\0\x94\xfe\x07\x41\xf8\xc0\x03\x5f\xd6\xe0\x0b\x40\xf9\xc0\x03\x5f\xd6";
+    assert!(!ok(arm, true));
+    assert!(ok(b"\x48\x89\xf8\xc3", false) && ok(b"\0\0\x01\x8b\xc0\x03\x5f\xd6", true));
+    let leave = Probe::default();
+    let id = leave.link(stack_call_arg as Addr, LEAVE);
+    let got = stack_call_arg(1, 2, 3, 4, 5, 6, 77, 8, 77);
+    assert_eq!((got, leave.count(), leave.reg(RET)), (77, 1, 77));
+    unlink(&[id]);
     reclaim(0);
 }
 
@@ -297,34 +350,30 @@ fn recursive_returns_and_reclaim_while_another_site_is_live() {
     let pc = inline_nested as Addr;
     let bytes = || unsafe { pc.cast::<[u8; 8]>().read() };
     let original = bytes();
-    let e = entry.link(pc, ENTRY);
-    let l = leave.link(pc, LEAVE);
+    let (e, l) = (entry.link(pc, ENTRY), leave.link(pc, LEAVE));
     let id = other.add(ENTRY);
     assert_eq!(sum(), 21);
-    entry.unlink(e);
-    leave.unlink(l);
+    unlink(&[e, l]);
     assert_eq!(sum(), 21);
     nested(2);
     assert_eq!([&other, &entry, &leave].map(Probe::count), [2, 0, 0]);
     reclaim(-16);
     assert_eq!(bytes(), original);
-    other.unlink(id);
+    unlink(&[id]);
     reclaim(0);
     // Return-stack TLS holds 22 nested frames (within 592-byte late-dlopen budget).
     let id = leave.link(pc, LEAVE);
     nested(22);
-    assert_eq!(leave.count(), 22);
-    assert_eq!(leave.regs.lock().unwrap()[RET], 22);
+    assert_eq!((leave.count(), leave.reg(RET)), (22, 22));
     // Deeper recursion still returns cleanly without corrupting the return stack.
     nested(64);
     assert_eq!(leave.count(), 44);
-    leave.unlink(id);
+    unlink(&[id]);
     reclaim(0);
     for i in 1..=2048 {
         busy.remove = busy.add(ENTRY);
-        assert_eq!(sum(), 21);
-        assert_eq!(busy.count(), i);
-        busy.unlink(busy.remove);
+        assert_eq!((sum(), busy.count()), (21, i));
+        unlink(&[busy.remove]);
     }
     reclaim(0);
 }
@@ -334,23 +383,11 @@ fn map_files_and_self_resolution() {
     let pc = inline_sum as Addr;
     let maps = std::fs::read("/proc/self/maps").unwrap();
     let (v, _) = bpftime_attach_common::maps::find(&maps, pc as usize).unwrap();
-    let range = format!("{:x}-{:x}", v.lo, v.hi);
-    let path = |pid| format!("/proc/{pid}/map_files/{range}");
-    let pid = format!("{}", std::process::id());
-    for module in ["", &path("self"), &path(&pid)] {
-        unsafe {
-            if !module.is_empty() {
-                let name = CString::new(module).unwrap();
-                assert!(uprobe::bpftime_uprobe_mapped(null_mut(), name.as_ptr()));
-            }
-            let mut addr = null_mut();
-            let spec = CString::new(format!("{module}:inline_sum")).unwrap();
-            assert_eq!(
-                uprobe::bpftime_uprobe_parse(null_mut(), spec.as_ptr(), &mut addr),
-                0
-            );
-            assert_eq!(addr, pc);
-        }
+    let path = |p: &dyn core::fmt::Display| format!("/proc/{p}/map_files/{:x}-{:x}", v.lo, v.hi);
+    for module in ["", &path(&"self"), &path(&std::process::id())] {
+        assert!(module.is_empty() || uprobe::is_module_mapped(&CString::new(module).unwrap()));
+        let spec = CString::new(format!("{module}:inline_sum")).unwrap();
+        assert_eq!(uprobe::parse(&spec), Ok(pc as usize));
     }
 }
 
@@ -361,28 +398,21 @@ fn append_fork_and_detach_during_dispatch() {
     a.hold.store(true, Release);
     let first = a.add(ENTRY);
     let worker = thread::spawn(sum);
-    while a.count() == 0 && !worker.is_finished() {
-        thread::yield_now();
-    }
+    wait_while(|| a.count() == 0 && !worker.is_finished());
     let second = b.add(ENTRY);
     let passed = child_ok(|| {
-        let rc = detach(null_mut(), first);
-        b.unlink(second);
+        let rc = try_detach(first);
+        unlink(&[second]);
         rc == 0 && sum() == 21 && b.count() == 0
     });
-    let rc = detach(null_mut(), first);
+    let rc = try_detach(first);
     a.hold.store(false, Release);
-    assert_eq!(worker.join().unwrap(), 21);
-    assert!(passed);
-    assert_eq!(rc, -16);
-    assert_eq!([a.count(), b.count()], [1, 0]);
-    assert_eq!(sum(), 21);
+    assert_eq!((worker.join().unwrap(), passed, rc), (21, true, -16));
+    assert_eq!(([a.count(), b.count()], sum()), ([1, 0], 21));
     assert_eq!([a.count(), b.count()], [2, 1]);
-    a.unlink(first);
-    b.unlink(second);
+    unlink(&[first, second]);
     reclaim(0);
-    assert_eq!(sum(), 21);
-    assert_eq!([a.count(), b.count()], [2, 1]);
+    assert_eq!((sum(), [a.count(), b.count()]), (21, [2, 1]));
 }
 
 #[test]
@@ -394,11 +424,10 @@ fn live_over_64_sites() {
     let site = |i| base.wrapping_add(i).cast();
     let ids: [_; 128] = core::array::from_fn(|i| probe.link(site(i), ENTRY));
     for i in 0..ids.len() {
-        let call: extern "C" fn() = unsafe { core::mem::transmute(site(i)) };
-        call();
+        unsafe { core::mem::transmute::<Addr, extern "C" fn()>(site(i))() };
     }
     assert_eq!(probe.count(), ids.len());
-    ids.into_iter().for_each(|id| probe.unlink(id));
+    unlink(&ids);
     reclaim(0);
 }
 
@@ -411,9 +440,9 @@ fn live_mid_function_preserves_flags() {
     let id = probe.link(inline_offset as Addr, ENTRY);
     for value in [0, 1] {
         assert_eq!(inline_equal(value), i32::from(value == 0));
-        assert_eq!(probe.regs.lock().unwrap()[18] & (1 << 6) != 0, value == 0);
+        assert_eq!(probe.reg(18) & (1 << 6) != 0, value == 0);
     }
-    probe.unlink(id);
+    unlink(&[id]);
     reclaim(0);
 }
 
@@ -421,13 +450,25 @@ fn live_mid_function_preserves_flags() {
 #[test]
 fn live_short_prologue() {
     let _guard = SERIAL.lock().unwrap();
+    // Multi-threaded non-atomic prologues must fail -EOPNOTSUPP instead of RT-signal parking.
+    let state = core::sync::atomic::AtomicU8::new(0);
+    thread::scope(|s| {
+        s.spawn(|| {
+            state.store(1, Release);
+            wait_while(|| state.load(Acquire) == 1);
+        });
+        wait_while(|| state.load(Acquire) == 0);
+        let rc = try_attach(inline_short as Addr, ENTRY, Callback::Fn(|_, _| Ok(0), 0));
+        state.store(2, Release);
+        assert_eq!(rc, -95);
+    });
     // Only the calling thread survives fork, so IH_LIVE can mask signals to patch.
     assert!(child_ok(|| {
         let probe = Probe::default();
         for call in [inline_short, inline_endbr] {
             let id = probe.link(call as Addr, ENTRY);
             call();
-            probe.unlink(id);
+            unlink(&[id]);
         }
         probe.count() == 2
     }));
@@ -436,18 +477,19 @@ fn live_short_prologue() {
 #[test]
 fn stack_helpers_follow_the_probed_callers() {
     let _guard = SERIAL.lock().unwrap();
-    use bpftime_runtime::*;
     const FD: i32 = 7;
     type Frames = [u64; 7];
     const USER: u64 = 256;
     type Capture = (Frames, i64, i64);
-    unsafe extern "C" fn run(data: Addr, regs: Addr, _: usize, _: *mut u64) -> i32 {
-        let mut frames = Frames::default();
-        let dst = frames.as_mut_ptr() as u64;
-        let bytes = bpftime_get_stack(regs as u64, dst, size_of::<Frames>(), USER, 0);
-        let id = get_stackid(regs as u64, FD as u64, USER, 0, 0);
-        (*data.cast::<Vec<Capture>>()).push((frames, bytes, id));
-        0
+    fn run(data: usize, buf: &mut [u8]) -> Result<u64, i32> {
+        unsafe {
+            let mut frames = Frames::default();
+            let (dst, regs) = (frames.as_mut_ptr() as u64, buf.as_ptr() as u64);
+            let bytes = bpftime_get_stack(regs, dst, size_of::<Frames>(), USER, 0);
+            let id = get_stackid(regs, FD as u64, USER, 0, 0);
+            (*(data as *mut Vec<Capture>)).push((frames, bytes, id));
+        }
+        Ok(0)
     }
     let name = format!("inline-stack-{}", std::process::id());
     std::env::set_var("BPFTIME_GLOBAL_SHM_NAME", name);
@@ -455,13 +497,10 @@ fn stack_helpers_follow_the_probed_callers() {
         bpftime_initialize_global_shm(4);
         assert!(bpftime_global_shm_is_initialized());
         bpftime_remove_global_shm();
-        let attr = MapAttr {
-            ty: 7, // BPF_MAP_TYPE_STACK_TRACE
-            key_size: 4,
-            value_size: size_of::<Frames>() as u32,
-            max_ents: 128,
-            ..Default::default()
-        };
+        // BPF_MAP_TYPE_STACK_TRACE
+        let mut attr = MapAttr::default();
+        (attr.ty, attr.key_size, attr.value_size, attr.max_ents) =
+            (7, 4, size_of::<Frames>() as u32, 128);
         assert_eq!(bpftime_maps_create(FD, c"stacks".as_ptr(), attr), FD);
         let ctx = bpftime_attach_ctx_create();
         assert_eq!(register(ctx), 0);
@@ -470,17 +509,14 @@ fn stack_helpers_follow_the_probed_callers() {
             let outer = Probe::default();
             let caller = probe_outer.then(|| outer.link(stack_caller as Addr, LEAVE));
             let [mut entries, mut leaves] = [(); 2].map(|_| Vec::<Capture>::with_capacity(depth));
-            let links = [(ENTRY, &mut entries), (LEAVE, &mut leaves)].map(|(kind, samples)| {
-                let link = attach(ctx, run, core::ptr::from_mut(samples).cast(), pc, kind);
-                assert!(link > 0);
-                link
+            let links = [(ENTRY, &mut entries), (LEAVE, &mut leaves)].map(|(kind, out)| {
+                let cb = Callback::Fn(run, core::ptr::from_mut(out) as usize);
+                attach_callback(ctx, kind, pc as usize, cb)
             });
-            assert_eq!(stack_entry(depth as i64), depth as i64);
-            for link in links {
-                assert_eq!(detach(ctx, link), 0);
-            }
+            assert!(links.iter().all(|&id| id > 0) && stack_entry(depth as i64) == depth as i64);
+            assert!(links.iter().all(|&id| detach_callback(ctx, ENTRY, id) == 0));
             if let Some(id) = caller {
-                outer.unlink(id);
+                unlink(&[id]);
                 assert_eq!(outer.count(), 1);
             }
             reclaim(0);
@@ -492,19 +528,17 @@ fn stack_helpers_follow_the_probed_callers() {
                 expected[level + 1] = stack_inner as Addr as u64;
                 expected[level + 2] = stack_outer as Addr as u64;
                 for &(frames, bytes, id) in [entry, leave] {
-                    assert_eq!(bytes, ((level + 3) * 8) as i64);
-                    assert_eq!(frames, expected);
+                    assert_eq!((bytes, frames), (((level + 3) * 8) as i64, expected));
                     assert!(id >= 0, "stack ID {id}");
-                    let id = id as u32;
-                    let stored = bpftime_map_lookup_elem(FD, (&raw const id).cast());
+                    let key = id as u32;
+                    let stored = bpftime_map_lookup_elem(FD, (&raw const key).cast());
                     assert!(!stored.is_null());
                     assert_eq!(stored.cast::<Frames>().read_unaligned(), expected);
                 }
             }
         }
-        let second = bpftime_attach_ctx_create();
-        assert_eq!(ctx, second);
-        assert_eq!(bpftime_attach_ctx_destroy(second), 0);
+        assert_eq!(bpftime_attach_ctx_create(), ctx);
+        assert_eq!(bpftime_attach_ctx_destroy(ctx), 0);
         // Two separately parsed events share one replacement. The last
         // program wins until it is detached, revealing the first cookie.
         for i in [0, 1] {
@@ -515,11 +549,9 @@ fn stack_helpers_follow_the_probed_callers() {
             assert_eq!(set_event_enabled(i + 2, true), 0);
             assert_eq!(attach_link(i + 4, i + 2, i, Some(40 + i as u64), 0), i + 4);
         }
-        assert_eq!(bpftime_ctx_run(ctx, 0, -1), 0);
-        assert_eq!(sum(), 41);
-        assert_eq!(bpftime_ctx_run(ctx, 3, 5), 0);
-        assert_eq!(sum(), 40);
-        bpftime_ctx_destroy(ctx);
+        let out = (ctx_run(ctx, 0, -1), sum(), ctx_run(ctx, 3, 5), sum());
+        assert_eq!(out, (0, 41, 0, 40));
+        close_context(ctx);
         assert_eq!(sum(), 21);
         reclaim(0);
         bpftime_destroy_global_shm();

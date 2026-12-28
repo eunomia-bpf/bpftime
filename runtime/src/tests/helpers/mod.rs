@@ -7,7 +7,7 @@ use super::*;
 use crate::{
     map::dispatch,
     shm::{handler_manager, lock::ShmLock},
-    sys::{os::getpid, task::active as callback_active},
+    sys::{os::getpid, task::active as callback_active, EBUSY, EINVAL},
 };
 use core::sync::atomic::{AtomicI32, Ordering::SeqCst};
 use std::{env, process, thread};
@@ -38,10 +38,8 @@ fn isolated(body: impl FnOnce()) {
         "BPFTIME_GLOBAL_SHM_NAME",
         std::format!("bpf-test-{}", process::id()),
     );
-    unsafe {
-        startup();
-        assert!(PROCESS.fork_ready.load(Acquire));
-    }
+    startup();
+    assert!(PROCESS.fork_ready.load(Acquire));
     body()
 }
 

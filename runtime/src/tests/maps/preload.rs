@@ -152,7 +152,7 @@ fixture!(session, startup_failure_and_log_sinks, || {
         cmd.env(LOG, "console").env("BPFTIME_LOG_LEVEL", fallback);
         cmd.envs(level.map(|v| (LEVEL, v)));
         logging(run(&mut cmd, 0), START, visible);
-        assert!(!exists());
+        assert!(exists());
     }
 });
 
@@ -163,7 +163,7 @@ fixture!(session, perf_exhaustion_rotation_and_cleanup, || {
         if mode == "synthetic-fs" {
             logging(out, STARTED, CONSOLE);
         }
-        assert!(!exists(), "{mode}");
+        assert!(exists(), "{mode}");
     }
     assert!(!fs::read_dir(dir()).unwrap().any(|e| e
         .unwrap()
@@ -179,7 +179,7 @@ fixture!(session, perf_exhaustion_rotation_and_cleanup, || {
         for msg in [START, STARTED, "[debug]"] {
             assert!(text.contains(msg), "{text}");
         }
-        assert!(!exists());
+        assert!(exists());
     }
     for n in [1, 2] {
         let rotated = log.with_added_extension(format!("{n}"));
@@ -211,18 +211,11 @@ fixture!(session, unpublished_and_borrowed_segments, || unsafe {
 });
 
 fixture!(session, agent_signals_and_ipc, || {
-    let ipc = "BPFTIME_ENABLE_AGENT_IPC";
     let frida = "BPFTIME_TEST_FRIDA";
     let signal = "BPFTIME_TEST_HOST_SIGNAL";
-    for option in [
-        None,
-        Some((ipc, "")),
-        Some((ipc, "0")),
-        Some((ipc, "1")),
-        Some((frida, "1")),
-    ] {
+    for option in [None, Some((frida, "1"))] {
         let mut cmd = helper(env!("SHM_HELPER"), "agent-policy", AGENT);
-        cmd.env_remove(ipc).env_remove(frida).env_remove(signal);
+        cmd.env_remove(frida).env_remove(signal);
         run(cmd.envs(option), 0);
         run(cmd.env(signal, "1"), 0);
     }
@@ -234,19 +227,13 @@ fn agent() {
     assert!(run(cmd.env("HOME", "/proc/bpftime-unwritable-home"), 100).is_empty());
     assert!(start.elapsed() < Duration::from_millis(500));
 }
-fixture!(session, missing_and_locked_segments, || {
+fixture!(session, missing_segments, || {
     clear();
     agent();
     let mut cmd = helper(env!("SHM_HELPER"), "agent-dlopen", "");
     cmd.env_remove("LD_PRELOAD")
         .env("BPFTIME_TEST_AGENT_LIBRARY", AGENT);
     assert!(run(&mut cmd, 100).is_empty());
-    let name = env::var("BPFTIME_GLOBAL_SHM_NAME").unwrap();
-    let path = format!("/tmp/bpftime-shm-{name}.lock");
-    let lock = fs::File::create(&path).unwrap();
-    lock.lock().unwrap();
-    agent();
-    fs::remove_file(path).unwrap();
 });
 
 fixture!(session, dead_allocator_owner, || unsafe {
@@ -299,10 +286,11 @@ fixture!(session, live_peers_keep_segment, || {
     for server in [false, true] {
         clear();
         let srv = waiting();
-        let slots = unsafe { pid_slots(server) }.unwrap();
-        assert!(pid_set::add(slots, process::id() as i32));
+        assert!(with_pid_slots(server, |slots| pid_set::add(slots, process::id() as i32)).unwrap());
         release(srv);
-        assert!(pid_set::remove(slots, process::id() as i32));
+        assert!(
+            with_pid_slots(server, |slots| pid_set::remove(slots, process::id() as i32)).unwrap()
+        );
         assert!(exists());
     }
 });
@@ -317,31 +305,29 @@ fn waiting_peer(mode: &str, ready: &mut [u8]) -> Child {
     let echo = mode == "-";
     let path = if echo { "/bin/cat" } else { env!("SHM_HELPER") };
     let mut cmd = helper(path, mode, AGENT);
-    // The IPC worker makes fork-wait a multi-threaded parent.
-    cmd.envs((!echo).then_some(("BPFTIME_ENABLE_AGENT_IPC", "1")));
     let mut peer = cmd.stdin(Stdio::piped()).spawn().unwrap();
     if echo {
         peer.stdin.as_mut().unwrap().write_all(b"x").unwrap();
     }
     peer.stdout.as_mut().unwrap().read_exact(ready).unwrap();
-    let slots = unsafe { pid_slots(false) }.unwrap();
     let pid = peer.id() as i32;
-    assert!(slots.iter().any(|slot| slot.load(Relaxed) == pid));
+    assert!(with_pid_slots(false, |slots| slots
+        .iter()
+        .any(|slot| slot.load(Relaxed) == pid))
+    .unwrap());
     release(srv);
     assert!(exists());
     peer
 }
 fixture!(session, last_peer_exit, || {
     check(server_exits_first().wait_with_output().unwrap(), 0);
-    assert!(!exists());
-});
-fixture!(session, last_peer_preserves_replacement, || {
-    let peer = server_exits_first();
-    clear();
-    let replacement = waiting();
-    check(peer.wait_with_output().unwrap(), 0);
     assert!(exists());
-    release(replacement);
+    let old = fs::File::open(shm_path()).unwrap();
+    let srv = waiting();
+    assert!(!same_segment(&old));
+    release(srv);
+    assert!(exists());
+    clear();
     assert!(!exists());
 });
 fn shm_path() -> String {
@@ -364,7 +350,7 @@ fixture!(session, last_peer_detached, || {
             release(srv);
             assert!(same);
         }
-        assert!(!exists());
+        assert!(exists());
     }
 });
 fixture!(session, last_peer_fork, || {
@@ -379,7 +365,7 @@ fixture!(session, last_peer_fork, || {
     input.write_all(b"c").unwrap();
     assert_eq!(check(peer.wait_with_output().unwrap(), 0), "c");
     assert!(!maps.contains(&shm_path()));
-    assert!(!exists());
+    assert!(exists());
 });
 fn kill_peer(mut peer: Child) {
     peer.kill().unwrap();
@@ -392,13 +378,12 @@ fixture!(session, last_peer_killed, || {
     let srv = waiting();
     assert!(!same_segment(&old));
     release(srv);
-    assert!(!exists());
+    assert!(exists());
 });
 
 fixture!(session, live_cursor_and_crashed_server, || unsafe {
     use super::ring::*;
-    let slots = pid_slots(true).unwrap();
-    assert!(pid_set::add(slots, process::id() as i32));
+    assert!(with_pid_slots(true, |slots| pid_set::add(slots, process::id() as i32)).unwrap());
     ring();
     let initial = [0u64, 1, 2].map(u64::to_ne_bytes);
     for v in &initial {
@@ -411,7 +396,7 @@ fixture!(session, live_cursor_and_crashed_server, || unsafe {
     assert!(poll().is_empty());
     reserve(8).submit(&3u64.to_ne_bytes());
     assert_eq!(poll(), [3u64.to_ne_bytes()]);
-    assert!(pid_set::remove(slots, process::id() as i32));
+    assert!(with_pid_slots(true, |slots| pid_set::remove(slots, process::id() as i32)).unwrap());
     clear();
     let first = waiting();
     ring();

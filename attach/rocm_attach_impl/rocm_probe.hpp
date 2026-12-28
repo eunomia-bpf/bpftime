@@ -6,7 +6,7 @@
 #include <string>
 #include <vector>
 #include <functional>
-#include <ebpf_inst.h>
+#include <ebpf-vm.h>
 namespace bpftime::attach
 {
 inline constexpr unsigned rocm_test_println_id = 506;

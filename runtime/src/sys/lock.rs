@@ -4,7 +4,7 @@
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::*};
 use core::{cell::UnsafeCell, marker::PhantomData};
 
-include!(concat!(env!("OUT_DIR"), "/mutex.rs"));
+use super::abi::{self, Mutex, MutexAttr};
 #[repr(C)]
 #[derive(Default)]
 pub struct RawLock {
@@ -36,15 +36,14 @@ impl RawLock {
         if let Err(state) = self.state.compare_exchange(0, 2, Acquire, Acquire) {
             return state == 1;
         }
-        // pthread_mutexattr_t fits 16 bytes on Darwin, 8 on Linux.
-        let mut attr = [0u64; 2];
+        let mut attr: MutexAttr = [0; abi::MUTEXATTR_WORDS];
         let a = attr.as_mut_ptr();
         let mut ok = unsafe { pthread_mutexattr_init(a) } == 0;
         if ok {
-            ok = unsafe { pthread_mutexattr_setpshared(a, 1) } == 0; // PROCESS_SHARED
+            ok = unsafe { pthread_mutexattr_setpshared(a, abi::PTHREAD_PROCESS_SHARED) } == 0;
             #[cfg(target_os = "linux")]
             if ok {
-                ok = unsafe { pthread_mutexattr_setrobust(a, 1) } == 0; // ROBUST
+                ok = unsafe { pthread_mutexattr_setrobust(a, abi::PTHREAD_MUTEX_ROBUST) } == 0;
             }
             ok = ok && unsafe { pthread_mutex_init(self.mutex.get(), a) } == 0;
             unsafe { pthread_mutexattr_destroy(a) };
@@ -62,7 +61,7 @@ impl RawLock {
         let m = self.mutex.get();
         let rc = unsafe { pthread_mutex_trylock(m) };
         #[cfg(target_os = "linux")]
-        if rc == 130 {
+        if rc == abi::EOWNERDEAD {
             // EOWNERDEAD transfers ownership. Drop the guard if recovery fails.
             let guard = ShmLockGuard(self, PhantomData);
             return (unsafe { pthread_mutex_consistent(m) } == 0).then_some(guard);
@@ -97,7 +96,7 @@ pub fn wait_while(word: &AtomicU32, busy: u32) -> u32 {
         return_if!(value != busy, value);
         let addr = core::ptr::from_ref(word);
         #[cfg(target_os = "linux")]
-        let _ = unsafe { bpftime_attach_common::linux!(202, 98, addr, 128, busy, 0, 0, 0) };
+        let _ = unsafe { crate::sys!(SYS_FUTEX, addr, abi::FUTEX_WAIT_PRIVATE, busy) };
         #[cfg(target_os = "macos")]
         let _ = unsafe { __ulock_wait(0x01000001, addr, busy as u64, 0) };
     }
@@ -107,7 +106,7 @@ pub fn wake(word: &AtomicU32, all: bool) {
     #[cfg(target_os = "linux")]
     let count = if all { i32::MAX } else { 1 };
     #[cfg(target_os = "linux")]
-    let _ = unsafe { bpftime_attach_common::linux!(202, 98, addr, 129, count, 0, 0, 0) };
+    let _ = unsafe { crate::sys!(SYS_FUTEX, addr, abi::FUTEX_WAKE_PRIVATE, count) };
     #[cfg(target_os = "macos")]
     let _ = unsafe { __ulock_wake(if all { 0x01000101 } else { 0x01000001 }, addr, 0) };
 }
@@ -164,4 +163,13 @@ pub fn init_once(
     let published = state.compare_exchange(busy, result, Release, Relaxed);
     wake(state, true);
     result == 2 && published.is_ok()
+}
+
+/// Caller-synchronized static `.bss` storage.
+pub struct Bss<T>(pub UnsafeCell<T>);
+unsafe impl<T> Sync for Bss<T> {}
+impl<T> Bss<T> {
+    pub const fn new(value: T) -> Self {
+        Self(UnsafeCell::new(value))
+    }
 }

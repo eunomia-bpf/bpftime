@@ -23,7 +23,7 @@ fn native() -> u64 {
         id as u32
     };
     #[cfg(target_os = "linux")]
-    let tid = bpftime_attach_common::sys::tid() as u32;
+    let tid = crate::sys::os::tid();
     (getpid() as u64) << 32 | tid as u64
 }
 
@@ -41,7 +41,7 @@ fixture!(isolated, identity_after_two_forks, || unsafe {
     let exec = execution_tls().unwrap();
     exec.cpu.set(7);
     child(|| {
-        assert_eq!(tls().as_ref().unwrap().host_tid, 0);
+        assert_eq!(tls().as_ref().unwrap().host_tid.load(Ordering::Relaxed), 0);
         assert!(callback_active() && (*c).suppressed);
         assert_eq!(exec.cpu.get(), 7);
         let ok = identity() == native();

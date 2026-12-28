@@ -4,22 +4,12 @@ use core::mem::offset_of;
 
 record!(ThreadUw { tp_value: u64 }, Default);
 record! { ThreadStruct { fsbase: u64, uw: ThreadUw }, Default }
+record! { SignalStruct { reserved: u32, nr_threads: u32 }, Default }
 record! { SchedEntity { sum_exec_runtime: u64 }, Default }
-#[repr(C)]
-#[derive(Default)]
-pub struct TaskStruct {
-    pub stack: usize,
-    pub pid: u32,
-    pub tgid: u32,
-    pub thread: ThreadStruct,
-    pub group_leader: usize,
-    pub start_time: u64,
-    pub comm: [u8; 16],
-    pub __state: u32,
-    pub nvcsw: u64,
-    pub nivcsw: u64,
-    pub se: SchedEntity,
-}
+record! { TaskStruct {
+    stack: usize, pid: u32, tgid: u32, thread: ThreadStruct, group_leader: usize,
+    start_time: u64, comm: [u8; 16], __state: u32, flags: u32, nvcsw: u64, nivcsw: u64, se: SchedEntity, signal: usize,
+}, Default }
 pub const FSBASE: usize = offset_of!(TaskStruct, thread.fsbase);
 pub const TP_VALUE: usize = offset_of!(TaskStruct, thread.uw.tp_value);
 pub const ITER_TASK: u32 = 20;
@@ -36,7 +26,7 @@ fn task_layout() {
             .to_bytes()
     };
     let mut at = 24;
-    for id in 1..=ITER_TASK {
+    for id in 1..=28 {
         let info = word(at + 4);
         let n = info & 65535;
         macro_rules! layout {
@@ -56,7 +46,8 @@ fn task_layout() {
             7 => layout!(ThreadStruct, b"thread_struct", fsbase, uw),
             8 => layout!(SchedEntity, b"sched_entity", sum_exec_runtime),
             10 => layout! { TaskStruct, b"task_struct", stack, pid, tgid, thread, group_leader,
-            start_time, comm, __state, nvcsw, nivcsw, se },
+            start_time, comm, __state, flags, nvcsw, nivcsw, se, signal },
+            28 => layout!(SignalStruct, b"signal_struct", nr_threads),
             _ => (),
         }
         if id == ITER_TASK {

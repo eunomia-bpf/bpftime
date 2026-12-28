@@ -38,7 +38,7 @@ embedded instructions avoid a BPF compiler, ELF loader and generated skeleton.
 
 The example links `bpftime_runtime` and the platform libraries. The runtime
 brings in `bpftime_vm`, which references the uBPF library directly.
-The single-callback helper is header-only (`simple_attach.h`).
+The single-callback helper is header-only (`bpftime_attach_ops.h`).
 
 Neither `bpftime-agent.so` nor
 `bpftime-syscall-server.so` is required.

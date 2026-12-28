@@ -5,7 +5,7 @@
 #include "local_epoll.h"
 #include "request_filter.h"
 #include "spdlog/spdlog.h"
-#include <bpftime_object.h>
+#include <bpf/libbpf.h>
 #include <cstddef>
 #include <signal.h>
 #include <sys/epoll.h>
@@ -15,7 +15,6 @@
 static const int NGINX_REQUEST_FILTER_ATTACH_TYPE = 2001;
 static const char *ebpf_prog_path = EBPF_PROGRAM_PATH;
 
-using namespace bpftime;
 
 static bool stop = false;
 static void sig_handler(int sig)
@@ -49,10 +48,14 @@ int main(int argc, const char **argv)
 	SPDLOG_INFO("Allowed url prefix: {}", argv[1]);
 
 	SPDLOG_INFO("eBPF program at {}", ebpf_prog_path);
-	std::unique_ptr<bpftime_object, decltype(&bpftime_object_close)> obj(
-		bpftime_object_open(ebpf_prog_path), &bpftime_object_close);
-	auto prog = bpftime_object_program(obj.get(), nullptr);
-	if (!prog.insns) {
+	std::unique_ptr<bpf_object, decltype(&bpf_object__close)> obj(
+		bpf_object__open(ebpf_prog_path), &bpf_object__close);
+	bpf_program *prog =
+		obj ? bpf_object__next_program(obj.get(), nullptr) : nullptr;
+	const auto *insns_ptr = prog ? reinterpret_cast<const ebpf_inst *>(
+					       bpf_program__insns(prog))
+				     : nullptr;
+	if (!insns_ptr) {
 		SPDLOG_ERROR("Failed to get program at {}", ebpf_prog_path);
 		return 1;
 	}
@@ -61,7 +64,8 @@ int main(int argc, const char **argv)
 		bpf_map_attr{ .type = (int)BPF_MAP_TYPE_RINGBUF,
 			      .max_ents = 1024 * 256 });
 	SPDLOG_INFO("Ringbuf map fd is {}", rb_map_fd);
-	std::vector<ebpf_inst> insns(prog.insns, prog.insns + prog.count);
+	std::vector<ebpf_inst> insns(
+		insns_ptr, insns_ptr + bpf_program__insn_cnt(prog));
 	for (auto &insn : insns) {
 		if (insn.code == 0x18 && insn.src_reg == 0) {
 			insn.src_reg = 1;

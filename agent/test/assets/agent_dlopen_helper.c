@@ -3,15 +3,23 @@
  * Copyright (c) 2026, eunomia-bpf org
  * All rights reserved.
  */
+#define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
 #include <stdio.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 typedef int (*target_fn_t)(int);
+
+static void *call_target(void *arg)
+{
+	target_fn_t *target_fn = arg;
+	return (*target_fn)(10) == 11 ? NULL : arg;
+}
 
 int main(int argc, char **argv)
 {
@@ -43,7 +51,26 @@ int main(int argc, char **argv)
 			puts(used ? used : "unset");
 			continue;
 		}
+		if (step == 'd' || step == 'r') {
+			void (*ctrl)(const char *) = dlsym(RTLD_DEFAULT, "bpftime_agent_control");
+			if (!ctrl)
+				return 75;
+			ctrl(step == 'd' ? "detach" : "force_reinit=1");
+			puts("done");
+			continue;
+		}
 
+		if (step == 'o') {
+			/* Call dlopen from a shared library using caller $ORIGIN/sub RUNPATH. */
+			void *caller = dlopen(lib_path, RTLD_NOW | RTLD_LOCAL);
+			if (!caller)
+				return 76;
+			int (*open_rel)(void) = (int (*)(void))dlsym(caller, "bpftime_open_relative_target");
+			if (!open_rel || open_rel() != 11)
+				return 77;
+			puts("done");
+			continue;
+		}
 		if (step == 'n' || step == 'l') {
 			/* By bare name: found through this program's RUNPATH. */
 			const char *slash = strrchr(lib_path, '/');
@@ -72,6 +99,15 @@ int main(int argc, char **argv)
 				    !WIFEXITED(status) || WEXITSTATUS(status) != 0)
 					return 72;
 			}
+		}
+		if (step == 't') {
+			pthread_t thread;
+			void *result;
+			if (!fn || pthread_create(&thread, NULL, call_target, &fn) ||
+			    pthread_join(thread, &result) || result)
+				return 73;
+			puts("done");
+			continue;
 		}
 		if (step != 'f' && (!fn || fn(10) != 11))
 			return 73;

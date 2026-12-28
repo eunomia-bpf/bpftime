@@ -1,77 +1,38 @@
 #![allow(unsafe_code)]
-//! CUDA IPC state is process-local. The slab contains only the export handle,
-//! slot and generation. Never carry a context or stream across processes.
-use crate::{
-    gdr,
-    maps::{Data, Map},
-    OnDrop,
-};
-use bpftime_runtime::{return_if, some_or_return};
-use std::cell::UnsafeCell;
-use std::sync::atomic::{fence, AtomicU64, AtomicUsize, Ordering::*};
+//! Process-local CUDA IPC and external kernel-map views.
+//! Never carry a context, stream, or mapped fd across processes; the slab
+//! stores only export handles, slots, and generations.
+use crate::ffi::*;
+use crate::maps::{atomic_write, Data, Map, PER_THREAD};
+use crate::{gdr::Mapping, ptx, OnDrop};
+use bpftime_attach_common::linux::{getpagesize, MappedRegion};
+use bpftime_runtime::{return_if, some_or_return, sys, MapOp, MapResult};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::sync::atomic::{fence, AtomicU8, AtomicUsize, Ordering::*};
+use std::sync::{Arc, Mutex, OnceLock};
 
+// Exported CUDA IPC handle bytes shared through the map slab.
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub(crate) struct Handle(pub [u8; 64]);
-
-// SAFETY: the safe calls take scalar inputs and, where applicable, write
-// one result to a borrowed slot without retaining it. Calls that consume
-// live pointer handles or access buffer contents still require their owner.
-unsafe extern "C" {
-    safe fn cuCtxGetDevice(dev: &mut i32) -> i32;
-    safe fn cuDeviceGetAttribute(out: &mut i32, attr: i32, dev: i32) -> i32;
-    safe fn cuCtxCreate_v2(ctx: &mut usize, flags: u32, dev: i32) -> i32;
-    pub safe fn cuInit(flags: u32) -> i32;
-    safe fn cuDeviceGetCount(count: &mut i32) -> i32;
-    safe fn cuDeviceGet(dev: &mut i32, index: i32) -> i32;
-    pub safe fn cuDevicePrimaryCtxRetain(ctx: &mut usize, dev: i32) -> i32;
-    pub fn cuDevicePrimaryCtxRelease_v2(dev: i32) -> i32;
-    safe fn cuCtxGetCurrent(ctx: &mut usize) -> i32;
-    pub fn cuCtxSetCurrent(ctx: usize) -> i32;
-    fn cuCtxPushCurrent_v2(ctx: usize) -> i32;
-    fn cuCtxPopCurrent_v2(ctx: &mut usize) -> i32;
-    safe fn cuStreamCreate(stream: &mut usize, flags: u32) -> i32;
-    pub fn cuStreamDestroy_v2(stream: usize) -> i32;
-    pub fn cuStreamSynchronize(stream: usize) -> i32;
-    safe fn cuMemAlloc_v2(ptr: &mut u64, size: usize) -> i32;
-    pub fn cuMemFree_v2(ptr: u64) -> i32;
-    pub fn cuMemsetD8_v2(ptr: u64, value: u8, len: usize) -> i32;
-    pub fn cuIpcGetMemHandle(out: &mut Handle, ptr: u64) -> i32;
-    pub fn cuIpcOpenMemHandle_v2(out: &mut u64, handle: Handle, flags: u32) -> i32;
-    pub fn cuIpcCloseMemHandle(ptr: u64) -> i32;
-    fn cuMemcpyDtoD_v2(dst: u64, src: u64, n: usize) -> i32;
-    fn cuMemcpyDtoDAsync_v2(dst: u64, src: u64, n: usize, stream: usize) -> i32;
-    fn cuMemcpyDtoH_v2(dst: *mut u8, src: u64, len: usize) -> i32;
-    pub fn cuMemcpyHtoD_v2(dst: u64, src: *const u8, len: usize) -> i32;
-    fn cuMemcpyDtoHAsync_v2(dst: *mut u8, src: u64, len: usize, stream: usize) -> i32;
-    fn cuMemcpyHtoDAsync_v2(dst: u64, src: *const u8, len: usize, stream: usize) -> i32;
-    // Address translation only. This query does not access the host bytes.
-    safe fn cuMemHostGetDevicePointer_v2(out: &mut u64, host: *mut u8, flags: u32) -> i32;
+impl Default for Handle {
+    fn default() -> Self {
+        Self([0; 64])
+    }
 }
 
-// A map or symbol copy always has a device endpoint. Some(0) still
-// requests the asynchronous entry point on the default stream.
-pub(crate) unsafe fn copy(
-    device: u64,
-    other: u64,
-    n: usize,
-    write: bool,
-    kind: i32,
-    stream: Option<usize>,
-) -> i32 {
-    // The caller supplies live endpoints of the indicated kind through completion.
-    // Host copies have a fixed direction. Only device-to-device copies
-    // need to swap the two addresses for a read.
-    let host = other as Data;
-    match (kind, write, stream) {
-        (1 | 4, true, Some(s)) => unsafe { cuMemcpyHtoDAsync_v2(device, host, n, s) },
-        (1 | 4, true, None) => unsafe { cuMemcpyHtoD_v2(device, host, n) },
-        (2 | 4, false, Some(s)) => unsafe { cuMemcpyDtoHAsync_v2(host, device, n, s) },
-        (2 | 4, false, None) => unsafe { cuMemcpyDtoH_v2(host, device, n) },
-        (3, true, Some(s)) => unsafe { cuMemcpyDtoDAsync_v2(device, other, n, s) },
-        (3, false, Some(s)) => unsafe { cuMemcpyDtoDAsync_v2(other, device, n, s) },
-        (3, true, None) => unsafe { cuMemcpyDtoD_v2(device, other, n) },
-        (3, false, None) => unsafe { cuMemcpyDtoD_v2(other, device, n) },
+/// # Safety
+/// Both endpoints must remain live for `len` bytes through completion.
+// Host copies fix direction; only DtoD swaps endpoints on read. `Some(0)` uses the default stream.
+pub(crate) unsafe fn copy(dev: u64, h: u64, n: usize, w: bool, k: i32, s: Option<usize>) -> i32 {
+    let (host, (dst, src)) = (h as *mut u8, if w { (dev, h) } else { (h, dev) });
+    match (k, w, s) {
+        (1 | 4, true, Some(s)) => unsafe { cuMemcpyHtoDAsync_v2(dev, host, n, s) },
+        (1 | 4, true, None) => unsafe { cuMemcpyHtoD_v2(dev, host, n) },
+        (2 | 4, false, Some(s)) => unsafe { cuMemcpyDtoHAsync_v2(host, dev, n, s) },
+        (2 | 4, false, None) => unsafe { cuMemcpyDtoH_v2(host, dev, n) },
+        (3, _, Some(s)) => unsafe { cuMemcpyDtoDAsync_v2(dst, src, n, s) },
+        (3, _, None) => unsafe { cuMemcpyDtoD_v2(dst, src, n) },
         _ => 999,
     }
 }
@@ -83,293 +44,360 @@ pub(crate) struct View {
     stream: usize,
     retained: i32,
     imported: bool,
-    mapping: UnsafeCell<gdr::Mapping>,
+    mapping: Mutex<Mapping>,
 }
 
+// Tear down GDRCopy mapping, stream, IPC/device allocation, and retained primary context in order.
 impl Drop for View {
     fn drop(&mut self) {
-        // Unit tests publish a synthetic address without linking the driver.
         return_if!(cfg!(all(test, not(native))));
-        unsafe {
-            let context = self.push();
-            drop(std::mem::take(self.mapping.get_mut()));
-            if self.stream != 0 {
-                cuStreamDestroy_v2(self.stream);
-            }
-            match (self.base, self.imported) {
-                (0, _) => 0,
-                (p, true) => cuIpcCloseMemHandle(p),
-                (p, false) => cuMemFree_v2(p),
+        let ctx = self.push();
+        drop(std::mem::take(self.mapping.get_mut().unwrap()));
+        if self.stream != 0 {
+            unsafe { cuStreamDestroy_v2(self.stream) };
+        }
+        if self.base != 0 {
+            let f = if self.imported {
+                cuIpcCloseMemHandle
+            } else {
+                cuMemFree_v2
             };
-            drop(context);
-            if self.retained != 0 {
-                cuDevicePrimaryCtxRelease_v2(self.retained - 1);
-            }
+            unsafe { f(self.base) };
+        }
+        drop(ctx);
+        if self.retained != 0 {
+            unsafe { cuDevicePrimaryCtxRelease_v2(self.retained - 1) };
         }
     }
 }
 
 impl View {
-    // Only a successful push needs a pop. A failed push still allows teardown.
+    // Only a successful push needs a pop; a failed push still allows teardown.
     fn push(&self) -> Option<impl Drop> {
-        return_if!(self.ctx == 0, None);
-        return_if!(unsafe { cuCtxPushCurrent_v2(self.ctx) } != 0, None);
-        Some(OnDrop(|| {
-            unsafe { cuCtxPopCurrent_v2(&mut 0) };
-        }))
+        return_if!(
+            self.ctx == 0 || unsafe { cuCtxPushCurrent_v2(self.ctx) } != 0,
+            None
+        );
+        Some(OnDrop(|| _ = cuCtxPopCurrent_v2(&mut 0)))
     }
 
+    // Open the slab's IPC handle on the caller's context or a retained primary context.
     fn import(&mut self, map: &Map) -> bool {
-        if cfg!(all(test, not(native))) {
-            unreachable!("unexpected device import");
-        }
-        let per_thread = map.per_thread();
+        return_if!(cfg!(all(test, not(native))), false);
+        let per_thread = map.kind == PER_THREAD;
         self.imported = true;
         return_if!(!per_thread && cuInit(0) != 0, false);
-        let prev = current().unwrap_or_default();
-        // Only try retained contexts and the caller's current context.
-        // Restore the previous context before returning to the caller.
-        unsafe {
-            let open = || output(|p| cuIpcOpenMemHandle_v2(p, map.handle, 1)).filter(|&p| p != 0);
-            self.ctx = prev;
-            if per_thread || prev != 0 {
-                self.base = open().unwrap_or(0);
-                return_if!(per_thread, self.base != 0);
-            }
-            if self.base == 0 {
-                self.ctx = 0;
-                let preferred = preferred_device();
-                let count = output(|p| cuDeviceGetCount(p)).unwrap_or(0).max(1);
-                let rest = (0..count).filter(|&i| Some(i) != preferred);
-                for (dev, ctx) in preferred.into_iter().chain(rest).filter_map(primary) {
-                    if let Some(ptr) = (cuCtxSetCurrent(ctx) == 0).then(open).flatten() {
-                        self.base = ptr;
-                        self.ctx = ctx;
-                        self.retained = dev + 1;
-                        break;
-                    }
-                    cuCtxSetCurrent(prev);
-                    cuDevicePrimaryCtxRelease_v2(dev);
-                }
-            }
-            // A blocking default-stream copy can deadlock with an active kernel.
-            if self.base != 0 {
-                self.stream = output(|s| cuStreamCreate(s, 1)).unwrap_or_default();
-            }
-            cuCtxSetCurrent(prev);
+        let prev = output_c(cuCtxGetCurrent).unwrap_or(0);
+        let _restore = OnDrop(|| _ = unsafe { cuCtxSetCurrent(prev) });
+        let open =
+            || output(|p| unsafe { cuIpcOpenMemHandle_v2(p, map.handle, 1) }).filter(|&p| p != 0);
+        self.ctx = prev;
+        if per_thread || prev != 0 {
+            self.base = open().unwrap_or(0);
+            return_if!(per_thread, self.base != 0);
         }
+        if self.base == 0 {
+            self.ctx = 0;
+            let pref = preferred_device();
+            let count = output_c(cuDeviceGetCount).unwrap_or(0).max(1);
+            let devs = pref
+                .into_iter()
+                .chain((0..count).filter(|&idx| Some(idx) != pref));
+            for (dev, ctx) in devs.filter_map(primary) {
+                if let Some(p) = (unsafe { cuCtxSetCurrent(ctx) } == 0).then(open).flatten() {
+                    (self.base, self.ctx, self.retained) = (p, ctx, dev + 1);
+                    break;
+                }
+                unsafe { cuDevicePrimaryCtxRelease_v2(dev) };
+            }
+        }
+        return_if!(self.base == 0, false);
+        // A blocking default-stream copy can deadlock with an active kernel.
+        self.stream = output(|s| cuStreamCreate(s, 1)).unwrap_or(0);
         self.stream != 0
     }
 
-    // The runtime map lock serializes transfers, including lazy mapping setup.
-    pub(crate) unsafe fn transfer(
+    // Copy one entry between GPU memory and a validated host slice, using GDRCopy when enabled.
+    pub(crate) fn transfer(
         &self,
-        map: &Map,
-        offset: usize,
-        host: Data,
-        write: bool,
+        total: usize,
+        off: usize,
+        src: Option<&[u8]>,
+        dst: &mut [u8],
     ) -> bool {
-        let len = map.stride;
-        if !write && option_env!("NV_GDRCOPY") == Some("1") {
-            let cfg = unsafe { &*bpftime_runtime::config_ptr() };
-            let limit = cfg.gpu_gdrcopy_max_per_key_bytes;
-            if cfg.enable_gpu_gdrcopy
-                && (limit == 0 || len as u64 <= limit)
-                && unsafe { (*self.mapping.get()).copy(map, self.base, offset, host) }
-            {
-                return true;
+        let (host, len, write) = match src {
+            Some(buf) => (buf.as_ptr() as u64, buf.len(), true),
+            None => {
+                if option_env!("NV_GDRCOPY") == Some("1") {
+                    let mut gdr = self.mapping.lock().unwrap();
+                    return_if!(gdr.copy(self.base, total, off, dst), true);
+                }
+                (dst.as_mut_ptr() as u64, dst.len(), false)
             }
-        }
-        let addr = some_or_return!(self.base.checked_add(offset as u64), false);
-        let stream = (self.stream != 0).then_some(self.stream);
-        let ok = unsafe {
-            let context = self.push();
-            return_if!(self.ctx != 0 && context.is_none(), false);
-            copy(addr, host as u64, len, write, 4, stream) == 0
-                && stream.is_none_or(|s| cuStreamSynchronize(s) == 0)
         };
+        return_if!(off.checked_add(len).is_none_or(|end| end > total), false);
+        let addr = some_or_return!(self.base.checked_add(off as u64), false);
+        let stream = (self.stream != 0).then_some(self.stream);
+        let _ctx = self.push();
+        return_if!(self.ctx != 0 && _ctx.is_none(), false);
+        let ok = unsafe { copy(addr, host, len, write, 4, stream) } == 0
+            && stream.is_none_or(|s| unsafe { cuStreamSynchronize(s) } == 0);
         fence(if write { Release } else { Acquire });
         ok
     }
 }
 
-const BUSY: u64 = 1;
-const CLOSING: u64 = 2;
-pub(crate) const SLOTS: usize = 1 << 20;
-struct Slot {
-    token: AtomicU64,
-    users: AtomicUsize,
-    view: UnsafeCell<std::mem::MaybeUninit<View>>,
+pub(crate) struct KernelView {
+    #[cfg_attr(all(test, not(native)), expect(dead_code))]
+    fd: OwnedFd,
+    region: Option<MappedRegion>,
+    bytes: usize,
+    registered: OnceLock<bool>,
 }
-// SAFETY: BUSY gives the initializer exclusive access. A published view owns
-// one reference until release. Only the last reference can clear the view.
-unsafe impl Sync for Slot {}
-static VIEWS: [Slot; SLOTS] = [const {
-    Slot {
-        token: AtomicU64::new(0),
-        users: AtomicUsize::new(0),
-        view: UnsafeCell::new(std::mem::MaybeUninit::uninit()),
-    }
-}; SLOTS];
-impl Slot {
-    // None means another generation owns this slot. Only the winner can
-    // mutate the view, and the borrow ends before publication.
-    fn initialize(&self, token: u64, init: impl FnOnce(&mut View) -> bool) -> Option<bool> {
-        let busy = token | BUSY;
-        self.token.compare_exchange(0, busy, AcqRel, Acquire).ok()?;
-        // BUSY owns the storage until publication, including failed imports.
-        let view = unsafe { (&mut *self.view.get()).write(View::default()) };
-        let keep = init(view);
-        self.users.store(1, Release);
-        let publish = || self.token.compare_exchange(busy, token, Release, Relaxed);
-        let published = keep && publish().is_ok();
-        if !published {
-            self.unpin();
-        }
-        Some(published)
-    }
 
-    fn unpin(&self) {
-        if self.users.fetch_sub(1, AcqRel) == 1 {
-            unsafe { (*self.view.get()).assume_init_drop() };
-            self.token.store(0, Release);
-        }
-    }
-
-    fn release(&self, token: u64) {
-        return_if!(token == 0);
-        let old = self.token.try_update(AcqRel, Acquire, |old| {
-            (old == token || old == token | BUSY).then_some(old | CLOSING)
-        });
-        if old == Ok(token) {
-            self.unpin();
+// Unregister host mapping from CUDA before MappedRegion unmaps it so no stale device pointer survives.
+impl Drop for KernelView {
+    fn drop(&mut self) {
+        #[cfg(any(not(test), native))]
+        if let (Some(r), Some(true)) = (&self.region, self.registered.get()) {
+            unsafe { cuMemHostUnregister(r.as_ptr() as usize) };
         }
     }
 }
 
-pub(crate) fn allocate(map: &mut Map) -> bool {
-    let token = map.token;
-    let size = map.stride * map.entries;
-    return_if!(token == 0 || token & (BUSY | CLOSING) != 0, false);
-    // A dup may keep an earlier allocation alive after its fd is reused.
-    for i in 0..SLOTS {
-        let index = (map.slot + i) % SLOTS;
-        if let Some(ok) = VIEWS[index].initialize(token, |v| {
-            map.slot = index;
-            v.ctx = current().unwrap_or_default();
-            let base = some_or_return!(output(|p| cuMemAlloc_v2(p, size)), false);
-            v.base = base;
-            // The allocation belongs to this view even if export fails.
-            unsafe {
-                cuMemsetD8_v2(base, 0, size) == 0 && cuIpcGetMemHandle(&mut map.handle, base) == 0
+impl KernelView {
+    // Own the newly opened fd before any fallible query; read-only fds fall back to syscalls.
+    fn open(id: u32, size: usize, count: usize) -> Result<Self, i32> {
+        let mut get_fd = [u64::from(id), 0];
+        let raw_fd = unsafe { sys!(SYS_BPF, 14, get_fd.as_mut_ptr(), 16) } as i32;
+        return_if!(raw_fd < 0, Err(raw_fd));
+        let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+        let mut info = [0u32; 6];
+        let mut attr = [
+            u64::from(raw_fd as u32) | (24 << 32),
+            info.as_mut_ptr() as u64,
+        ];
+        let rc = unsafe { sys!(SYS_BPF, 15, attr.as_mut_ptr(), 16) } as i32;
+        return_if!(rc < 0, Err(rc));
+        let ok = info[2] == 4 && info[3] as usize == size && info[4] as usize == count;
+        return_if!(!ok, Err(-22));
+        let align = size
+            .checked_next_multiple_of(8)
+            .and_then(|step| step.checked_mul(count))
+            .ok_or(-7)?;
+        let bytes = align
+            .checked_next_multiple_of(getpagesize() as usize)
+            .ok_or(-7)?;
+        let region = unsafe { MappedRegion::map(0, bytes, 3, 1, fd.as_raw_fd()) };
+        Ok(Self {
+            fd,
+            region,
+            bytes,
+            registered: OnceLock::new(),
+        })
+    }
+
+    // Register the mapping once; failed registrations stop retrying without spinning.
+    pub(crate) fn device_address(&self) -> u64 {
+        let base = some_or_return!(self.region.as_ref(), 0).as_ptr() as usize;
+        let ok = *self
+            .registered
+            .get_or_init(|| unsafe { cuMemHostRegister_v2(base, self.bytes, 3) == 0 });
+        return_if!(!ok, 0);
+        device_pointer(base as Data)
+    }
+
+    // Read or mutate one external kernel-map entry via mmap when mapped, or via bpf() syscalls.
+    pub(crate) fn access<'a>(&self, dst: &'a [AtomicU8], idx: u32, op: MapOp<'_>) -> MapResult<'a> {
+        let size = dst.len();
+        if let Some(region) = &self.region {
+            let off = (idx as usize).checked_mul(size).ok_or(-22)?;
+            return_if!(off.checked_add(size).ok_or(-22)? > self.bytes, Err(-22));
+            let ptr = region.as_ptr().wrapping_add(off);
+            let slot = unsafe { std::slice::from_raw_parts(ptr.cast::<AtomicU8>(), size) };
+            match op {
+                MapOp::Update(Some(src), _) => {
+                    atomic_write(slot, Some(src.get(..size).ok_or(-22)?))
+                }
+                MapOp::Delete => atomic_write(slot, None),
+                _ => (),
             }
-        }) {
-            return ok;
+            return Ok(slot);
+        }
+        #[cfg(all(test, not(native)))]
+        {
+            let _ = (idx, op);
+            Err(-95)
+        }
+        #[cfg(any(not(test), native))]
+        {
+            use MapOp::*;
+            let (fd, key) = (self.fd.as_raw_fd(), (&raw const idx) as u64);
+            let (cmd, val, fl) = match op {
+                Lookup => (1, dst.as_ptr() as u64, 0),
+                Update(Some(src), fl) if src.len() >= size => (2, src.as_ptr() as u64, fl),
+                Delete => (3, 0, 0),
+                _ => return Err(-22),
+            };
+            let mut attr = [u64::from(fd as u32), key, val, fl];
+            let rc = unsafe { sys!(SYS_BPF, cmd, attr.as_mut_ptr(), 32) } as i32;
+            (rc >= 0).then_some(dst).ok_or(i64::from(rc))
+        }
+    }
+}
+
+pub(crate) const SLOTS: usize = 1 << 20;
+
+// A zero discriminant keeps the unified descriptor table in zero-fill `.bss` (`NOBITS`).
+#[repr(u8)]
+enum SlotState {
+    Empty,
+    Busy(u64),
+    Device(u64, Arc<View>),
+    Kernel(u64, Arc<KernelView>),
+}
+
+// Fixed per-slot `.bss` table indexed by `map.slot`: zero heap allocation and zero cross-map lock
+// contention. Slot locks are always released before IPC import and CUDA copies.
+static VIEWS: [Mutex<SlotState>; SLOTS] = [const { Mutex::new(SlotState::Empty) }; SLOTS];
+static HIGH_SLOT: AtomicUsize = AtomicUsize::new(0);
+
+// The allocation belongs to `view` so Drop frees it even if IPC export fails.
+pub(crate) fn allocate(map: &mut Map) -> bool {
+    let size = some_or_return!(map.stride.checked_mul(map.entries), false);
+    let token = map.token;
+    return_if!(token == 0, false);
+    let mut view = View::default();
+    view.ctx = output_c(cuCtxGetCurrent).unwrap_or(0);
+    view.base = some_or_return!(output(|ptr| cuMemAlloc_v2(ptr, size)), false);
+    return_if!(view.base == 0, false);
+    let fail = unsafe { cuMemsetD8_v2(view.base, 0, size) } != 0
+        || unsafe { cuIpcGetMemHandle(&mut map.handle, view.base) } != 0;
+    return_if!(fail, false);
+    for step in 0..SLOTS {
+        let slot = (map.slot + step) % SLOTS;
+        let mut entry = VIEWS[slot].lock().unwrap();
+        if matches!(*entry, SlotState::Empty) {
+            map.slot = slot;
+            HIGH_SLOT.fetch_max(slot + 1, Release);
+            *entry = SlotState::Device(token, Arc::new(view));
+            return true;
         }
     }
     false
 }
 
-pub(crate) fn with_view<T>(map: &Map, import: bool, f: impl FnOnce(&View) -> T) -> Option<T> {
-    let token = map.token;
-    return_if!(token == 0 || token & (BUSY | CLOSING) != 0, None);
-    let s = VIEWS.get(map.slot)?;
-    let old = s.token.load(Acquire);
-    if old != token {
-        return_if!(!import || old & (BUSY | CLOSING) != 0, None);
-        s.release(old);
-        s.initialize(token, |v| v.import(map))?.then_some(())?;
-    }
-    // Pin before checking the generation again: close or reuse may have
-    // raced the first load. Never resurrect a view whose last user left.
-    s.users
-        .try_update(Acquire, Relaxed, |n| (n != 0).then_some(n + 1))
-        .ok()?;
-    let _pin = OnDrop(|| s.unpin());
-    return_if!(s.token.load(Acquire) != token, None);
-    let result = f(unsafe { (*s.view.get()).assume_init_ref() });
-    (s.token.load(Acquire) == token).then_some(result)
+// Insert `Busy` before releasing the slot lock so racing importers never open the same IPC handle
+// twice. Never resurrect a view after concurrent retirement removes its token.
+pub(crate) fn with_view<T>(map: &Map, import: bool, action: impl FnOnce(&View) -> T) -> Option<T> {
+    let (token, slot) = (map.token, VIEWS.get(map.slot)?);
+    return_if!(token == 0, None);
+    let existing = match &mut *slot.lock().unwrap() {
+        SlotState::Device(t, v) if *t == token => Some(Arc::clone(v)),
+        SlotState::Busy(t) if *t == token => return None,
+        _ if !import => return None,
+        entry => {
+            HIGH_SLOT.fetch_max(map.slot + 1, Release);
+            *entry = SlotState::Busy(token);
+            None
+        }
+    };
+    let view = existing.or_else(|| {
+        let mut v = View::default();
+        let ok = v.import(map);
+        let mut entry = slot.lock().unwrap();
+        return_if!(!matches!(*entry, SlotState::Busy(t) if t == token), None);
+        let arc = ok.then(|| Arc::new(v));
+        *entry = arc.as_ref().map_or(SlotState::Empty, |a| {
+            SlotState::Device(token, Arc::clone(a))
+        });
+        arc
+    })?;
+    let result = action(&view);
+    matches!(*slot.lock().unwrap(), SlotState::Device(t, _) if t == token).then_some(result)
 }
 
-pub fn release(slot: usize, token: u64) {
-    if let Some(s) = VIEWS.get(slot) {
-        s.release(token)
-    }
+// Reuse an open kernel-map view for this generation or open a new fd/mmap handle.
+pub(crate) fn with_kernel<T>(map: &Map, action: impl FnOnce(&KernelView) -> T) -> Result<T, i32> {
+    let (token, slot) = (map.token, VIEWS.get(map.slot).ok_or(-9)?);
+    let view = match &mut *slot.lock().unwrap() {
+        SlotState::Kernel(t, v) if *t == token => Arc::clone(v),
+        entry => {
+            let v = Arc::new(KernelView::open(map.id, map.stride, map.entries)?);
+            HIGH_SLOT.fetch_max(map.slot + 1, Release);
+            *entry = SlotState::Kernel(token, Arc::clone(&v));
+            v
+        }
+    };
+    Ok(action(&view))
 }
 
+// Remove a slot entry only when its generation token matches; drop the view outside the lock.
+pub(crate) fn release(slot: usize, token: u64) {
+    let slot = some_or_return!(VIEWS.get(slot).filter(|_| token != 0));
+    let mut e = slot.lock().unwrap();
+    let hit = matches!(*e, SlotState::Busy(t) | SlotState::Device(t, _) | SlotState::Kernel(t, _) if t == token);
+    let old = hit.then(|| std::mem::replace(&mut *e, SlotState::Empty));
+    drop((e, old));
+}
+
+// Drain populated slots on SHM teardown before unmapping host memory without faulting unused pages.
 pub(crate) fn release_views() {
-    for s in &VIEWS {
-        s.release(s.token.load(Acquire) & !(BUSY | CLOSING));
+    for s in &VIEWS[..HIGH_SLOT.load(Acquire).min(SLOTS)] {
+        let old = std::mem::replace(&mut *s.lock().unwrap(), SlotState::Empty);
+        drop(old);
     }
-}
-
-#[cfg(all(test, not(native)))]
-pub(crate) fn publish_test_view(slot: usize, token: u64, base: u64) {
-    let s = &VIEWS[slot];
-    assert!(s
-        .initialize(token, |v| {
-            v.base = base;
-            true
-        })
-        .unwrap());
-}
-
-#[cfg(all(test, not(native)))]
-pub(crate) fn view_released(slot: usize) -> bool {
-    VIEWS[slot].token.load(Acquire) == 0 && VIEWS[slot].users.load(Acquire) == 0
-}
-
-// CUDA out parameters are meaningful only on success.
-pub(crate) fn output<T: Default>(call: impl FnOnce(&mut T) -> i32) -> Option<T> {
-    let mut value = T::default();
-    (call(&mut value) == 0).then_some(value)
 }
 
 fn preferred_device() -> Option<i32> {
-    let value = std::env::var("BPFTIME_CUDA_DEVICE").ok()?;
-    value.parse().ok().filter(|&i| i >= 0)
+    let s = ptx::setting("BPFTIME_CUDA_DEVICE")?;
+    s.parse().ok().filter(|&id| id >= 0)
 }
-
 fn primary(index: i32) -> Option<(i32, usize)> {
-    let dev = output(|p| cuDeviceGet(p, index))?;
-    output(|p| cuDevicePrimaryCtxRetain(p, dev)).map(|ctx| (dev, ctx))
+    let dev = output(|o| cuDeviceGet(o, index))?;
+    output(|c| cuDevicePrimaryCtxRetain(c, dev)).map(|c| (dev, c))
+}
+fn dev0() -> Option<i32> {
+    (cuInit(0) == 0).then(|| output(|o| cuDeviceGet(o, 0)))?
 }
 
-fn current() -> Option<usize> {
-    output(|p| cuCtxGetCurrent(p))
-}
-
+// Lazily retain and bind the primary context of the preferred device when none is current.
 pub(crate) fn ensure_context() {
-    return_if!(current().is_some_and(|c| c != 0));
-    return_if!(cuInit(0) != 0);
-    if let Some((_, ctx)) = primary(preferred_device().unwrap_or(0)) {
-        unsafe { cuCtxSetCurrent(ctx) };
+    if output_c(cuCtxGetCurrent).unwrap_or(0) == 0 && cuInit(0) == 0 {
+        if let Some((_, ctx)) = primary(preferred_device().unwrap_or(0)) {
+            unsafe { cuCtxSetCurrent(ctx) };
+        }
     }
 }
 
-fn default_device() -> Option<i32> {
-    (cuInit(0) == 0).then_some(())?;
-    output(|p| cuDeviceGet(p, 0))
-}
-
+// Keep a dedicated context for map allocations created before a user context exists.
 pub(crate) fn map_context() {
-    static CTX: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
+    static CTX: Mutex<usize> = Mutex::new(0);
     let mut ctx = CTX.lock().unwrap();
     if *ctx == 0 {
-        let create = |dev| output(|p| cuCtxCreate_v2(p, 0, dev));
-        *ctx = default_device().and_then(create).unwrap_or_default();
-    } else if current().is_some_and(|c| c != *ctx) {
+        *ctx = dev0()
+            .and_then(|d| output(|o| cuCtxCreate_v2(o, 0, d)))
+            .unwrap_or(0);
+    } else if output_c(cuCtxGetCurrent).is_some_and(|cur| cur != *ctx) {
         unsafe { cuCtxPushCurrent_v2(*ctx) };
     }
 }
 
+// CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR (75) and MINOR (76).
 pub(crate) fn compute_capability() -> Option<i32> {
-    let dev = output(|p| cuCtxGetDevice(p)).or_else(default_device)?;
-    // CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR / MINOR
-    let attr = |id| output(|p| cuDeviceGetAttribute(p, id, dev));
+    let dev = output_c(cuCtxGetDevice).or_else(dev0)?;
+    let attr = |k| output(|o| cuDeviceGetAttribute(o, k, dev));
     Some(10 * attr(75)? + attr(76)?)
 }
 
-pub(crate) fn device_pointer(host: *mut u8) -> u64 {
-    output(|p| cuMemHostGetDevicePointer_v2(p, host, 0)).unwrap_or(0)
+// Address translation only; does not read or write host bytes.
+pub(crate) fn device_pointer(host: Data) -> u64 {
+    output(|o| unsafe { cuMemHostGetDevicePointer_v2(o, host, 0) }).unwrap_or(0)
 }
+
+#[cfg(all(test, not(native)))]
+pub(crate) use tests::{publish_test_view, view_released};
+
+#[cfg(test)]
+#[path = "tests/device.rs"]
+mod tests;

@@ -92,23 +92,32 @@ fixture!(shared, ring_tail_wrap, || unsafe {
 fixture!(shared, stack_walk_and_collisions, || unsafe {
     // The test backend supplies only frames. The runtime owns the walk,
     // byte limits, stack map storage and collision policy.
-    unsafe extern "C" fn walk(obj: Ptr, out: *mut u64, cap: usize) -> i32 {
-        let frames = unsafe { &*obj.cast::<std::vec::Vec<u64>>() };
-        let n = frames.len().min(cap);
-        unsafe { copy_nonoverlapping(frames.as_ptr(), out, n) };
-        n as i32
+    static FRAMES: std::sync::Mutex<std::vec::Vec<u64>> =
+        std::sync::Mutex::new(std::vec::Vec::new());
+    struct StackProvider;
+    impl Attach for StackProvider {
+        fn parse(&self, _: &core::ffi::CStr) -> Result<usize, i32> {
+            Err(INVALID)
+        }
+        fn detach(&self, _: &mut AttachGuard, _: i32) -> i32 {
+            INVALID
+        }
+        fn stack(&self, out: &mut [u64]) -> Option<i32> {
+            let frames = FRAMES.lock().unwrap();
+            let n = frames.len().min(out.len());
+            out[..n].copy_from_slice(&frames[..n]);
+            Some(n as i32)
+        }
     }
+    static PROVIDER: StackProvider = StackProvider;
     // Install only a stack provider. No program or VM is needed for a walk.
-    let mut ops: Ops = core::mem::zeroed();
     let (a, b, c) = (
         0x1111111111111111u64,
         0x2222222222222222u64,
         0x3333333333333333u64,
     );
-    let mut frames = std::vec![a, b, c];
-    ops.stack = Some(walk);
-    let obj = (&raw mut frames).cast();
-    assert_eq!(ops.publish(create_context(), &[6], obj, None::<fn()>), 0);
+    *FRAMES.lock().unwrap() = std::vec![a, b, c];
+    assert_eq!(register_attach(create_context(), &[6], &PROVIDER), 0);
     const USER: u64 = 256;
     let stack = |dst, size, flags| bpftime_get_stack(0, dst, size, USER | flags, 0);
     assert_eq!(stack(0, 0, 2048), -ENOTSUP);
@@ -120,19 +129,22 @@ fixture!(shared, stack_walk_and_collisions, || unsafe {
     capture(32, 0, 24, &[a, b, c, 0]);
     capture(16, 0, 16, &[a, b, u64::MAX]);
     capture(24, 1, 16, &[b, c, 0]);
-    frames.pop();
+    FRAMES.lock().unwrap().pop();
     let mut partial = [255u8; 15];
     assert_eq!(stack(partial.as_mut_ptr() as u64, 15, 0), -EINVAL);
     assert_eq!(partial, [0; 15]);
     capture(16, 3, -EFAULT, &[0, 0]);
-    frames.clear();
+    FRAMES.lock().unwrap().clear();
     let mut logs = [LogRecord::EMPTY; 64];
     drain_logs(&mut logs);
     capture(16, 0, 0, &[0, 0]);
     assert_eq!(drain_logs(&mut logs), 0);
     let fd = map(dispatch::STACK_TRACE, 4, 64, 1);
-    frames.extend([0xaaaa0001, 0xbbbb0002, 0xcccc0003]);
-    capture(32, 1, 16, &frames[1..]);
+    FRAMES
+        .lock()
+        .unwrap()
+        .extend([0xaaaa0001, 0xbbbb0002, 0xcccc0003]);
+    capture(32, 1, 16, &[0xbbbb0002, 0xcccc0003]);
     let stack_id = |flags| get_stackid(0, fd as u64, USER | flags, 0, 0);
     let sid = stack_id(1);
     assert!(sid >= 0);
@@ -146,13 +158,13 @@ fixture!(shared, stack_walk_and_collisions, || unsafe {
         assert_eq!(probe((&raw mut frame) as usize, len, p as usize), 0);
         frame
     };
-    frames[1] += 1;
+    FRAMES.lock().unwrap()[1] += 1;
     assert_eq!(stack_id(1), -sys::EEXIST);
     assert_eq!(stack_id(512 | 1), sid);
     assert_eq!(stored(), 0xbbbb0002);
     assert_eq!(stack_id(1024 | 1), sid);
-    assert_eq!(stored(), frames[1]);
-    frames.clear();
+    assert_eq!(stored(), FRAMES.lock().unwrap()[1]);
+    FRAMES.lock().unwrap().clear();
     assert!(stack_id(1024) >= 0);
     assert_eq!(close_context(context()), 0);
     bpftime_close(fd);

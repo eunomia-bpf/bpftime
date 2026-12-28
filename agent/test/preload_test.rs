@@ -2,8 +2,8 @@
 #![allow(unsafe_code)]
 #![cfg(target_os = "linux")]
 //! Linux integration tests run serially because the runtime owns one global session.
-use bpftime_attach_common::{Addr as Ptr, Str};
 use bpftime_runtime::*;
+use bpftime_runtime::{Addr as Ptr, Str};
 use std::ffi::{CStr, CString, OsStr};
 use std::process::{self, Command};
 use std::{env, mem::DropGuard, ops::Deref, path::PathBuf};
@@ -15,7 +15,6 @@ mod dlopen;
 const PRELOAD: &str = env!("PRELOAD");
 const DENY: &str = "BPFTIME_AGENT_DENY_PROCESS";
 const ALLOW: &str = "BPFTIME_AGENT_ALLOW_PROCESS";
-const IPC: &str = "BPFTIME_ENABLE_AGENT_IPC";
 
 extern "C" {
     fn dlopen(path: Str, flags: i32) -> Ptr;
@@ -52,7 +51,7 @@ fn session() -> impl Deref<Target = PathBuf> {
 fn preloaded(exe: &str, library: impl AsRef<OsStr>) -> Command {
     let mut cmd = Command::new(exe);
     cmd.env("LD_PRELOAD", library);
-    for key in [DENY, ALLOW, "BPFTIME_USED", IPC] {
+    for key in [DENY, ALLOW, "BPFTIME_USED"] {
         cmd.env_remove(key);
     }
     cmd

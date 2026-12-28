@@ -3,19 +3,14 @@
 //! Map contracts through the runtime ABI. Each test owns its descriptor table.
 #![allow(clippy::unwrap_used)]
 extern crate std;
-use super::{dispatch::*, stack_trace, Data, Key};
-use crate::{
-    shm::segment,
-    sys::*,
-    tests::{attr, parallel, parallel_rounds, retry_busy, workers},
-    *,
-};
+use super::{fill_stack_trace as fill, Data, Key};
+use crate::shm::hash::{lookup_row, remove_row as remove};
+use crate::{shm::segment, sys::*, tests::*, *};
 use core::{
     ffi::CStr,
     ptr::{null, null_mut},
     sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed},
 };
-use stack_trace::{fill, remove};
 use std::{
     format, process,
     sync::Mutex,
@@ -38,8 +33,8 @@ fn in_shm(run: impl FnOnce()) {
     in_segment(&[], run);
 }
 fn in_segment(vars: &[(&str, &str)], run: impl FnOnce()) {
-    let Some(mut cmd) = crate::tests::reexec() else {
-        return crate::tests::with_shm(run);
+    let Some(mut cmd) = reexec() else {
+        return with_segment(false, run);
     };
     // Avoid exhausting /dev/shm with parallel 16 MiB segments.
     static SEGMENT: Mutex<()> = Mutex::new(());
@@ -142,7 +137,7 @@ fixture! { in_shm, per_cpu_helper_and_delete_bounds, || unsafe {
     let mut buf = vec![0xdeadbeefcafeu64; n + 1];
     assert_eq!(take(&0, &mut buf[..]), 0);
     assert_eq!((&buf[..n], buf[n]), (&values[..], 0xdeadbeefcafe));
-    assert!(crate::map::hash::lookup(map_slab(FD).unwrap().payload(), ptr(&0), null_mut(), false).is_null());
+    assert!(lookup(FD, &0u32, true).is_null());
 }}
 
 fixture! { in_shm, access_flags_depend_on_origin, || unsafe {
@@ -357,42 +352,24 @@ mod ring;
 mod trie;
 
 extern "C" {
-    fn getpagesize() -> i32;
     fn sched_setaffinity(pid: i32, n: usize, set: *const u64) -> i32;
     fn sched_getaffinity(pid: i32, n: usize, set: *mut u64) -> i32;
-    fn kill(pid: i32, sig: i32) -> i32;
-    fn munmap(p: *mut u8, len: usize) -> i32;
-    fn fork() -> i32;
-    fn _exit(status: i32) -> !;
-    fn waitpid(pid: i32, status: *mut i32, flags: i32) -> i32;
-    fn prctl(op: i32, ...) -> i32;
-    fn signal(sig: i32, handler: usize) -> usize;
-    fn raise(sig: i32) -> i32;
     fn alarm(seconds: u32) -> u32;
-    fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
-    fn mprotect(addr: *mut u8, len: usize, prot: i32) -> i32;
 }
 
 fn child(run: impl FnOnce()) -> i32 {
     unsafe {
-        let pid = fork();
-        assert!(pid >= 0);
-        if pid == 0 {
+        fork_run(|| {
             alarm(90);
-            _exit(std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).is_err() as i32)
-        }
-        pid
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).is_ok()
+        })
     }
 }
 fn run_child(sig: i32, run: impl FnOnce()) {
     wait(child(run), sig);
 }
 fn wait(pid: i32, sig: i32) {
-    let mut status = 0;
-    while unsafe { waitpid(pid, &mut status, 0) } != pid {
-        assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(4));
-    }
-    assert_eq!(status & !128, sig);
+    assert_eq!(crate::tests::wait(pid) & !128, sig);
 }
 
 // A protected second page faults partway through the copy, with the write lock held.
@@ -410,11 +387,9 @@ unsafe fn kill_on_fault(run: impl FnOnce()) {
 unsafe fn fault(k: Key, erase: bool) {
     unsafe {
         kill_on_fault(|| {
-            let page = getpagesize() as usize;
-            let buf = mmap(null_mut(), page * 2, 3, 0x22, -1, 0);
-            assert_ne!(buf as isize, -1);
-            assert_eq!(mprotect(buf.add(page), page, 0), 0);
-            bpftime_map_apply(FD, if erase { 3 } else { 1 }, k, buf, ANY, true);
+            pages(1, |buf, _| {
+                bpftime_map_apply(FD, if erase { 3 } else { 1 }, k, buf as Data, ANY, true);
+            });
         })
     };
 }
@@ -464,7 +439,7 @@ fixture! { in_shm, colliding_names_and_duplicate_lifetime, || unsafe {
     for (i, name) in [c"libc_malloc_cal", c"same", c""].into_iter().enumerate() {
         for fd in [1, 2].map(|n| n + 2 * i as i32) {
             assert_eq!(bpftime_maps_create(fd, name.as_ptr(), a), fd);
-            assert_eq!(CStr::from_ptr(bpftime_handler_name(fd)), name);
+            assert!(handler_fields(fd, 0, |handler| handler.label_cstr() == name).unwrap());
             assert_put_any(fd, &1, &(99 + fd as u64), false);
         }
     }
@@ -483,18 +458,18 @@ fixture! { in_shm, colliding_names_and_duplicate_lifetime, || unsafe {
 }}
 
 fixture! { in_shm, stack_collisions_reuse_and_recycling, || unsafe {
-    let bucket = |a: &[u64], n| (stack_trace::hash_frames(a) % n) as u32;
-    let check = |h: &StackTraceMap, id, a: &[u64]| {
-        let p = stack_trace::lookup(h, id);
-        assert!(!p.is_null());
-        assert_eq!(core::slice::from_raw_parts(p, a.len()), a);
+    let bucket = |a: &[u64], n| (hash_frames(a) % n) as u32;
+    let check = |slab: &StackTraceMap, id, a: &[u64]| {
+        let ptr = lookup_row(slab, id);
+        assert!(!ptr.is_null());
+        assert_eq!(core::slice::from_raw_parts(ptr, a.len()), a);
     };
     create(FD, attr(STACK_TRACE, 4, 255 * 8, 1000));
-    let h = stack_map(FD).unwrap();
+    let slab = map_slab(FD).filter(|s| s.plan.ty == STACK_TRACE).unwrap();
     for a in [&[1, 2, 3, 4, 5][..], &[1, 2, 3]] {
         let id = bucket(a, 1000);
-        assert_eq!(fill(&h, a, 0), id as i64);
-        check(&h, id, a);
+        assert_eq!(fill(&slab, a, 0), id as i64);
+        check(&slab, id, a);
         for len in [3, 5] {
             let mut b = vec![17; len];
             assert!((1..=20000).any(|v| {
@@ -503,14 +478,14 @@ fixture! { in_shm, stack_collisions_reuse_and_recycling, || unsafe {
             }));
             let cases = [(0, -EEXIST, a), (512, id.into(), a), (1024, id.into(), &b)];
             for (flags, rc, expected) in cases {
-                assert_eq!(fill(&h, &b, flags), rc);
-                check(&h, id, expected);
+                assert_eq!(fill(&slab, &b, flags), rc);
+                check(&slab, id, expected);
             }
-            assert_eq!([fill(&h, &b, 0), fill(&h, a, 1024)], [id as i64; 2]);
+            assert_eq!([fill(&slab, &b, 0), fill(&slab, a, 1024)], [id as i64; 2]);
         }
-        assert_eq!(remove(&h, id, null_mut()), 0);
-        assert!(stack_trace::lookup(&h, id).is_null());
-        assert_eq!(remove(&h, id, null_mut()), -ENOENT);
+        assert_eq!(remove(&slab, id, None), 0);
+        assert!(lookup_row(&slab, id).is_null());
+        assert_eq!(remove(&slab, id, None), -ENOENT);
     }
     bpftime_close(FD);
     create(FD, attr(STACK_TRACE, 4, 64, 128));
@@ -521,20 +496,21 @@ fixture! { in_shm, stack_collisions_reuse_and_recycling, || unsafe {
         stack
     });
     parallel(8, |i| {
-        let h = stack_map(FD).unwrap();
+        let slab = map_slab(FD).filter(|s| s.plan.ty == STACK_TRACE).unwrap();
         let a = &stacks[i as usize];
         let id = bucket(a, 128);
         for _ in 0..64 {
-            assert_eq!(fill(&h, a, 1024), id as i64);
-            check(&h, id, a);
+            assert_eq!(fill(&slab, a, 1024), id as i64);
+            check(&slab, id, a);
             let mut buf = [u64::MAX; 8];
-            assert_eq!(remove(&h, id, buf.as_mut_ptr()), 0);
+            let out = Some(crate::sys::ShmSlice::new(buf.as_mut_ptr().cast(), 64));
+            assert_eq!(remove(&slab, id, out), 0);
             assert_eq!(&buf[..4], &[a[0], a[1], a[2], 0]);
         }
     });
-    let h = stack_map(FD).unwrap();
-    assert!((0..=128).all(|i| stack_trace::lookup(&h, i).is_null()));
-    assert_eq!(remove(&h, 128, null_mut()), -ENOENT);
+    let slab = map_slab(FD).filter(|s| s.plan.ty == STACK_TRACE).unwrap();
+    assert!((0..=128).all(|i| lookup_row(&slab, i).is_null()));
+    assert_eq!(remove(&slab, 128, None), -ENOENT);
 }}
 
 #[cfg(map_fixtures)]
@@ -564,10 +540,10 @@ fixture! { in_shm, signal_load_with_live_program, || unsafe {
             parallel(2, |writer| {
                 let p = &*(shared as *const ProgState);
                 let mut result = 0;
-                let mut exec = |signal| rs_exec(p, null_mut(), 0, &mut result, signal, null());
+                let mut exec = |signal| rs_exec(p, &mut [], &mut result, signal);
                 if writer == 1 {
                     assert_eq!(exec(true), -ENOTSUP as i32);
-                    assert_eq!(rs_load(core::ptr::from_ref(p).cast_mut(), true, null()), 0);
+                    assert_eq!(bpftime_rs_load(core::ptr::from_ref(p).cast_mut(), true, null()), 0);
                     assert_eq!(exec(true), 0);
                 } else {
                     for _ in 0..1024 {
@@ -676,7 +652,7 @@ fn handler_bounds() {
         h.ring.store(0, Relaxed);
         assert_eq!(bpftime_async_ring(), ring);
         assert_eq!(bpftime_capacity(), 128);
-        let probe = |fd| probe_event(fd, 0, c"test".as_ptr(), 0, 8, 0);
+        let probe = |fd| probe_event(fd, 0, b"test", 0, 8, 0);
         assert_eq!(probe(0), 0);
         for fd in [128, 129] {
             assert_eq!(probe(fd), -ENOSPC as i32);
@@ -692,21 +668,24 @@ fn handler_bounds() {
     });
 }
 
-unsafe fn external_ops(ops: MapOps) {
+fn external_backend(backend: &'static dyn MapBackend) {
     unsafe { (*bpftime_config()).allow_non_buildin_map_types = true };
     // The isolated process installs its callbacks before dispatch.
-    assert_eq!(unsafe { register_map_ops(2000, ops) }, 0);
+    register_extension_backend(2000, backend);
 }
 
 fixture! { in_shm, reserved_slot_reclaimed_after_disposal, || unsafe {
     use crate::shm::handler_manager as hm;
     use core::sync::atomic::AtomicI32;
     static REUSE: AtomicI32 = AtomicI32::new(0);
-    unsafe extern "C" fn free(fd: i32) {
-        // Try to claim the fd during disposal.
-        REUSE.store(unsafe { bpftime_maps_create(fd, c"early".as_ptr(), attr(ARRAY, 4, 4, 1)) }, Relaxed);
+    struct FreeBackend;
+    impl MapBackend for FreeBackend {
+        fn destroy(&self, map: MapRef<'_>) {
+            // Try to claim the fd during disposal.
+            REUSE.store(create_map(map.fd, b"early", attr(ARRAY, 4, 4, 1)), Relaxed);
+        }
     }
-    external_ops(MapOps { free: Some(free), ..Default::default() });
+    external_backend(&FreeBackend);
     bpftime_fd_hooks(Some(core::convert::identity), None, None);
     for reset in [true, false] {
         create(3, attr(2000, 4, 8, 1));
@@ -786,15 +765,21 @@ fixture! { in_shm, reject_unversioned_map_layouts, || unsafe {
 }}
 
 fixture! { in_shm, abandoned_reservations_and_external_callbacks, || unsafe {
-    unsafe extern "C" fn abandon(_: i32, _: Name, _: MapAttr) -> i32 { unsafe { _exit(0) } }
-    unsafe extern "C" fn get(_: i32, k: Key, _: bool) -> Data {
-        static VALUES: [AtomicU64; 100] = [const { AtomicU64::new(0) }; 100];
-        VALUES[(unsafe { k.cast::<u32>().read_unaligned() }) as usize].as_ptr().cast()
-    }
-    unsafe extern "C" fn set(fd: i32, k: Key, v: Key, _: u64, sys: bool) -> i64 {
-        let entry = unsafe { AtomicU64::from_ptr(get(fd, k, sys).cast()) };
-        entry.store(unsafe { v.cast::<u64>().read_unaligned() }, Relaxed);
-        0
+    struct Ext(bool);
+    impl MapBackend for Ext {
+        fn create<'a>(&self, _: i32, _: &MapAttr, _: &mut Alloc<'a>) -> i32 {
+            if self.0 { unsafe { _exit(0) } } else { 0 }
+        }
+        fn access<'a>(&self, _: MapRef<'a>, key: Option<&[u8]>, op: MapOp<'_>) -> MapResult<'a> {
+            use core::sync::atomic::AtomicU8;
+            static VALUES: [[AtomicU8; 8]; 100] = [const { [const { AtomicU8::new(0) }; 8] }; 100];
+            let idx = u32::from_ne_bytes(*key.and_then(|buf| buf.first_chunk::<4>()).unwrap());
+            let slot = &VALUES[idx as usize];
+            if let MapOp::Update(Some(val), _) = op {
+                slot.iter().zip(val).for_each(|(dst, byte)| dst.store(*byte, Relaxed));
+            }
+            matches!(op, MapOp::Lookup | MapOp::Update(Some(_), _)).then_some(slot.as_slice()).ok_or(-EOPNOTSUPP)
+        }
     }
     let high = bpftime_reserve_fd();
     assert!(high > 5);
@@ -802,7 +787,7 @@ fixture! { in_shm, abandoned_reservations_and_external_callbacks, || unsafe {
     create(5, array);
     for fd in [3, high] {
         run_child(0, || {
-            external_ops(MapOps { alloc: Some(abandon), ..Default::default() });
+            external_backend(&Ext(true));
             bpftime_maps_create(fd, c"abandoned".as_ptr(), external);
             _exit(1);
         });
@@ -823,7 +808,7 @@ fixture! { in_shm, abandoned_reservations_and_external_callbacks, || unsafe {
     bpftime_epoch(true);
     assert_eq!(bpftime_reserve_fd(), high);
     for fd in [3, 4, high] { create(fd, array) }
-    external_ops(MapOps { lookup: Some(get), update: Some(set), ..Default::default() });
+    external_backend(&Ext(false));
     // Opting into external maps must not claim a built-in device type.
     let device = attr(1513, 4, 8, 1);
     assert_eq!(bpftime_maps_create(FD, c"device".as_ptr(), device), -EOPNOTSUPP as i32);
@@ -853,12 +838,12 @@ fixture! { in_shm, handler_inputs_and_spill_reuse, || unsafe {
         assert_eq!(read::<u8>(bpftime_aot(10, &byte, 1)), byte);
         assert_eq!(read::<u8>(bpftime_aot(10, null(), 0)), byte);
     }
-    let kprobe = |s: &CStr| probe_event(12, 0, s.as_ptr(), 0, 8, 0);
+    let kprobe = |label: &CStr| probe_event(12, 0, label.to_bytes(), 0, 8, 0);
     assert_eq!(kprobe(&limit), -ENAMETOOLONG);
     for _ in 0..2 {
         assert_eq!(kprobe(&long), 12);
-        assert!(bpftime_handler(12, 4).as_ref().is_some_and(|h| h.spill >= 0));
-        assert_eq!(CStr::from_ptr(bpftime_handler_name(12)), long.as_c_str());
+        assert!(bpftime_handler(12, 4).as_ref().is_some_and(|handler| handler.spill >= 0));
+        assert!(handler_fields(12, 0, |handler| handler.label_cstr() == long.as_c_str()).unwrap());
         bpftime_close(12);
     }
 }}
@@ -868,10 +853,10 @@ fixture! { in_shm, perf_link_ignores_lddw_payload, || unsafe {
     // The LDDW payload looks like another map reference.
     let code = [(3u64 << 32) | 0x2018, (4u64 << 32) | 0x1018];
     assert_eq!(bpftime_progs_create(5, ptr(&code), 2, c"read".as_ptr(), 2), 5);
-    assert_eq!([3, 4].map(|fd| bpftime_is_map_referenced_by_prog(fd)), [1, 0]);
+    assert_eq!([3, 4].map(bpftime_is_map_referenced_by_prog), [1, 0]);
     let link = |target| bpftime_link_create(6, out(&mut [5u32, target, 41, 0, 0, 0]).cast());
     assert_eq!(preserves_errno(|| link(4)), -EBADF);
-    assert_eq!(probe_event(7, 0, null(), 1, 2, 0), 7);
+    assert_eq!(probe_event(7, 0, &[], 1, 2, 0), 7);
     assert_eq!(link(7), 6);
     bpftime_close(5);
     assert_eq!(bpftime_is_map_referenced_by_prog(3), 0);
@@ -915,12 +900,14 @@ fixture! { in_shm, map_free_local_program_runs_without_shared_memory, || unsafe 
     assert!(bpftime_global_shm_is_initialized());
     assert_eq!(bpftime_capacity(), 0);
     assert_eq!((*bpftime_config()).vm_name, vm_name);
-    program(c"map_free_local", &mut [0xb7 | (42 << 32), 0x95], |p| {
-        let vm = bpftime_init_standalone(p);
-        assert!(!p.vm.is_null());
-        assert_eq!(bpftime_rs_load(p, false, vm), 0);
+    program(c"map_free_local", &mut [0xb7 | (42 << 32), 0x95], |prog| {
+        let vm = (*bpftime_config()).vm_name.as_ptr();
+        bpftime_rs_prog_init(prog, vm);
+        prog.register_groups([true, true, false]);
+        assert!(prog.vm.is_some());
+        assert_eq!(bpftime_rs_load(prog, false, vm), 0);
         let mut result = 0;
-        assert_eq!(bpftime_rs_exec(p, null_mut(), 0, &mut result, false, null()), 0);
+        assert_eq!(bpftime_rs_exec(prog, null_mut(), 0, &mut result, false, null()), 0);
         assert_eq!(result, 42);
     });
 }}
@@ -938,14 +925,14 @@ fixture!(in_shm, no_vcpu_slots_fall_back_to_host_cpu, || {
     exec.leave();
 });
 
-type CpuProbe = unsafe extern "C" fn(u64, u64, u64, u64, u64) -> u64;
+type CpuProbe = Helper;
 type RunProbe<'a> = &'a (dyn Fn(&mut i32) -> u64 + Sync + 'a);
 fn with_cpu_probe(name: &CStr, id: u32, helper: CpuProbe, test: impl FnOnce(RunProbe<'_>)) {
     let mut code = [0x1161, (id as u64) << 32 | 0x85, 0x95];
     program(name, &mut code, |p| unsafe {
         let vm = (*bpftime_config()).vm_name.as_ptr();
         bpftime_rs_prog_init(p, vm);
-        let mut register = |index| register_helper(p, index, p.name, helper as Ptr);
+        let mut register = |index| register_helper(p, index, c"cpu_probe", helper);
         assert_eq!(register(1024), INVALID);
         assert_eq!(register(id), 0);
         assert_eq!(bpftime_rs_load(p, false, vm), 0);

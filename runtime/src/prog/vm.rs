@@ -1,84 +1,70 @@
 // SPDX-License-Identifier: MIT
 #![allow(unsafe_code)]
 //! Program loading, execution, relocation and async eligibility.
-use super::{audit, instruction_bytes, tail};
-use crate::helper::adapters::words as instructions;
-use crate::{helper::algorithms::map_fd, map::Key, *};
+use super::{aot, aot::AotMap, aot::EMPTY_AOT, audit, instruction_bytes, tail};
+use crate::{helper::adapters::words as instructions, helper::algorithms::map_fd, map::Key, *};
 use bpftime_vm::*;
+use core::ptr::NonNull;
+use core::slice::from_raw_parts as slice;
 use core::sync::atomic::{Ordering::*, *};
 
 const UNSUPPORTED: i32 = -sys::ENOTSUP as i32;
 
 record!(ProgState {
-    owner: Key, next: Key, name: Name, data: *mut u8, count: usize, vm: Ptr, native: AtomicNative,
+    owner: Key, next: Key, name: Name, data: *mut u8, count: usize, vm: Option<VmHandle>, native: AtomicNative,
+    aot_map: AotMap, aot_mask: u64,
     loaded: bool, signal_ready: AtomicBool, aot: bool, fd: i32, async_bits: u8, cuda: bool, rocm: bool,
-    exec_error_logged: AtomicU32, ticket: u64, async_cache: AtomicU64, helpers: [u8; 1024],
+    exec_error_logged: AtomicU32, ticket: u64, async_cache: AtomicU64,
 });
 pub(crate) type Program = *mut ProgState;
 type AtomicNative = AtomicPtr<c_void>;
-type Native = Option<unsafe extern "C" fn(Ptr, usize) -> u64>;
-
 impl ProgState {
-    unsafe fn register_groups(&mut self, enabled: [bool; GROUPS.len()]) {
+    pub(crate) fn register_groups(&mut self, enabled: [bool; GROUPS.len()]) {
         let groups = GROUPS.into_iter().zip(enabled).filter(|&(_, on)| on);
-        for h in groups.flat_map(|(group, _)| group) {
-            unsafe { register_helper(self, h.id, h.name, h.func as Ptr) };
+        for entry in groups.flat_map(|(group, _)| group) {
+            let func = unsafe { core::mem::transmute::<Ptr, Helper>(entry.func.cast_mut().cast()) };
+            register_helper(self, entry.id, unsafe { CStr::from_ptr(entry.name) }, func);
+        }
+    }
+
+    /// Bind a VM backend and neutralize instructions in the program's private copy.
+    // The nonmoving owner retains the name and private instruction copy until destruction.
+    pub fn init_vm(&mut self, name: &[u8], code: &mut [Insn], backend: Option<&CStr>) {
+        (self.cuda, self.rocm) = crate::device_program(name, self.cuda, self.rocm);
+        (self.fd, self.ticket) = (-1, 0);
+        if !code.is_empty() {
+            audit::neutralize(code);
+        }
+        self.vm = backend.and_then(VmHandle::create);
+        if let Some(vm) = self.vm.as_deref_mut() {
+            unsafe { vm.set_data_bounds_check(Some(in_segment)) };
+            vm.set_lddw_helpers((Some(map_ptr_by_fd), None, Some(map_val), None, None));
         }
     }
 
     pub fn reset(&mut self, aot: bool) {
         self.signal_ready.store(false, Release);
-        self.aot = aot;
-        self.async_bits = 0;
+        if !aot {
+            (self.aot_mask, self.aot_map) = (0, EMPTY_AOT);
+        }
+        (self.aot, self.async_bits) = (aot, 0);
         self.async_cache.store(0, Relaxed);
     }
 
-    // The low four bits hold the eligibility flags for this array generation.
-    pub fn flags(&self, gen: u64, compute: impl FnOnce() -> u8) -> u8 {
-        let old = self.async_cache.load(Acquire);
-        return_if!(old >> 4 == gen, old as u8 & 15);
-        let flags = compute() & 15;
-        self.async_cache.store(gen << 4 | flags as u64, Release);
-        flags
-    }
-
-    fn native(&self) -> Native {
-        // Only a null pointer or a live VM entry with the C signature is published.
-        unsafe { core::mem::transmute::<Ptr, Native>(self.native.load(Acquire)) }
-    }
-    fn set_native(&self, entry: Native) {
-        self.native
-            .store(entry.map_or(null_mut(), |f| f as Ptr), Release);
+    pub(super) fn set_native(&self, entry: Option<usize>) {
+        self.native.store(entry.unwrap_or(0) as Ptr, Release);
     }
     pub(crate) fn is_device(&self) -> bool {
         self.cuda || self.rocm
     }
-    fn code_len(&self) -> Option<u32> {
-        return_if!(!self.data.cast::<Insn>().is_aligned(), None);
-        instruction_bytes(self.data, self.count)?.try_into().ok()
-    }
-}
-
-// The nonmoving owner retains the name and private instruction copy until destruction.
-pub unsafe fn rs_prog_init(p: &mut ProgState, backend: Name) {
-    let name = unsafe { name_bytes(p.name) };
-    (p.cuda, p.rocm) = bpftime_attach_common::device_program(name, p.cuda, p.rocm);
-    p.fd = -1;
-    p.ticket = 0;
-    if p.count != 0 {
-        return_if!(p.code_len().is_none());
-        let code = unsafe { core::slice::from_raw_parts_mut(p.data.cast(), p.count) };
-        audit::neutralize(code);
-    }
-    p.vm = unsafe { ebpf_create(backend) }.cast();
-    if let Some(vm) = unsafe { p.vm.cast::<Vm>().as_mut() } {
-        vm.set_data_bounds_check(Some(in_segment));
-        vm.set_lddw_helpers(Some(map_ptr_by_fd), None, Some(map_val), None, None);
+    pub(crate) fn code_ok(&self) -> bool {
+        self.data.cast::<Insn>().is_aligned()
+            && instruction_bytes(self.data, self.count).is_some_and(|n| u32::try_from(n).is_ok())
     }
 }
 
 vm_helper!(tail_call(ctx, array, index, _, _) =>
-    (unsafe { tail::run(ctx, map_fd(array), index as i32) }) as u64);
+    unsafe { tail::run(ctx, map_fd(array), index as i32) } as u64);
 
 // The UAPI id normally determines both the public name and the implementation.
 // Keep the historical string aliases and the two private ufunc IDs explicit.
@@ -113,11 +99,7 @@ const GROUPS: [&[HelperEntry]; 3] = [
         get_smp_processor_id, csum_diff, xdp_adjust_head, xdp_adjust_tail,
         probe_read_kernel => probe_read, probe_read_user => probe_read,
         ktime_get_ns, ktime_get_boot_ns, ktime_get_tai_ns,
-        #[cfg(target_os = "linux")]
-        seq_printf,
-        #[cfg(target_os = "linux")]
-        copy_from_user_task,
-        seq_write, snprintf, trace_printk, trace_vprintk,
+        snprintf, trace_printk, trace_vprintk,
         get_prandom_u32, get_current_pid_tgid,
         #[cfg(target_os = "linux")]
         get_current_cgroup_id => helper::identity::cgroup_id,
@@ -145,147 +127,182 @@ pub fn helper_entries(group: u32) -> &'static [HelperEntry] {
     GROUPS.get(index).copied().unwrap_or_default()
 }
 
-pub unsafe fn register_helper(p: &mut ProgState, id: u32, name: Name, func: Ptr) -> i32 {
-    let slot = some_or_return!(p.helpers.get_mut(id as usize), INVALID);
+pub(crate) fn signal_safe(id: u32, addr: *const c_void) -> bool {
+    let in_base = GROUPS[0]
+        .iter()
+        .any(|entry| entry.id == id && entry.func.cast() == addr);
+    (matches!(id, 58 | 173 | 174 | 187) && in_base) || allow_helper(id, addr.cast_mut())
+}
+
+/// Register a safe BPF helper callback by UAPI id, invalidating any prior load.
+pub fn register_helper(prog: &mut ProgState, id: u32, name: &'static CStr, func: Helper) -> i32 {
+    return_if!(id >= 1024, INVALID);
     // The live VM retains the supplied label and function until destruction.
-    let vm = some_or_return!(unsafe { p.vm.cast::<Vm>().as_mut() }, -1);
-    let name = if name.is_null() { c"".as_ptr() } else { name };
-    let rc = unsafe { vm.register(id, CStr::from_ptr(name), func) };
+    let vm = some_or_return!(prog.vm.as_deref_mut(), -1);
+    let rc = vm.register(id, name, func);
     if rc == 0 {
-        p.signal_ready.store(false, Release);
-        *slot = audit::registered(signal_safe(id, func.cast()));
+        prog.loaded = false;
+        prog.signal_ready.store(false, Release);
     }
     rc
 }
 #[cold]
-unsafe fn program_error(p: &ProgState, fmt: &CStr, rc: i32, once: bool) -> i32 {
+pub(super) fn program_error(p: &ProgState, fmt: &CStr, rc: i32, once: bool) -> i32 {
     let ring = some_or_return!(unsafe { LOG_RING.load(Acquire).as_ref() }, rc);
     return_if!(once && p.exec_error_logged.swap(1, Relaxed) != 0, rc);
     log_named(ring, 4, fmt, unsafe { name_bytes(p.name) }, rc as u64);
     rc
 }
 
-pub unsafe fn bpftime_init_standalone(p: &mut ProgState) -> Name {
-    let vm = unsafe { (*config_ptr()).vm_name.as_ptr() };
-    unsafe { rs_prog_init(p, vm) };
-    unsafe { p.register_groups([true, true, false]) };
-    vm
+fn run_reps(fd: i32, buf: &mut [u8], rep: u32, mode: u8) -> Result<(u64, u64), i32> {
+    let (kind, test_run) = (mode & 3, mode & 3 == 3);
+    let pair = || execution_tls().zip(NonNull::new(helper_tls()));
+    let tls = test_run.then(pair).flatten();
+    return_if!(test_run && tls.is_none(), Err(-sys::ENOSPC as i32));
+    let hdr = handler_fields(fd, 3, Handler::snapshot).ok_or(-sys::EBADF)?;
+    let insns = hdr.insns().ok_or(-sys::EFAULT as i32)?;
+    let label = unsafe { name_bytes(hdr.name.as_ptr()) };
+    let prog = StandaloneProg::alloc(fd, label, insns, mode & 12)?;
+    let state = unsafe { &mut *prog.0 };
+    (kind != 3).then(|| state.register_groups([true, true, false]));
+    // Borrow AOT bytes only after standalone VM setup; all modes share one unload.
+    let rc = match kind {
+        3 => load_program(state),
+        2 => match get(fd, 3).and_then(object) {
+            Some((obj, len)) => unsafe { bpftime_rs_prog_aot(state, obj, len) },
+            None => MISSING,
+        },
+        _ => load_prog(Ok(state), kind == 1 && !config_ptr().is_null()),
+    };
+    return_if!(kind == 2 && rc == MISSING, Err(MISSING));
+    return_if!(rc < 0, Err(INVALID));
+    let (mut ret, mut head, mut start) = (0, core::ptr::without_provenance(0), clock(1));
+    let saved = tls.map(|(cpu, helpers)| {
+        start = clock(1);
+        let prev = unsafe { (&raw mut (*helpers.as_ptr()).cache).replace(&raw mut head) };
+        (cpu.enter(false), prev)
+    });
+    let ok = (0..rep).all(|_| unsafe { rs_exec(state, buf, &mut ret, false) } >= 0);
+    let ns = clock(1).wrapping_sub(start) / u64::from(rep.max(1));
+    if let Some(((cpu, helpers), (outer, prev))) = tls.zip(saved) {
+        unsafe { (&raw mut (*helpers.as_ptr()).cache).write(prev) };
+        unsafe { tail::drop_targets(NonNull::new(head.cast_mut().cast())) };
+        outer.then(|| cpu.leave());
+    }
+    let miss = if test_run { INVALID } else { -sys::abi::EIO };
+    ok.then_some((ret, ns)).ok_or(miss)
 }
 
-pub unsafe fn bpftime_rs_prog_aot(p: &mut ProgState, data: Key, len: usize) -> i32 {
-    p.reset(true);
-    p.set_native(None);
-    let vm = p.vm.cast::<Vm>();
-    let entry = unsafe { vm.as_mut().and_then(|v| v.load_aot_object(data, len)) };
-    p.set_native(entry);
-    p.loaded = entry.is_some();
-    return_if!(p.loaded, 0);
-    unsafe { program_error(p, c"Program %s AOT load failed", -1, false) }
+/// Run published program `fd` `rep` times and return the program result and average runtime in ns.
+/// `mode & 3`: 0=interp, 1=JIT, 2=AOT, 3=test_run; bits 2..4=CUDA/ROCm.
+/// # Safety
+/// Executes native AOT/JIT code from SHM against `buf`; SHM code must be trusted and match ABI.
+pub unsafe fn run_program(fd: i32, buf: &mut [u8], rep: u32, mode: u8) -> Result<(u64, u64), i32> {
+    run_reps(fd, buf, rep, mode)
 }
-pub unsafe fn rs_prog_unload(p: &mut ProgState, destroy: bool) -> i32 {
+
+pub use aot::bpftime_rs_prog_aot;
+pub fn rs_prog_unload(p: &mut ProgState, destroy: bool) -> i32 {
     p.signal_ready.store(false, Release);
     p.loaded = false;
-    return_if!(!destroy && !p.aot && p.native().is_some(), 0);
+    return_if!(!destroy && !p.aot && !p.native.load(Acquire).is_null(), 0);
     p.set_native(None);
-    if let Some(vm) = unsafe { p.vm.cast::<Vm>().as_mut() } {
+    (p.aot_mask, p.aot_map) = (0, EMPTY_AOT);
+    if destroy {
+        p.vm = None;
+    } else if let Some(vm) = p.vm.as_deref_mut() {
         vm.unload();
     }
-    if destroy {
-        unsafe { ebpf_destroy(p.vm.cast()) };
-    }
     0
 }
-// Initial loading is exclusive. The context writer serializes later signal
-// loads with each other, but not with callbacks executing this program.
-pub unsafe fn rs_load(p: Program, signal: bool, backend: Name) -> i32 {
-    return_if!(!p.is_aligned(), INVALID);
-    let state = some_or_return!(unsafe { p.as_ref() }, INVALID);
-    let len = some_or_return!(state.code_len(), INVALID);
-    let vm = state.vm.cast::<Vm>();
-    let unsupported = -sys::ENOTSUP as i32;
+/// Initial loading takes exclusive `&mut ProgState`; signal promotion
+/// serializes against other signal loads while allowing concurrent execution.
+pub(crate) fn load_prog(mut target: Result<&mut ProgState, &ProgState>, jit: bool) -> i32 {
+    let state = target.as_deref().unwrap_or_else(|&s| s);
+    return_if!(!state.code_ok(), INVALID);
     let msg = c"Program %s JIT failed, trap rejected";
-    let reject_trap = |state: &ProgState| unsafe { program_error(state, msg, unsupported, false) };
-
-    if signal {
-        return_if!(state.signal_ready.load(Acquire), 0);
-        return_if!(!state.loaded, INVALID);
-        let vm = some_or_return!(unsafe { vm.as_ref() }, unsupported);
-        // AOT also needs an audit of the relocated helper implementations.
-        let external = state.is_device() || (state.aot && !vm.aot_signal_safe(signal_safe));
-        return_if!(external, reject_trap(state));
-    } else {
-        let p = unsafe { &mut *p };
-        p.reset(false);
-        // Device backends consume the original instructions and resolve their own helpers.
-        if p.is_device() {
-            p.set_native(None);
-            p.loaded = true;
-            return 0;
+    let reject = |s: &ProgState| program_error(s, msg, UNSUPPORTED, false);
+    let signal = target.is_err();
+    let insns = unsafe { slice(state.data.cast(), state.count) };
+    match &mut target {
+        Err(s) => {
+            return_if!(s.signal_ready.load(Acquire), 0);
+            return_if!(!s.loaded, INVALID);
+            return_if!(s.is_device(), reject(s));
         }
-        let rc = unsafe { ebpf_load(vm, p.data, len, None) };
-        return_if!(rc < 0, unsafe {
-            program_error(p, c"Program %s load failed (%d)", rc, false)
-        });
+        Ok(s) => {
+            s.reset(false);
+            // Device backends consume the original instructions and resolve their own helpers.
+            if s.is_device() {
+                s.set_native(None);
+                s.loaded = true;
+                return 0;
+            }
+            let rc = s.vm.as_deref_mut().map_or(-1, |v| v.load_insns(insns));
+            if rc < 0 {
+                return program_error(s, c"Program %s load failed (%d)", rc, false);
+            }
+        }
     }
-
     // Both paths audit the same private bytecode. Only the initial load may
     // mutate ordinary fields. Signal promotion publishes through atomics.
-    let state = unsafe { &*p };
-    let words = unsafe { instructions(state.data, state.count) };
-    let (pc, bits) = audit::inspect(words.clone(), &state.helpers, signal);
-    if pc < state.count {
-        unsafe { log_emit(4, name_bytes(state.name)) };
-        return if signal { unsupported } else { INVALID };
+    let state = target.as_deref().unwrap_or_else(|&s| s);
+    let vm = some_or_return!(state.vm.as_deref(), UNSUPPORTED);
+    // AOT also needs an audit of the relocated helper implementations.
+    let bad_aot = signal && state.aot && !aot::signal_safe(state, vm, signal_safe);
+    return_if!(bad_aot, reject(state));
+    let (pc, bits) = audit::inspect(insns.iter().copied(), signal, |id| {
+        vm.helper(Some(id))
+            .is_some_and(|(_, f)| !signal || signal_safe(id, f as Ptr))
+    });
+    if pc < insns.len() {
+        log_emit(4, unsafe { name_bytes(state.name) });
+        return if signal { UNSUPPORTED } else { INVALID };
     }
-    let jit = !state.aot && (signal || !backend.is_null());
-    let safe = jit && audit::ubpf_jit_safe(words);
-    return_if!(signal && jit && !safe, reject_trap(state));
-    if !signal || state.native().is_none() {
-        let entry = unsafe { vm.as_ref() }
-            .filter(|_| safe)
-            .and_then(Vm::compile);
-        return_if!(signal && entry.is_none(), reject_trap(state));
-        state.set_native(entry);
+    let safe = !state.aot && (signal || jit) && audit::ubpf_jit_safe(insns.iter().copied());
+    if !signal || state.native.load(Acquire).is_null() {
+        let entry = safe.then_some(vm).and_then(|cur| unsafe { cur.compile() });
+        return_if!(signal && entry.is_none(), reject(state));
+        state.set_native(entry.map(|func| func as usize));
     }
-    if signal {
-        state.signal_ready.store(true, Release);
-    } else {
-        let p = unsafe { &mut *p };
-        p.async_bits = bits;
-        p.loaded = true;
+    match target {
+        Err(st) => st.signal_ready.store(true, Release),
+        Ok(st) => (st.async_bits, st.loaded) = (bits, true),
     }
     0
 }
 
-pub(crate) unsafe fn async_flags(p: &ProgState) -> u8 {
+fn async_flags(p: &ProgState) -> u8 {
     let gen = async_generation();
-    return_if!(gen == 0, 0);
     let t = some_or_return!(unsafe { tls().as_ref() }, 0);
-    return_if!(!t.sample.is_null() || !t.iter.is_null(), 0);
-
-    p.flags(gen, || unsafe { chain_flags(p) })
+    return_if!(gen == 0 || !t.sample.is_null() || !t.iter.is_null(), 0);
+    // The low four bits hold the eligibility flags for this array generation.
+    let old = p.async_cache.load(Acquire);
+    return_if!(old >> 4 == gen, old as u8 & 15);
+    let flags = chain_flags(p) & 15;
+    p.async_cache.store(gen << 4 | flags as u64, Release);
+    flags
 }
 
 // Follow tail calls through at most sixteen distinct program arrays.
 // A kernel fd or an incomplete chain makes the whole chain ineligible.
-unsafe fn chain_flags(p: &ProgState) -> u8 {
-    let bits = p.async_bits;
+fn chain_flags(p: &ProgState) -> u8 {
+    let (bits, ok) = (p.async_bits, p.async_bits & 1 != 0);
     let ring = some_or_return!(sys::shm::ring(), 0);
     let rules = ring.rules.iter().take(ring.rule_count as usize);
     let matches = |name: &[u8], index| rules.clone().any(|r| r.matches(name, index));
-    let entry = matches(unsafe { name_bytes(p.name) }, -1);
-    let entries = |fd| unsafe { map_slab(fd) }?.descriptors(PROG_ARRAY);
+    let has_array =
+        |fd| map::with_slab(fd, |slab| slab.descriptors(PROG_ARRAY).is_some()).unwrap_or(false);
     let h = some_or_return!(get(p.fd, 3), 0);
-    let code = some_or_return!(unsafe { program(h) }, 0);
+    let code = some_or_return!(program(h), 0);
     let device = u8::from(bits & 4 != 0 && matches!(h.ty, 2 | 7)) << 3;
-    let ok = bits & 1 != 0;
-    let result = device | (u8::from(ok && entry) << 1) | (u8::from(ok) << 2);
+    let entry = ok && matches(unsafe { name_bytes(p.name) }, -1);
+    let result = device | (u8::from(entry) << 1) | (u8::from(ok) << 2);
     return_if!(bits & 2 == 0, result);
-    let mut matched = false;
-    let mut work = [-1; 16];
+    let (mut matched, mut work, mut head) = (false, [-1; 16], 0);
     let enqueue = |code, work: &mut [i32]| {
         for map in audit::map_fds(code, false) {
-            if map >= 0 && !work.contains(&map) && entries(map).is_some() {
+            if map >= 0 && !work.contains(&map) && has_array(map) {
                 *some_or_return!(work.iter_mut().find(|v| **v == -1), false) = map;
             }
         }
@@ -293,83 +310,123 @@ unsafe fn chain_flags(p: &ProgState) -> u8 {
     };
     return_if!(!enqueue(code, &mut work) || work[0] == -1, device);
     // Enqueuing only fills the unused suffix, so an empty cell ends the walk.
-    let mut head = 0;
     while let Some(&map @ 0..) = work.get(head) {
         head += 1;
-        let Some(array) = entries(map) else { continue };
-        let slots = array.iter().map(|s| s.load(Acquire)).enumerate();
-        for (i, item) in slots.filter(|&(_, fd)| fd != -1) {
-            let fd = (-2i32).wrapping_sub(item);
-            let target = some_or_return!(get(fd, 3), device);
-            let next = some_or_return!(unsafe { program(target) }, device);
-            let flags = audit::inspect(next.clone(), &[], false).1;
-            return_if!(flags & 1 == 0, device);
-            return_if!(flags & 2 != 0 && !enqueue(next, &mut work), device);
-            matched |= matches(unsafe { name_bytes(target.name.as_ptr()) }, i as i32);
-        }
+        let step = map::with_slab(map, |slab| {
+            let array = some_or_return!(slab.descriptors(PROG_ARRAY), true);
+            let slots = array.iter().map(|slot| slot.load(Acquire)).enumerate();
+            for (idx, item) in slots.filter(|&(_, fd)| fd != -1) {
+                let target = some_or_return!(get((-2i32).wrapping_sub(item), 3), false);
+                let next = some_or_return!(program(target), false);
+                let flags = audit::inspect(next.clone(), false, |_| true).1;
+                let bad = flags & 1 == 0 || (flags & 2 != 0 && !enqueue(next, &mut work));
+                return_if!(bad, false);
+                matched |= matches(unsafe { name_bytes(target.name.as_ptr()) }, idx as i32);
+            }
+            true
+        });
+        return_if!(step == Some(false), device);
     }
     result | u8::from(matched)
 }
-pub unsafe fn rs_exec(
+unsafe fn exec_one(prog: &ProgState, mem: &mut [u8], signal: bool) -> Result<u64, i32> {
+    // Only a null pointer or a live VM entry with the C signature is published.
+    let entry = unsafe { core::mem::transmute::<Ptr, Option<Entry>>(prog.native.load(Acquire)) };
+    if let Some(func) = entry {
+        let raw = mem.as_mut_ptr().cast();
+        let ptr = if mem.is_empty() { Ptr::default() } else { raw };
+        return Ok(unsafe { func(ptr, mem.len()) });
+    }
+    return_if!(signal || prog.aot, Err(-1));
+    prog.vm.as_deref().map_or(Err(-1), |vm| vm.exec(mem))
+}
+const EXEC_ERR: &CStr = c"Program %s ebpf_exec failed (%d)";
+/// Run the program and iterative userspace/kernel tail calls on one bounded stack.
+fn exec_loop(
     prog: &ProgState,
-    ctx: Ptr,
-    len: usize,
+    mut cur_mem: &mut [u8],
     out: &mut u64,
     signal: bool,
-    link: *const c_void,
+    mut step: impl FnMut(&ProgState, &mut [u8], bool) -> Result<u64, i32>,
 ) -> i32 {
     if signal {
         return_if!(!prog.signal_ready.load(Acquire), UNSUPPORTED);
-        let run = some_or_return!(prog.native(), UNSUPPORTED);
-        *out = unsafe { run(ctx, len) };
+        *out = some_or_return!(step(prog, cur_mem, true).ok(), UNSUPPORTED);
         return 0;
     }
     return_if!(prog.is_device(), INVALID);
-    let fail = |rc| unsafe { program_error(prog, c"Program %s ebpf_exec failed (%d)", rc, true) };
-    let t = some_or_return!(sys::platform::tls(), fail(-sys::ENOSPC as i32));
-    let flags = unsafe { async_flags(prog) };
+    let fail = |rc, target: &ProgState| program_error(target, EXEC_ERR, rc, true);
+    let cpu = some_or_return!(sys::platform::tls(), fail(-sys::ENOSPC as i32, prog));
+    let (flags, thread) = (async_flags(prog), tls());
+    let (depth, uncached) =
+        unsafe { thread.as_ref() }.map_or((0, true), |st| (st.depth, st.cache.is_null()));
     // Only the outermost invocation may offload or release the shared vCPU.
-    let entry = flags & 2 != 0;
-    let outer = t.enter(!entry && flags & 1 != 0);
-    let saved = t.entry.get();
+    let (entry, saved) = (flags & 2 != 0, cpu.entry.get());
+    let outer = cpu.enter(!entry && flags & 1 != 0);
     // Tail calls inherit the link borrowed by the enclosing callback.
-    let link = if link.is_null() { saved.2 } else { link };
-    t.entry.set((ctx as u64, len, link));
-
-    let mut val = 0;
-    let mut rc = 0;
-    if !(outer && entry && unsafe { super::tail::offload(prog, ctx, len, None, flags) }) {
-        if let Some(f) = prog.native() {
-            val = unsafe { f(ctx, len) };
+    let mut pending = tail::Pending {
+        target: Some(Ok(NonNull::from(prog))),
+        ..Default::default()
+    };
+    let pend_addr = core::ptr::from_mut(&mut pending) as usize as u64;
+    let saved_tail = cpu.tail.replace(Some(pend_addr));
+    let (mut val, mut may_offload, mut rc) = (0, outer && entry, 0);
+    while let Some(target) = pending.target.take() {
+        let (hop_index, mut scratch) = (pending.index, pending.scratch);
+        let hop_mem: &mut [u8] = if hop_index.is_some() && pending.ctx_off.is_none() {
+            scratch.as_flattened_mut()
+        } else if let Some(next) = cur_mem.get_mut(hop_index.and(pending.ctx_off).unwrap_or(0)..) {
+            cur_mem = next;
+            cur_mem
         } else {
-            rc = unsafe { ebpf_exec(prog.vm.cast(), ctx, len, &mut val) };
+            rc = -1;
+            break;
+        };
+        let raw = hop_mem.as_ptr() as u64;
+        let base = if hop_mem.is_empty() { 0 } else { raw };
+        cpu.entry.set((base, hop_mem.len(), saved.2));
+        pending.ret = None;
+        let mut run_one = |target_prog: &ProgState| {
+            let hop_flags = hop_index.map_or(flags, |_| async_flags(target_prog));
+            if may_offload && hop_mem.len() <= 320 {
+                let label = hop_index.map_or(&[][..], |_| unsafe { name_bytes(target_prog.name) });
+                if tail::offload(target_prog, label, hop_mem, hop_index, hop_flags) {
+                    val = 0;
+                    return 0;
+                }
+            }
+            let res = step(target_prog, hop_mem, false);
+            val = pending.ret.unwrap_or(res.unwrap_or(0));
+            res.map_or_else(|err| fail(err, target_prog), |_| 0)
+        };
+        match target {
+            Err(fd) => rc = attached_program(fd, run_one).unwrap_or(-1),
+            Ok(ptr) => {
+                rc = run_one(unsafe { ptr.as_ref() });
+                (hop_index.is_some() && uncached).then(|| unsafe { tail::drop_targets(Some(ptr)) });
+            }
         }
-        val = t.tail.take().unwrap_or(val);
+        let keep = rc == 0 && pending.target.is_some();
+        match unsafe { thread.as_mut() }.filter(|_| keep) {
+            Some(st) => (st.depth, may_offload) = (st.depth + 1, true),
+            None => break,
+        }
     }
     *out = val;
-    if outer {
-        t.leave();
+    if let Some(st) = unsafe { thread.as_mut() } {
+        st.depth = depth;
     }
-    t.entry.set(saved);
-    return_if!(rc == 0 || prog.exec_error_logged.load(Relaxed) != 0, rc);
-    fail(rc)
-}
-#[cfg(target_os = "linux")]
-pub unsafe fn iter_release(p: Program) {
-    unsafe { destroy_program(p.cast()) }
-}
-
-#[cfg(target_os = "linux")]
-pub unsafe fn iter_exec(p: Program, ctx: Ptr, seq: *mut Seq) -> i32 {
-    let p = some_or_return!(unsafe { p.as_ref() }, crate::INVALID);
-    let t = tls();
-    return_if!(t.is_null(), -sys::ENOSPC as i32);
-    // An iterator runs in the collector. Only copy_from_user_task reads the target.
-    let saved = unsafe { ((*t).sample, (*t).iter) };
-    unsafe { ((*t).sample, (*t).iter) = (core::ptr::null(), seq.cast()) };
-    let rc = unsafe { rs_exec(p, ctx, 16, &mut 0, false, null_mut()) };
-    unsafe { ((*t).sample, (*t).iter) = saved };
+    outer.then(|| cpu.leave());
+    cpu.tail.set(saved_tail);
+    cpu.entry.set(saved);
     rc
+}
+/// # Safety
+/// `mem` must satisfy the program's expected context layout and native/AOT code must be trusted.
+pub unsafe fn rs_exec(prog: &ProgState, mem: &mut [u8], out: &mut u64, sig: bool) -> i32 {
+    exec_loop(prog, mem, out, sig, |cur, buf, flag| unsafe {
+        exec_one(cur, buf, flag)
+    })
 }
 extern "C" fn map_ptr_by_fd(fd: u32) -> u64 {
     return_if!(!is_map(fd as i32), u64::MAX);
@@ -378,55 +435,46 @@ extern "C" fn map_ptr_by_fd(fd: u32) -> u64 {
 extern "C" fn map_val(map: u64) -> u64 {
     // Keep the large relocation scratch off the common stack frame.
     #[inline(never)]
-    fn first<const N: usize>(fd: i32, size: usize) -> u64 {
-        return_if!(size > N * 8, 0);
-        let mut key = [0u64; N];
+    fn first(fd: i32, size: usize) -> u64 {
+        return_if!(size > 4096, 0);
+        let mut key = [0u64; 512];
         let p = key.as_mut_ptr().cast();
         // Both operations use the live map whose key fits this buffer.
-        unsafe {
-            return_if!(apply(fd, 4, core::ptr::null(), p, 0, true) < 0, 0);
-            lookup(fd, p, false) as u64
-        }
+        return_if!(unsafe { apply(fd, 4, Key::default(), p, 0, true) } < 0, 0);
+        unsafe { lookup(fd, p, i32::MIN, &mut 0) as u64 }
     }
     let fd = map as i32;
-    let size = some_or_return!(handler_fields(fd, 1, |h| h.attr.key_size as usize), 0);
-    return_if!(size <= 512, first::<64>(fd, size));
-    first::<512>(fd, size)
+    handler_fields(fd, 1, |h| h.attr.key_size as usize).map_or(0, |size| first(fd, size))
 }
 // The live handler must cover all instruction words. Copy each by value:
 // the async audit can also read shared memory, never a Rust slice.
-unsafe fn program(h: &Handler) -> Option<impl ExactSizeIterator<Item = Insn> + Clone> {
+fn program(h: &Handler) -> Option<impl ExactSizeIterator<Item = Insn> + Clone> {
     let code = h.data();
     return_if!(instruction_bytes(code, h.aux)? > h.len, None);
     Some(unsafe { instructions(code, h.aux) })
 }
-pub unsafe fn bpftime_is_map_referenced_by_prog(fd: i32) -> i32 {
+pub fn bpftime_is_map_referenced_by_prog(fd: i32) -> i32 {
     return_if!(!is_map(fd), 0);
-    live_fds()
-        .filter_map(|i| get(i, 3))
-        .filter_map(|h| unsafe { program(h) })
-        .any(|code| audit::map_fds(code, true).any(|map| map == fd))
-        .into()
+    let references = |h| program(h).is_some_and(|code| audit::map_fds(code, true).any(|m| m == fd));
+    live_fds().filter_map(|i| get(i, 3)).any(references).into()
 }
 extern "C" fn in_segment(_: Ptr, addr: u64, n: u64) -> bool {
     shm::segment::bounds(addr, n)
 }
-pub unsafe fn load_program(p: &mut ProgState) -> i32 {
-    p.ticket = fd_ticket(p.fd);
-    let cfg = unsafe { &*config_ptr() };
-    let groups = [
+pub(crate) fn load_program(prog: &mut ProgState) -> i32 {
+    prog.ticket = fd_ticket(prog.fd);
+    let cfg = some_or_return!(unsafe { config_ptr().as_ref() }, INVALID);
+    prog.register_groups([
         cfg.enable_kernel_helper_group,
         cfg.enable_shm_maps_helper_group,
         cfg.enable_ufunc_helper_group,
-    ];
-    unsafe { p.register_groups(groups) };
+    ]);
     #[cfg(feature = "llvm-aot")]
-    if cfg.jit_enabled && !p.is_device() {
-        if let Some(h) = get(p.fd, 3).filter(|h| h.value != 0 || h.aot_len != 0) {
-            let (bytes, len) = object(h).unwrap_or((null_mut(), 0));
-            return unsafe { bpftime_rs_prog_aot(p, bytes, len) };
+    if cfg.jit_enabled && !prog.is_device() {
+        if let Some(slot) = get(prog.fd, 3).filter(|slot| slot.value != 0 || slot.aot_len != 0) {
+            let (ptr, len) = object(slot).unwrap_or((null_mut(), 0));
+            return unsafe { bpftime_rs_prog_aot(prog, ptr, len) };
         }
     }
-    let vm = cfg.vm_name.as_ptr();
-    unsafe { rs_load(p, false, if cfg.jit_enabled { vm } else { null_mut() }) }
+    load_prog(Ok(prog), cfg.jit_enabled)
 }

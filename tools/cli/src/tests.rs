@@ -55,7 +55,7 @@ fn inherited_launch_state() {
             c"BPFTIME_TEST_DUP=second",
             c"BPFTIME_DISABLE_JIT=older",
         ];
-        child_env(&mut cmd, entries.map(CStr::to_owned).into(), &[]);
+        spawn_setup(&mut cmd, entries.map(CStr::to_owned).into(), false, 0);
         assert!(cmd.status().unwrap().success());
         return;
     }
@@ -72,13 +72,18 @@ fn inherited_launch_state() {
     let parent = fs::read_to_string("/proc/thread-self/status").unwrap();
     let blocked = parent.lines().find(|s| s.starts_with("SigBlk:")).unwrap();
     for disposition in [SIG_IGN, 0] {
-        assert_ne!(unsafe { signal(PIPE, disposition) }, usize::MAX);
-        let mut cmd = child_command("/bin/cat".as_ref()).unwrap();
+        set_signal(PIPE, disposition).unwrap();
+        let (mut cmd, keep_pipe) = child_command("/bin/cat".as_ref()).unwrap();
         cmd.args(["/proc/self/status", "/proc/self/environ"]);
         // Coverage startup can append its own variables after exec.
         let mut entries = inherited();
         entries.retain(|entry| entry.as_bytes().starts_with(b"BPFTIME_"));
-        child_env(&mut cmd, entries, &[("BPFTIME_DISABLE_JIT", "true".into())]);
+        spawn_setup(
+            &mut cmd,
+            merge_env(entries, &[("BPFTIME_DISABLE_JIT", "true".into())]),
+            keep_pipe,
+            0,
+        );
         let out = cmd.output().unwrap();
         assert!(out.status.success());
         let text = String::from_utf8(out.stdout).unwrap();
@@ -127,12 +132,56 @@ fn default_log_output() {
     // A concurrent fork can keep the lock alive until exec.
     let mut file = LogFile::EMPTY;
     file.setup(path.as_os_str().as_bytes()).unwrap();
-    for value in [None, Some(OsString::new())] {
-        assert_eq!(configured(value.clone(), "console"), "console");
-        assert_eq!(configured(value, path.to_str().unwrap()), path);
+    for _ in 0..2 {
         file.write_file(b"fallback\n").unwrap();
     }
     assert_eq!(fs::read(&path).unwrap(), b"fallback\nfallback\n");
     fs::remove_file(&path).unwrap();
-    assert_eq!(configured(Some(path.clone().into()), "console"), path);
+}
+
+#[cfg(all(target_os = "linux", frida))]
+#[test]
+fn bootstrap_has_no_stdio_imports() {
+    let raw = crate::frida::bootstrap_bytes();
+    for s in [
+        b"\0dprintf\0".as_slice(),
+        b"\0printf\0",
+        b"\0fprintf\0",
+        b"\0puts\0",
+        b"\0fputs\0",
+        b"\0fwrite\0",
+        b"\0putchar\0",
+        b"\0write\0",
+        b"\0writev\0",
+        b"\0dlerror\0",
+        b"\0exit\0",
+        b"\0_exit\0",
+        b"\0_Exit\0",
+        b"\0abort\0",
+        b"\0__assert_fail\0",
+        b"\0__assert_rtn\0",
+    ] {
+        assert!(
+            !raw.windows(s.len()).any(|w| w == s),
+            "bootstrap.so must not reference {:?}",
+            s
+        );
+    }
+}
+
+#[test]
+fn rocm_feature_gate() {
+    let dir = env::temp_dir().join(format!("bpftime-rocm-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let lib = dir.join(format!("libbpftime-agent{}", env::consts::DLL_SUFFIX));
+    fs::write(lib, b"").unwrap();
+    let d = dir.to_str().unwrap();
+    let sh = r#"test "$BPFTIME_ROCM_ATTACH" = 1 && case "$ROCP_TOOL_LIBRARIES" in *libbpftime-agent*) ;; *) exit 2;; esac"#;
+    let raw = ["-i", d, "start", "--rocm", "/bin/sh", "-c", sh];
+    let res = run(parse(&raw.map(OsString::from)).unwrap(), true);
+    fs::remove_dir_all(&dir).unwrap();
+    let want = cfg!(feature = "rocm")
+        .then_some(0)
+        .ok_or_else(|| "--rocm needs BPFTIME_ENABLE_ROCM_ATTACH=ON".into());
+    assert_eq!(res, want);
 }

@@ -17,17 +17,12 @@ The CUDA attachment implementation works through several mechanisms:
    - Converts eBPF programs to PTX using LLVM-based transformations
    - Recompiles the modified PTX back to a binary format using NVCC
 
-3. **Register Protection**:
-   - Implements sophisticated register saving/restoration mechanisms
-   - Ensures that the original kernel behavior is preserved
-   - Handles various PTX register types and patterns
-
-4. **Memory and Data Sharing**:
+3. **Memory and Data Sharing**:
    - Sets up shared memory between host and device
    - Creates communication channels for passing data between eBPF and CUDA
    - Handles map information for eBPF maps
 
-5. **Attachment Types**:
+4. **Attachment Types**:
    - **Memory Capture**: Intercepts memory operations (load/store)
    - **Function Probes**: Executes at the beginning of CUDA kernel functions
    - **Return Probes**: Executes before kernel functions return
@@ -70,8 +65,8 @@ crate uses `pass/compiler.cpp` for LLVM code generation.
 The module transforms eBPF instructions into PTX code by:
 
 1. Generating an initial PTX representation using LLVM
-2. Adding register guards to preserve register state
-3. Filtering unnecessary headers and sections
+2. Filtering unnecessary headers and sections
+3. Inserting probe calls at the selected instrumentation points
 4. Wrapping with trampoline code for proper execution
 
 ### Communication Channel
@@ -97,7 +92,6 @@ For debugging purposes, the code can:
 
 - Dump PTX code to `/tmp` directories
 - Print detailed logs about the patching process
-- Show information about register usage and state
 
 ## Limitations
 
@@ -136,10 +130,7 @@ These variables are read at process startup (no rebuild required).
 
 #### PTX Pass Pipeline
 
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `BPFTIME_PTXPASS_LIBRARIES` | _(bundled default paths)_ | Colon-separated list of PTX-pass shared library (`.so`) paths. When set, overrides the default pass libraries. Example: `BPFTIME_PTXPASS_LIBRARIES=/path/to/libptxpass_kprobe_entry.so:/path/to/libptxpass_kretprobe.so`. |
-| `BPFTIME_PTX_COMPILER_LIB` | _(bundled default path)_ | Path to the PTX compiler shared library (`libnv_attach_impl_ptx_compiler.so`). When set to a non-empty value, it fully overrides the default bundled path; unset or empty keeps the default. Use it together with `BPFTIME_PTXPASS_LIBRARIES` when the build-time absolute paths are not valid at runtime (for example, relocated or containerized deployments). |
+Built-in PTX passes (`pass/src/lib.rs`) and `libnvptxcompiler_static` are linked directly in-process (no external `.so` pass or compiler libraries are loaded at runtime; see `README-passes.md`).
 
 #### GDRCopy Tuning (host-side GPU map reads)
 

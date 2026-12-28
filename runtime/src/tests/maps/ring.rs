@@ -7,7 +7,7 @@ pub(super) fn ring() {
     create(FD, attr(RINGBUF, 0, 0, get_page()));
 }
 fn get_page() -> u32 {
-    unsafe { getpagesize() as u32 }
+    getpagesize() as u32
 }
 // A successful reservation owns one contiguous payload until submit/discard.
 // Keep the length with the pointer and consume the reservation on publication.

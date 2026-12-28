@@ -1,7 +1,28 @@
+#![forbid(unsafe_code)]
 //! Adapt PTX before computing its cache key. Preserve target modifiers and
 //! leave the version alone on architectures that need no upgrade.
-use crate::temp;
+//! Direct in-process PTX transformation and cubin compilation: zero serialized
+//! requests, zero C++ trampoline, and zero plugin `.so` loading.
+use crate::ffi;
 use bpftime_runtime::{return_if, some_or_return};
+use std::collections::{BTreeMap, HashSet};
+use std::ffi::{CString, OsStr};
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::{env, fs};
+
+pub(crate) type Sources = BTreeMap<String, Vec<u8>>;
+// Registered probe metadata tying an eBPF program to its target kernels and pass ID.
+pub(crate) struct Probe {
+    pub program: CString,
+    pub kernels: Vec<String>,
+    pub words: Vec<u64>,
+    pub pass: usize,
+}
+// Deterministic attach-id ordering ensures repeatable pass application across runs.
+pub(crate) type Probes = BTreeMap<i32, Probe>;
+static LATE_PTX: Mutex<(Option<PathBuf>, bool)> = Mutex::new((None, false));
 
 pub(crate) fn find(ptx: &[u8], directive: &[u8]) -> Option<usize> {
     ptx.windows(directive.len()).position(|w| w == directive)
@@ -25,17 +46,235 @@ pub(crate) fn rewrite(mut ptx: Vec<u8>, sm: &[u8]) -> Vec<u8> {
     let arch = digits.fold(0u32, |n, d| {
         n.saturating_mul(10).saturating_add((d - b'0') as u32)
     });
-    let version = match arch {
+    if let Some(v) = match arch {
         120.. => Some(b"8.7"),
         103.. => Some(b"8.8"),
         100.. => Some(b"8.5"),
         _ => None,
-    };
-    if let Some(v) = version {
+    } {
         replace(&mut ptx, b".version", v);
     }
     replace(&mut ptx, b".target", sm);
     ptx
+}
+
+pub fn set_late_ptx(dir: Option<&[u8]>, disable_cuobjdump: bool) {
+    let dir = dir
+        .filter(|d| !d.is_empty())
+        .map(|d| PathBuf::from(OsStr::from_bytes(d)));
+    if let Ok(mut guard) = LATE_PTX.lock() {
+        *guard = (dir, disable_cuobjdump);
+    }
+}
+
+pub(crate) fn arch() -> String {
+    static DETECTED: OnceLock<String> = OnceLock::new();
+    setting("BPFTIME_SM_ARCH")
+        .or_else(|| DETECTED.get().cloned())
+        .or_else(|| {
+            let sm = crate::device::compute_capability().filter(|&n| n != 0)?;
+            Some(DETECTED.get_or_init(|| format!("sm_{sm}")).clone())
+        })
+        .unwrap_or_else(|| "sm_61".into())
+}
+
+pub(crate) fn setting(key: &str) -> Option<String> {
+    env::var(key).ok().filter(|v| !v.is_empty())
+}
+
+fn dir_entries(dir: &Path) -> impl Iterator<Item = fs::DirEntry> {
+    fs::read_dir(dir).into_iter().flatten().flatten()
+}
+
+fn cuobjdump() -> PathBuf {
+    if let Some(s) =
+        setting("BPFTIME_CUOBJDUMP").filter(|s| !s.contains('/') || Path::new(s).exists())
+    {
+        return s.into();
+    }
+    let roots = "BPFTIME_CUDA_ROOT CUDA_HOME CUDA_PATH LLVMBPF_CUDA_PATH CUDAToolkit_ROOT";
+    let local = dir_entries(Path::new("/usr/local"))
+        .filter(|e| e.file_name() == "cuda" || e.file_name().as_bytes().starts_with(b"cuda-"));
+    roots
+        .split_whitespace()
+        .filter_map(setting)
+        .map(PathBuf::from)
+        .chain(local.map(|e| e.path()))
+        .map(|p| p.join("bin/cuobjdump"))
+        .find(|p| p.is_file())
+        .unwrap_or_else(|| "cuobjdump".into())
+}
+
+fn sources(dir: &Path) -> Sources {
+    dir_entries(dir)
+        .filter(|e| e.file_name().as_encoded_bytes().ends_with(b".ptx") && e.path().is_file())
+        .filter_map(|f| Some((f.file_name().into_string().ok()?, fs::read(f.path()).ok()?)))
+        .collect()
+}
+
+fn debug() -> bool {
+    bpftime_runtime::log_level(false) <= 1
+}
+
+pub(crate) fn extract(bytes: &[u8]) -> Sources {
+    let (in_proc_dir, in_proc_disable) =
+        LATE_PTX.lock().map(|g| g.clone()).unwrap_or((None, false));
+    let dir = in_proc_dir.or_else(|| setting("BPFTIME_CUDA_LATE_PTX_DIR").map(PathBuf::from));
+    if let Some(path) = dir.as_deref().filter(|p| p.is_dir()) {
+        return sources(path);
+    }
+    let disabled = in_proc_disable
+        || setting("BPFTIME_CUDA_DISABLE_CUOBJDUMP").is_some_and(|s| s.starts_with('1'));
+    return_if!(bytes.is_empty() || disabled, Sources::new());
+    let dir = some_or_return!(ffi::temp(), Sources::new());
+    let ok = fs::write(dir.join("temp.fatbin"), bytes).is_ok()
+        && std::process::Command::new(cuobjdump())
+            .args(["--extract-ptx", "all", "temp.fatbin"])
+            .current_dir(&dir)
+            .env_remove("LD_PRELOAD")
+            .status()
+            .is_ok_and(|s| s.success());
+    let result = if ok {
+        sources(&dir)
+    } else {
+        ffi::log(4, "PTX extraction failed");
+        Sources::new()
+    };
+    if !debug() {
+        let _ = fs::remove_dir_all(dir);
+    }
+    result
+}
+
+// Pass input stays as in-memory UTF-8 text. Preserve non-UTF-8 PTX bytes
+// through the character mapping, then recover them before compilation.
+fn transform<T>(
+    source: Vec<u8>,
+    patch: impl FnOnce(String) -> Option<(String, T)>,
+) -> Option<(Vec<u8>, T)> {
+    match String::from_utf8(source) {
+        Ok(text) => patch(text).map(|(out, changed)| (out.into_bytes(), changed)),
+        Err(err) => {
+            let (out, changed) = patch(err.into_bytes().into_iter().map(char::from).collect())?;
+            let bytes: Option<Vec<u8>> = out.chars().map(|c| u8::try_from(c).ok()).collect();
+            Some((bytes?, changed))
+        }
+    }
+}
+
+pub(crate) fn entries(ptx: &[u8]) -> impl Iterator<Item = &str> {
+    let invalid = |c: &u8| !c.is_ascii_alphanumeric() && !b"_.$".contains(c);
+    ptx.windows(6).enumerate().filter_map(move |(i, word)| {
+        return_if!(word != b".entry", None);
+        let tail = &ptx[i + 6..];
+        let s = tail.trim_ascii_start();
+        let name = s.split(invalid).next()?;
+        return_if!(
+            s.len() == tail.len() || name.first()?.is_ascii_digit(),
+            None
+        );
+        s[name.len()..].trim_ascii_start().strip_prefix(b"(")?;
+        std::str::from_utf8(name).ok()
+    })
+}
+
+fn trampoline(body: &str) -> String {
+    let code = include_str!("../trampoline_ptx.h");
+    let code = code.split_once("R\"(").unwrap().1;
+    let code = code.rsplit_once(")\";").unwrap().0;
+    let (mut out, mut seen) = (String::with_capacity(code.len() + body.len()), [false; 4]);
+    for line in code.lines().chain(body.lines()) {
+        let dup = [".version", ".target", ".address_size", "//"]
+            .iter()
+            .position(|p| line.starts_with(p))
+            .is_some_and(|i| std::mem::replace(&mut seen[i], true));
+        if !dup {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+// Map attach type + kernel target onto pass IDs: 0 = entry, 1 = retprobe, 2 = memcapture.
+pub(crate) fn select(ty: i32, kernel: &str) -> Option<usize> {
+    match (ty, kernel) {
+        (8, "__memcapture") => Some(2),
+        (8, _) => Some(0),
+        (9, _) => Some(1),
+        _ => None,
+    }
+}
+
+// Compile a standalone eBPF program into a runnable `bpf_main` PTX module with trampoline.
+pub(crate) fn direct(words: &[u64], sm: &str) -> Option<Vec<u8>> {
+    let body = ffi::compile_ptx(words, &CString::new(sm).ok()?, c"bpf_main")?;
+    let code = rewrite(trampoline(&body).into_bytes(), sm.as_bytes());
+    if debug() {
+        let _ = fs::write("/tmp/directly-run.ptx", &code);
+    }
+    Some(code)
+}
+
+// Run every registered probe pass over `input` and prepend the trampoline if modified.
+pub(crate) fn patch(probes: &Probes, mut input: String) -> Option<(String, HashSet<String>)> {
+    let mut changed = HashSet::new();
+    for p in probes.values() {
+        for k in &p.kernels {
+            let Ok(res) = ffi::run_pass(p.pass, &input, k, &p.words) else {
+                ffi::log(4, &format!("PTX pass failed for {k}"));
+                return None;
+            };
+            if let Some(out) = res {
+                changed.insert(k.clone());
+                input = out;
+            }
+        }
+    }
+    (!changed.is_empty()).then(|| (trampoline(&input), changed))
+}
+
+// Only CPU-side passes and cubin compilation run on worker threads;
+// loading modules stays on the caller's thread with its active CUDA context.
+pub(crate) fn compile(
+    probes: &Probes,
+    sources: Sources,
+    changed: &mut HashSet<String>,
+) -> Option<Vec<Vec<u8>>> {
+    let arch = arch();
+    let debug_dir = debug().then(ffi::temp).flatten();
+    let count = sources.len();
+    let (jobs, results) = (Mutex::new(sources.into_iter()), Mutex::new(BTreeMap::new()));
+    let worker = || {
+        while let Some((name, bytes)) = jobs.lock().unwrap().next() {
+            let Some((text, kernels)) = transform(bytes, |src| patch(probes, src)) else {
+                continue;
+            };
+            if let Some(dir) = &debug_dir {
+                let _ = fs::write(dir.join(format!("patched.{name}")), &text);
+            }
+            let elf = ffi::compile_cubin(&rewrite(text, arch.as_bytes()), &arch, true);
+            results.lock().unwrap().insert(name, (elf, kernels));
+        }
+    };
+    std::thread::scope(|scope| {
+        let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+        for _ in 1..count.min(cpus).min(65) {
+            if std::thread::Builder::new()
+                .spawn_scoped(scope, worker)
+                .is_err()
+            {
+                break;
+            }
+        }
+        worker();
+    });
+    results
+        .into_inner()
+        .unwrap()
+        .into_values()
+        .map(|(elf, ks)| (changed.extend(ks), elf).1)
+        .collect()
 }
 
 #[test]
@@ -63,102 +302,9 @@ fn rewrites_ptx_with_non_utf8_line_info() {
     );
 }
 
-use std::{collections::BTreeMap, env, fs, path::Path};
-pub(crate) type Sources = BTreeMap<String, Vec<u8>>;
-pub(crate) fn arch() -> String {
-    if let Some(sm) = setting("BPFTIME_SM_ARCH") {
-        return sm;
-    }
-    let sm = crate::device::compute_capability().filter(|&n| n != 0);
-    let sm = some_or_return!(sm, "sm_61".into());
-    let sm = format!("sm_{sm}");
-    env::set_var("BPFTIME_SM_ARCH", &sm);
-    sm
-}
-
-pub(crate) fn setting(key: &str) -> Option<String> {
-    env::var(key).ok().filter(|v| !v.is_empty())
-}
-
-use bpftime_host::cuobjdump;
-fn sources(dir: &Path) -> Sources {
-    cuobjdump::files(dir)
-        .filter_map(|f| Some((f.file_name().into_string().ok()?, fs::read(f.path()).ok()?)))
-        .collect()
-}
-
-pub(crate) fn debug() -> bool {
-    bpftime_runtime::log_level(false) <= 1
-}
-
-pub(crate) fn extract(bytes: &[u8]) -> Sources {
-    let dir = setting("BPFTIME_CUDA_LATE_PTX_DIR");
-    if let Some(path) = dir.as_deref().map(Path::new).filter(|p| p.is_dir()) {
-        return sources(path);
-    }
-    if bytes.is_empty()
-        || setting("BPFTIME_CUDA_DISABLE_CUOBJDUMP").is_some_and(|s| s.starts_with('1'))
-    {
-        return Sources::new();
-    }
-    let dir = some_or_return!(temp(), Sources::new());
-    let dump = || cuobjdump::extractor(|key| setting(key).map(Into::into), Path::is_file);
-    let ok = fs::write(dir.join("temp.fatbin"), bytes).is_ok()
-        && std::process::Command::new(dump())
-            .args(["--extract-ptx", "all", "temp.fatbin"])
-            .current_dir(&dir)
-            .env_remove("LD_PRELOAD")
-            .status()
-            .is_ok_and(|s| s.success());
-    let result = if ok {
-        sources(&dir)
-    } else {
-        crate::log(4, "PTX extraction failed");
-        Sources::new()
-    };
-    if !debug() {
-        let _ = fs::remove_dir_all(dir);
-    }
-    result
-}
-
-// The pass protocol uses JSON strings. For non-UTF-8 PTX, map each byte to
-// the same code point while in JSON, then recover the bytes before compilation.
-pub(crate) fn transform<T>(
-    source: Vec<u8>,
-    patch: impl FnOnce(String) -> Option<(String, T)>,
-) -> Option<(Vec<u8>, T)> {
-    match String::from_utf8(source) {
-        Ok(text) => patch(text).map(|(out, changed)| (out.into_bytes(), changed)),
-        Err(err) => {
-            let (out, changed) = patch(err.into_bytes().into_iter().map(char::from).collect())?;
-            let bytes = out
-                .chars()
-                .map(u8::try_from)
-                .collect::<Result<_, _>>()
-                .ok()?;
-            Some((bytes, changed))
-        }
-    }
-}
-
-pub(crate) fn entries(ptx: &[u8]) -> impl Iterator<Item = &str> {
-    let invalid = |c: &u8| !c.is_ascii_alphanumeric() && !b"_.$".contains(c);
-    ptx.windows(6).enumerate().filter_map(move |(i, word)| {
-        return_if!(word != b".entry", None);
-        let tail = &ptx[i + 6..];
-        let s = tail.trim_ascii_start();
-        let name = s.split(invalid).next()?;
-        return_if!(s.len() == tail.len(), None);
-        return_if!(name.first()?.is_ascii_digit(), None);
-        s[name.len()..].trim_ascii_start().strip_prefix(b"(")?;
-        std::str::from_utf8(name).ok()
-    })
-}
-
 #[test]
 fn extracted_ptx_preserves_latin1_line_info() {
-    let dir = temp().unwrap();
+    let dir = ffi::temp().unwrap();
     let input = b".file 1 \"/tmp/caf\xe9.cu\"\n.visible .entry k() {}\n";
     fs::write(dir.join("kernel.ptx"), input).unwrap();
     let mut files = sources(&dir);
@@ -168,17 +314,6 @@ fn extracted_ptx_preserves_latin1_line_info() {
     assert_eq!(entries(&body).collect::<Vec<_>>(), ["k"]);
     let (out, ()) = transform(body, |s| Some((trampoline(&s), ()))).unwrap();
     assert!(out.ends_with(input));
-}
-
-pub(crate) fn trampoline(body: &str) -> String {
-    let header = include_str!("../trampoline_ptx.h");
-    let (_, body_start) = header.split_once("R\"(").unwrap();
-    let (code, _) = body_start.rsplit_once(")\";").unwrap();
-    crate::protocol::headers(
-        code.lines().chain(body.lines()),
-        code.len() + body.len(),
-        true,
-    )
 }
 
 #[test]

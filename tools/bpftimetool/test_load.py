@@ -39,7 +39,7 @@ def run(cli, env, *args, cwd=None):
 def main():
     if len(sys.argv) != 2:
         raise SystemExit(f"Usage: {sys.argv[0]} BPFTIMETOOL")
-    cli = str(Path(sys.argv[1]).resolve())
+    cli = os.path.abspath(sys.argv[1])
     shm_name = f"bpftime_load_test_{os.getpid()}"
     shm_path = Path("/dev/shm") / shm_name
     assert not shm_path.exists(), f"refusing to reuse {shm_path}"

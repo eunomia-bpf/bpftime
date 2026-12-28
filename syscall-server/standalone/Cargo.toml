@@ -12,7 +12,6 @@ test = false
 doctest = false
 
 [dependencies]
-bpftime_perf_event = { path = "../../attach/perf_event_attach_impl" }
 bpftime_runtime = { path = "../../runtime", features = ["std"] }
 
 [lints]

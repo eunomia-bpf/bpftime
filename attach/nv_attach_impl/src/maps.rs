@@ -1,197 +1,93 @@
 #![allow(unsafe_code)]
-//! The runtime reserves and locks the slab. Only offsets into that slab and
-//! CUDA IPC export bytes survive a reopen at a different virtual address.
-use crate::{
-    device::{self, Handle},
-    kernel::{Array, Op},
-    mailbox, Addr,
-};
-use bpftime_attach_common::sys::{EEXIST, EINVAL, ENOENT, ENOMEM, ENOSPC, EOPNOTSUPP as ENOTSUP};
-use bpftime_runtime::{return_if, some_or_return};
-use std::{
-    ptr::{self, null_mut},
-    sync::atomic::{fence, AtomicBool, AtomicU64, Ordering::*},
-};
-use Op::*;
-use Storage::{Kernel, Regular};
+//! Unified GPU map descriptor, CRUD dispatch, and ring buffer draining for all
+//! 7 GPU map kinds (including kernel-shared arrays). The runtime reserves and
+//! locks the slab; only offsets and CUDA IPC bytes survive a reopen.
+use crate::device::{self, Handle};
+use crate::mailbox;
+use bpftime_runtime::linux::{EEXIST, EINVAL, ENOENT, ENOMEM, EOPNOTSUPP as ENOTSUP};
+use bpftime_runtime::*;
+use std::slice::{from_raw_parts, from_raw_parts_mut};
+use std::sync::atomic::{fence, AtomicU32, AtomicU64, AtomicU8, Ordering::*};
 
 pub(super) type Data = *mut u8;
-pub(super) type Key = *const u8;
+
 const KERNEL: u32 = bpftime_runtime::GPU_KERNEL_SHARED_ARRAY_MAP as u32;
-const EBADF: i32 = -9;
 const HASH: u32 = 1501;
-const PER_THREAD: u32 = 1502;
+pub(super) const PER_THREAD: u32 = 1502;
 const DEVICE: u32 = 1503;
 const PER_THREAD_HOST: u32 = 1512;
 const HOST: u32 = 1513;
 const RING: u32 = 1527;
+const EBADF: i32 = -9;
 const E2BIG: i32 = -7;
-const HEADER: usize = 24; // head, tail, dirty and padding
-
-use bpftime_runtime::{
-    bpftime_map_storage, bpftime_mode, clock, config_ptr, handler_fields, hash_bytes,
-    hash_next_prime, map_is_gpu, map_type, state_mapping, with_map_lock, MapAttr,
-};
+const EBAD: i64 = EBADF as i64;
+const EINV: i64 = -EINVAL as i64;
+// head, tail, dirty flag, and padding.
+const HEADER: usize = 24;
 
 // Keep each thread's atomic header aligned, matching the device writer.
 fn ring_thread_bytes(stride: usize, entries: usize) -> Option<usize> {
-    stride
-        .checked_mul(entries)?
-        .checked_add(HEADER)?
-        .checked_next_multiple_of(8)
+    let n = stride.checked_mul(entries)?.checked_add(HEADER)?;
+    n.checked_next_multiple_of(8)
 }
 
 #[repr(C)]
+#[derive(Default)]
+// Single descriptor layout shared by all 7 GPU map kinds (including kernel-shared arrays).
+// Only offsets and CUDA IPC export bytes survive a reopen at a different virtual address.
 pub(crate) struct Map {
-    kind: u32,
-    creator: i32,
+    pub(super) kind: u32,
     pub(super) token: u64,
     pub(super) slot: usize,
     pub(super) entries: usize,
     threads: usize,
     pub(super) stride: usize,
     key_size: usize,
-    buckets: usize,
     pub(super) handle: Handle,
-    retired: AtomicBool,
+    retired: AtomicU8,
+    pub(super) id: u32,
+}
+
+// Validate alignment and mapped extent before borrowing `Map`.
+fn split_map(storage: &[AtomicU8]) -> Option<(&Map, &[AtomicU8])> {
+    let ptr = storage.as_ptr().cast::<Map>();
+    (storage.len() >= size_of::<Map>() && ptr.is_aligned())
+        .then(|| (unsafe { &*ptr }, &storage[size_of::<Map>()..]))
 }
 
 impl Map {
-    pub(crate) fn device_address(&self, imported: bool) -> u64 {
-        self.view(imported, |v| v.base).unwrap_or(0)
-    }
-
-    pub(crate) fn per_thread(&self) -> bool {
-        self.kind == PER_THREAD
-    }
-
     fn device(&self) -> bool {
-        matches!(self.kind, HASH | PER_THREAD | DEVICE)
+        matches!(self.kind, PER_THREAD | DEVICE)
     }
-
+    // Check the full allocation even when only a scratch value lives in SHM.
     fn bytes(&self) -> Option<usize> {
-        // Check the full allocation even when only a scratch value is in SHM.
         let total = self.stride.checked_mul(self.entries)?;
         match self.kind {
+            KERNEL if self.id != 0 => Some(self.stride),
             RING => ring_thread_bytes(self.stride, self.entries)?.checked_mul(self.threads),
-            HASH => self
-                .stride
-                .checked_add(self.buckets.checked_mul(self.width())?),
             DEVICE | PER_THREAD => Some(self.stride),
             _ => Some(total),
         }
     }
-
-    fn width(&self) -> usize {
-        4 + self.key_size
-    }
-
-    fn view<T>(&self, imported: bool, f: impl FnOnce(&device::View) -> T) -> Option<T> {
-        if !self.retired.load(Acquire) {
-            let result = device::with_view(self, imported, f);
-            return_if!(!self.retired.load(Acquire), result);
+    pub(crate) fn view<T>(&self, imported: bool, f: impl FnOnce(&device::View) -> T) -> Option<T> {
+        if self.retired.load(Acquire) == 0 {
+            let res = device::with_view(self, imported, f);
+            return_if!(self.retired.load(Acquire) == 0, res);
         }
         device::release(self.slot, self.token);
         None
     }
-
-    // The caller holds the slab lock. The key can refer to the scratch value,
-    // so borrow only the disjoint bucket region, never the whole slab.
-    // Both borrows must end before unlocking or releasing the caller's key.
-    unsafe fn buckets<'a>(&self, data: Data, key: Key) -> (&'a mut [u8], Option<&'a [u8]>) {
-        let bytes = self.width() * self.buckets;
-        unsafe {
-            let table = std::slice::from_raw_parts_mut(data.add(self.stride), bytes);
-            let key = (!key.is_null()).then(|| std::slice::from_raw_parts(key, self.key_size));
-            (table, key)
-        }
-    }
-
-    // Only the hash table follows the scratch value. Buckets can be unaligned.
-    fn index(&self, table: &[u8], key: &[u8], insert: bool) -> Result<usize, i32> {
-        return_if!(self.buckets == 0, Err(-ENOENT));
-        let first = hash_bytes(key) as usize % self.buckets;
-        let buckets = table.chunks_exact(self.width()).enumerate();
-        for (i, b) in buckets.clone().skip(first).chain(buckets.take(first)) {
-            return_if!(b[0] == 0 && !insert, Err(-ENOENT));
-            return_if!(b[0] == 0 || &b[4..] == key, Ok(i));
-        }
-        Err(if insert { -ENOSPC } else { -ENOENT })
-    }
-
-    unsafe fn access(id: i32, key: Key, op: Op) -> Result<Data, i32> {
-        let storage = unsafe { live(id, None) }.ok_or(EBADF)?;
-        with_map_lock(id, 0, |lock| {
-            let _guard = lock.acquire()?;
-            return_if!(key.is_null() && !matches!(op, Next(_)), Err(-EINVAL));
-            return_if!(matches!(op, Update(v, _) if v.is_null()), Err(-EINVAL));
-            let index = || unsafe { key.cast::<u32>().read_unaligned() };
-            let (m, data) = match (storage, &op) {
-                (Kernel(a, _), Next(out)) => {
-                    return unsafe { Op::next(key, *out, a.count as usize) }
-                }
-                (Kernel(a, data), _) => return unsafe { a.access(data, index(), op) },
-                (Regular(m, data), _) => (m, data),
-            };
-            let write = matches!(op, Update(..));
-            return_if!(m.kind == RING, Err(-ENOTSUP));
-            let invalid = matches!(op, Update(_, flags) if flags as u32 > 2);
-            return_if!(invalid, Err(-EINVAL));
-            let (i, bucket) = if m.kind == HASH {
-                let (table, key) = unsafe { m.buckets(data, key) };
-                let found = key.ok_or(-ENOENT).and_then(|k| m.index(table, k, write));
-                if let Next(out) = op {
-                    return_if!(out.is_null(), Err(-EINVAL));
-                    let first = found.map_or(0, |i| i + 1);
-                    let mut iter = table.chunks_exact(m.width()).skip(first);
-                    let b = iter.find(|b| b[0] != 0).ok_or(-ENOENT)?;
-                    unsafe { ptr::copy(b[4..].as_ptr(), out, m.key_size) };
-                    return Ok(out);
-                }
-                let i = found?;
-                let b = &mut table[i * m.width()..][..m.width()];
-                if matches!(op, Delete) {
-                    b[0] = 0;
-                    return Ok(data);
-                }
-                (i, write.then_some((b, key.ok_or(-EINVAL)?)))
-            } else {
-                if let Next(out) = op {
-                    return unsafe { Op::next(key, out, m.entries) };
-                }
-                return_if!(matches!(op, Delete), Err(-EINVAL));
-                (index() as usize, None)
-            };
-            return_if!(i >= m.entries, Err(if write { E2BIG } else { -ENOENT }));
-            return_if!(matches!(op, Update(_, 1)), Err(-EEXIST));
-            let off = i * m.stride;
-            if !m.device() {
-                let p = unsafe { op.direct(data.wrapping_add(off), m.stride) };
-                fence(if write { Release } else { Acquire });
-                return Ok(p);
-            }
-            let imported = bpftime_mode() == 1;
-            let host = match op {
-                Update(value, _) => value.cast_mut(),
-                _ => data,
-            };
-            match m.view(imported, |v| unsafe { v.transfer(m, off, host, write) }) {
-                Some(true) => (),
-                None if !imported || m.per_thread() => return Err(-ENOMEM),
-                _ => return Err(-EINVAL),
-            }
-            // Publish a hash key only after the device copy succeeds.
-            if let Some((b, key)) = bucket {
-                b[4..].copy_from_slice(key);
-                b[0] = 1;
-            }
-            Ok(data)
-        })
-        .ok_or(EBADF)?
+    fn next_idx(&self, cur: Option<usize>) -> Result<u32, i32> {
+        return_if!(self.key_size < 4, Err(-EINVAL));
+        let next = cur
+            .filter(|&idx| idx < self.entries)
+            .map_or(0, |idx| idx + 1);
+        return_if!(next != 0 && next == self.entries, Err(-ENOENT));
+        Ok(next as u32)
     }
 }
 
-// Matches the device constant array, including both padding regions.
+// Matches the CUDA constant memory `map_info[1024]` ABI including both padding regions.
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
 pub(crate) struct Info {
@@ -205,241 +101,203 @@ pub(crate) struct Info {
     threads: u64,
 }
 const _: () = assert!(size_of::<Info>() * 1024 == 40960);
-// The runtime lends the unpublished slot for synchronous reservation retries.
-pub(crate) unsafe fn create(id: i32, a: &MapAttr, reserve: &mut dyn FnMut(usize) -> Data) -> i32 {
-    return_if!(id as usize >= device::SLOTS, EBADF);
-    let kind = a.ty as u32;
-    let creator = std::process::id() as i32;
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let token = (1 << 63) | ((clock(1) << 18) ^ (SEQ.fetch_add(1, Relaxed) << 2));
-    let entries = a.max_ents as usize;
-    let size = a.value_size as usize;
-    if !matches!(kind, HOST | PER_THREAD_HOST) {
-        device::map_context()
-    }
-    if kind == KERNEL {
-        let external = a.kernel_bpf_map_id != 0;
-        let len = if external { size } else { size * entries };
-        return_if!(len > isize::MAX as usize - size_of::<Array>(), E2BIG);
-        let p = reserve(size_of::<Array>() + len).cast::<Array>();
-        return_if!(p.is_null(), -ENOMEM);
-        unsafe {
-            p.write(Array {
-                kind,
-                creator,
-                offset: size_of::<Array>() - 8,
-                size: a.value_size,
-                count: a.max_ents,
-                slot: id as u32,
-                id: a.kernel_bpf_map_id,
-                external,
-                token,
-            })
-        };
-        return 0;
-    }
-    let cfg = unsafe { &*config_ptr() };
-    let threads = match kind {
-        HOST | DEVICE | HASH => 1,
-        PER_THREAD | RING if cfg.has_map_gpu_thread_count => cfg.map_gpu_thread_count,
-        PER_THREAD_HOST | PER_THREAD | RING => a.gpu_thread_count,
-        _ => return -ENOTSUP,
-    }
-    .max(1) as usize;
-    let stride = if kind == RING {
-        size.checked_add(8)
-    } else {
-        size.checked_mul(threads)
-    };
-    let mut map = Map {
-        slot: id as usize,
-        kind,
-        creator,
-        token,
-        entries,
-        key_size: a.key_size as usize,
-        threads,
-        stride: some_or_return!(stride, E2BIG),
-        buckets: if kind == HASH {
-            hash_next_prime(entries)
-        } else {
-            0
-        },
-        handle: Handle([0; 64]),
-        retired: AtomicBool::new(false),
-    };
-    loop {
-        let bytes = map
-            .bytes()
-            .and_then(|n| n.checked_add(size_of::<Map>()))
-            .filter(|&n| n <= isize::MAX as usize);
-        let p = bytes.map_or(null_mut(), &mut *reserve).cast::<Map>();
-        if !p.is_null() {
-            return_if!(map.device() && !device::allocate(&mut map), -ENOMEM);
-            unsafe { p.write(map) };
-            return 0;
-        }
-        if kind != RING || map.threads == 1 {
-            return if bytes.is_none() { E2BIG } else { -ENOMEM };
-        }
-        map.threads /= 2;
+
+// Indexed map kinds read 4-byte integer keys; reject undersized keys and kernel overflow upfront.
+fn check_create(id: i32, attr: &MapAttr) -> Result<(u32, usize, usize), i32> {
+    return_if!(id as usize >= device::SLOTS, Err(EBADF));
+    let (k, n, sz) = (
+        attr.ty as u32,
+        attr.max_ents as usize,
+        attr.value_size as usize,
+    );
+    let short = !matches!(k, HASH | RING) && attr.key_size < 4;
+    return_if!(short, Err(-EINVAL));
+    let max = isize::MAX as usize - size_of::<Map>();
+    let ovf = k == KERNEL && attr.kernel_bpf_map_id == 0;
+    let big = ovf && sz.checked_mul(n).is_none_or(|b| b > max);
+    return_if!(big, Err(E2BIG));
+    Ok((k, n, sz))
+}
+
+// Runtime lends the unpublished slot for synchronous reservation retries.
+// Ring buffers halve thread count until the slab fits or reaches 1.
+pub(crate) struct GpuMaps;
+pub(crate) static BACKEND: GpuMaps = GpuMaps;
+
+pub(crate) fn atomic_write(slot: &[AtomicU8], src: Option<&[u8]>) {
+    for (pos, dst) in slot.iter().enumerate() {
+        dst.store(src.map_or(0, |buf| buf[pos]), Relaxed);
     }
 }
 
+impl MapBackend for GpuMaps {
+    fn create<'a>(&self, id: i32, attr: &MapAttr, alloc: &mut Alloc<'a>) -> i32 {
+        let (kind, entries, size) = status!(check_create(id, attr));
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let token = (1 << 63) | ((clock(1) << 18) ^ (SEQ.fetch_add(1, Relaxed) << 2));
+        if !matches!(kind, HOST | PER_THREAD_HOST) {
+            device::map_context();
+        }
+        let cfg = unsafe { &*config_ptr() };
+        let threads = match kind {
+            HOST | DEVICE | KERNEL => 1,
+            PER_THREAD | RING if cfg.has_map_gpu_thread_count => cfg.map_gpu_thread_count,
+            PER_THREAD_HOST | PER_THREAD | RING => attr.gpu_thread_count,
+            _ => return -ENOTSUP,
+        }
+        .max(1) as usize;
+        let stride = [size.checked_mul(threads), size.checked_add(8)][usize::from(kind == RING)];
+        let stride = some_or_return!(stride, E2BIG);
+        let mut map = Map {
+            slot: id as usize,
+            kind,
+            token,
+            entries,
+            key_size: attr.key_size as usize,
+            threads,
+            stride,
+            id: attr.kernel_bpf_map_id * u32::from(kind == KERNEL),
+            ..Map::default()
+        };
+        loop {
+            let need = map
+                .bytes()
+                .and_then(|len| len.checked_add(size_of::<Map>()));
+            let bytes = need.filter(|&len| len <= isize::MAX as usize);
+            if let Some(buf) = bytes.and_then(&mut *alloc) {
+                let ptr = buf.as_mut_ptr().cast::<Map>();
+                return_if!(buf.len() < size_of::<Map>() || !ptr.is_aligned(), -EINVAL);
+                return_if!(map.device() && !device::allocate(&mut map), -ENOMEM);
+                return (unsafe { ptr.write(map) }, 0).1;
+            }
+            let err = if bytes.is_none() { E2BIG } else { -ENOMEM };
+            return_if!(kind != RING || map.threads == 1, err);
+            map.threads /= 2;
+        }
+    }
+    // Only the final release reaches here; importers close hash views without retiring the creator.
+    fn destroy(&self, map_ref: MapRef<'_>) {
+        split_map(map_ref.storage).map_or((), |(map, _)| release(map, true))
+    }
+    fn sizes(&self, map_ref: MapRef<'_>, key: u32, value: u32) -> (usize, usize) {
+        let Some((map, _)) = split_map(map_ref.storage) else {
+            return (key as usize, value as usize);
+        };
+        let val = [map.stride, value as usize][usize::from(map.kind == RING)];
+        (map.key_size, val)
+    }
+    // Execute one locked CRUD operation using validated Rust slices (zero raw pointer derefs).
+    fn access<'a>(&self, map_ref: MapRef<'a>, key: Option<&[u8]>, op: MapOp<'_>) -> MapResult<'a> {
+        let (map, tail) = split_map(map_ref.storage).ok_or(EBAD)?;
+        let len = map.bytes().filter(|&sz| sz <= tail.len()).ok_or(EBAD)?;
+        return_if!(map.kind != map_ref.ty as u32, Err(EBAD));
+        with_map_lock(map_ref.fd, 0, |lock| -> MapResult<'a> {
+            let _guard = lock.acquire().map_err(i64::from)?;
+            return_if!(map.kind == RING, Err(-ENOTSUP as i64));
+            let cur =
+                key.and_then(|buf| Some(u32::from_ne_bytes(*buf.first_chunk::<4>()?) as usize));
+            if let MapOp::NextKey(out) = op {
+                let next = map.next_idx(cur).map_err(i64::from)?;
+                *out.first_chunk_mut::<4>().ok_or(EINV)? = next.to_ne_bytes();
+                return Ok(&[]);
+            }
+            return_if!(map.key_size < 4, Err(EINV));
+            let valid = |src: &[u8], fl: u64| src.len() >= map.stride && fl as u32 <= 2;
+            let (write, src_val, flags) = match op {
+                MapOp::Update(Some(src), fl) if valid(src, fl) => {
+                    (true, Some(&src[..map.stride]), fl)
+                }
+                MapOp::Update(..) => return Err(EINV),
+                MapOp::Delete if map.kind != KERNEL => return Err(EINV),
+                _ => (false, None, 0),
+            };
+            let (index, ext) = (cur.ok_or(EINV)?, map.kind == KERNEL && map.id != 0);
+            let oob = if write && !ext { E2BIG } else { -ENOENT } as i64;
+            return_if!(index >= map.entries, Err(oob));
+            let scratch = &tail[..map.stride];
+            if ext {
+                return device::with_kernel(map, |kv| kv.access(scratch, index as u32, op))
+                    .map_err(i64::from)?;
+            }
+            return_if!(write && flags == 1, Err(-EEXIST as i64));
+            let off = index * map.stride;
+            if !map.device() {
+                let slot = &tail[..len][off..off + map.stride];
+                if matches!(op, MapOp::Update(..) | MapOp::Delete) {
+                    atomic_write(slot, src_val);
+                }
+                return (fence(if write { Release } else { Acquire }), Ok(slot)).1;
+            }
+            let imported = bpftime_mode() == 1;
+            let total = map.stride.checked_mul(map.entries).ok_or(EINV)?;
+            let buf = unsafe { from_raw_parts_mut(scratch.as_ptr().cast_mut().cast(), map.stride) };
+            match map.view(imported, |view| view.transfer(total, off, src_val, buf)) {
+                Some(true) => Ok(scratch),
+                None if !imported || map.kind == PER_THREAD => Err(-ENOMEM as i64),
+                _ => Err(EINV),
+            }
+        })
+        .ok_or(EBAD)?
+    }
+    // Quiesce the watcher and drop CUDA views before unmapping the shared-memory region.
+    fn before_unmap(&self) {
+        mailbox::quiesce();
+    }
+}
+
+// Mark retired before removing the view so concurrent lookups cannot resurrect it.
 pub fn release(map: &Map, retire: bool) {
-    return_if!(!map.device());
+    return_if!(!map.device() && map.kind != KERNEL);
     if retire {
-        map.retired.store(true, Release);
+        map.retired.store(1, Release);
     }
     device::release(map.slot, map.token);
 }
-type Emit = unsafe extern "C" fn(*const u8, u64, *mut ());
-unsafe fn drain(
-    data: *mut u8,
-    stride: usize,
-    entries: usize,
-    threads: usize,
-    mut emit: impl FnMut(*const u8, u64),
-) {
-    return_if!(entries == 0);
-    let Some(thread_bytes) = ring_thread_bytes(stride, entries) else {
-        return;
-    };
+
+// Each thread owns an aligned (head, tail, dirty) header followed by entries; stop at the first
+// dirty or unaligned slot.
+fn drain(map: &Map, data: &[AtomicU8], mut emit: impl FnMut(&[u8])) {
+    let payload_max = some_or_return!(map.stride.checked_sub(8).filter(|_| map.entries != 0));
+    let tbytes = some_or_return!(ring_thread_bytes(map.stride, map.entries));
+    let base = data.as_ptr().cast_mut().cast::<u8>();
     fence(Acquire);
-    for i in 0..threads {
-        let h = data.wrapping_add(i * thread_bytes);
-        // The ring layout covers each aligned pair of atomics and the dirty word.
-        let (head, tail) = unsafe {
-            let dirty = h.add(16).cast::<u32>().read_unaligned();
-            let words = h.cast::<AtomicU64>();
-            if dirty != 0 || !words.is_aligned() {
-                break;
-            }
-            (&*words, &*words.add(1))
-        };
+    for thread_idx in 0..map.threads {
+        let off = some_or_return!(thread_idx.checked_mul(tbytes));
+        return_if!(off.checked_add(tbytes).is_none_or(|end| end > data.len()));
+        let hdr = base.wrapping_add(off);
+        let words = hdr.cast::<AtomicU64>();
+        if !words.is_aligned() || unsafe { (&*hdr.add(16).cast::<AtomicU32>()).load(Acquire) } != 0
+        {
+            break;
+        }
+        let (head, tail) = unsafe { (&*words, &*words.add(1)) };
         if head.load(Acquire) != tail.load(Acquire) {
-            let index = head.fetch_add(1, SeqCst) as usize % entries;
-            let page = h.wrapping_add(HEADER + index * stride);
-            let n = unsafe { page.cast::<u64>().read_unaligned() };
-            if n <= (stride - 8) as u64 {
-                emit(page.wrapping_add(8), n)
+            let slot = head.fetch_add(1, SeqCst) as usize % map.entries;
+            let page = hdr.wrapping_add(HEADER + slot * map.stride);
+            let len = unsafe { page.cast::<u64>().read_unaligned() };
+            if len <= payload_max as u64 {
+                emit(unsafe { from_raw_parts(page.wrapping_add(8), len as usize) });
             }
         }
     }
 }
-// The first two fields are common to kernel arrays and ordinary maps. Do not
-// form a Map reference to the shorter kernel allocation.
-#[repr(C)]
-pub struct Header {
-    kind: u32,
-    creator: i32,
-}
-// Keep the writable tail derived from the original slab pointer, outside
-// the shared reference to the checked header.
-enum Storage<'a> {
-    Kernel(&'a Array, Data),
-    Regular(&'a Map, Data),
-}
-// The runtime keeps the slab live for the call and shares a lock across
-// descriptor aliases. The returned borrow must not escape that call.
-unsafe fn live<'a>(id: i32, expected: Option<u32>) -> Option<Storage<'a>> {
-    let kind = map_type(id);
-    return_if!(!map_is_gpu(kind), None);
-    return_if!(expected.is_some_and(|k| k != kind as u32), None);
-    let p = bpftime_map_storage(id);
-    let kind = kind as u32;
-    // Validate the selected header against the mapped extent.
-    let layout = match kind {
-        KERNEL => std::alloc::Layout::new::<Array>(),
-        _ => std::alloc::Layout::new::<Map>(),
-    };
-    let (base, len) = state_mapping()?;
-    let offset = p.addr().checked_sub(base.addr())?;
-    return_if!(
-        p.is_null() || !p.addr().is_multiple_of(layout.align()),
-        None
-    );
-    return_if!(layout.size() > len.checked_sub(offset)?, None);
-    // Check the common prefix before borrowing either complete layout.
-    unsafe {
-        return_if!((*p.cast::<Header>()).kind != kind, None);
-        Some(if kind == KERNEL {
-            let a = &*p.cast::<Array>();
-            Kernel(a, p.wrapping_add(8 + a.offset))
-        } else {
-            Regular(&*p.cast(), p.wrapping_add(size_of::<Map>()))
-        })
-    }
-}
-// Only the final release reaches here. Importers close hash views without
-// retiring the creator's allocation.
-pub(crate) unsafe fn destroy(data: Data) {
-    // The common prefix selects which allocation the runtime is releasing.
-    unsafe {
-        let h = &*data.cast::<Header>();
-        match h.kind {
-            KERNEL => (*data.cast::<Array>()).close(),
-            HASH => release(&*data.cast(), h.creator == std::process::id() as i32),
-            DEVICE | PER_THREAD => release(&*data.cast(), true),
-            _ => (),
-        }
-    }
-}
 
-/// # Safety
-/// Keep the map live and provide a readable key of the map's key size.
-/// Copy the borrowed result before its storage is reused or freed.
-pub unsafe extern "C" fn lookup(id: i32, key: Key, _sys: bool) -> Data {
-    unsafe { Map::access(id, key, Op::Lookup) }.unwrap_or(null_mut())
-}
-
-/// # Safety
-/// Keep the map live and provide a readable key and full value buffer,
-/// including all thread slots for per-thread maps.
-pub unsafe extern "C" fn update(id: i32, key: Key, value: Key, flags: u64, _sys: bool) -> i64 {
-    unsafe { Map::access(id, key, Op::Update(value, flags)) }.map_or_else(i64::from, |_| 0)
-}
-
-/// # Safety
-/// Keep the map live and provide a readable key of the map's key size.
-pub unsafe extern "C" fn delete(id: i32, key: Key, _sys: bool) -> i64 {
-    unsafe { Map::access(id, key, Op::Delete) }.map_or_else(i64::from, |_| 0)
-}
-
-/// # Safety
-/// Keep the map live. `key` must be null or readable for one key and `out`
-/// must be writable for one key.
-pub unsafe extern "C" fn next_key(id: i32, key: Key, out: Data, _sys: bool) -> i32 {
-    unsafe { Map::access(id, key, Next(out)) }.map_or_else(|e| e, |_| 0)
-}
-
-/// # Safety
-/// Keep the map storage for `id` mapped and live throughout the call.
-pub(crate) unsafe fn thread_count(id: i32) -> u64 {
-    match unsafe { live(id, None) } {
-        Some(Regular(m, _)) => m.threads as u64,
-        _ => 0,
-    }
-}
-
-/// # Safety
-/// Keep the ring and `ctx` live while polling. `emit` may read each record
-/// only for the duration of the callback.
-pub unsafe fn bpftime_gpu_poll_ringbuf(id: i32, ctx: Addr, emit: Emit) -> i32 {
+pub fn poll_ringbuf(id: i32, emit: impl FnMut(&[u8])) -> i32 {
     return_if!(!crate::register(), -ENOTSUP);
-    let Some(Regular(m, data)) = (unsafe { live(id, Some(RING)) }) else {
-        return EBADF;
-    };
-    let send = |p, n| unsafe { emit(p, n, ctx.cast()) };
-    unsafe { drain(data, m.stride, m.entries, m.threads, send) };
-    0
+    with_map_storage(id, |map_ref| {
+        let (map, tail) = split_map(map_ref.storage).filter(|(map, _)| map.kind == RING)?;
+        (drain(map, tail, emit), Some(0)).1
+    })
+    .flatten()
+    .unwrap_or(EBADF)
 }
 
-pub(crate) unsafe fn descriptors() -> Vec<Info> {
+// Export the 1,024-entry constant descriptor table uploaded into patched cubins.
+pub(crate) fn descriptors() -> Vec<Info> {
     let imported = bpftime_mode() == 1;
     let describe = |id| {
         let a = handler_fields(id, 1, |h| h.attr)?;
-        let mut desc = Info {
+        let mut info = Info {
             enabled: 1,
             key: a.key_size,
             size: a.value_size,
@@ -447,23 +305,24 @@ pub(crate) unsafe fn descriptors() -> Vec<Info> {
             kind: a.ty as u32,
             ..Info::default()
         };
-        if map_is_gpu(a.ty) {
-            let storage = unsafe { live(id, Some(desc.kind)) }?;
-            return_if!(imported && !unsafe { mailbox::register() }, None);
-            desc.buffer = match storage {
-                Kernel(a, data) => a.address(data),
-                Regular(m, host) => {
-                    desc.threads = m.threads as u64;
-                    match (m.device(), imported) {
-                        (true, _) => m.device_address(imported),
-                        (_, true) => device::device_pointer(host),
-                        _ => host as u64,
-                    }
+        return_if!(info.kind == HASH && imported && !mailbox::register(), None);
+        return_if!(!map_is_gpu(a.ty) || info.kind == HASH, Some(info));
+        with_map_storage(id, |map_ref| {
+            let (map, tail) =
+                split_map(map_ref.storage).filter(|(map, _)| map.kind == info.kind)?;
+            return_if!(imported && !mailbox::register(), None);
+            let host = tail.as_ptr().cast_mut().cast();
+            info.threads = map.threads as u64 * u64::from(map.kind != KERNEL);
+            info.buffer = match map.kind {
+                KERNEL if map.id != 0 => {
+                    device::with_kernel(map, |kv| kv.device_address()).unwrap_or(0)
                 }
+                _ if map.device() => map.view(imported, |view| view.base).unwrap_or(0),
+                _ if map.kind == KERNEL || imported => device::device_pointer(host),
+                _ => host as u64,
             };
-            return_if!(desc.buffer == 0, None);
-        }
-        Some(desc)
+            (info.buffer != 0).then_some(info)
+        })?
     };
     (0..1024)
         .map(|id| describe(id).unwrap_or_default())
@@ -471,65 +330,5 @@ pub(crate) unsafe fn descriptors() -> Vec<Info> {
 }
 
 #[cfg(test)]
-fn drain_values(ring: &mut [u64], stride: usize, entries: usize) -> Vec<u64> {
-    let bytes = ring_thread_bytes(stride, entries).unwrap();
-    let threads = std::mem::size_of_val(ring) / bytes;
-    let mut values = vec![];
-    // Every complete thread is backed by aligned words in this slice.
-    let data = ring.as_mut_ptr().cast();
-    unsafe {
-        drain(data, stride, entries, threads, |p, n| {
-            assert_eq!(n as usize, stride - 8);
-            values.push(match n {
-                4 => u64::from(p.cast::<u32>().read_unaligned()),
-                8 => p.cast::<u64>().read_unaligned(),
-                _ => unreachable!(),
-            });
-        });
-    }
-    values
-}
-
-#[test]
-fn ring_wrap_and_dirty_thread() {
-    let mut ring = [2, 3, 0, 8, 42, 8, 0, 0, 1, 1, 8, 27, 8, 0];
-    assert_eq!(drain_values(&mut ring, 16, 2), [42]);
-    assert_eq!((ring[0], ring[7]), (3, 0));
-}
-
-#[test]
-fn ring_drains_every_thread_with_one_four_byte_value() {
-    // Each 24-byte header and 12-byte record occupies 40 bytes with padding.
-    let mut ring = [[0, 1, 0, 4, 11], [0, 1, 0, 4, 22], [0, 1, 0, 4, 33]];
-    assert_eq!(drain_values(ring.as_flattened_mut(), 12, 1), [11, 22, 33]);
-    assert_eq!(ring.map(|thread| thread[0]), [1, 1, 1]);
-}
-
-#[cfg(not(native))]
-#[test]
-fn address_during_transfer_and_retirement() {
-    let map = Map {
-        kind: DEVICE,
-        creator: 0,
-        token: 4,
-        slot: 7,
-        entries: 1,
-        threads: 1,
-        stride: 8,
-        key_size: 4,
-        buckets: 0,
-        handle: Handle([0; 64]),
-        retired: AtomicBool::new(false),
-    };
-    device::publish_test_view(map.slot, map.token, 0x1000);
-    let address = || map.device_address(true);
-    let result = map.view(false, |v| {
-        std::thread::scope(|s| assert_eq!(s.spawn(address).join().unwrap(), 0x1000));
-        release(&map, true);
-        assert_eq!(address(), 0);
-        assert!(!device::view_released(map.slot));
-        assert_eq!(v.base, 0x1000);
-    });
-    assert_eq!(result, None);
-    assert!(device::view_released(map.slot));
-}
+#[path = "tests/maps.rs"]
+mod tests;
