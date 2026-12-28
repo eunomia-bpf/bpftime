@@ -3,14 +3,14 @@
 //! Map contracts through the runtime ABI. Each test owns its descriptor table.
 #![allow(clippy::unwrap_used)]
 extern crate std;
-use super::{dispatch::*, stack_trace, Data, Key};
+use super::{fill_stack_trace as fill, Data, Key};
+use crate::shm::hash::{lookup_row, remove_row as remove};
 use crate::{shm::segment, sys::*, tests::*, *};
 use core::{
     ffi::CStr,
     ptr::{null, null_mut},
     sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed},
 };
-use stack_trace::{fill, remove};
 use std::{
     format, process,
     sync::Mutex,
@@ -458,18 +458,18 @@ fixture! { in_shm, colliding_names_and_duplicate_lifetime, || unsafe {
 }}
 
 fixture! { in_shm, stack_collisions_reuse_and_recycling, || unsafe {
-    let bucket = |a: &[u64], n| (stack_trace::hash_frames(a) % n) as u32;
-    let check = |h: &StackTraceMap, id, a: &[u64]| {
-        let p = stack_trace::lookup(h, id);
-        assert!(!p.is_null());
-        assert_eq!(core::slice::from_raw_parts(p, a.len()), a);
+    let bucket = |a: &[u64], n| (hash_frames(a) % n) as u32;
+    let check = |slab: &StackTraceMap, id, a: &[u64]| {
+        let ptr = lookup_row(slab, id);
+        assert!(!ptr.is_null());
+        assert_eq!(core::slice::from_raw_parts(ptr, a.len()), a);
     };
     create(FD, attr(STACK_TRACE, 4, 255 * 8, 1000));
-    let h = stack_map(FD).unwrap();
+    let slab = map_slab(FD).filter(|s| s.plan.ty == STACK_TRACE).unwrap();
     for a in [&[1, 2, 3, 4, 5][..], &[1, 2, 3]] {
         let id = bucket(a, 1000);
-        assert_eq!(fill(&h, a, 0), id as i64);
-        check(&h, id, a);
+        assert_eq!(fill(&slab, a, 0), id as i64);
+        check(&slab, id, a);
         for len in [3, 5] {
             let mut b = vec![17; len];
             assert!((1..=20000).any(|v| {
@@ -478,14 +478,14 @@ fixture! { in_shm, stack_collisions_reuse_and_recycling, || unsafe {
             }));
             let cases = [(0, -EEXIST, a), (512, id.into(), a), (1024, id.into(), &b)];
             for (flags, rc, expected) in cases {
-                assert_eq!(fill(&h, &b, flags), rc);
-                check(&h, id, expected);
+                assert_eq!(fill(&slab, &b, flags), rc);
+                check(&slab, id, expected);
             }
-            assert_eq!([fill(&h, &b, 0), fill(&h, a, 1024)], [id as i64; 2]);
+            assert_eq!([fill(&slab, &b, 0), fill(&slab, a, 1024)], [id as i64; 2]);
         }
-        assert_eq!(remove(&h, id, None), 0);
-        assert!(stack_trace::lookup(&h, id).is_null());
-        assert_eq!(remove(&h, id, None), -ENOENT);
+        assert_eq!(remove(&slab, id, None), 0);
+        assert!(lookup_row(&slab, id).is_null());
+        assert_eq!(remove(&slab, id, None), -ENOENT);
     }
     bpftime_close(FD);
     create(FD, attr(STACK_TRACE, 4, 64, 128));
@@ -496,21 +496,21 @@ fixture! { in_shm, stack_collisions_reuse_and_recycling, || unsafe {
         stack
     });
     parallel(8, |i| {
-        let h = stack_map(FD).unwrap();
+        let slab = map_slab(FD).filter(|s| s.plan.ty == STACK_TRACE).unwrap();
         let a = &stacks[i as usize];
         let id = bucket(a, 128);
         for _ in 0..64 {
-            assert_eq!(fill(&h, a, 1024), id as i64);
-            check(&h, id, a);
+            assert_eq!(fill(&slab, a, 1024), id as i64);
+            check(&slab, id, a);
             let mut buf = [u64::MAX; 8];
             let out = Some(crate::sys::ShmSlice::new(buf.as_mut_ptr().cast(), 64));
-            assert_eq!(remove(&h, id, out), 0);
+            assert_eq!(remove(&slab, id, out), 0);
             assert_eq!(&buf[..4], &[a[0], a[1], a[2], 0]);
         }
     });
-    let h = stack_map(FD).unwrap();
-    assert!((0..=128).all(|i| stack_trace::lookup(&h, i).is_null()));
-    assert_eq!(remove(&h, 128, None), -ENOENT);
+    let slab = map_slab(FD).filter(|s| s.plan.ty == STACK_TRACE).unwrap();
+    assert!((0..=128).all(|i| lookup_row(&slab, i).is_null()));
+    assert_eq!(remove(&slab, 128, None), -ENOENT);
 }}
 
 #[cfg(map_fixtures)]
@@ -540,10 +540,10 @@ fixture! { in_shm, signal_load_with_live_program, || unsafe {
             parallel(2, |writer| {
                 let p = &*(shared as *const ProgState);
                 let mut result = 0;
-                let mut exec = |signal| rs_exec(p, null_mut(), 0, &mut result, signal, null());
+                let mut exec = |signal| rs_exec(p, &mut [], &mut result, signal);
                 if writer == 1 {
                     assert_eq!(exec(true), -ENOTSUP as i32);
-                    assert_eq!(rs_load(core::ptr::from_ref(p).cast_mut(), true, null()), 0);
+                    assert_eq!(bpftime_rs_load(core::ptr::from_ref(p).cast_mut(), true, null()), 0);
                     assert_eq!(exec(true), 0);
                 } else {
                     for _ in 0..1024 {
@@ -901,7 +901,9 @@ fixture! { in_shm, map_free_local_program_runs_without_shared_memory, || unsafe 
     assert_eq!(bpftime_capacity(), 0);
     assert_eq!((*bpftime_config()).vm_name, vm_name);
     program(c"map_free_local", &mut [0xb7 | (42 << 32), 0x95], |prog| {
-        let vm = init_standalone(prog);
+        let vm = (*bpftime_config()).vm_name.as_ptr();
+        bpftime_rs_prog_init(prog, vm);
+        prog.register_groups([true, true, false]);
         assert!(prog.vm.is_some());
         assert_eq!(bpftime_rs_load(prog, false, vm), 0);
         let mut result = 0;
@@ -923,14 +925,14 @@ fixture!(in_shm, no_vcpu_slots_fall_back_to_host_cpu, || {
     exec.leave();
 });
 
-type CpuProbe = unsafe extern "C" fn(u64, u64, u64, u64, u64) -> u64;
+type CpuProbe = Helper;
 type RunProbe<'a> = &'a (dyn Fn(&mut i32) -> u64 + Sync + 'a);
 fn with_cpu_probe(name: &CStr, id: u32, helper: CpuProbe, test: impl FnOnce(RunProbe<'_>)) {
     let mut code = [0x1161, (id as u64) << 32 | 0x85, 0x95];
     program(name, &mut code, |p| unsafe {
         let vm = (*bpftime_config()).vm_name.as_ptr();
         bpftime_rs_prog_init(p, vm);
-        let mut register = |index| register_helper(p, index, p.name, helper as Ptr);
+        let mut register = |index| register_helper(p, index, c"cpu_probe", helper);
         assert_eq!(register(1024), INVALID);
         assert_eq!(register(id), 0);
         assert_eq!(bpftime_rs_load(p, false, vm), 0);

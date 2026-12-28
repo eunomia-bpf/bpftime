@@ -359,7 +359,7 @@ fn missing_storage_fails_before_access() {
         .unwrap_or_else(|| unreachable!());
         let rc = empty.queue(&mut 1u8, 5, 0);
         assert_eq!(rc, Err(-sys::EINVAL));
-        assert!(stack_map(-1).is_none());
+        assert!(map::with_slab(-1, |_| ()).is_none());
         let err = if option_env!("BPFTIME_CHECK_READ") == Some("0") {
             sys::EINVAL
         } else {
@@ -409,8 +409,7 @@ fn reset_invalidates_unpublished_ticket() {
 fn array_key_and_cpu_bounds_preserve_errno() {
     let data = &mut [0u64; 4];
     let d = unsafe { sys::ShmSlice::new(data.as_mut_ptr().cast(), 32) };
-    let v = (&99u64 as *const u64).cast();
-    let key = |k: &u32| core::ptr::from_ref(k).cast();
+    let val = Some(sys::Input::Local(&99u64.to_ne_bytes()));
     let mut err = 123;
     let mut p = MapPlan {
         ty: dispatch::ARRAY_OF_MAPS,
@@ -418,32 +417,30 @@ fn array_key_and_cpu_bounds_preserve_errno() {
         entries: 2,
         ..Default::default()
     };
-    unsafe {
-        let before = host_errno();
-        assert!(p.array_lookup(d, key(&2), 0, &mut err).is_null());
-        assert_eq!(err, 123);
-        for kind in [dispatch::PROG_ARRAY, dispatch::ARRAY_OF_MAPS] {
-            p.ty = kind;
-            for cpu in [-1, 0] {
-                let empty = Default::default();
-                assert!(p.array_lookup(empty, key(&0), cpu, &mut err).is_null());
-            }
+    let before = host_errno();
+    assert!(p.lookup(d, None, 2, 0, &mut err).is_null());
+    assert_eq!(err, 123);
+    for kind in [dispatch::PROG_ARRAY, dispatch::ARRAY_OF_MAPS] {
+        p.ty = kind;
+        for cpu in [-1, 0] {
+            let empty = Default::default();
+            assert!(p.lookup(empty, None, 0, cpu, &mut err).is_null());
         }
-        p.ty = dispatch::PERCPU_ARRAY;
-        p.size = 8;
-        p.entries = 4;
-        err = 123;
-        assert!(p.array_lookup(d, key(&0), -1, &mut err).is_null());
-        assert_eq!(err, 123);
-        assert!(p.array_lookup(d, key(&0), 0, &mut err).is_null());
-        assert_eq!(err, -EINVAL as i32);
-        assert_eq!(p.update(d, key(&0), v, 0, false), -EINVAL);
-        p.ncpu = 1;
-        p.slots = 1;
-        assert_eq!(p.update(d, core::ptr::null(), v, 0, false), -sys::ENOENT);
-        assert_eq!(p.update(d, core::ptr::null(), v, 3, false), -EINVAL);
-        assert_eq!(host_errno(), before);
     }
+    p.ty = dispatch::PERCPU_ARRAY;
+    p.size = 8;
+    p.entries = 4;
+    err = 123;
+    assert!(p.lookup(d, None, 0, -1, &mut err).is_null());
+    assert_eq!(err, 123);
+    assert!(p.lookup(d, None, 0, 0, &mut err).is_null());
+    assert_eq!(err, -EINVAL as i32);
+    assert_eq!(p.update(d, Some(0), val, 0, false), -EINVAL);
+    p.ncpu = 1;
+    p.slots = 1;
+    assert_eq!(p.update(d, None, val, 0, false), -sys::ENOENT);
+    assert_eq!(p.update(d, None, val, 3, false), -EINVAL);
+    assert_eq!(host_errno(), before);
 }
 
 pub(crate) fn parallel_rounds(n: u32, rounds: u32, work: impl Fn(u32, u32) + Sync) {
@@ -503,9 +500,7 @@ unsafe fn load_tail_prog(
         let vm = (*config_ptr()).vm_name.as_ptr();
         bpftime_rs_prog_init(&mut p, vm);
         (p.fd, p.ticket) = (fd, fd_ticket(fd));
-        for h in helper_entries(1).iter().chain(helper_entries(2)) {
-            register_helper(&mut p, h.id, h.name, h.func as Ptr);
-        }
+        p.register_groups([true, true, false]);
         assert_eq!(
             bpftime_rs_load(&mut p, false, if jit { vm } else { core::ptr::null() }),
             0
@@ -516,7 +511,6 @@ unsafe fn load_tail_prog(
 
 #[test]
 fn iterative_128_hop_tail_call_fits_small_stack() {
-    use core::ptr::null;
     let modes: &[bool] = if cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
         &[false, true]
     } else {
@@ -576,17 +570,14 @@ fn iterative_128_hop_tail_call_fits_small_stack() {
                     let saved = unsafe { core::mem::replace(&mut (*t).cache, &raw mut cache) };
                     for (hops, expected) in [(32u64, 32u64), (128, 128), (129, u64::MAX)] {
                         let mut ctx = [hops, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-                        let mut out = 0u64;
-                        let rc = unsafe {
-                            rs_exec(
-                                p,
+                        let bytes = unsafe {
+                            core::slice::from_raw_parts_mut(
                                 ctx.as_mut_ptr().cast(),
                                 size_of_val(&ctx),
-                                &mut out,
-                                false,
-                                null(),
                             )
                         };
+                        let mut out = 0u64;
+                        let rc = unsafe { rs_exec(p, bytes, &mut out, false) };
                         assert_eq!(
                             (rc, out, ctx[1]),
                             (0, expected, hops),
@@ -608,7 +599,6 @@ fn iterative_128_hop_tail_call_fits_small_stack() {
 
 #[test]
 fn tail_call_error_logs_failing_target_and_keeps_preexec_fallback() {
-    use core::ptr::null;
     isolated_segment(|| {
         let pa = prog_array(120, c"pa_err");
         // Caller tries slot 0 (empty first, then OOB target); falls back to r0 = 42.
@@ -646,19 +636,10 @@ fn tail_call_error_logs_failing_target_and_keeps_preexec_fallback() {
         assert!(cfd >= 0 && bfd >= 0);
         let mut caller = unsafe { load_tail_prog(c"caller", &mut caller_code, cfd, false) };
         let mut bad = unsafe { load_tail_prog(c"bad_target", &mut bad_code, bfd, false) };
-        let mut ctx = [0u64; 10];
+        let mut ctx = [0u8; 80];
         let mut out = 0u64;
         // Pre-execution failure (empty PROG_ARRAY slot) resumes caller with r0 = 42.
-        let rc = unsafe {
-            rs_exec(
-                &caller,
-                ctx.as_mut_ptr().cast(),
-                size_of_val(&ctx),
-                &mut out,
-                false,
-                null(),
-            )
-        };
+        let rc = unsafe { rs_exec(&caller, &mut ctx, &mut out, false) };
         assert_eq!((rc, out), (0, 42));
         // Point slot 0 at bad_target; runtime fault logs against bad_target, not caller.
         let (mut key, mut val) = (0i32, bfd);
@@ -679,16 +660,7 @@ fn tail_call_error_logs_failing_target_and_keeps_preexec_fallback() {
         let mut cache: *const u8 = (&raw const bad).cast();
         let t = tls();
         let saved = unsafe { core::mem::replace(&mut (*t).cache, &raw mut cache) };
-        let rc = unsafe {
-            rs_exec(
-                &caller,
-                ctx.as_mut_ptr().cast(),
-                size_of_val(&ctx),
-                &mut out,
-                false,
-                null(),
-            )
-        };
+        let rc = unsafe { rs_exec(&caller, &mut ctx, &mut out, false) };
         unsafe { (*t).cache = saved };
         assert!(rc < 0, "expected runtime fault from target, got rc={rc}");
         assert_eq!(caller.exec_error_logged.load(Relaxed), 0);

@@ -1,14 +1,9 @@
 // SPDX-License-Identifier: MIT
 #![allow(unsafe_code)]
 //! VM register adapters. Pointers encoded in registers require verified spans.
-#[cfg(test)]
-pub(crate) use super::probe::overlaps;
-pub use super::probe::{
-    bpf_probe_read_str, bpftime_get_stack, copy_into, get_stackid, probe, probe_read_task,
-    probe_read_words, snprintf, trace_printk, valid_args,
-};
-pub(crate) use super::probe::{probe_read, probe_write_user, trace_vprintk, with_window};
-use super::{algorithms::map_fd, pair, probe::copy_padded, valid_buffer};
+use super::probe::copy_padded;
+pub use super::probe::*;
+use super::{algorithms::map_fd, pair, valid_buffer};
 use crate::*;
 use core::sync::atomic::{AtomicI32, Ordering::*};
 use map::{ringbuf::HEADER, Data, Key};
@@ -47,13 +42,9 @@ pub fn clock(id: i32) -> u64 {
     sys::os::clock(id).unwrap_or(0)
 }
 
-pub(crate) unsafe fn sample() -> Option<&'static PerfSample> {
-    unsafe { tls().as_ref()?.sample.as_ref() }
-}
-
 // Read fields of the active replay sample without escaping a lifetime.
-pub(super) fn with_sample<R>(f: impl FnOnce(&PerfSample) -> R) -> Option<R> {
-    unsafe { sample() }.map(f)
+pub(crate) fn with_sample<R>(read: impl FnOnce(&PerfSample) -> R) -> Option<R> {
+    unsafe { tls().as_ref()?.sample.as_ref() }.map(read)
 }
 
 fn sample_clock(id: i32) -> u64 {
@@ -255,12 +246,14 @@ fn map_status(rc: i64) -> u64 {
     (if err == 0 { -EINVAL } else { -err }) as u64
 }
 
-vm_helper!(pub(crate) map_lookup_elem(m, k, _, _, _) => unsafe { lookup(map_fd(m), k as Key, false) } as u64);
-vm_helper!(pub(crate) map_lookup_percpu_elem(m, k, c, _, _) => {
-    let fd = map_fd(m);
-    let slab = some_or_return!(unsafe { map_slab(fd) }, 0);
-    return_if!(c >= u64::from(slab.plan.ncpu), 0);
-    unsafe { slab.lookup(fd, k as Key, c as i32, &mut 0) as u64 }
+vm_helper!(pub(crate) map_lookup_elem(map, key, _, _, _) => {
+    unsafe { lookup(map_fd(map), key as Key, i32::MIN, &mut 0) as u64 }
+});
+vm_helper!(pub(crate) map_lookup_percpu_elem(map, key, cpu, _, _) => {
+    let fd = map_fd(map);
+    let ok = map::with_slab(fd, |slab| cpu < u64::from(slab.plan.ncpu)).unwrap_or(false);
+    return_if!(!ok, 0);
+    unsafe { lookup(fd, key as Key, cpu as i32, &mut 0) as u64 }
 });
 vm_helper!(pub(crate) map_update_elem(m, k, v, f, _) => map_status(unsafe { apply(map_fd(m), 1, k as _, v as _, f, false) }));
 vm_helper!(pub(crate) map_delete_elem(m, k, _, _, _) => map_status(unsafe { apply(map_fd(m), 2, k as _, null_mut(), 0, false) }));
@@ -275,15 +268,19 @@ vm_helper!(pub bpf_perf_event_output(_, m, _, d, sz) => {
     let (fd, data, size) = (map_fd(m), d as Key, sz as usize);
     // The BPF helper exposes only success or -1, even for detailed runtime errors.
     let result = |rc: i32| u64::from(rc < 0).wrapping_neg();
-    let slab = some_or_return!(unsafe { map_slab(fd) }, u64::MAX);
-    #[cfg(target_os = "linux")]
-    if slab.plan.ty == 1004 {
-        let payload = if size == 0 { &[] } else { unsafe { core::slice::from_raw_parts(data, size) } };
-        return result(shared_perf_event_output(fd, payload));
-    }
-    let slots = some_or_return!(slab.descriptors(map::dispatch::PERF_EVENT_ARRAY), u64::MAX);
-    let event = some_or_return!(slots.get(bpftime_get_perf_output_cpu() as usize), u64::MAX).load(Acquire);
-    result(unsafe { bpftime_perf_event_output(event, data, size) })
+    map::with_slab(fd, |slab| {
+        #[cfg(target_os = "linux")]
+        if slab.plan.ty == 1004 {
+            let buf = (size != 0).then(|| unsafe { core::slice::from_raw_parts(data, size) });
+            let out = |imp: &dyn MapBackend| imp.output(slab.bytes().0, buf.unwrap_or(&[]));
+            return result(map::backend(false).map_or(-sys::ENOTSUP as i32, out));
+        }
+        let slots = some_or_return!(slab.descriptors(map::dispatch::PERF_EVENT_ARRAY), u64::MAX);
+        let cpu = bpftime_get_perf_output_cpu() as usize;
+        let event = some_or_return!(slots.get(cpu), u64::MAX).load(Acquire);
+        result(unsafe { bpftime_perf_event_output(event, data, size) })
+    })
+    .unwrap_or(u64::MAX)
 });
 
 fn reserve(rb: u64, sz: u64) -> Result<Data, i64> {

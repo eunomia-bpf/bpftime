@@ -29,22 +29,15 @@ pub enum Callback {
     Fn(fn(usize, &mut [u8]) -> Result<u64, i32>, usize),
 }
 impl Callback {
+    /// Invoke the callback with a safe slice of padding-free integer registers.
     #[inline]
     pub fn call<T: Plain>(&self, data: &mut [T]) -> Result<u64, i32> {
         let len = size_of_val(data);
         // SAFETY: `Plain` is implemented only for padding-free primitive integer types.
-        let bytes: &mut [u8] =
-            unsafe { core::slice::from_raw_parts_mut(data.as_mut_ptr().cast(), len) };
+        let bytes = unsafe { core::slice::from_raw_parts_mut(data.as_mut_ptr().cast(), len) };
         match *self {
-            Self::Link(fd, t) => {
-                let p = if len == 0 {
-                    null_mut()
-                } else {
-                    bytes.as_mut_ptr().cast()
-                };
-                owner::run_link(fd, t, p, len)
-            }
-            Self::Fn(f, ctx) => f(ctx, bytes),
+            Self::Link(fd, ticket) => owner::run_link(fd, ticket, bytes),
+            Self::Fn(func, ctx) => func(ctx, bytes),
         }
     }
 }
@@ -237,21 +230,22 @@ impl<T: Default> Points<T> {
         let last = calls.members().last().map(|(_, m)| m);
         let (rc, kept) = if last.is_none() && calls.active.busy() {
             (BUSY, false)
-        } else if calls.members().any(|(_, m)| m.2 == ty) {
+        } else if calls.members().any(|(_, member)| member.2 == ty) {
             (0, false)
         } else {
-            node.with(|st| arm(st, calls, last.map(|m| m.2)))
+            node.with(|st| arm(st, calls, last.map(|member| member.2)))
         };
         match (existing, rc >= 0 || kept) {
             (None, true) => node.next.set(self.first.replace(ptr.as_ptr())),
             (None, false) => unsafe { discard(ptr.as_ptr()) },
             _ => {}
         }
-        return_if!(rc < 0, {
+        if rc < 0 {
             unsafe { discard(mem) };
-            Err(rc)
-        });
-        last.map_or(&calls.head, |m| &m.0).store(mem, Release);
+            return Err(rc);
+        }
+        last.map_or(&calls.head, |member| &member.0)
+            .store(mem, Release);
         self.serial.set(id);
         Ok(id)
     }
@@ -262,8 +256,8 @@ impl<T: Default> Points<T> {
         disarm: impl FnOnce(&mut T, i32, bool) -> i32,
     ) -> i32 {
         let hit = self.targets().find_map(|node| {
-            let entry = node.calls.members().find(|(_, m)| m.1 == id)?;
-            Some((node, entry.0, entry.1))
+            let found = node.calls.members().find(|(_, mem)| mem.1 == id)?;
+            Some((node, found.0, found.1))
         });
         let (node, slot, mem) = some_or_return!(hit, MISSING);
         let calls = &node.calls;
@@ -273,14 +267,15 @@ impl<T: Default> Points<T> {
         let ptr = slot.swap(mem.0.load(Relaxed), SeqCst);
         let rc = if calls.active.busy() {
             BUSY
-        } else if calls.members().any(|(_, o)| o.2 == mem.2) {
+        } else if calls.members().any(|(_, other)| other.2 == mem.2) {
             0
         } else {
             node.with(|st| disarm(st, mem.2, calls.head.load(Relaxed).is_null()))
         };
-        match rc < 0 {
-            true => slot.store(ptr, Release),
-            false => unsafe { discard(ptr) },
+        if rc < 0 {
+            slot.store(ptr, Release);
+        } else {
+            unsafe { discard(ptr) };
         }
         rc
     }
@@ -354,36 +349,33 @@ pub(crate) extern "C" fn parent_fork() {
         CTX.writer.0.store(0, Release);
     }
 }
-/// # Safety
 /// Registered with `pthread_atfork` and invoked only in the child immediately after `fork`.
-pub(crate) unsafe extern "C" fn after_fork() {
-    let (locked, single) = thread().map(|t| t.fork.get()).unwrap_or_default();
+pub(crate) extern "C" fn after_fork() {
+    let (locked, single) = thread().map(|local| local.fork.get()).unwrap_or_default();
     parent_fork();
     unsafe { sys::task::reset_identity() };
     let reset = CTX.reset_stacks.load(Acquire);
     if !reset.is_null() {
-        unsafe { core::mem::transmute::<*mut (), fn()>(reset)() };
+        unsafe { core::mem::transmute::<Ptr, fn()>(reset.cast())() };
     }
     let preload = cfg!(target_os = "linux") && bpftime_mode() == 1 && !context().is_null();
     if !locked || preload {
-        if locked
-            && ACTIVE_PRELOAD_PID.swap(0, AcqRel) != 0
-            && single
-            && bpftime_global_shm_is_initialized()
-            && bpftime_agent_pid(local_pid(), true)
-        {
+        let keep = locked && single && ACTIVE_PRELOAD_PID.swap(0, AcqRel) != 0;
+        if keep && bpftime_global_shm_is_initialized() && bpftime_agent_pid(local_pid(), true) {
             ACTIVE_PRELOAD_PID.store(local_pid(), Release);
         } else {
             // Never traverse a partially published target or owner table.
             CTX.frozen.store(true, Release);
-            let _ = [&CTX.users, &CTX.len, &CTX.count].map(|a| a.store(0, Release));
+            [&CTX.users, &CTX.len, &CTX.count]
+                .iter()
+                .for_each(|atom| atom.store(0, Release));
             bind_log_ring(null_mut());
             shm::session::INITIALIZED.store(false, Release);
             unsafe { segment::close_session() };
         }
     }
     // Re-pin each surviving frame, including nested leases on the same count.
-    let mut cur = thread().map_or(null_mut(), |t| t.leases.load(Acquire));
+    let mut cur = thread().map_or(Ptr::default(), |local| local.leases.load(Acquire));
     while let Some(LeaseFrame(cnt, prev, _)) = unsafe { cur.cast::<LeaseFrame>().as_ref() } {
         cnt.pin();
         cur = *prev;
