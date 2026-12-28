@@ -28,7 +28,10 @@ pub fn tp() -> u64 {
 
 pub(crate) const SIZE: usize = 65536;
 // Callers also load register words directly at stack + 4096.
-pub static ZERO_STACK: [u64; SIZE / 8] = [0; SIZE / 8];
+#[repr(align(65536))]
+struct Stack([u64; SIZE / 8]);
+static STACK: Stack = Stack([0; SIZE / 8]);
+pub static ZERO_STACK: &[u64; SIZE / 8] = &STACK.0;
 
 // C layout in attach_callback.h.
 record! { Callbacks { ip: usize, depth: u32, suppressed: bool, generation: u64, signal_depth: u32 } }

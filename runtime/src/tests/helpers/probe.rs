@@ -30,6 +30,7 @@ fixture! { isolated, task_probes_read_the_calling_thread, || unsafe {
             assert_eq!((task.thread.fsbase, task.thread.uw.tp_value), (tp, tp));
             assert_eq!(task.group_leader, address as usize);
             assert_eq!(task.stack, crate::ZERO_STACK.as_ptr() as usize);
+            assert_eq!(task.stack % crate::tests::getpagesize() as usize, 0);
         }
     };
     // Fill the entire table with live claims, then force every worker

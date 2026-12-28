@@ -188,7 +188,8 @@ external CO-RE offsets can exceed the 96-byte task. With built-in BTF on
 Linux x86-64 and AArch64, they return the calling slot’s `TaskStruct`.
 Direct loads and helper 113 see the same thread or replay
 sample, including the thread pointer. The stack points to a shared read-only
-64 KiB `ZERO_STACK`. [Instruction windows](src/helper/mod.rs) encode the
+64 KiB `ZERO_STACK`, aligned to 64 KiB for page-aligned stack discovery on
+4 KiB, 16 KiB and 64 KiB hosts. [Instruction windows](src/helper/mod.rs) encode the
 fixed thread-pointer offsets. Task iterators fill the same layout from procfs.
 
 ### Asynchronous logging
