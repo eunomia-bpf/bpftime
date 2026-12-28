@@ -31,7 +31,7 @@ any certificates. Lake needs no network dependencies.
   The audit finds 23/23 emitted functions, including closure bodies, directly
   in theorem statements. All 47 named definitions, including constants,
   match helpers and dictionaries, are reachable from those statements.
-* **Control flow.** `flow.py` lowers all 2,198 local bodies (20,922 blocks)
+* **Control flow.** `flow.py` lowers all 2,229 local bodies (21,248 blocks)
   including closures, cleanup paths and initializers. Each successor set must
   match the targets in the printed terminator. The operation strings
   retain the disassembly apart from storage markers, fake reads,
@@ -45,7 +45,7 @@ any certificates. Lake needs no network dependencies.
   ordering obligations, 89 exclusion obligations and 331 operand equalities.
   `link_encoding` in `Exports.lean` checks seven operand equalities.
   `Retry.lean` adds two ordering obligations for owner death.
-* **Audit.** The build checks 5,470 declarations. It rejects axiom and
+* **Audit.** The build checks 5,534 declarations. It rejects axiom and
   opaque declarations in the imported proof modules and permits only
   `propext`, `Classical.choice` and `Quot.sound` as axiom dependencies.
   There are 58 named theorems in `Verification/` and five in `Flow.lean`.

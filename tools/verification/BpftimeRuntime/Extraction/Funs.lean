@@ -225,7 +225,7 @@ def shm.ring.HEADER : Std.Usize := 8
 def sys.abi.E2BIG : Std.I64 := 7
 
 /-- [bpftime_runtime::sys::align_up]:
-    Source: 'runtime/src/sys/mod.rs', lines 61:0-63:1
+    Source: 'runtime/src/sys/mod.rs', lines 60:0-62:1
     Visibility: public -/
 def sys.align_up
   (n : Std.Usize) (align : Std.Usize) : RustM (Option Std.Usize) := do

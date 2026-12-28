@@ -14,7 +14,7 @@ inductive core.sync.atomic.Ordering where
 | SeqCst : core.sync.atomic.Ordering
 
 /-- [bpftime_runtime::map::MapAttr]
-    Source: 'runtime/src/lib.rs', lines 119:8-119:49; this code is generated from a macro invocation at: 'runtime/src/map/mod.rs', lines 57:0-61:25
+    Source: 'runtime/src/lib.rs', lines 119:8-119:49; this code is generated from a macro invocation at: 'runtime/src/map/mod.rs', lines 63:0-67:25
     Visibility: public -/
 structure map.MapAttr where
   ty : Std.I32
@@ -53,7 +53,7 @@ structure handler.table.Handler where
   attr : map.MapAttr
 
 /-- [bpftime_runtime::map::MapPlan]
-    Source: 'runtime/src/lib.rs', lines 119:8-119:49; this code is generated from a macro invocation at: 'runtime/src/map/mod.rs', lines 62:0-65:25
+    Source: 'runtime/src/lib.rs', lines 119:8-119:49; this code is generated from a macro invocation at: 'runtime/src/map/mod.rs', lines 68:0-71:25
     Visibility: public -/
 structure map.MapPlan where
   ty : Std.I32
