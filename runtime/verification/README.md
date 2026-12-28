@@ -42,7 +42,8 @@ any certificates. Lake needs no network dependencies.
   nonzero start selects a branch. `Excludes` checks the target event and
   rules out all walks from the selected start. The kernel checks the
   regions without a trace-length cutoff. `RuntimeOrder.lean` has 172
-  ordering obligations, 89 exclusion obligations and 322 operand equalities.
+  ordering obligations, 89 exclusion obligations and 331 operand equalities.
+  `link_encoding` in `Exports.lean` checks seven operand equalities.
   `Retry.lean` adds two ordering obligations for owner death.
 * **Audit.** The build checks 5,470 declarations. It rejects axiom and
   opaque declarations in the imported proof modules and permits only

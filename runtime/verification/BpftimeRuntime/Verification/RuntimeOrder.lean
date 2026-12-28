@@ -350,6 +350,7 @@ def LeaseOrder : Prop :=
   ops attach_acquire 3 = some "_0 = const false; goto bb15;" ∧
   Excludes attach_acquire 10 12 "core::sync::atomic::compare_exchange" ∧
   ops attach_acquire 10 = some "_0 = const false; goto bb15;" ∧
+  ops attach_acquire 8 = some "_17 = copy old; _18 = copy gen; _19 = copy exclusive; _16 = generation_busy(move _17, move _18, move _19) -> bb9 (unwind: bb16);" ∧
   ops attach_acquire 9 = some "if move _16 -> bb10 else -> bb11;" ∧
   ops attach_acquire 12 = some "_21 = move _22 wrap.<< const 32i32; next = move _21 | const 1u64; _27 = &(*self)._0; _28 = copy old; _29 = copy next; _30 = core::sync::atomic::Ordering::SeqCst {  }; _31 = core::sync::atomic::Ordering::Relaxed {  }; _26 = core::sync::atomic::{Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]}::compare_exchange<'32>(move _27, move _28, move _29, move _30, move _31) -> bb13 (unwind: bb16);" ∧
   Requires attach_pin 0 5 "Return" 0 "attach::acquire" ∧
@@ -399,7 +400,10 @@ def LeaseOrder : Prop :=
   ops attach_owner_run_link_call_once 41 = some "residual_63 = copy (_56 as variant ControlFlow::Break)._0; _64 = copy residual_63; _0 = impl_FromResidual_Result_for_Result::from_residual<u64, i32, i32>[{built_in impl Sized for u64}, {built_in impl Sized for i32}, {built_in impl Sized for i32}, impl_From_for_T<i32>[{built_in impl Sized for i32}]](move _64) -> bb42 (unwind: bb54);" ∧
   ops attach_owner_run_link_call_once 6 = some "_21 = copy (*_1._1); _17 = move _18 != move _21; if move _17 -> bb7 else -> bb8;" ∧
   ops attach_owner_run_link_call_once 13 = some "val_33 = copy (_26 as variant ControlFlow::Continue)._0; link = copy val_33; _36 = copy (*link).target_pid; _35 = move _36 > const 0i32; if move _35 -> bb14 else -> bb16;" ∧
+  ops attach_owner_run_link_call_once 14 = some "_37 = copy (*link).target_pid; _38 = local_pid() -> bb15 (unwind: bb54);" ∧
   ops attach_owner_run_link_call_once 15 = some "wrong_pid = move _37 != move _38; goto bb17;" ∧
+  ops attach_owner_run_link_call_once 17 = some "_44 = &(*link).bindings; _43 = unsize_cast<&'311 [(i32, u64)], 3usize>(move _44); _42 = iter<'315, (i32, u64)>[{built_in impl Sized for (i32, u64)}](move _43) -> bb18 (unwind: bb54);" ∧
+  ops attach_owner_run_link_call_once 18 = some "_41 = &two-phase-mut _42; _45 = bpftime_runtime::attach::owner::run_link::{closure}::{closure} {  }; _40 = impl_Iterator_for_Iter::all<'387, '489, (i32, u64), bpftime_runtime::attach::owner::run_link::{closure}::{closure}<'388, '389, '390, '391, '387>>[{built_in impl Sized for (i32, u64)}, {built_in impl Sized for bpftime_runtime::attach::owner::run_link::{closure}::{closure}<'388, '389, '390, '391, '387>}, {built_in impl Sized for Iter<'387, (i32, u64)>[{built_in impl Sized for (i32, u64)}]}, {impl FnMut<(&'_4 (i32, u64),)> for bpftime_runtime::attach::owner::run_link::{closure}::{closure}<'_0, '_1, '_2, '_3, '_4>}<'388, '389, '390, '391, '387>](move _41, move _45) -> bb19 (unwind: bb54);" ∧
   ops attach_owner_run_link_Closure_call_mut 0 = some "_3 = noretag move tupled_args._0; id = copy (*_3)._0; tk = copy (*_3)._1; _6 = copy tk; _8 = copy id; _7 = fd_ticket(move _8) -> bb1 (unwind: bb2);" ∧
   ops attach_owner_run_link_Closure_call_mut 1 = some "_0 = move _6 == move _7; return;" ∧
   ops attach_owner_run_link_call_once 19 = some "stale = ~(move _40); _46 = copy wrong_pid; if move _46 -> bb21 else -> bb20;" ∧
@@ -416,7 +420,7 @@ theorem leaseOrder : LeaseOrder :=
    excludes_walk [3, 15] (by decide +kernel),
    rfl, rfl,
    excludes_walk [10, 15] (by decide +kernel),
-   rfl, rfl, rfl,
+   rfl, rfl, rfl, rfl,
    requires_of_cut [0] [1, 2] (by decide +kernel),
    requires_of_cut [0, 1, 2, 3, 5, 6] [1, 3] (by decide +kernel),
    requires_of_cut [3, 4, 6] [4] (by decide +kernel),
@@ -450,6 +454,7 @@ theorem leaseOrder : LeaseOrder :=
    excludes_walk [21, 43, 47, 51, 52] (by decide +kernel),
    excludes_walk [41, 42, 43, 47, 51, 52, 54] (by decide +kernel),
    rfl, rfl,
+   rfl, rfl, rfl,
    rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl,
    requires_of_cut [0] [] (by decide +kernel)⟩
 
@@ -470,6 +475,11 @@ def TeardownOrder : Prop :=
   Excludes attach_attach 62 66 "core::sync::atomic::store" ∧
   ops attach_attach 61 = some "_93 = copy rc; _92 = move _93 < const 0i32; if move _92 -> bb62 else -> bb65;" ∧
   ops attach_attach 62 = some "_95 = copy mem; _94 = bpftime_runtime::attach::discard<Member>[{built_in impl Sized for Member}](move _95) -> bb63 (unwind: bb84);" ∧
+  ops attach_busy 1 = some "_7 = copy word; _6 = cast<u32>(move _7); _5 = move _6 != const 0u32; if move _5 -> bb2 else -> bb5;" ∧
+  ops attach_busy 2 = some "_10 = copy word; _11 = cast<u32>(const 32i32); _12 = move _11 < const 64u32; assert assert(move _12 == true) (overflow) -> bb3 (unwind: bb7);" ∧
+  ops attach_busy 3 = some "_9 = move _10 wrap.>> const 32i32; _8 = cast<u32>(move _9); _15 = &PROCESS; _14 = &(*_15).fork_gen; _16 = core::sync::atomic::Ordering::Relaxed {  }; _13 = core::sync::atomic::{Atomic<u32>[{built_in impl Sized for u32}, impl_AtomicPrimitive_for_u32]}::load<'16>(move _14, move _16) -> bb4 (unwind: bb7);" ∧
+  ops attach_busy 4 = some "_0 = move _8 == move _13; goto bb6;" ∧
+  ops attach_busy 5 = some "_0 = const false; goto bb6;" ∧
   Requires attach_owner_attach 0 13 "attach::owner::prepare" 6 "attach::owner::uprobe_pid" ∧
   Requires attach_owner_attach 0 45 "core::sync::atomic::store" 40 "core::slice::get" ∧
   Requires attach_owner_attach 0 59 "attach::busy" 58 "core::sync::atomic::store" ∧
@@ -544,6 +554,7 @@ theorem teardownOrder : TeardownOrder :=
    requires_of_cut [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 64, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86] [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 48, 49, 51, 60, 61, 65] (by decide +kernel),
    excludes_walk [62, 63, 64, 76, 81, 82, 84, 85, 86] (by decide +kernel),
    rfl, rfl,
+   rfl, rfl, rfl, rfl, rfl,
    requires_of_cut [0, 1, 2, 3, 4, 5, 6, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95] [1, 2, 3, 4, 5, 6, 7, 10, 11] (by decide +kernel),
    requires_of_cut [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95] [1, 2, 3, 4, 5, 6, 7, 10, 11, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 28, 29, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44] (by decide +kernel),
    requires_of_cut [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95] [1, 2, 3, 4, 5, 6, 7, 10, 11, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 28, 29, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 52, 53, 54, 55, 57, 58] (by decide +kernel),

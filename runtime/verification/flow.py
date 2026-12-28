@@ -38,10 +38,11 @@ def terminator(term, names):
 
 
 def is_c_abi(abi):
-    return abi == "C" or (isinstance(abi, dict) and "C" in abi)
+    return abi == "C" or abi == {"C": {"unwind": False}}
 
 
 assert not is_c_abi("RustCall")
+assert not is_c_abi({"C": {"unwind": True}})
 
 
 def graphs(charon):
