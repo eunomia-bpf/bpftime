@@ -42,9 +42,9 @@ any certificates. Lake needs no network dependencies.
   nonzero start selects a branch. `Excludes` checks the target event and
   rules out all walks from the selected start. The kernel checks the
   regions without a trace-length cutoff. `RuntimeOrder.lean` has 172
-  ordering and 89 exclusion obligations plus operand equalities.
+  ordering obligations, 89 exclusion obligations and 322 operand equalities.
   `Retry.lean` adds two ordering obligations for owner death.
-* **Audit.** The build checks 5,469 declarations. It rejects axiom and
+* **Audit.** The build checks 5,470 declarations. It rejects axiom and
   opaque declarations in the imported proof modules and permits only
   `propext`, `Classical.choice` and `Quot.sound` as axiom dependencies.
   There are 58 named theorems in `Verification/` and five in `Flow.lean`.
@@ -80,7 +80,9 @@ repair can leave the OS mutex unrecoverable.
 
 `sys::lock::{wait_while, lock, init_once}` are unbounded, blocking
 process-private futex primitives. The proofs check acquisition order,
-the waiter bit on release, recursive entry and publication before wake.
+the waiter bit on release and recursive entry. After setup returns,
+`init_once` calls `compare_exchange` to publish the result, then calls
+`wake` unconditionally, even if the exchange fails.
 If setup unwinds, `init_once` leaves the busy value in place. The busy
 reset in `try_with` and TLS restoration in `run_link` cover normal return.
 The workspace uses `panic = "abort"` for development and release builds.

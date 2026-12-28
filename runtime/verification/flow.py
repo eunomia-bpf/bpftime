@@ -37,6 +37,13 @@ def terminator(term, names):
     return kind, [i for i in edges if i is not None]
 
 
+def is_c_abi(abi):
+    return abi == "C" or (isinstance(abi, dict) and "C" in abi)
+
+
+assert not is_c_abi("RustCall")
+
+
 def graphs(charon):
     raw = json.loads(Path(".lake/runtime.ullbc").read_text())
     if raw["has_errors"]:
@@ -80,7 +87,7 @@ def graphs(charon):
                     for a in meta["attr_info"]["attributes"])
         export = named or (visible and src == "runtime/src/ffi.rs")
         if export and (not visible or not named or src != "runtime/src/ffi.rs"
-                       or "C" not in f["signature"]["abi"]):
+                       or not is_c_abi(f["signature"]["abi"])):
             raise ValueError(f"invalid C export {ident} in {src}")
         code = []
         for pc, block in enumerate(f["body"]["Unstructured"]["body"]):

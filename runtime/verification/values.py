@@ -12,7 +12,15 @@ def path(item):
     return "::".join(part.get("Ident", [""])[0] for part in item["item_meta"]["name"])
 
 
-def check_binary(dest, expr):
+def check_arithmetic(dest, expr):
+    if "UnaryOp" in expr:
+        op, arg = expr["UnaryOp"]
+        if "Neg" in op:
+            [(kind, operand)] = arg.items()
+            ty = operand["Untagged"][1] if kind == "Const" else operand["ty"]
+            if ty != dest["ty"] or ty["Untagged"]["Scalar"]["Integer"].get("Signed") != "I64":
+                raise ValueError((ty, op))
+        return
     if "BinaryOp" not in expr:
         return
     op, lhs, rhs = expr["BinaryOp"]
@@ -38,7 +46,7 @@ def prepare():
             items.add(fn.get("skip_binder", fn)["kind"]["Fun"])
             return {"Scalar": "Bool"} if "skip_binder" in fn else {"Bool": False}
         if "Assign" in obj:
-            check_binary(*obj["Assign"])
+            check_arithmetic(*obj["Assign"])
         return obj
 
     raw = json.loads(llbc.read_text(), object_hook=lower)

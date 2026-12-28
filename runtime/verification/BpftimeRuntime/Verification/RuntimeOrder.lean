@@ -400,6 +400,8 @@ def LeaseOrder : Prop :=
   ops attach_owner_run_link_call_once 6 = some "_21 = copy (*_1._1); _17 = move _18 != move _21; if move _17 -> bb7 else -> bb8;" ∧
   ops attach_owner_run_link_call_once 13 = some "val_33 = copy (_26 as variant ControlFlow::Continue)._0; link = copy val_33; _36 = copy (*link).target_pid; _35 = move _36 > const 0i32; if move _35 -> bb14 else -> bb16;" ∧
   ops attach_owner_run_link_call_once 15 = some "wrong_pid = move _37 != move _38; goto bb17;" ∧
+  ops attach_owner_run_link_Closure_call_mut 0 = some "_3 = noretag move tupled_args._0; id = copy (*_3)._0; tk = copy (*_3)._1; _6 = copy tk; _8 = copy id; _7 = fd_ticket(move _8) -> bb1 (unwind: bb2);" ∧
+  ops attach_owner_run_link_Closure_call_mut 1 = some "_0 = move _6 == move _7; return;" ∧
   ops attach_owner_run_link_call_once 19 = some "stale = ~(move _40); _46 = copy wrong_pid; if move _46 -> bb21 else -> bb20;" ∧
   ops attach_owner_run_link_call_once 20 = some "_47 = copy stale; if move _47 -> bb21 else -> bb22;" ∧
   ops attach_owner_run_link_call_once 21 = some "_0 = Result::Err { _0: read MISSING }; goto bb43;" ∧
@@ -447,6 +449,7 @@ theorem leaseOrder : LeaseOrder :=
    rfl, rfl,
    excludes_walk [21, 43, 47, 51, 52] (by decide +kernel),
    excludes_walk [41, 42, 43, 47, 51, 52, 54] (by decide +kernel),
+   rfl, rfl,
    rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl,
    requires_of_cut [0] [] (by decide +kernel)⟩
 
@@ -490,6 +493,9 @@ def TeardownOrder : Prop :=
   Excludes attach_detach 21 23 "attach::discard" ∧
   ops attach_detach 21 = some "_42 = &(*slot); _43 = copy ptr; _44 = core::sync::atomic::Ordering::Release {  }; _41 = core::sync::atomic::{Atomic<*mut T>[{built_in impl Sized for *mut T}, {impl AtomicPrimitive for *mut T}<T>[TraitClause0]]}::store<'8203, Member>[{built_in impl Sized for Member}](move _42, move _43, move _44) -> bb22 (unwind: bb32);" ∧
   ops attach_detach 11 = some "if move _27 -> bb12 else -> bb13;" ∧
+  ops sys_abi_EBUSY 0 = some "_0 = const 16i64; return;" ∧
+  ops attach_BUSY 0 = some "_2 = read bpftime_runtime::sys::abi::EBUSY == const -9223372036854775808i64; assert assert(move _2 == false) (overflow_neg) -> bb1 (unwind: bb2);" ∧
+  ops attach_BUSY 1 = some "_1 = wrap.-(read bpftime_runtime::sys::abi::EBUSY); _0 = cast<i32>(move _1); return;" ∧
   ops attach_detach 12 = some "rc = read bpftime_runtime::attach::BUSY; goto bb20;" ∧
   ops attach_detach 20 = some "_40 = copy rc; _39 = move _40 < const 0i32; if move _39 -> bb21 else -> bb23;" ∧
   Requires attach_detach 0 21 "core::sync::atomic::store" 9 "core::sync::atomic::swap" ∧
@@ -555,6 +561,7 @@ theorem teardownOrder : TeardownOrder :=
    excludes_walk [6, 7, 26, 33] (by decide +kernel),
    rfl, rfl,
    excludes_walk [21, 22, 25, 26, 32, 33, 34] (by decide +kernel),
+   rfl, rfl, rfl,
    rfl, rfl, rfl, rfl,
    requires_of_cut [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 26, 30, 31, 32, 33, 34] [1, 2, 4, 5, 8, 9, 10, 11, 12, 20] (by decide +kernel),
    requires_of_cut [20, 21, 23, 24, 25, 26, 32, 33, 34] [21] (by decide +kernel),

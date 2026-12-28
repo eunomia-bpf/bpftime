@@ -27,7 +27,7 @@ def IScalar.hcast (w : Width) (n : Int) : Nat :=
   (n % (if w matches .U32 then 2^32 else 2^64)).toNat
 def core.num.Isize.MAX : Int := 2^63 - 1
 def checked (n : Nat) := if n < 2^64 then some n else none
-def Usize.shl (n k : Nat) := if k < 64 then ok (n * 2^k) else none
+def Usize.shl (n k : Nat) := if k < 64 then ok ((n * 2^k) % 2^64) else none
 def Usize.shr (n k : Nat) := if k < 64 then ok (n / 2^k) else none
 def I64.neg (n : Int) := if n = -(2^63) then none else ok (-n)
 def Usize.checked_add (x y : Nat) := checked (x+y)

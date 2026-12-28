@@ -149,6 +149,7 @@ theorem exhausted_busy {t} (p : Walk shm_lock_retry 0 t 45) (noGuard : 23 ∉ t)
 -- Block 6 moves the guard into then_some. Rust drops that argument on
 -- failure. The conditional drop of the moved local in block 7 does no work.
 theorem owner_dead :
+    ops sys_lock_take 3 = some "_7 = copy m; rc = pthread_mutex_trylock(move _7) -> bb4 (unwind: bb17);" ∧
     ops sys_lock_take 4 = some "_9 = copy rc; _8 = move _9 == read EOWNERDEAD; if move _8 -> bb5 else -> bb13;" ∧
     ops sys_lock_take 5 = some "// EOWNERDEAD transfers ownership. Drop the guard if recovery fails. _11 = &(*self); _12 = PhantomData {  }; guard = ShmLockGuard { _0: move _11, _1: move _12 }; _15 = copy m; _14 = pthread_mutex_consistent(move _15) -> bb6 (unwind: bb11);" ∧
     ops sys_lock_take 6 = some "_13 = move _14 == const 0i32; _16 = move guard; _0 = then_some<ShmLockGuard<'180>>[{built_in impl Sized for ShmLockGuard<'180>}, impl_Destruct_for_ShmLockGuard<'180>](move _13, move _16) -> bb7 (unwind: bb9);" ∧
@@ -158,6 +159,7 @@ theorem owner_dead :
       let result := bpftime_runtime.core.bool.Bool.then_some (decide (rc = 0)) guard
       (result = some (some guard) ↔ rc = 0) ∧ (result = some none ↔ rc ≠ 0) := by
   refine ⟨by decide +kernel,
+    by decide +kernel,
     by decide +kernel,
     by decide +kernel,
     requires_of_cut [0, 1, 2, 3, 4, 5, 13, 14, 15, 16, 17] [1, 2, 3, 4, 5] (by decide +kernel),
