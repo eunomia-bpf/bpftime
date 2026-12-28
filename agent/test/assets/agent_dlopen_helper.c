@@ -7,12 +7,19 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <stdio.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 typedef int (*target_fn_t)(int);
+
+static void *call_target(void *arg)
+{
+	target_fn_t *target_fn = arg;
+	return (*target_fn)(10) == 11 ? NULL : arg;
+}
 
 int main(int argc, char **argv)
 {
@@ -92,6 +99,15 @@ int main(int argc, char **argv)
 				    !WIFEXITED(status) || WEXITSTATUS(status) != 0)
 					return 72;
 			}
+		}
+		if (step == 't') {
+			pthread_t thread;
+			void *result;
+			if (!fn || pthread_create(&thread, NULL, call_target, &fn) ||
+			    pthread_join(thread, &result) || result)
+				return 73;
+			puts("done");
+			continue;
 		}
 		if (step != 'f' && (!fn || fn(10) != 11))
 			return 73;

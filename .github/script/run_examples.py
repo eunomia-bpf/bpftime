@@ -19,6 +19,7 @@ import http.server
 import os
 import pty
 import signal
+import shlex
 import ssl
 import subprocess
 import sys
@@ -54,7 +55,7 @@ EXAMPLES = [
     dict(name="sslsniff", path="tracing/sslsniff", executable="./sslsniff", victim="", syscall_trace=False, expected="----- DATA -----"),
     dict(name="bashreadline", path="tracing/bcc-libbpf-tools", executable="stdbuf -oL ./bashreadline", victim="/bin/bash --norc --noprofile -i", syscall_trace=False, expected=": bpftime-readline-test", server_only=True),
     dict(name="gethostlatency", path="tracing/bcc-libbpf-tools", executable="stdbuf -oL ./gethostlatency", victim="getent ahosts localhost", syscall_trace=False, expected="localhost", server_only=True),
-    dict(name="memleak", path="tracing/bcc-libbpf-tools", executable="stdbuf -oL ./memleak -p 1 1", victim="getent ahosts localhost", syscall_trace=False, expected="allocations from stack", server_only=True,
+    dict(name="memleak", path="tracing/bcc-libbpf-tools", executable="stdbuf -oL ./memleak -p {victim_pid} 1", victim="getent ahosts localhost", syscall_trace=False, expected="allocations from stack", server_only=True,
          # memleak's preallocated maps (a 1M-entry allocs hash and a 10240 x 1016-byte
          # stack_traces map) need about 60 MiB, more than the 50 MiB default segment.
          env={"BPFTIME_SHM_MEMORY_MB": "256"}),
@@ -168,8 +169,18 @@ async def _run_example(executable, victim, expected, cli, syscall_trace, cwd, en
 
     async def body():
         nonlocal server, agent, server_out, agent_out, tty_master
+        if "{victim_pid}" in executable:
+            # Hold the real victim before exec so the collector can target its PID.
+            library = os.path.join(os.path.dirname(cli.split()[0]), "libbpftime-agent.so")
+            command = "read -r ready && exec env " + shlex.join(["LD_PRELOAD=" + library] + victim.split())
+            agent = await asyncio.create_subprocess_exec(
+                "/bin/sh", "-c", command, cwd=cwd, env=spawn_env,
+                stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT)
+            print(f"Collector target PID: {agent.pid}", flush=True)
+        command = executable.format(victim_pid=agent.pid) if agent else executable
         server = await asyncio.create_subprocess_exec(
-            *f"{cli} load {executable}".split(),
+            *f"{cli} load {command}".split(),
             cwd=cwd, env=env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
         started, matched = asyncio.Event(), asyncio.Event()
         server_out = asyncio.create_task(
@@ -183,9 +194,14 @@ async def _run_example(executable, victim, expected, cli, syscall_trace, cwd, en
             tty_master, agent_stdin = pty.openpty()
         agent_cmd = f"{cli} start " + (f"-s {victim}" if syscall_trace else victim)
         try:
-            agent = await asyncio.create_subprocess_exec(
-                *agent_cmd.split(), cwd=cwd, stdin=agent_stdin, env=spawn_env,
-                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+            if agent is None:
+                agent = await asyncio.create_subprocess_exec(
+                    *agent_cmd.split(), cwd=cwd, stdin=agent_stdin, env=spawn_env,
+                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+            else:
+                agent.stdin.write(b"go\n")
+                await agent.stdin.drain()
+                agent.stdin.close()
         finally:
             if agent_stdin is not None:
                 os.close(agent_stdin)

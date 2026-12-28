@@ -64,6 +64,11 @@ struct Link {
     program: Program,
     backend: &'static Backend,
     cookie: Option<u64>,
+    target_pid: i32,
+}
+fn uprobe_pid(ev: &Handler) -> i32 {
+    return_if!(!UPROBE_TYPES.contains(&ev.ty) || ev.id <= 0, 0);
+    ev.id
 }
 pub(crate) extern "C" fn override_value(_: u64, val: u64) -> u64 {
     set_override(val) as i64 as u64
@@ -115,10 +120,9 @@ fn live(ctx: Ptr) -> bool {
     !ctx.is_null() && ctx == context()
 }
 fn backend(ty: i32) -> Option<&'static Backend> {
-    let has = |b: &&Backend| {
-        CTX.types
-            .get(b.types.clone())
-            .is_some_and(|s| s.iter().any(|t| t.load(Relaxed) == ty))
+    let has = |entry: &&Backend| {
+        let ids = CTX.types.get(entry.types.clone());
+        ids.is_some_and(|list| list.iter().any(|id| id.load(Relaxed) == ty))
     };
     CTX.backends().find(has)
 }
@@ -140,6 +144,7 @@ fn prepare(g: &mut AttachGuard, fd: i32, desc: &(u64, Handler), late: bool) -> R
     let result = match h.kind {
         3 => load_handler(fd, desc)
             .map(|prog| (slot.published.store(prog, Release), Owner::Program(prog)).1),
+        4 if uprobe_pid(h) > 0 && uprobe_pid(h) != local_pid() => Ok(Owner::Empty(0)),
         4 if h.ty != 1 => backend(h.ty)
             .ok_or(MISSING)
             .and_then(|b| b.parse(h, late).map(|p| Owner::Event(b, p))),
@@ -171,17 +176,19 @@ impl Context {
         late: bool,
     ) -> Result<Owner, i32> {
         let (prog, ev) = (handler(h.ty, 3)?, handler(h.id, 4)?);
+        let target_pid = uprobe_pid(&ev.1);
+        let skip = target_pid > 0 && target_pid != local_pid();
+        return_if!(skip, Ok(Owner::Empty(0)));
         let pair = (prepare(g, h.ty, &prog, late)?, prepare(g, h.id, &ev, late)?);
         let (Owner::Program(program), Owner::Event(backend, data)) = pair else {
             return Err(MISSING);
         };
         return_if!(prog.0 != fd_ticket(h.ty), Err(MISSING));
-        let (ty, flags) = (ev.1.ty, backend.impl_.flags());
-        let is_dev = flags & ATTACH_DEVICE != 0;
+        let (ty, imp, prog_ref) = (ev.1.ty, backend.impl_, unsafe { &*program });
+        let is_dev = imp.flags() & ATTACH_DEVICE != 0;
         // Finish signal compilation before handing the link to the backend.
-        let prog_ref = unsafe { &*program };
         return_if!(is_dev != prog_ref.is_device(), Err(INVALID));
-        if flags & ATTACH_SIGNAL != 0 {
+        if imp.flags() & ATTACH_SIGNAL != 0 {
             let rc = unsafe { rs_load(program, true, null_mut()) };
             return_if!(rc < 0, Err(rc));
         }
@@ -190,6 +197,7 @@ impl Context {
             cookie: h.has_cookie.then_some(h.value),
             program,
             backend,
+            target_pid,
         })?;
         let slot = self.slots().get(fd as usize).ok_or(MISSING)?;
         slot.link.store(link.as_ptr(), Release);
@@ -197,13 +205,11 @@ impl Context {
         let rc = if is_dev {
             let name = unsafe { CStr::from_ptr(prog_ref.name) };
             let code = unsafe { slice::from_raw_parts(prog_ref.data.cast(), prog_ref.count) };
-            backend.impl_.attach_device(g, data, name, code, ty)
+            imp.attach_device(g, data, name, code, ty)
         } else {
-            backend
-                .impl_
-                .attach(g, Callback::Link(fd, *ticket), data, ty)
+            imp.attach(g, Callback::Link(fd, *ticket), data, ty)
         }
-        .unwrap_or_else(|e| e);
+        .unwrap_or_else(|err| err);
         return_if!(rc >= 0, Ok(Owner::Link(link, rc)));
         slot.link.store(null_mut(), SeqCst);
         if !CTX.readers.busy() {
@@ -310,11 +316,8 @@ fn load(fd: i32, mode: Result<u64, &dyn Attach>, name: &[u8], code: &[u8]) -> Re
     Err(if rc < 0 { rc } else { MISSING })
 }
 pub(crate) fn create_program(fd: i32) -> Program {
-    CTX.readers.with_lease(|| {
-        handler(fd, 3)
-            .and_then(|d| load_handler(fd, &d))
-            .unwrap_or(null_mut())
-    })
+    let load = || handler(fd, 3).and_then(|desc| load_handler(fd, &desc));
+    CTX.readers.with_lease(|| load().unwrap_or(null_mut()))
 }
 pub(crate) fn run_link(fd: i32, ticket: u64, mem: Ptr, len: usize) -> Result<u64, i32> {
     return_if!(CTX.frozen.load(Relaxed), Err(MISSING));
@@ -324,12 +327,10 @@ pub(crate) fn run_link(fd: i32, ticket: u64, mem: Ptr, len: usize) -> Result<u64
         let raw = slot.link.load(Acquire);
         let link = unsafe { raw.as_ref() }.ok_or(MISSING)?;
         let tls_ref = platform::tls().ok_or(-sys::ENOSPC as i32)?;
-        return_if!(
-            !link.bindings.iter().all(|&(fd, t)| t == fd_ticket(fd)),
-            Err(MISSING)
-        );
-        let signal = link.backend.impl_.flags() & ATTACH_SIGNAL != 0;
-        let mut out = 0u64;
+        let wrong_pid = link.target_pid > 0 && link.target_pid != local_pid();
+        let stale = !link.bindings.iter().all(|&(fd, tk)| tk == fd_ticket(fd));
+        return_if!(wrong_pid || stale, Err(MISSING));
+        let (signal, mut out) = (link.backend.impl_.flags() & ATTACH_SIGNAL != 0, 0u64);
         let prev = tls_ref.entry.replace((mem as u64, len, raw.cast()));
         let rc = with_window(|| unsafe {
             rs_exec(&*link.program, mem, len, &mut out, signal, raw.cast())
@@ -345,11 +346,9 @@ impl Slot {
         };
         // Only a successful detach or final backend destruction drains the link.
         let link = unsafe { ptr.as_ref() };
-        let slots = CTX.slots();
-        let ok = |&(fd, t): &(i32, u64)| {
-            slots
-                .get(fd as usize)
-                .is_some_and(|s| s.ticket.load(Relaxed) == t)
+        let ok = |&(fd, tk): &(i32, u64)| {
+            let slot = CTX.slots().get(fd as usize);
+            slot.is_some_and(|item| item.ticket.load(Relaxed) == tk)
         };
         return_if!(action == 0 && link.bindings.iter().all(ok), 0);
         return_if!(action == 3 && CTX.readers.busy(), BUSY);
@@ -440,9 +439,8 @@ fn initialize(g: &mut AttachGuard, action: i32) -> i32 {
     let (late, kind) = (action == 1, [0, 2, 3][action.clamp(0, 2) as usize]);
     let (n, epoch) = segment::mapped().map_or((0, 0), |h| (h.table.len(), h.epoch.load(Acquire)));
     return_if!(n == 0, MISSING);
-    let changed = epoch != CTX.epoch.get();
+    let (changed, grow) = (epoch != CTX.epoch.get(), CTX.count.load(Relaxed) < n);
     return_if!(late && changed, 0);
-    let grow = CTX.count.load(Relaxed) < n;
     let rc = reset(g, if grow || changed { 5 } else { 0 }, grow);
     return_if!(rc < 0, rc);
     if grow {
@@ -452,9 +450,7 @@ fn initialize(g: &mut AttachGuard, action: i32) -> i32 {
     }
     CTX.epoch.set(epoch);
     return_if!(late && read_agent_epoch() != Some(epoch), 0);
-    for fd in live_fds() {
-        let _ = handler(fd, kind).and_then(|desc| prepare(g, fd, &desc, late));
-    }
+    live_fds().for_each(|fd| _ = handler(fd, kind).and_then(|desc| prepare(g, fd, &desc, late)));
     return_if!(late || kind != 0, 0);
     let err = |(i, s): (usize, &Slot)| match s.owner.get() {
         Owner::Empty(rc @ ..0) => Some((i, rc)),
@@ -483,12 +479,11 @@ fn initialize(g: &mut AttachGuard, action: i32) -> i32 {
 pub fn refresh_samples() {
     with_attach_writer(|g| initialize(g, 2));
 }
+// The sampler only owns the table while no context handles exist.
 pub fn release_samples() {
-    // The sampler only owns the table while no context handles exist.
-    with_attach_writer(|g| {
-        if context().is_null() {
-            reset(g, 6, false);
-        }
+    with_attach_writer(|guard| {
+        return_if!(!context().is_null());
+        reset(guard, 6, false);
     });
 }
 
