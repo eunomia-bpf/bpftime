@@ -166,6 +166,7 @@ file_ops! {
     Poll(p: &'a mut PollFd, t: &'a mut [i64; 2]) => SYS_PPOLL [&raw mut *p as i64, 1, t.as_mut_ptr() as i64, 0];
     Dup1(fd: i32) => SYS_DUP [fd.into(), 0, 0, 0];
     Dup3(fd: i32, to: i32, f: i32) => SYS_DUP3 [fd.into(), to.into(), f.into(), 0];
+    EventFd() => SYS_EVENTFD2 [0, (CLOEXEC | abi::O_NONBLOCK).into(), 0, 0];
 }
 #[repr(C)]
 pub(super) struct PollFd(pub i32, pub i16, pub i16);
@@ -225,9 +226,9 @@ pub(super) fn io(op: Io<'_>) -> i64 {
 pub(crate) use abi::{
     SYS_BPF as BPF, SYS_CLOSE as CLOSE, SYS_DUP as DUP, SYS_DUP2 as DUP2, SYS_DUP3 as DUP3,
     SYS_EPOLL_CREATE1 as EPOLL_CREATE1, SYS_EPOLL_CTL as EPOLL_CTL, SYS_EPOLL_PWAIT as EPOLL_PWAIT,
-    SYS_EPOLL_WAIT as EPOLL_WAIT, SYS_EVENTFD2 as EVENTFD2, SYS_FACCESSAT as ACCESS,
-    SYS_FACCESSAT2 as ACCESS2, SYS_FCNTL as FCNTL, SYS_IOCTL as IOCTL, SYS_MEMFD_CREATE as MEMFD,
-    SYS_MMAP as MMAP, SYS_MUNMAP as MUNMAP, SYS_NEWFSTATAT as FSTATAT, SYS_OPENAT as OPENAT,
+    SYS_EPOLL_WAIT as EPOLL_WAIT, SYS_FACCESSAT as ACCESS, SYS_FACCESSAT2 as ACCESS2,
+    SYS_FCNTL as FCNTL, SYS_IOCTL as IOCTL, SYS_MEMFD_CREATE as MEMFD, SYS_MMAP as MMAP,
+    SYS_MUNMAP as MUNMAP, SYS_NEWFSTATAT as FSTATAT, SYS_OPENAT as OPENAT,
     SYS_PERF_EVENT_OPEN as PERF_EVENT_OPEN, SYS_PRLIMIT64 as PRLIMIT64,
     SYS_READLINKAT as READLINKAT, SYS_SETRLIMIT as SETRLIMIT, SYS_STATFS as STATFS,
     SYS_STATX as STATX,
