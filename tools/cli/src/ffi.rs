@@ -4,94 +4,94 @@
 use crate::{shm_json, Result};
 use bpftime_runtime::*;
 use std::os::unix::{ffi::OsStrExt, process::CommandExt};
-use std::{ffi::*, io, process::Command, ptr::*, sync::atomic::*};
+use std::ptr::NonNull;
+use std::{ffi::*, io, process::Command};
 
+type Text = Option<NonNull<c_char>>;
+#[cfg(frida)]
+type Ptr = Option<NonNull<c_void>>;
 #[cfg(frida)]
 #[repr(C)]
-struct GErr(u32, i32, Str);
+struct GErr(u32, i32, Text);
 #[cfg(frida)]
-type ErrOut = *mut *mut GErr;
-pub static ACTIVE_PID: AtomicI32 = AtomicI32::new(0);
+type Err = Option<NonNull<GErr>>;
 
+unsafe extern "C" {
+    #[link_name = "kill"]
+    pub safe fn kill_pid(pid: i32, sig: i32) -> i32;
+    #[cfg(frida)]
+    safe fn frida_init();
+    #[cfg(frida)]
+    safe fn frida_deinit();
+    #[cfg(frida)]
+    safe fn frida_injector_new() -> Ptr;
+    #[cfg(all(frida, target_os = "linux", target_arch = "x86_64"))]
+    safe fn frida_injector_new_inprocess() -> Ptr;
+}
 extern "C" {
-    fn kill(pid: i32, sig: i32) -> i32;
     fn signal(sig: i32, func: usize) -> usize;
     #[cfg(target_os = "linux")]
-    static mut environ: *mut *mut c_char;
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    static mut environ: usize;
+    #[cfg(all(frida, target_os = "linux", target_arch = "x86_64"))]
     fn syscall(nr: i64, ...) -> i64;
     #[cfg(target_os = "macos")]
     #[link_name = "_NSGetEnviron"]
-    fn env_slot() -> *mut *mut *mut c_char;
+    fn env_slot() -> NonNull<usize>;
 }
 #[cfg(frida)]
 extern "C" {
-    fn frida_init();
-    fn frida_deinit();
-    fn frida_injector_new() -> Addr;
-    fn frida_injector_close_sync(inj: Addr, cancel: Addr, err: ErrOut);
-    fn frida_unref(obj: Addr);
+    fn frida_injector_close_sync(inj: Ptr, cancel: Ptr, err: Option<&mut Err>);
+    fn frida_unref(obj: Ptr);
     #[cfg_attr(target_os = "linux", link_name = "_frida_g_error_free")]
-    fn g_error_free(err: *mut GErr);
+    fn g_error_free(err: NonNull<GErr>);
     #[cfg(target_os = "macos")]
     #[link_name = "frida_injector_inject_library_file_sync"]
-    fn f_inj(inj: Addr, pid: i32, lib: Addr, ep: Str, dat: Str, can: Addr, err: ErrOut) -> u32;
+    fn f_inj(inj: Ptr, pid: i32, lib: Ptr, ep: Text, dat: Text, can: Ptr, err: &mut Err) -> u32;
 }
 #[cfg(all(frida, target_os = "linux"))]
 extern "C" {
     #[link_name = "frida_injector_inject_library_blob_sync"]
-    fn f_inj(inj: Addr, pid: i32, lib: Addr, ep: Str, dat: Str, can: Addr, err: ErrOut) -> u32;
-    fn _frida_g_bytes_new_static(dat: *const u8, len: usize) -> Addr;
-    fn _frida_g_bytes_unref(buf: Addr);
+    fn f_inj(inj: Ptr, pid: i32, lib: Ptr, ep: Text, dat: Text, can: Ptr, err: &mut Err) -> u32;
+    fn _frida_g_bytes_new_static(dat: NonNull<u8>, len: usize) -> Ptr;
+    fn _frida_g_bytes_unref(buf: Ptr);
     #[cfg(target_arch = "x86_64")]
-    fn frida_injector_new_inprocess() -> Addr;
+    fn frida_get_main_context() -> Ptr;
     #[cfg(target_arch = "x86_64")]
-    fn frida_get_main_context() -> Addr;
-    #[cfg(target_arch = "x86_64")]
-    fn _frida_g_main_context_invoke(ctx: Addr, cb: extern "C" fn(Addr) -> i32, dat: Addr);
+    fn _frida_g_main_context_invoke(ctx: Ptr, cb: extern "C" fn(Ptr) -> i32, dat: Ptr);
 }
 
 // Process, signal, and async-signal-safe pre_exec hooks.
-pub fn kill_pid(pid: i32, sig: i32) -> i32 {
-    unsafe { kill(pid, sig) }
-}
-pub fn set_signal(sig: i32, func: usize) -> io::Result<usize> {
-    match unsafe { signal(sig, func) } {
+pub fn set_signal(sig: i32, ignore: bool, func: Option<extern "C" fn(i32)>) -> io::Result<bool> {
+    let raw = func.map_or(usize::from(ignore), |cb| cb as usize);
+    match unsafe { signal(sig, raw) } {
         usize::MAX => Err(io::Error::last_os_error()),
-        prev => Ok(prev),
+        prev => Ok(prev == 1),
     }
 }
-pub fn on_signals(sigs: &[i32], func: extern "C" fn(i32)) {
-    sigs.iter()
-        .for_each(|&sig| _ = set_signal(sig, func as usize));
-}
 
-// Preserve SIGPIPE, swap raw envp, and optionally enable trace (mode=2) or detach (mode=1) before exec.
+// Preserve SIGPIPE, swap raw envp, and enable trace (mode=2) or detach (mode=1) before exec.
 pub fn spawn_setup(cmd: &mut Command, env: Vec<CString>, keep_pipe: bool, mode: u8) {
     let mut envp: Vec<_> = env.iter().map(|it| it.as_ptr() as usize).collect();
     envp.push(0);
     let hook = move || {
-        let (_keep, ptr) = (&env, envp.as_mut_ptr().cast());
-        if keep_pipe {
-            set_signal(13, 1)?;
-        }
+        let (_keep, addr) = ((&env, mode), NonNull::from(envp.as_slice()).addr().get());
+        keep_pipe.then(|| set_signal(13, true, None)).transpose()?;
         #[cfg(target_os = "linux")]
         {
-            unsafe { environ = ptr };
+            unsafe { environ = addr };
             // Allow same-UID `bpftime detach` (including child helpers) under Yama ptrace_scope=1.
-            if mode == 1 {
-                _ = unsafe { sys!(SYS_PRCTL, 0x5961_6d61, usize::MAX) };
-            }
-            #[cfg(target_arch = "x86_64")]
-            if mode == 2 {
-                _ = raw_pt(0, 0, 0, 0);
+            match mode {
+                1 => _ = unsafe { sys!(SYS_PRCTL, 0x5961_6d61, usize::MAX) },
+                #[cfg(all(frida, target_arch = "x86_64"))]
+                2 => _ = ptrace_x86::pt(0, 0, 0, 0),
+                _ => {}
             }
         }
         #[cfg(target_os = "macos")]
-        let _ = unsafe { *env_slot() = ptr };
+        let () = unsafe { env_slot().write(addr) };
         Ok(())
     };
-    // SAFETY: signal, environ swap, prctl, and ptrace(TRACEME) are async-signal-safe; env stays live.
+    // SAFETY: signal, environ swap, prctl, and ptrace(TRACEME) are async-signal-safe; env lives.
     unsafe { cmd.pre_exec(hook) };
 }
 
@@ -109,11 +109,9 @@ pub(crate) fn run_prog(fd: i32, buf: &mut [u8], rep: u32, mode: u8) -> RunOut {
 }
 
 // C ABI JSON snapshot entrypoints exported in `libbpftimetool.a`.
-unsafe fn c_os<'a>(ptr: Str) -> Option<&'a OsStr> {
-    (!ptr.is_null()).then(|| OsStr::from_bytes(unsafe { CStr::from_ptr(ptr) }.to_bytes()))
-}
-fn c_json(txt: Option<&OsStr>, func: impl FnOnce(&OsStr) -> Result<()>) -> i32 {
-    let Err(err) = txt.ok_or_else(|| "null input".into()).and_then(func) else {
+fn c_json(txt: Option<&CStr>, func: impl FnOnce(&OsStr) -> Result<()>) -> i32 {
+    let os = txt.map(|raw| OsStr::from_bytes(raw.to_bytes()));
+    let Err(err) = os.ok_or_else(|| "null input".into()).and_then(func) else {
         return 0;
     };
     let io_err = err.downcast_ref::<io::Error>();
@@ -121,24 +119,26 @@ fn c_json(txt: Option<&OsStr>, func: impl FnOnce(&OsStr) -> Result<()>) -> i32 {
     -1
 }
 /// # Safety
-/// Pass a valid NUL-terminated path while the registry is quiescent.
+/// Pass NULL or a valid NUL-terminated path while the registry is quiescent.
 #[cfg_attr(not(test), no_mangle)]
-pub unsafe extern "C" fn bpftime_import_global_shm_from_json(file: Str) -> i32 {
-    c_json(unsafe { c_os(file) }, shm_json::import_file)
+pub unsafe extern "C" fn bpftime_import_global_shm_from_json(file: Text) -> i32 {
+    let raw = file.map(|ptr| unsafe { CStr::from_ptr(ptr.as_ptr()) });
+    c_json(raw, shm_json::import_file)
 }
 /// # Safety
-/// Pass a valid NUL-terminated path while handlers remain live.
+/// Pass NULL or a valid NUL-terminated path while handlers remain live.
 #[cfg_attr(not(test), no_mangle)]
-pub unsafe extern "C" fn bpftime_export_global_shm_to_json(file: Str) -> i32 {
-    c_json(unsafe { c_os(file) }, |path| shm_json::export(path, |_| {}))
+pub unsafe extern "C" fn bpftime_export_global_shm_to_json(file: Text) -> i32 {
+    let raw = file.map(|ptr| unsafe { CStr::from_ptr(ptr.as_ptr()) });
+    c_json(raw, |path| shm_json::export(path, |_| {}))
 }
 
 // Frida injector and GLib main-context FFI.
 #[cfg(frida)]
 pub fn frida_with<T>(work: impl FnOnce() -> T) -> T {
-    unsafe { frida_init() };
+    frida_init();
     let res = work();
-    unsafe { frida_deinit() };
+    frida_deinit();
     res
 }
 // Dispatch `work` onto Frida's GLib main thread so ptrace ownership stays on one thread.
@@ -146,7 +146,7 @@ pub fn frida_with<T>(work: impl FnOnce() -> T) -> T {
 pub fn frida_on_main<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
     use std::sync::{mpsc, Mutex};
     static JOB: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
-    extern "C" fn invoke(_: Addr) -> i32 {
+    extern "C" fn invoke(_: Ptr) -> i32 {
         if let Some(job) = JOB.lock().unwrap().take() {
             job();
         }
@@ -155,101 +155,103 @@ pub fn frida_on_main<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'stati
     frida_with(|| {
         let (tx, rx) = mpsc::channel();
         *JOB.lock().unwrap() = Some(Box::new(move || _ = tx.send(work())));
-        unsafe { _frida_g_main_context_invoke(frida_get_main_context(), invoke, null_mut()) };
+        unsafe { _frida_g_main_context_invoke(frida_get_main_context(), invoke, None) };
         rx.recv().unwrap()
     })
 }
 #[cfg(frida)]
 pub fn frida_inject(pid: i32, blob: &[u8], dat: &CStr, inproc: bool) -> Result<u32> {
-    let inj = match inproc {
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        true => unsafe { frida_injector_new_inprocess() },
-        _ => unsafe { frida_injector_new() },
-    };
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    let create = [frida_injector_new, frida_injector_new_inprocess][usize::from(inproc)];
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    let (_, create) = (inproc, frida_injector_new);
+    let inj = create();
     #[cfg(target_os = "linux")]
-    let lib = unsafe { _frida_g_bytes_new_static(blob.as_ptr(), blob.len()) };
+    let lib = unsafe { _frida_g_bytes_new_static(NonNull::from(blob).cast(), blob.len()) };
     #[cfg(target_os = "linux")]
     let ep = c"bpftime_frida_bootstrap";
     #[cfg(target_os = "macos")]
-    let (lib, ep) = (blob.as_ptr().cast_mut().cast(), c"bpftime_agent_main");
-    let (ep_p, dat_p, mut err) = (ep.as_ptr(), dat.as_ptr(), null_mut());
-    let id = unsafe { f_inj(inj, pid, lib, ep_p, dat_p, null_mut(), &mut err) };
+    let (lib, ep) = (Some(NonNull::from(blob).cast()), c"bpftime_agent_main");
+    let text = |val: &CStr| Some(NonNull::from(val.to_bytes_with_nul()).cast());
+    let mut err: Err = None;
+    let id = unsafe { f_inj(inj, pid, lib, text(ep), text(dat), None, &mut err) };
     #[cfg(target_os = "linux")]
-    let _ = unsafe { _frida_g_bytes_unref(lib) };
-    unsafe { frida_injector_close_sync(inj, null_mut(), null_mut()) };
+    let () = unsafe { _frida_g_bytes_unref(lib) };
+    unsafe { frida_injector_close_sync(inj, None, None) };
     unsafe { frida_unref(inj) };
-    return_if!(err.is_null(), Ok(id));
-    let txt = unsafe { c_os((*err).2) }.map(|it| it.to_string_lossy().into_owned());
-    unsafe { g_error_free(err) };
+    let Some(err_ptr) = err else { return Ok(id) };
+    let txt = unsafe { err_ptr.as_ref().2.map(|ptr| CStr::from_ptr(ptr.as_ptr())) }
+        .map(|msg| msg.to_string_lossy().into_owned());
+    unsafe { g_error_free(err_ptr) };
     Err(txt.as_deref().unwrap_or("Frida injection failed").into())
 }
 
 // Linux x86-64 wait/ptrace syscalls and linker `--wrap=ptrace` TCB guard.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(frida, target_os = "linux", target_arch = "x86_64"))]
 mod ptrace_x86 {
     use super::*;
+    use std::sync::atomic::*;
     type Regs = [usize; 27];
+    #[repr(C)]
+    struct RegIov(Option<NonNull<Regs>>, usize);
+    pub static ACTIVE_PID: AtomicI32 = AtomicI32::new(0);
     pub fn wait_status(pid: i32) -> Option<i32> {
         let mut raw = 0i32;
         loop {
-            match unsafe { sys!(SYS_WAIT4, pid, from_mut(&mut raw)) } {
-                res if res == -sys::abi::EINTR => {}
-                res => return (res == pid as isize).then_some(raw),
+            let res = unsafe { sys!(SYS_WAIT4, pid, NonNull::from(&mut raw).addr().get()) };
+            if res != -sys::abi::EINTR {
+                return (res == pid as isize).then_some(raw);
             }
         }
     }
-    pub(super) fn raw_pt(pid: i32, op: i32, addr: usize, dat: usize) -> bool {
-        unsafe { syscall(101, op as i64, pid as i64, addr, dat) == 0 }
+    fn raw_pt(pid: i32, op: i32, addr: usize, dat: usize) -> i64 {
+        unsafe { syscall(101, op as i64, pid as i64, addr, dat) }
     }
     pub fn pt(pid: i32, op: i32, addr: usize, dat: usize) -> bool {
-        matches!(op, 5 | 7 | 17) && raw_pt(pid, op, addr, dat)
+        matches!(op, 0 | 5 | 7 | 17) && raw_pt(pid, op, addr, dat) == 0
     }
     pub fn pt_regs(pid: i32, set: bool, regs: &mut Regs) -> bool {
-        raw_pt(pid, 12 + i32::from(set), 0, regs.as_mut_ptr() as usize)
+        let dst = NonNull::from(regs).addr().get();
+        raw_pt(pid, 12 + i32::from(set), 0, dst) == 0
     }
     pub fn pt_siginfo(pid: i32, info: &mut [i32; 32]) -> bool {
-        raw_pt(pid, 0x4202, 0, info.as_mut_ptr() as usize)
+        raw_pt(pid, 0x4202, 0, NonNull::from(info).addr().get()) == 0
     }
     pub fn pt_xstate(pid: i32, buf: &mut [u8], set: bool) -> Option<usize> {
         let (op, mut iov) = (0x4204 + i32::from(set), io::IoSliceMut::new(buf));
-        raw_pt(pid, op, 0x202, from_mut(&mut iov) as usize).then_some(iov.len())
+        (raw_pt(pid, op, 0x202, NonNull::from(&mut iov).addr().get()) == 0).then_some(iov.len())
     }
     pub fn peek(pid: i32, req: i32, addr: usize) -> Option<usize> {
         let mut word = 0usize;
-        let ok = matches!(req, 1..=3) && raw_pt(pid, req, addr, from_mut(&mut word) as usize);
-        ok.then_some(word)
+        let dst = NonNull::from(&mut word).addr().get();
+        (matches!(req, 1..=3) && raw_pt(pid, req, addr, dst) == 0).then_some(word)
     }
-    #[cfg(frida)]
-    fn finish_ptrace(req: i32, pid: i32, addr: usize, regs: Option<&mut Regs>) -> Option<i64> {
+    fn finish_ptrace(req: i32, pid: i32, addr: usize, dat: Ptr, regs: Option<&mut Regs>) -> i64 {
         if let Some(dst) = regs.filter(|reg| reg[21] == 0) {
             let mut cur = [0; 27];
             if pt_regs(pid, false, &mut cur) && cur[21] != 0 {
                 dst[21] = cur[21];
             }
         }
-        matches!(req, 1..=3).then(|| peek(pid, req, addr).map_or(-1, |val| val as i64))
-    }
-    #[cfg(frida)]
-    fn iov_regs((base, len): (*mut Regs, usize)) -> *mut Regs {
-        return_if!(len < size_of::<Regs>(), null_mut());
-        base
+        if matches!(req, 1..=3) {
+            return peek(pid, req, addr).map_or(-1, |val| val as i64);
+        }
+        raw_pt(pid, req, addr, dat.map_or(0, |ptr| ptr.addr().get()))
     }
     /// Preserve injected libc `FS_BASE` while Frida restores exec-stop registers.
     /// # Safety
     /// Invoked by linker `--wrap=ptrace` with valid `ptrace(2)` arguments.
-    #[cfg(frida)]
     #[no_mangle]
-    pub unsafe extern "C" fn __wrap_ptrace(req: i32, pid: i32, addr: Addr, dat: Addr) -> i64 {
-        let (au, du) = (addr as usize, dat as usize);
-        let active = pid == ACTIVE_PID.load(Ordering::Acquire) && !dat.is_null();
-        let reg_ptr = match (req, active) {
-            (13, true) => dat.cast(),
-            (0x4205, true) if au == 1 => iov_regs(unsafe { *dat.cast() }),
-            _ => null_mut(),
-        };
-        finish_ptrace(req, pid, au, unsafe { reg_ptr.as_mut() })
-            .unwrap_or_else(|| unsafe { syscall(101, req as i64, pid as i64, au, du) })
+    pub unsafe extern "C" fn __wrap_ptrace(req: i32, pid: i32, addr: usize, dat: Ptr) -> i64 {
+        let live = dat.filter(|_| pid == ACTIVE_PID.load(Ordering::Acquire));
+        let mut slot = live.filter(|_| req == 13).map(NonNull::cast::<Regs>);
+        if let Some(ptr) = live.filter(|_| req == 0x4205 && addr == 1) {
+            let iov: &RegIov = unsafe { ptr.cast().as_ref() };
+            slot = iov.0.filter(|_| iov.1 >= size_of::<Regs>());
+        }
+        let regs = slot.map(|mut ptr| unsafe { ptr.as_mut() });
+        finish_ptrace(req, pid, addr, dat, regs)
     }
 }
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(frida, target_os = "linux", target_arch = "x86_64"))]
 pub use ptrace_x86::*;

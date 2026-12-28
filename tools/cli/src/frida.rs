@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#![forbid(unsafe_code)]
 //! Frida library injection and GLib main-context dispatch for `attach`, `trace`, and static `load`.
 use super::*;
 use bpftimetool::ffi::{frida_inject, frida_with};

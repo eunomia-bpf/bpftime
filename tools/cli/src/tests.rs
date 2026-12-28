@@ -71,8 +71,8 @@ fn inherited_launch_state() {
     );
     let parent = fs::read_to_string("/proc/thread-self/status").unwrap();
     let blocked = parent.lines().find(|s| s.starts_with("SigBlk:")).unwrap();
-    for disposition in [SIG_IGN, 0] {
-        set_signal(PIPE, disposition).unwrap();
+    for (ignore, expected) in [(true, 1u64), (false, 0)] {
+        set_signal(PIPE, ignore, None).unwrap();
         let (mut cmd, keep_pipe) = child_command("/bin/cat".as_ref()).unwrap();
         cmd.args(["/proc/self/status", "/proc/self/environ"]);
         // Coverage startup can append its own variables after exec.
@@ -97,7 +97,7 @@ fn inherited_launch_state() {
                 .unwrap();
             u64::from_str_radix(bits.trim(), 16).unwrap()
         };
-        assert_eq!(field("SigIgn:") >> (PIPE - 1) & 1, disposition as u64);
+        assert_eq!(field("SigIgn:") >> (PIPE - 1) & 1, expected);
         assert!(text.lines().any(|line| line == blocked));
     }
 }

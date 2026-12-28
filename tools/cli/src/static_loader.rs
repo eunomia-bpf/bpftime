@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#![forbid(unsafe_code)]
 //! Linux x86-64 startup for the launcher's own static child (no PT_INTERP).
 use super::*;
 use bpftime_runtime::elf;
@@ -49,7 +50,6 @@ pub(crate) fn images(cmd: &Command, server: &Path) -> Option<CString> {
     return_if!(phs.iter().map(elf::program).any(|ph| ph.kind == 3), None); // PT_INTERP
     let mut img = Vec::new();
     let ok = reg(server).is_some_and(|mut fh| fh.read_to_end(&mut img).is_ok())
-        && img.starts_with(elf::MAGIC)
         && !elf::wrong_arch(&img)
         && elf::lookup(&img, b"bpftime_syscall_server_main\0", true).is_some();
     if !ok {
@@ -77,9 +77,7 @@ fn activate(pid: i32, argc: usize, server: &CString) -> Result<Option<ExitStatus
         ACTIVE_PID.store(pid, Ordering::Release);
         let res = frida_inject(pid, bootstrap_bytes(), &req, true);
         ACTIVE_PID.store(0, Ordering::Release);
-        if let Err(err) = res {
-            eprintln!("bpftime: injection: {err}");
-        }
+        _ = res.inspect_err(|err| eprintln!("bpftime: injection: {err}"));
         let (mut call, start) = ([0usize; 27], peek(pid, 2, slot).unwrap_or(0));
         if start != 0 && pt_regs(pid, false, &mut call) && call[21] != 0 {
             let mut trap = oc.to_ne_bytes();
@@ -107,9 +105,7 @@ fn activate(pid: i32, argc: usize, server: &CString) -> Result<Option<ExitStatus
         }
         _ = pt(pid, 5, slot, os);
     }
-    if !xs.is_empty() {
-        pt_xstate(pid, &mut xs, true);
-    }
+    (!xs.is_empty()).then(|| pt_xstate(pid, &mut xs, true));
     // Restore initial exec-stop registers (including FS_BASE=0) and XSTATE before resuming.
     _ = pt_regs(pid, true, &mut orig);
     _ = pt(pid, 17, 0, fwd); // PTRACE_DETACH
@@ -127,7 +123,7 @@ pub(crate) fn run(mut cmd: Command, keep: bool, server: CString, mut vars: Vars)
     spawn_setup(&mut cmd, merge_env(entries, &vars), keep, 2);
     // The same GLib main thread must own the stopped child and its in-process bootstrap.
     let work = move || -> Result<i32, &'static str> {
-        let Ok((mut child, _guard)) = spawn(&mut cmd) else {
+        let Ok(mut child) = spawn(&mut cmd) else {
             return Ok(spawn_error(&cmd, std::io::Error::last_os_error()));
         };
         let (argc, pid) = (cmd.get_args().len() + 1, child.id() as i32);
@@ -135,9 +131,10 @@ pub(crate) fn run(mut cmd: Command, keep: bool, server: CString, mut vars: Vars)
         let Some(sig) = st.stopped_signal() else {
             return Ok(exit_code(st));
         };
-        let ex = match sig {
-            5 => activate(pid, argc, &server)?,
-            _ => unexpected(pid),
+        let ex = if sig == 5 {
+            activate(pid, argc, &server)?
+        } else {
+            unexpected(pid)
         };
         let wait = || child.wait().map_err(|_| "cannot wait for application");
         Ok(exit_code(ex.map_or_else(wait, Ok)?))
