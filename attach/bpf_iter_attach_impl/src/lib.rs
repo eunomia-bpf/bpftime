@@ -19,9 +19,9 @@
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-use bpftime_perf_event::os::{ids, number, proc_file, read, same_uid};
 use bpftime_runtime::sys::abi::{F_ADD_SEALS, MFD_CLOEXEC, POLLIN};
 use bpftime_runtime::sys::{EFAULT, EINVAL, ENOSPC, EOPNOTSUPP};
+use bpftime_runtime::linux::{proc_file, proc_ids, proc_read, same_uid};
 use bpftime_runtime::{btf::ITER_TASK, linux, maps, *};
 use core::ffi::CStr;
 use core::mem::offset_of;
@@ -122,7 +122,7 @@ extern "C" fn copy_task(dst: u64, size: u64, src: u64, task_addr: u64, flags: u6
     })
     .unwrap_or(-EOPNOTSUPP);
     return_if!(tid <= 0, tid as u64);
-    // SAFETY: `valid_buffer` checked `dst..dst + byte_len` and `probe_read_task` uses checked VM I/O.
+    // SAFETY: `valid_buffer` verified `dst..dst + byte_len`; `probe_read_task` uses checked VM I/O.
     unsafe { probe_read_task(tid as i32, dst as usize, src as usize, byte_len as usize) as u64 }
 }
 
@@ -303,16 +303,16 @@ pub fn load(fd: i32, btf: u32, code: u64, count: u32, name: &CStr) -> i32 {
 
 // Parse `/proc/<pid>/stat` comm (handling embedded spaces/parens) and kernel state bits.
 fn stat(data: &[u8]) -> Option<(&[u8], u32)> {
-    let l = data.iter().position(|&b| b == b'(')?;
-    let r = data.iter().rposition(|&b| b == b')')?;
-    let ch = data.get(r + 2)?;
-    let st = b"SDTtXZPI".iter().position(|c| c == ch);
-    let bits = st.map_or(0, |i| [1, 2, 0x104, 8, 0x80, 0x80, 0x40, 0x402][i]);
-    Some((data.get(l + 1..r)?, bits))
+    let left = data.iter().position(|&byte| byte == b'(')?;
+    let right = data.iter().rposition(|&byte| byte == b')')?;
+    let ch = data.get(right + 2)?;
+    let st = b"SDTtXZPI".iter().position(|code| code == ch);
+    let bits = st.map_or(0, |idx| [1, 2, 0x104, 8, 0x80, 0x80, 0x40, 0x402][idx]);
+    Some((data.get(left + 1..right)?, bits))
 }
 
 fn field(line: &[u8], key: &[u8]) -> Option<u64> {
-    number(line.strip_prefix(key)?.trim_ascii(), 10)
+    maps::number(line.strip_prefix(key)?.trim_ascii(), 10)
 }
 
 // Skip long records, including continuations that resemble field names.
@@ -321,20 +321,19 @@ fn scan(read: impl FnMut(&mut [u8]) -> usize, mut visit: impl FnMut(&[u8]) -> bo
     maps::lines::<1024>(read, |chunk| {
         let line = chunk.strip_suffix(b"\n");
         let ok = core::mem::replace(&mut start, line.is_some());
-        ok && line.is_some_and(|s| s.len() <= 80 && visit(s))
+        ok && line.is_some_and(|text| text.len() <= 80 && visit(text))
     });
 }
 
 fn fields(file: Option<linux::OwnedFd>, visit: impl FnMut(&[u8]) -> bool) {
-    if let Some(fd) = file {
-        scan(|buf| fd.read(buf), visit);
-    }
+    let fd = some_or_return!(file);
+    scan(|buf| fd.read(buf), visit);
 }
 
 // Populate the synthetic `TaskStruct` fields readable by `iter/task` programs.
 fn snapshot(pid: i32, tid: i32) -> Option<TaskStruct> {
     let (mut buf, mut task) = ([0; 512], TaskStruct::default());
-    let (comm, __state) = stat(read(pid, tid, c"stat", &mut buf))?;
+    let (comm, __state) = stat(proc_read(pid, tid, c"stat", &mut buf))?;
     (task.pid, task.tgid, task.__state) = (tid as u32, pid as u32, __state);
     let comm_len = comm.len().min(15);
     task.comm[..comm_len].copy_from_slice(&comm[..comm_len]);
@@ -343,9 +342,9 @@ fn snapshot(pid: i32, tid: i32) -> Option<TaskStruct> {
         task.nivcsw = field(line, b"nonvoluntary_ctxt_switches:").unwrap_or(task.nivcsw);
         false
     });
-    let sched = read(pid, tid, c"schedstat", &mut buf);
+    let sched = proc_read(pid, tid, c"schedstat", &mut buf);
     let first = sched.split(|&byte| byte == b' ').next();
-    task.se.sum_exec_runtime = first.and_then(|word| number(word, 10)).unwrap_or(0);
+    task.se.sum_exec_runtime = first.and_then(|word| maps::number(word, 10)).unwrap_or(0);
     Some(task)
 }
 
@@ -368,11 +367,8 @@ fn pidfd(fd: u32) -> Result<i32, i32> {
     let probe = |call: fn(i32) -> isize| {
         let mut ret = call(fd);
         (ret == -4).then(|| ret = call(fd));
-        if ret == -38 {
-            -95
-        } else {
-            ret as i32
-        }
+        return_if!(ret == -38, -95);
+        ret as i32
     };
     // pidfd_send_signal(fd, 0) checks the original task even if fdinfo shows its old PID.
     let sig_rc = probe(|raw_fd| linux::pidfd_send_signal(raw_fd, 0));
@@ -411,7 +407,7 @@ pub fn link(fd: i32, prog: i32, ptr: u64, len: u32) -> i32 {
 // Positive targets select a thread group, negative targets a single TID.
 // With no target, prefer registered processes, otherwise the caller's effective UID.
 fn visit(target: i32, run: &mut impl FnMut(i32, i32)) {
-    let mut group = |pid| ids(pid, |tid| run(pid, tid));
+    let mut group = |pid| proc_ids(pid, |tid| run(pid, tid));
     if target < 0 {
         fields(proc_file(-target, 0, c"status"), |line| {
             let tgid = some_or_return!(field(line, b"Tgid:").filter(|&val| val > 0), false);
@@ -426,8 +422,10 @@ fn visit(target: i32, run: &mut impl FnMut(i32, i32)) {
         });
         return_if!(seen == Some(true));
         let euid = linux::euid();
-        ids(0, |pid| {
-            same_uid(pid, euid).then(|| group(pid));
+        proc_ids(0, |pid| {
+            if same_uid(pid, euid) {
+                group(pid);
+            }
         });
     }
 }

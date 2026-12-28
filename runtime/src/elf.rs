@@ -42,7 +42,9 @@ pub fn name<'a>(strings: &'a [u8], record: &[u8]) -> Option<&'a CStr> {
 
 pub type Phdr = [u8; 56];
 
-record! { Program { kind: usize, flags: usize, offset: usize, vaddr: usize, filesz: usize, memsz: usize } }
+record! { Program {
+    kind: usize, flags: usize, offset: usize, vaddr: usize, filesz: usize, memsz: usize,
+} }
 
 #[inline]
 pub fn program(p: &Phdr) -> Program {
@@ -100,11 +102,8 @@ impl<B: AsRef<[u8]>, F: FnMut(usize, usize) -> Option<B>> Sections<B, F> {
     pub fn open(h: &[u8; 64], mut read: F) -> Option<Self> {
         ok(h.starts_with(MAGIC) && matches!(h[4], 1 | 2) && h[5] == 1)?;
         let (width, i) = (4 * h[4] as usize, 34 + 12 * h[4] as usize);
-        let (off, stride, count) = (
-            word(h, 24 + 2 * width, width),
-            word(h, i, 2),
-            word(h, i + 2, 2),
-        );
+        let off = word(h, 24 + 2 * width, width);
+        let (stride, count) = (word(h, i, 2), word(h, i + 2, 2));
         ok(off != 0 && count != 0 && stride >= 16 + 6 * width)?;
         let headers = read(off, stride.checked_mul(count)?)?;
         let names = word(h, i + 4, 2);
@@ -138,26 +137,20 @@ impl<B: AsRef<[u8]>, F: FnMut(usize, usize) -> Option<B>> Sections<B, F> {
         dyn_: bool,
         mut f: impl FnMut(Symbol) -> bool,
     ) -> Option<usize> {
-        let w = if FIXED { 8 } else { self.width };
-        let (info, secs) = (
-            if w == 8 { 4 } else { 12 },
-            self.headers.as_ref().chunks_exact(self.stride),
-        );
-        let mut load = |s: &[u8]| table(&mut self.read, s, w);
-        for s in secs
-            .clone()
-            .filter(|s| word(s, 4, 4) == 11 || (!dyn_ && word(s, 4, 4) == 2))
-        {
-            let (stride, link) = (
-                word(s, 16 + 5 * w, w),
-                secs.clone().nth(word(s, 8 + 4 * w, 4)),
-            );
+        let width = if FIXED { 8 } else { self.width };
+        let info = if width == 8 { 4 } else { 12 };
+        let secs = self.headers.as_ref().chunks_exact(self.stride);
+        let mut load = |sec: &[u8]| table(&mut self.read, sec, width);
+        let is_sym = |sec: &&[u8]| word(sec, 4, 4) == 11 || (!dyn_ && word(sec, 4, 4) == 2);
+        for sec in secs.clone().filter(is_sym) {
+            let stride = word(sec, 16 + 5 * width, width);
+            let link = secs.clone().nth(word(sec, 8 + 4 * width, 4));
             if dyn_ {
                 ok(stride == 24 && word(link?, 4, 4) == 3)?;
-            } else if stride < 8 + 2 * w || (FIXED && stride != 24) {
+            } else if stride < 8 + 2 * width || (FIXED && stride != 24) {
                 continue;
             }
-            let (Some(strs), Some(syms)) = (link.and_then(&mut load), load(s)) else {
+            let (Some(strs), Some(syms)) = (link.and_then(&mut load), load(sec)) else {
                 return_if!(dyn_, None);
                 continue;
             };
@@ -167,17 +160,15 @@ impl<B: AsRef<[u8]>, F: FnMut(usize, usize) -> Option<B>> Sections<B, F> {
                     return_if!(dyn_ && defined, None);
                     continue;
                 };
-                let (value, size, kind) = (word(sym, w, w), word(sym, 2 * w, w), sym[info] & 15);
-                return_if!(
-                    f(Symbol {
-                        name,
-                        value,
-                        size,
-                        kind,
-                        defined
-                    }),
-                    Some(value)
-                );
+                let (value, size) = (word(sym, width, width), word(sym, 2 * width, width));
+                let sym = Symbol {
+                    name,
+                    value,
+                    size,
+                    kind: sym[info] & 15,
+                    defined,
+                };
+                return_if!(f(sym), Some(value));
             }
         }
         None
@@ -285,13 +276,10 @@ impl<'a> Object<'a> {
         mut apply: impl FnMut(usize, Option<u32>, bool) -> Option<()>,
     ) -> Option<usize> {
         let mut end = 0;
-        for r in self.relocs {
-            let (off, kind, sym) = (
-                word(r, 0, 8),
-                word(r, 8, 4),
-                self.syms.0.get(word(r, 12, 4))?,
-            );
-            ok(word(r, 16, 8) == 0 && word(sym, 6, 2) == 0 && off >= end)?;
+        for rel in self.relocs {
+            let (off, kind) = (word(rel, 0, 8), word(rel, 8, 4));
+            let sym = self.syms.0.get(word(rel, 12, 4))?;
+            ok(word(rel, 16, 8) == 0 && word(sym, 6, 2) == 0 && off >= end)?;
             // Reading the complete operand also bounds the relocation in .text.
             let op = self.text.get(off..)?;
             let (width, branch) = match kind {
@@ -313,14 +301,11 @@ impl<'a> Object<'a> {
             end = off + width;
             let id = match name(self.syms.1, sym)?.to_bytes() {
                 b"__lddw_helper_map_val" => None,
-                s => {
-                    let d = s.strip_prefix(b"_bpf_helper_ext_")?;
+                sym_name => {
+                    let digits = sym_name.strip_prefix(b"_bpf_helper_ext_")?;
                     // The ABI requires exactly four decimal digits, with no leading sign.
-                    Some(
-                        (d.len() == 4)
-                            .then(|| crate::maps::number(d, 10))
-                            .flatten()? as u32,
-                    )
+                    ok(digits.len() == 4)?;
+                    Some(crate::maps::number(digits, 10)? as u32)
                 }
             };
             apply(off, id, branch)?;
@@ -330,4 +315,9 @@ impl<'a> Object<'a> {
 }
 
 #[cfg(target_os = "linux")]
-pub use crate::sys::linux::symbol;
+pub fn symbol(path: &CStr, base: usize, name: &CStr) -> Option<usize> {
+    crate::sys::linux::with_ro_file(path, 64, |bytes| {
+        let bias = if bytes.get(16) == Some(&2) { 0 } else { base };
+        bias.checked_add(lookup(bytes, name.to_bytes_with_nul(), false)?)
+    })?
+}

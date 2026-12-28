@@ -4,8 +4,10 @@
 //! register conversion, and blocked-thread wall-clock frame recovery.
 
 use super::*;
+pub(super) use bpftime_runtime::linux::{
+    proc_file, proc_ids as ids, proc_read as read, same_uid,
+};
 use bpftime_runtime::{linux::vm_read as copy, maps, maps::number};
-use core::ffi::CStr;
 
 pub(super) const MASK: u64 = if X86 { 0xff0fff } else { (1 << 33) - 1 };
 pub(super) const REGS: usize = MASK.count_ones() as usize;
@@ -29,43 +31,22 @@ pub(super) fn task_stat(stat: &[u8]) -> Option<(u64, (u32, u32))> {
     Some((cpu, (flags, threads)))
 }
 
-fn path<'a>(pid: i32, tid: i32, file: &CStr, buf: &'a mut [u8; 64]) -> Option<&'a CStr> {
-    let (mut p, mut t) = (core::fmt::NumBuffer::new(), core::fmt::NumBuffer::new());
-    let pid = pid.format_into(&mut p).as_bytes();
-    let task = (tid > 0).then(|| [b"/task/".as_slice(), tid.format_into(&mut t).as_bytes()]);
-    let [dir, tid] = task.unwrap_or_default();
-    maps::join(buf, &[b"/proc/", pid, dir, tid, b"/", file.to_bytes()])?;
-    CStr::from_bytes_until_nul(buf).ok()
-}
-
-pub fn proc_file(pid: i32, tid: i32, file: &CStr) -> Option<OwnedFd> {
-    return_if!(pid == 0, OwnedFd::open(c"/proc", 0));
-    OwnedFd::open(path(pid, tid, file, &mut [0; 64])?, 0)
-}
-
-pub fn read<'a>(pid: i32, tid: i32, file: &CStr, buf: &'a mut [u8]) -> &'a [u8] {
-    let n = proc_file(pid, tid, file).map_or(0, |f| f.read(buf));
-    buf.get(..n).unwrap_or_default()
-}
-
 pub(super) fn comm(pid: i32, tid: i32) -> Comm {
     let mut buf = [0; 16];
     let name = read(pid, tid, c"comm", &mut buf[..15]);
     buf[name.strip_suffix(b"\n").unwrap_or(name).len()] = 0;
-    buf.map(|b| b as c_char)
+    buf.map(|byte| byte as c_char)
 }
 
-pub fn ids<R>(pid: i32, mut visit: impl FnMut(i32) -> R) {
-    some_or_return!(proc_file(pid, 0, c"task")).entries(|name| {
-        let id = some_or_return!(number(name.to_bytes(), 10).filter(|&id| id > 0));
-        visit(id as i32);
-    });
-}
-
-pub fn same_uid(pid: i32, uid: u32) -> bool {
-    let st = path(pid, 0, c"", &mut [0; 64])
-        .and_then(|p| linux::stat(bpftime_runtime::sys::abi::AT_FDCWD as i32, p));
-    st.is_some_and(|s| s[4] as u32 == uid)
+// glibc tcbhead_t has two self pointers. Verify the tid offset on
+// this thread and validate every candidate against the target task list.
+fn tid_offset() -> Option<usize> {
+    let (base, pid, cur) = (sys::tp(), sys::pid(), sys::tid().to_ne_bytes());
+    let (mut ptr, mut word) = ([0u8; 8], [0u8; 4]);
+    let ok = X86 && base != 0 && copy(pid, base + 16, &mut ptr);
+    return_if!(!ok || u64::from_ne_bytes(ptr) != base, None);
+    let mut offs = core::iter::once(0x2d0).chain((0x100..=0x600).step_by(4));
+    offs.find(|&off| copy(pid, base + off as u64, &mut word) && word == cur)
 }
 
 fn region(start: u64, end: u64, perms: [u8; 4], line: &[u8]) -> Option<(u64, usize)> {
@@ -109,12 +90,12 @@ impl Tls {
             Some(())
         };
         let file = proc_file(pid, 0, c"maps")?;
-        let fill = |b: &mut [u8]| file.read(b);
+        let fill = |chunk: &mut [u8]| file.read(chunk);
         maps::headers::<8192>(fill, |lo, hi, perms, line| {
             let (addr, len) = some_or_return!(region(lo, hi, perms, line), false);
             return_if!(!copy(pid, addr, &mut buf[..len]), false);
-            for i in (0..len).step_by(16) {
-                record(&mut queue, addr + i as u64, &buf[i..len]);
+            for idx in (0..len).step_by(16) {
+                record(&mut queue, addr + idx as u64, &buf[idx..len]);
             }
             false
         });

@@ -25,6 +25,9 @@ pub(super) struct Hooks {
 
 type OnCall = extern "C" fn(&Invocation<'_>, &Dispatch);
 type Orig = unsafe extern "C" fn(Ptr, Ptr, Ptr, Ptr, Ptr) -> Ptr;
+type Opt = Option<Handle>;
+type Cb = Option<OnCall>;
+type Out<'a> = Option<&'a mut Ptr>;
 // Zero-argument Gum queries and singletons cannot dereference caller pointers.
 unsafe extern "C" {
     safe fn gum_interceptor_get_current_invocation() -> Option<Handle>;
@@ -37,14 +40,15 @@ extern "C" {
     #[link_name = "gum_invocation_context_get_nth_argument"]
     fn nth(ctx: Handle, n: u32) -> Ptr;
     fn gum_invocation_context_get_return_value(ctx: Handle) -> Ptr;
-    fn gum_backtracer_generate(tracer: Handle, cpu: *const u64, array: &mut ReturnAddresses);
-    fn gum_invocation_context_get_replacement_data(ctx: Handle) -> Handle;
+    fn gum_backtracer_generate(tracer: Handle, cpu: &Cpu, array: &mut ReturnAddresses);
+    #[link_name = "gum_invocation_context_get_replacement_data"]
+    fn replacement_data(ctx: Handle) -> Ptr;
     #[link_name = "gum_interceptor_replace"]
-    fn replace(gum: Handle, at: Ptr, hook: Ptr, out: *mut Ptr, opt: &[Ptr; 6]) -> i32;
+    fn replace(gum: Handle, at: Ptr, hook: Ptr, out: Out<'_>, opt: &[Opt; 6]) -> i32;
     fn gum_interceptor_revert(gum: Handle, addr: Ptr);
-    fn gum_make_call_listener(on: Ptr, off: OnCall, data: Handle, free: Ptr) -> Option<Object>;
-    fn gum_make_probe_listener(enter: OnCall, data: Handle, destroy: Ptr) -> Option<Object>;
-    fn gum_interceptor_attach(gum: Handle, addr: Ptr, listener: Handle, options: Ptr) -> i32;
+    fn gum_make_call_listener(on: Cb, off: OnCall, data: Handle, free: Cb) -> Option<Object>;
+    fn gum_make_probe_listener(enter: OnCall, data: Handle, destroy: Cb) -> Option<Object>;
+    fn gum_interceptor_attach(gum: Handle, addr: Ptr, listener: Handle, opt: Opt) -> i32;
     fn gum_interceptor_flush(gum: Handle) -> i32;
     fn gum_interceptor_detach(gum: Handle, listener: Handle);
     #[cfg_attr(target_os = "macos", link_name = "g_object_unref")]
@@ -52,7 +56,7 @@ extern "C" {
     #[cfg(target_os = "linux")]
     fn gum_memory_query_region(address: Ptr, range: &mut [u64; 2], prot: &mut i32) -> i32;
     #[cfg(target_os = "linux")]
-    fn gum_interceptor_replace_fast(gum: Handle, at: Ptr, to: Ptr, out: *mut Ptr, opt: Ptr) -> i32;
+    fn gum_interceptor_replace_fast(gum: Handle, at: Ptr, to: Ptr, out: Out<'_>, opt: Opt) -> i32;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     fn gum_module_registry_obtain() -> Ptr;
 }
@@ -91,7 +95,7 @@ impl Manager {
             let _ = unsafe { gum_module_registry_obtain() };
             // Benign if already installed (GUM_REPLACE_ALREADY_REPLACED = -3) on re-init.
             let (target, hook) = (gum_memory_query_region as Ptr, query_region as Ptr);
-            unsafe { gum_interceptor_replace_fast(gum.0, target, hook, null_mut(), null_mut()) };
+            unsafe { gum_interceptor_replace_fast(gum.0, target, hook, None, None) };
         }
         Self {
             gum,
@@ -113,7 +117,7 @@ impl Manager {
         let tracer = some_or_return!(self.tracer.as_ref().filter(|_| !frames.is_empty()), 0);
         with_callback_context::<Cpu, _>(|cpu| {
             let mut out = ReturnAddresses(0, [0; 16]);
-            unsafe { gum_backtracer_generate(tracer.0, cpu.as_ptr(), &mut out) };
+            unsafe { gum_backtracer_generate(tracer.0, cpu, &mut out) };
             let n = frames.len().min(out.0 as usize).min(out.1.len());
             frames[..n].copy_from_slice(&out.1[..n]);
             n
@@ -152,14 +156,13 @@ extern "C" fn dispatch<const KIND: i32>(&Invocation(ip, cpu): &Invocation<'_>, d
 extern "C" fn override_handler() -> Ptr {
     let ctx = some_or_return!(gum_interceptor_get_current_invocation(), null_mut());
     let inv = unsafe { ctx.cast::<Invocation<'_>>().as_ref() };
-    let d = unsafe { gum_invocation_context_get_replacement_data(ctx) };
-    let d: &Dispatch = unsafe { d.cast().as_ref() };
-    if let Some(v) = d.invoke_scoped(inv.1, registers, OVERRIDE, 0, true).1 {
-        return v as Ptr;
+    let disp = unsafe { replacement_data(ctx).cast::<Dispatch>().as_ref() };
+    let disp = some_or_return!(disp, null_mut());
+    if let Some(val) = disp.invoke_scoped(inv.1, registers, OVERRIDE, 0, true).1 {
+        return val as Ptr;
     }
-    let [a, b, c, d, e] = [0, 1, 2, 3, 4].map(|i| unsafe { nth(ctx, i) });
-    let orig: Orig = unsafe { transmute(inv.0) };
-    unsafe { orig(a, b, c, d, e) }
+    let [arg0, arg1, arg2, arg3, arg4] = [0, 1, 2, 3, 4].map(|idx| unsafe { nth(ctx, idx) });
+    unsafe { transmute::<usize, Orig>(inv.0)(arg0, arg1, arg2, arg3, arg4) }
 }
 
 impl Hooks {
@@ -167,20 +170,20 @@ impl Hooks {
         let data = NonNull::from(d).cast();
         let rc = if ty >= OVERRIDE {
             // GumReplaceOptions has 40 bytes of instrumentation before replacement_data on LP64.
-            let mut opt = [null_mut(); 6];
-            opt[5] = data.as_ptr();
-            let rc = unsafe { replace(gum, pc, override_handler as Ptr, null_mut(), &opt) };
+            let mut opt = [None; 6];
+            opt[5] = Some(data);
+            let rc = unsafe { replace(gum, pc, override_handler as Ptr, None, &opt) };
             self.replacement = NonNull::new(pc).filter(|_| rc == 0);
             rc
         } else {
             let leave = ty == LEAVE;
             let listener = if leave {
-                unsafe { gum_make_call_listener(null_mut(), dispatch::<LEAVE>, data, null_mut()) }
+                unsafe { gum_make_call_listener(None, dispatch::<LEAVE>, data, None) }
             } else {
-                unsafe { gum_make_probe_listener(dispatch::<ENTRY>, data, null_mut()) }
+                unsafe { gum_make_probe_listener(dispatch::<ENTRY>, data, None) }
             };
             let listener = some_or_return!(listener, -12);
-            let rc = unsafe { gum_interceptor_attach(gum, pc, listener.0, null_mut()) };
+            let rc = unsafe { gum_interceptor_attach(gum, pc, listener.0, None) };
             self.listeners[usize::from(leave)] = (rc == 0).then_some(listener);
             rc
         };

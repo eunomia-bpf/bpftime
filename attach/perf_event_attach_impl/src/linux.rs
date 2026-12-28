@@ -4,7 +4,7 @@
 //! Pure-safe scheduling/reconciliation and `/proc`/TLS/unwind helpers live in
 //! `#![forbid(unsafe_code)]` submodules.
 
-use bpftime_runtime::sys::abi::{MAP_SHARED, PROT_READ, PROT_WRITE};
+use bpftime_runtime::sys::abi::{PROT_READ, PROT_WRITE};
 use bpftime_runtime::*;
 pub use bpftime_runtime::{linux, linux as sys, sys::raw};
 use core::{ffi::c_char, marker::PhantomData, ptr, sync::atomic::Ordering::*, sync::atomic::*};
@@ -39,10 +39,9 @@ fn drain_async() -> usize {
     let mut drained = 0;
     // Until we hold the lease a producer may still be writing the payload.
     let take = |slot_idx| {
-        let slot_ptr = ptr::NonNull::new(ring_slot(raw_ring, slot_idx))?.as_ptr();
-        let (lock, ready) = unsafe { (&(*slot_ptr).lock, &(*slot_ptr).frame.ready) };
-        let guard = lock.take_if(|| ready.load(Acquire) != 0)?;
-        Some((slot_idx, unsafe { &(*slot_ptr).frame }, guard))
+        let slot = unsafe { ring_slot(raw_ring, slot_idx).as_ref()? };
+        let guard = slot.lock.take_if(|| slot.frame.ready.load(Acquire) != 0)?;
+        Some((slot_idx, &slot.frame, guard))
     };
     for (slot_idx, frame, _guard) in (0..ring.capacity as i32).filter_map(take) {
         if frame.executing.swap(1, Relaxed) != 0 {
@@ -67,10 +66,11 @@ fn drain_async() -> usize {
                     func_ip: frame.func_ip,
                     ..PerfSample::default()
                 };
-                let prev = unsafe { (&raw mut (*tls).depth).replace(frame.tail_call_depth.into()) };
+                let next_depth = frame.tail_call_depth.into();
+                let prev = unsafe { core::mem::replace(&mut (*tls).depth, next_depth) };
                 let (prog_fd, ticket) = (frame.target_prog_fd, frame.target_ticket);
                 run_sample(prog_fd, ticket, sample, &frame.comm, &mut data[..ctx_len]);
-                unsafe { (&raw mut (*tls).depth).write(prev) };
+                unsafe { (*tls).depth = prev };
                 restore_vcpu(saved);
             }
             drained += 1;
@@ -138,24 +138,7 @@ impl Sampler {
 }
 
 pub mod os {
-    pub use super::unwind::{ids, proc_file, read, same_uid};
-    pub use bpftime_runtime::{linux::vm_read as copy, maps::number};
-}
-
-// glibc tcbhead_t has two self pointers. Verify the tid offset on
-// this thread and validate every candidate against the target task list.
-fn tid_offset() -> Option<usize> {
-    #[cfg(target_arch = "x86_64")]
-    {
-        let base = sys::tp() as *const u8;
-        let ok = !base.is_null() && unsafe { base.add(16).cast::<*const u8>().read() } == base;
-        return_if!(!ok, None);
-        let id = sys::tid();
-        let mut offsets = core::iter::once(0x2d0).chain((0x100..=0x600).step_by(4));
-        offsets.find(|&i| unsafe { base.add(i).cast::<i32>().read() } == id)
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    None
+    pub use bpftime_runtime::linux::vm_read as copy;
 }
 
 // Private collector tables retain capacity between scans. Mapping failure
@@ -167,7 +150,7 @@ struct Table<T>(Option<MappedRegion>, usize, usize, PhantomData<T>);
 impl<T> core::ops::Deref for Table<T> {
     type Target = [T];
     fn deref(&self) -> &[T] {
-        unsafe { core::slice::from_raw_parts(self.ptr(), self.1) }
+        unsafe { core::slice::from_raw_parts(self.base().as_ptr(), self.1) }
     }
 }
 impl<T> Drop for Table<T> {
@@ -177,13 +160,12 @@ impl<T> Drop for Table<T> {
 }
 impl<T> Table<T> {
     const EMPTY: Self = Self(None, 0, 0, PhantomData);
-    fn ptr(&self) -> *mut T {
-        self.0
-            .as_ref()
-            .map_or(ptr::dangling_mut(), |reg| reg.as_ptr().cast())
+    fn base(&self) -> ptr::NonNull<T> {
+        let raw = self.0.as_ref().and_then(|reg| ptr::NonNull::new(reg.as_ptr()));
+        raw.map_or(ptr::NonNull::dangling(), ptr::NonNull::cast)
     }
     fn items_mut(&mut self) -> &mut [T] {
-        unsafe { core::slice::from_raw_parts_mut(self.ptr(), self.1) }
+        unsafe { core::slice::from_raw_parts_mut(self.base().as_ptr(), self.1) }
     }
     fn push(&mut self, value: T) -> Option<&mut T> {
         if self.1 == self.2 {
@@ -192,11 +174,11 @@ impl<T> Table<T> {
             let dst = map.as_ptr().cast::<T>();
             return_if!(!dst.is_aligned(), None);
             // Move the initialized prefix before releasing the previous mapping.
-            unsafe { self.ptr().copy_to_nonoverlapping(dst, self.1) };
+            unsafe { self.base().as_ptr().copy_to_nonoverlapping(dst, self.1) };
             (self.0, self.2) = (Some(map), cap);
         }
         // The next slot is aligned and within capacity, but still uninitialized.
-        unsafe { self.ptr().add(self.1).write(value) };
+        unsafe { self.base().as_ptr().add(self.1).write(value) };
         self.1 += 1;
         self.items_mut().last_mut()
     }
@@ -215,19 +197,20 @@ impl<T> Table<T> {
         });
         self.truncate(n);
     }
-    fn truncate(&mut self, n: usize) {
+    fn truncate(&mut self, len: usize) {
         // The suffix holds exactly the removed entries, including owned fds.
-        let removed = &raw mut self.items_mut()[n..];
-        self.1 = n;
+        let removed = ptr::from_mut(&mut self.items_mut()[len..]);
+        self.1 = len;
         unsafe { removed.drop_in_place() };
     }
 }
 
 // perf_event_attr v3 through clockid. IP, TID, TIME, REGS_USER, STACK_USER.
-fn open_event(tid: i32, [a, b, c, d, e, f]: [u64; 6]) -> Result<OwnedFd, i32> {
-    let attr = [1 | (96 << 32), a, b, c, 0, d, 0, 0, 0, 0, e, f];
-    let fd = unsafe { sys::perf_event_open(&attr, tid, -1, -1, 8) } as i32;
-    unsafe { OwnedFd::from_raw(fd) }.ok_or(fd)
+fn open_event(tid: i32, [cfg, rate, kind, fl, reg, sz]: [u64; 6]) -> Result<OwnedFd, i32> {
+    let attr = [1 | (96 << 32), cfg, rate, kind, 0, fl, 0, 0, 0, 0, reg, sz];
+    // SAFETY: `attr` is a complete 96-byte `perf_event_attr` v3 layout.
+    let fd = unsafe { sys!(SYS_PERF_EVENT_OPEN, attr.as_ptr(), tid, -1i32, -1i32, 8) };
+    unsafe { OwnedFd::from_raw(fd as i32) }.ok_or(fd as i32)
 }
 
 // A ring owns its mapping and fd together. Its data follows the metadata page.
@@ -255,9 +238,7 @@ fn open_entry(mut task: Task, page: usize, mut pages: usize, stack: u32) -> Resu
     let min = ((size_of::<[u64; REGS + 7]>() + stack as usize) / page + 1).next_power_of_two();
     let prot = PROT_READ | PROT_WRITE;
     let map = loop {
-        match unsafe {
-            MappedRegion::try_map(0, (pages + 1) * page, prot, MAP_SHARED, _fd.as_raw(), 0)
-        } {
+        match MappedRegion::shared(&_fd, (pages + 1) * page, prot, 0) {
             Err(-1) if pages > min => pages /= 2,
             other => break other?,
         }
