@@ -204,6 +204,19 @@ impl MappedRegion {
         let res = fill(unsafe { core::slice::from_raw_parts_mut(mem.as_ptr(), len) });
         Ok((mem, res))
     }
+    /// Build a private RX executable mapping once from temporary RW storage.
+    pub fn build_exec(
+        size: usize,
+        fill: impl FnOnce(&mut [u8]) -> Option<usize>,
+    ) -> Option<(Self, usize)> {
+        return_if!(size == 0 || size > isize::MAX as usize, None);
+        let (region, offset) = Self::init_anon(size, fill).ok()?;
+        let (base, offset) = (region.as_ptr(), offset?);
+        return_if!(offset >= size, None);
+        unsafe { flush_icache(base as usize, size) };
+        let ok = unsafe { mprotect(base.cast(), size, PROT_READ | PROT_EXEC) } == 0;
+        ok.then_some((region, base.wrapping_add(offset) as usize))
+    }
     pub fn as_ptr(&self) -> *mut u8 {
         self.0 as *mut u8
     }

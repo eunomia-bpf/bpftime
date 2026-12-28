@@ -2,12 +2,12 @@
 #![allow(unsafe_code)]
 use super::storage;
 use crate::{
-    helper::valid_buffer,
-    map::{Data, Key},
+    map::Data,
     shm::{handler_manager as hm, segment, session},
     sys::{EBUSY, ENOMEM, ENOSPC},
     *,
 };
+use bpftime_vm::Insn;
 use core::cell::UnsafeCell;
 use core::slice::from_raw_parts;
 use core::sync::atomic::{Ordering::*, *};
@@ -44,6 +44,13 @@ impl Handler {
         let ok = self.kind == 3 && self.aux != 0 && self.aux.checked_mul(8) == Some(self.len);
         (ok && !self.data().is_null()).then(|| unsafe { from_raw_parts(self.data(), self.len) })
     }
+    /// Copy live instruction words by value so callers never borrow shared memory as a slice.
+    pub(crate) fn insn_words(&self) -> Option<impl ExactSizeIterator<Item = Insn> + Clone> {
+        let data = self.data();
+        let bytes = crate::prog::instruction_bytes(data as usize, self.aux)?;
+        return_if!(bytes > self.len, None);
+        Some(unsafe { crate::helper::adapters::words(data, self.aux) })
+    }
 }
 // All process-local config/hook state zero-inits in .bss (`mode_bias` = 2 - mode).
 struct State {
@@ -69,7 +76,18 @@ pub fn with_shm_name<T>(read: impl FnOnce(&[u8]) -> T) -> T {
     read(unsafe { name_bytes(shm_name()) })
 }
 pub fn config_ptr() -> *mut RuntimeConfig {
-    mapped().map_or(STATE.local.get(), |h| h.config.get())
+    mapped().map_or(STATE.local.get(), |hdr| hdr.config.get())
+}
+/// Read the active runtime configuration (shared session when mapped, otherwise local).
+pub fn with_config<R>(read: impl FnOnce(&RuntimeConfig) -> R) -> R {
+    read(unsafe { &*config_ptr() })
+}
+/// Create a BPF link handler, validating program and perf-event targets.
+pub fn create_link(fd: i32, prog: i32, target: i32, ty: u32, cookie: u64) -> i32 {
+    // Non-perf targets can be ifindices. Only BPF_PERF_EVENT has a cookie.
+    let bad = (ty == 41 && !is_perf_event(target)) || !is_program(prog);
+    return_if!(bad, -sys::EBADF);
+    Handler::link(fd, prog, target, 0, (ty == 41).then_some(cookie))
 }
 pub(crate) unsafe fn defaults() {
     bootstrap(unsafe { &mut *STATE.boot.get() });
@@ -77,7 +95,7 @@ pub(crate) unsafe fn defaults() {
     apply_config(&mut config);
     unsafe { *STATE.local.get() = config };
 }
-pub(crate) unsafe fn initialize_global_shm(mode: i32, external_btf: bool) -> Result<(), i32> {
+pub unsafe fn initialize_global_shm(mode: i32, external_btf: bool) -> Result<(), i32> {
     // The lifecycle owner has quiesced all users of both configs and the mapping.
     return_if!(!unsafe { detach_global_shm() }, Err(-EBUSY as i32));
     unsafe { defaults() };
@@ -136,11 +154,6 @@ pub unsafe fn open_server_shm(pid: i32, external_btf: bool) -> Result<bool, i32>
     Ok(reset)
 }
 
-pub unsafe fn open_shm() -> Result<Name, i32> {
-    unsafe { initialize_global_shm(1, false) }?;
-    let config = mapped().ok_or(INVALID)?.config();
-    Ok(config.logger_output_path.as_ptr())
-}
 #[inline]
 pub fn bpftime_next_live(start: i32) -> i32 {
     hm::next_live(table(), start as usize)
@@ -202,9 +215,12 @@ fn release_name(idx: i32) {
         n.state.store(0, Release);
     }
 }
-pub(crate) fn object(h: &Handler) -> Option<(Data, usize)> {
-    let len = h.aot_len as usize;
-    Some((mapped()?.payload(h.value as usize, len)?, len))
+/// Return the mapped AOT ELF object slice for a published program handler, if present.
+pub(crate) fn object_slice(handler: &Handler) -> Option<sys::ShmSlice<'static>> {
+    let len = handler.aot_len as usize;
+    mapped()?
+        .payload(handler.value as usize, len)
+        .map(|ptr| unsafe { sys::ShmSlice::new(ptr, len) })
 }
 fn store(view: &Mapped, src: &[u8]) -> Result<usize, i32> {
     let off = view.allocate(src.len(), 8).ok_or(-ENOMEM as i32)?;
@@ -213,24 +229,10 @@ fn store(view: &Mapped, src: &[u8]) -> Result<usize, i32> {
     unsafe { dst.copy_from_nonoverlapping(src.as_ptr(), src.len()) };
     Ok(off)
 }
-pub unsafe fn aot(fd: i32, src: Key, len: usize) -> Data {
-    let view = some_or_return!(mapped(), null_mut());
-    let h = some_or_return!(view.handler(fd, 3), null_mut());
-    let (old, _) = object(h).unwrap_or_default();
-    return_if!(src.is_null(), old);
-    return_if!(!valid_buffer(src as u64, len as u64), null_mut());
-    // The writer owns this live program slot through replacement.
-    let slot = view.slot(fd);
-    let bytes = unsafe { from_raw_parts(src, len) };
-    let off = some_or_return!(store(view, bytes).ok(), null_mut());
-    unsafe { ((*slot).value, (*slot).aot_len) = (off as u64, len as u64) };
-    segment::deallocate(old);
-    view.offset(off)
-}
 pub fn bpftime_unpublish(fd: i32) {
     unpublish(fd, false, None)
 }
-pub(crate) fn unpublish(fd: i32, cascade: bool, link_owner: Option<i32>) {
+pub fn unpublish(fd: i32, cascade: bool, link_owner: Option<i32>) {
     let Some(view) = mapped() else { return };
     let slot = some_or_return!(view.table.get(fd as usize));
     return_if!(!hm::claim_live(slot));
@@ -251,7 +253,7 @@ impl Mapped {
             1 => unsafe { self.slab(h) }.map_or((), storage::release_map),
             3 => {
                 segment::deallocate(h.data());
-                object(h).map_or((), |(p, _)| segment::deallocate(p))
+                object_slice(h).map_or((), |obj| segment::deallocate(obj.ptr()))
             }
             4 => {
                 if let Some(p) = h.perf() {
@@ -385,7 +387,7 @@ pub(crate) fn update_pid(slots: &[AtomicI32], pid: i32, insert: bool) -> bool {
         shm::pid_set::remove(slots, pid)
     }
 }
-pub(crate) unsafe fn detach_global_shm() -> bool {
+pub unsafe fn detach_global_shm() -> bool {
     // Keep the mapping alive until an in-flight drain has finished copying.
     return_if!(!bind_log_ring(null_mut()), false);
     if session::INITIALIZED.swap(false, AcqRel) {

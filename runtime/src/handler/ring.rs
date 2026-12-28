@@ -25,7 +25,7 @@ pub(crate) unsafe fn publish_record(header: *mut u32, discard: i32) {
 }
 /// Drain committed records, invoking `cb` per payload. Stop at a BUSY header
 /// or negative callback and return the count or that negative error.
-pub(crate) unsafe fn poll_ringbuf(fd: i32, ctx: Ptr, cb: Option<RingbufFetchCb>) -> i32 {
+pub unsafe fn poll_ringbuf(fd: i32, ctx: Ptr, cb: Option<RingbufFetchCb>) -> i32 {
     return_if!(cb.is_none(), INVALID);
     ring_view(fd).consume(ctx, cb)
 }

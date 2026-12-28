@@ -86,8 +86,8 @@ pub(super) fn release_inner(fd: i32) {
     let mut prev = null_mut();
     loop {
         let guard = lock(&INNER_LOCK, 1);
-        return_if!(unsafe { bpftime_map_apply(fd, 4, prev, key, 0, false) } != 0);
-        let old = unsafe { bpftime_map_lookup_elem_with_origin(fd, key, false) } as i32;
+        return_if!(unsafe { map_apply(fd, 4, prev, key, 0, false) } != 0);
+        let old = unsafe { map_lookup(fd, key, i32::MIN, &mut 0) } as i32;
         drop(guard);
         prev = key;
         (old > 0).then(|| fd::dispose(old));
@@ -96,21 +96,21 @@ pub(super) fn release_inner(fd: i32) {
 // Apply an update or delete using validated pointers copied from a `Call` frame.
 fn change(fd: i32, key: *const u8, value: Option<*mut u8>, f: u64) -> i32 {
     let op = if value.is_some() { 1 } else { 2 };
-    let apply = |v| unsafe { bpftime_map_apply(fd, op, key, v, f, true) as i32 };
-    let attr = some_or_return!(outer(fd), apply(value.unwrap_or_default()));
+    let run = |val| unsafe { map_apply(fd, op, key, val, f, true) as i32 };
+    let attr = some_or_return!(outer(fd), run(value.unwrap_or_default()));
     let mut new = 0;
-    if let Some(v) = value {
+    if let Some(val) = value {
         return_if!(attr.flags & 8 != 0, -1);
         return_if!(attr.ty == 12 && f != 0, -EINVAL);
-        return_if!(v.is_null(), -EFAULT);
+        return_if!(val.is_null(), -EFAULT);
         // The runtime reserves a free descriptor through our registered hook.
-        new = maps_dup(unsafe { v.cast::<i32>().read_unaligned() }, -1);
+        new = maps_dup(unsafe { val.cast::<i32>().read_unaligned() }, -1);
         return_if!(new < 0, new);
     }
     let rep = value.map_or(null_mut(), |_| (&raw mut new).cast());
     let guard = lock(&INNER_LOCK, 1);
-    let old = unsafe { bpftime_map_lookup_elem_with_origin(fd, key, false) } as i32;
-    let rc = apply(rep);
+    let old = unsafe { map_lookup(fd, key, i32::MIN, &mut 0) } as i32;
+    let rc = run(rep);
     drop(guard);
     let stale = if rc < 0 { new } else { old };
     (stale > 0).then(|| fd::dispose(stale));
@@ -209,7 +209,7 @@ fn single(cmd: i32, a: &Element) -> i32 {
         return unsafe { map_lookup_copy(fd, a.key, a.value, len) };
     }
     let op = if cmd == NEXT_KEY { 4 } else { 3 };
-    unsafe { bpftime_map_apply(fd, op, a.key, a.value, 0, true) as i32 }
+    unsafe { map_apply(fd, op, a.key, a.value, 0, true) as i32 }
 }
 /// # Safety
 /// Batch buffer pointers in `b` must be valid for `b.count` entries of map `b.fd`
@@ -240,7 +240,7 @@ fn batch(cmd: i32, b: &mut Batch) -> i32 {
     let (mut prev, mut walked, mut end) = (if pop { null_mut() } else { b.input }, 0, 0);
     for i in 0..want {
         for _ in 0..4 {
-            end = unsafe { bpftime_map_apply(fd, 4, prev, key(i), 0, true) } as i32;
+            end = unsafe { map_apply(fd, 4, prev, key(i), 0, true) } as i32;
             if end != 0 || pop {
                 break;
             }
@@ -259,7 +259,7 @@ fn batch(cmd: i32, b: &mut Batch) -> i32 {
     if pop {
         let mut copied = 0;
         for i in 0..walked {
-            match unsafe { bpftime_map_apply(fd, 3, key(i), value(copied), 0, true) } as i32 {
+            match unsafe { map_apply(fd, 3, key(i), value(copied), 0, true) } as i32 {
                 0 if i != copied => unsafe { copy_nonoverlapping(key(i), key(copied), ks) },
                 0 => (),
                 rc if rc == -ENOENT => continue,

@@ -4,9 +4,9 @@
 use super::abi::*;
 use crate::map::Data;
 use crate::shm::{lock::ShmLock, segment, session};
-use crate::{AsyncRing, AsyncSlot, Handler, RuntimeConfig};
+use crate::{AsyncFrame, AsyncRing, AsyncSlot, Handler, RuntimeConfig};
 use core::sync::atomic::{Ordering::*, *};
-use core::{ffi::CStr, ptr};
+use core::{ffi::CStr, num::NonZeroUsize, ptr, slice::from_raw_parts_mut as slice_mut};
 use segment::{Header, MAGIC};
 /// Check a typed range before doing pointer arithmetic. The caller owns
 /// initialization, publication and the lifetime of the resulting borrow.
@@ -249,6 +249,37 @@ impl View<'_, AsyncRing> {
         // Never form a shared reference over a producer's mutable payload.
         unsafe { Some((&(*p).lock, &(*p).frame.ready, &(*p).frame.executing)) }
     }
+    /// Borrow the thread's leased slot payload while `ready == 0`, then publish it.
+    /// Restores the TLS lease slot unconditionally after callback execution.
+    pub(crate) fn publish_leased(
+        &self,
+        tls: &super::platform::Tls,
+        fill: impl FnOnce(&mut AsyncFrame, &mut [u8]) -> bool,
+    ) -> bool {
+        let saved = tls.slot.replace(-1);
+        let slot = u32::try_from(saved).ok();
+        let hit = slot.and_then(|idx| self.slot(idx).zip(self.flags(idx)));
+        if let Some((ptr, (_, ready, exec))) = hit.filter(|(_, (_, rd, _))| rd.load(Acquire) == 0) {
+            let max = self.max_stack_bytes as usize;
+            let off = AsyncRing::size(self.capacity as usize, 0) + saved as usize * max;
+            // SAFETY: `tls.slot` proves exclusive lease ownership; `ready == 0` excludes readers.
+            let stack = NonZeroUsize::new(max).map_or(&mut [][..], |len| unsafe {
+                slice_mut(self.offset(off), len.get())
+            });
+            let ok = fill(unsafe { &mut (*ptr).frame }, stack);
+            exec.store(0, Relaxed);
+            ready.swap(1, AcqRel);
+            // Still holding the lease. Either reset cleared ready or our swap
+            // acquired its invalidation and we must discard this old target.
+            (!ok).then(|| ready.store(0, Release));
+            self.enqueued.fetch_add(1, Relaxed);
+            tls.slot.set(saved);
+            return true;
+        }
+        tls.slot.set(saved);
+        self.sync_fallbacks.fetch_add(1, Relaxed);
+        false
+    }
 }
 /// Caller owns the corresponding slot lease on this thread.
 pub(crate) unsafe fn ring_unlock(i: i32) {
@@ -345,7 +376,7 @@ fn reject_unsized_shm_before_mapping() -> Result<(), i32> {
         assert!(fd >= 0);
         #[cfg(target_os = "linux")]
         let ro = segment(path, false, true);
-        assert!(crate::bpftime_rs_shm_remove(name.as_ptr()));
+        assert!(crate::remove_shm(name.to_bytes()));
         assert_eq!(map(Fd(dup(fd)), 0, 1), Err(BAD_SIZE));
         assert_eq!(map(Fd(-1), 0, 1), Err(-super::EBADF));
         let mapping = map(Fd(dup(fd)), 4096, 1)?;

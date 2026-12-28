@@ -452,12 +452,16 @@ impl<'a> View<'a, Slab> {
         }
     }
 }
+/// # Safety
+/// `key` must be valid for the map's key size (or null when the map type allows it).
 #[inline(always)]
-pub(crate) unsafe fn lookup(fd: i32, key: Key, cpu: i32, err: &mut i32) -> Data {
+pub unsafe fn map_lookup(fd: i32, key: Key, cpu: i32, err: &mut i32) -> Data {
     with_slab(fd, |slab| unsafe { slab.lookup_in(fd, key, cpu, err) }).unwrap_or_default()
 }
+/// # Safety
+/// `key` and `val` must be valid for the map's key/value layout for the requested `op`.
 #[inline(always)]
-pub(crate) unsafe fn apply(id: i32, op: u32, key: Key, val: Data, fl: u64, sys: bool) -> i64 {
+pub unsafe fn map_apply(id: i32, op: u32, key: Key, val: Data, fl: u64, sys: bool) -> i64 {
     let inp = |use_val, len| {
         let ptr = if use_val { val.cast_const() } else { key };
         (!ptr.is_null()).then(|| unsafe { Input::new(ptr, len) })

@@ -38,7 +38,7 @@ pub(crate) use atomic::*;
 #[cfg(target_os = "linux")]
 pub use linux::raw;
 pub use shm::close;
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) use shm::span;
 pub(crate) use shm::View;
 

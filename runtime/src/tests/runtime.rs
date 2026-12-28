@@ -14,6 +14,11 @@ use crate::{
 use core::sync::atomic::Ordering::Relaxed;
 use core::sync::atomic::{AtomicU32, AtomicU64};
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) fn exec_aot(prog: &ProgState, mem: &mut [u8], out: &mut u64) -> i32 {
+    unsafe { rs_exec(prog, mem, out, false) }
+}
+
 // Use the current test name so the subprocess cannot silently select zero cases after a rename.
 pub(crate) fn reexec() -> Option<std::process::Command> {
     use std::{env, process::Command, thread};
@@ -337,10 +342,8 @@ fn split_sample_preserves_slack_and_wraps_the_raw_size() {
 
 #[test]
 fn missing_storage_fails_before_access() {
-    use core::ptr::{null, null_mut};
+    use core::ptr::null_mut;
     unsafe {
-        assert_eq!(bpftime_rs_prog_unload(null_mut(), false), INVALID);
-        assert_eq!(bpftime_rs_load(null_mut(), false, null()), INVALID);
         assert!(!update_pid(&[], 1, true));
         assert_eq!(handler_manager::next_live(&[], 0), -1);
         assert!(hash::lookup(
@@ -490,23 +493,18 @@ fn prog_array(id: i32, name: &core::ffi::CStr) -> i32 {
 
 unsafe fn load_tail_prog(
     name: &core::ffi::CStr,
-    code: &mut [u64],
+    code: &[u64],
     fd: i32,
     jit: bool,
-) -> ProgState {
-    let mut p: ProgState = unsafe { core::mem::zeroed() };
-    (p.name, p.data, p.count) = (name.as_ptr(), code.as_mut_ptr().cast(), code.len());
-    unsafe {
-        let vm = (*config_ptr()).vm_name.as_ptr();
-        bpftime_rs_prog_init(&mut p, vm);
-        (p.fd, p.ticket) = (fd, fd_ticket(fd));
-        p.register_groups([true, true, false]);
-        assert_eq!(
-            bpftime_rs_load(&mut p, false, if jit { vm } else { core::ptr::null() }),
-            0
-        );
-    }
-    p
+) -> StandaloneProg {
+    let bytes: std::vec::Vec<u8> = code.iter().flat_map(|word| word.to_ne_bytes()).collect();
+    let prog = StandaloneProg::alloc(fd, name.to_bytes(), &bytes, 0)
+        .unwrap_or_else(|err| panic!("alloc prog: {err}"));
+    let state = unsafe { &mut *prog.0 };
+    state.ticket = fd_ticket(fd);
+    state.register_groups([true, true, false]);
+    assert_eq!(load_prog(Ok(state), jit), 0);
+    prog
 }
 
 #[test]
@@ -517,11 +515,12 @@ fn iterative_128_hop_tail_call_fits_small_stack() {
         &[false]
     };
     isolated_segment(|| {
-        for (i, &jit) in modes.iter().enumerate() {
-            let (pa_id, prog_id) = (100 + i as i32 * 2, 101 + i as i32 * 2);
+        for (idx, &jit) in modes.iter().enumerate() {
+            unsafe { (*config_ptr()).jit_enabled = jit };
+            let (pa_id, prog_id) = (100 + idx as i32 * 2, 101 + idx as i32 * 2);
             let pa = prog_array(pa_id, c"pa");
             // Decrement remaining hops (ctx[0]), increment completed (ctx[1]), tail-call self.
-            let mut code = [
+            let code = [
                 insn(0x79, 6, 1, 0, 0),
                 insn(0x15, 6, 0, 10, 0),
                 insn(0x07, 6, 0, 0, -1),
@@ -559,38 +558,36 @@ fn iterative_128_hop_tail_call_fits_small_stack() {
                 )
             };
             assert_eq!(rc, 0, "apply update failed: {rc}");
-            let mut p = unsafe { load_tail_prog(c"chain", &mut code, fd, jit) };
-            let p_addr = (&raw const p) as usize;
+            let prog = unsafe { load_tail_prog(c"chain", &code, fd, jit) };
+            let prog_addr = prog.0 as usize;
             let handle = std::thread::Builder::new()
                 .stack_size(128 * 1024)
                 .spawn(move || {
-                    let p = unsafe { &*(p_addr as *const ProgState) };
-                    let mut cache: *const u8 = p_addr as *const u8;
-                    let t = tls();
-                    let saved = unsafe { core::mem::replace(&mut (*t).cache, &raw mut cache) };
-                    for (hops, expected) in [(32u64, 32u64), (128, 128), (129, u64::MAX)] {
-                        let mut ctx = [hops, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-                        let bytes = unsafe {
-                            core::slice::from_raw_parts_mut(
-                                ctx.as_mut_ptr().cast(),
-                                size_of_val(&ctx),
-                            )
-                        };
-                        let mut out = 0u64;
-                        let rc = unsafe { rs_exec(p, bytes, &mut out, false) };
-                        assert_eq!(
-                            (rc, out, ctx[1]),
-                            (0, expected, hops),
-                            "jit={jit} hops={hops}"
-                        );
-                    }
-                    unsafe { (*t).cache = saved };
+                    let prog_ref = unsafe { &*(prog_addr as *const ProgState) };
+                    with_tail_cache(|| {
+                        for (hops, expected) in [(32u64, 32u64), (128, 128), (129, u64::MAX)] {
+                            let mut ctx = [hops, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+                            let bytes = unsafe {
+                                core::slice::from_raw_parts_mut(
+                                    ctx.as_mut_ptr().cast(),
+                                    size_of_val(&ctx),
+                                )
+                            };
+                            let mut out = 0u64;
+                            let rc = unsafe { rs_exec(prog_ref, bytes, &mut out, false) };
+                            assert_eq!(
+                                (rc, out, ctx[1]),
+                                (0, expected, hops),
+                                "jit={jit} hops={hops}"
+                            );
+                        }
+                    });
                 })
-                .unwrap_or_else(|e| panic!("thread failed: {e:?}"));
+                .unwrap_or_else(|err| panic!("thread failed: {err:?}"));
             handle
                 .join()
-                .unwrap_or_else(|e| panic!("thread failed: {e:?}"));
-            unsafe { bpftime_rs_prog_unload(&mut p, true) };
+                .unwrap_or_else(|err| panic!("thread failed: {err:?}"));
+            drop(prog);
             bpftime_close(fd);
             bpftime_close(pa);
         }
@@ -600,9 +597,10 @@ fn iterative_128_hop_tail_call_fits_small_stack() {
 #[test]
 fn tail_call_error_logs_failing_target_and_keeps_preexec_fallback() {
     isolated_segment(|| {
+        unsafe { (*config_ptr()).jit_enabled = false };
         let pa = prog_array(120, c"pa_err");
         // Caller tries slot 0 (empty first, then OOB target); falls back to r0 = 42.
-        let mut caller_code = [
+        let caller_code = [
             insn(0xb7, 2, 0, 0, pa),
             insn(0xb7, 3, 0, 0, 0),
             insn(0x85, 0, 0, 0, 12),
@@ -610,7 +608,7 @@ fn tail_call_error_logs_failing_target_and_keeps_preexec_fallback() {
             insn(0x95, 0, 0, 0, 0),
         ];
         // Target reads past the 64-byte context in interpreter mode.
-        let mut bad_code = [
+        let bad_code = [
             insn(0xb7, 1, 0, 0, 0),
             insn(0x79, 0, 1, 0, 0),
             insn(0x95, 0, 0, 0, 0),
@@ -634,12 +632,12 @@ fn tail_call_error_logs_failing_target_and_keeps_preexec_fallback() {
             )
         };
         assert!(cfd >= 0 && bfd >= 0);
-        let mut caller = unsafe { load_tail_prog(c"caller", &mut caller_code, cfd, false) };
-        let mut bad = unsafe { load_tail_prog(c"bad_target", &mut bad_code, bfd, false) };
+        let caller = unsafe { load_tail_prog(c"caller", &caller_code, cfd, false) };
+        let caller_ref = unsafe { &*caller.0 };
         let mut ctx = [0u8; 80];
         let mut out = 0u64;
         // Pre-execution failure (empty PROG_ARRAY slot) resumes caller with r0 = 42.
-        let rc = unsafe { rs_exec(&caller, &mut ctx, &mut out, false) };
+        let rc = unsafe { rs_exec(caller_ref, &mut ctx, &mut out, false) };
         assert_eq!((rc, out), (0, 42));
         // Point slot 0 at bad_target; runtime fault logs against bad_target, not caller.
         let (mut key, mut val) = (0i32, bfd);
@@ -656,29 +654,134 @@ fn tail_call_error_logs_failing_target_and_keeps_preexec_fallback() {
             },
             0
         );
-
-        let mut cache: *const u8 = (&raw const bad).cast();
-        let t = tls();
-        let saved = unsafe { core::mem::replace(&mut (*t).cache, &raw mut cache) };
-        let rc = unsafe { rs_exec(&caller, &mut ctx, &mut out, false) };
-        unsafe { (*t).cache = saved };
+        let attach_ctx = create_context();
+        assert_eq!(ctx_run(attach_ctx, 2, -1), 0);
+        let rc = unsafe { rs_exec(caller_ref, &mut ctx, &mut out, false) };
         assert!(rc < 0, "expected runtime fault from target, got rc={rc}");
-        assert_eq!(caller.exec_error_logged.load(Relaxed), 0);
-        assert_eq!(bad.exec_error_logged.load(Relaxed), 1);
+        assert_eq!(caller_ref.exec_error_logged.load(Relaxed), 0);
+        assert_eq!(
+            with_program(attach_ctx, bfd, |bad| bad.exec_error_logged.load(Relaxed)),
+            Some(1)
+        );
         let mut logs = [LogRecord::EMPTY; 16];
-        let n = drain_logs(&mut logs);
+        let count = drain_logs(&mut logs);
         assert!(
-            logs[..n]
+            logs[..count]
                 .iter()
-                .any(|r| { r.level == 4 && r.data[..r.len as usize].starts_with(b"uBPF error:") }),
+                .any(|rec| rec.level == 4
+                    && rec.data[..rec.len as usize].starts_with(b"uBPF error:")),
             "expected uBPF runtime diagnostic to be routed into LogRing"
         );
-        unsafe {
-            bpftime_rs_prog_unload(&mut caller, true);
-            bpftime_rs_prog_unload(&mut bad, true);
-        }
+        assert_eq!(close_context(attach_ctx), 0);
+        drop(caller);
         bpftime_close(bfd);
         bpftime_close(cfd);
         bpftime_close(pa);
     });
+}
+
+#[cfg(all(target_os = "linux", feature = "llvm-aot"))]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[ignore]
+#[test]
+fn aot_host() {
+    fn permissions(addr: usize, expected: Option<&str>) {
+        let text = std::fs::read_to_string("/proc/self/maps").unwrap();
+        for line in text.lines() {
+            let mut parts = line.split_whitespace();
+            let (Some(range), Some(mode)) = (parts.next(), parts.next()) else {
+                continue;
+            };
+            let Some((lo_hex, hi_hex)) = range.split_once('-') else {
+                continue;
+            };
+            let (Ok(lo), Ok(hi)) = (
+                usize::from_str_radix(lo_hex, 16),
+                usize::from_str_radix(hi_hex, 16),
+            ) else {
+                continue;
+            };
+            if lo <= addr && addr < hi {
+                assert_eq!(expected, Some(mode));
+                return;
+            }
+        }
+        assert_eq!(expected, None);
+    }
+
+    let fd: i32 = std::env::var("BPFTIME_AOT_FD")
+        .expect("BPFTIME_AOT_FD must be set")
+        .parse()
+        .expect("valid fd");
+    unsafe { initialize_global_shm(1, false) }.expect("open global shm");
+
+    // Device program check: block index helper 503 has no host implementation.
+    let dev_code: std::vec::Vec<u8> = [(503u64 << 32) | 0x85, 0x95]
+        .iter()
+        .flat_map(|word| word.to_ne_bytes())
+        .collect();
+    let dev_owned = StandaloneProg::alloc(-1, b"cuda__probe", &dev_code, 4).unwrap();
+    let dev = unsafe { &mut *dev_owned.0 };
+    assert_eq!(load_program(dev), 0);
+    assert!(dev.loaded && dev.native.load(core::sync::atomic::Ordering::Acquire) == 0 && !dev.aot);
+    let first_word = unsafe { dev.data.unwrap().as_ptr().cast::<u64>().read_unaligned() };
+    assert_eq!(first_word >> 32, 503);
+    assert_eq!(load_prog(Err(dev), false), -sys::ENOTSUP as i32);
+    let mut result = 0u64;
+    assert_eq!(
+        unsafe { rs_exec(dev, &mut [], &mut result, false) },
+        INVALID
+    );
+    drop(dev_owned);
+
+    // A name alone must not bypass host helper resolution.
+    let host_owned = StandaloneProg::alloc(-1, b"cuda__probe", &dev_code, 0).unwrap();
+    let host = unsafe { &mut *host_owned.0 };
+    assert_eq!(load_program(host), INVALID);
+    drop(host_owned);
+
+    // Inspect the AOT ELF published by syscall-server for `fd`.
+    let hdr_ptr = shm::segment::mapped().unwrap().slot(fd);
+    let hdr = unsafe { &mut *hdr_ptr };
+    let elf_ptr = object_slice(hdr).expect("aot object").ptr();
+    assert!(hdr.aot_len > 64 && !elf_ptr.is_null());
+    assert_eq!(
+        unsafe { core::slice::from_raw_parts(elf_ptr, 4) },
+        b"\x7fELF"
+    );
+    permissions(elf_ptr as usize, Some("rw-s"));
+    assert_eq!(hdr.len, 16);
+    let insns = hdr.insns().unwrap().to_vec();
+
+    let prog_owned = StandaloneProg::alloc(fd, b"test", &insns, 0).unwrap();
+    let prog = unsafe { &mut *prog_owned.0 };
+    assert_eq!(load_program(prog), 0);
+    assert!(prog.aot);
+    let entry = prog.native.load(core::sync::atomic::Ordering::Acquire);
+    assert_ne!(entry, 0);
+    // The PID helper is not approved for signal callbacks.
+    assert!(load_prog(Err(prog), false) < 0);
+    assert!(!prog
+        .signal_ready
+        .load(core::sync::atomic::Ordering::Acquire));
+    permissions(entry, Some("r-xp"));
+
+    let saved_len = hdr.aot_len;
+    unsafe { elf_ptr.write(0) };
+    assert_eq!(unsafe { rs_exec(prog, &mut [], &mut result, false) }, 0);
+    assert_eq!(result >> 32, std::process::id() as u64);
+    assert!(load_program(prog) < 0);
+    assert_eq!(prog.native.load(core::sync::atomic::Ordering::Acquire), 0);
+    permissions(entry, None);
+
+    unsafe { elf_ptr.write(0x7f) };
+    hdr.aot_len = u64::MAX;
+    assert!(load_program(prog) < 0);
+    assert_eq!(prog.native.load(core::sync::atomic::Ordering::Acquire), 0);
+    hdr.aot_len = saved_len - 1;
+    assert!(load_program(prog) < 0);
+    assert_eq!(prog.native.load(core::sync::atomic::Ordering::Acquire), 0);
+    hdr.aot_len = saved_len;
+    drop(prog_owned);
+    unsafe { detach_global_shm() };
 }

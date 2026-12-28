@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#![forbid(unsafe_code)]
 pub(crate) use bpftime_vm::Insn;
 use core::borrow::Borrow;
 

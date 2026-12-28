@@ -121,10 +121,10 @@ fn uprobe_links() {
         assert_eq!(attach(p), 0);
         assert_eq!(fd_count(), count + 1);
         let owned = (3..bpftime_capacity() as i32)
-            .find(|&i| !bpftime_handler(i, 2).is_null())
+            .find(|&idx| has_handler(idx, 2))
             .unwrap();
         reserved(owned);
-        assert!(!bpftime_handler(owned, 0).is_null());
+        assert!(has_handler(owned, 0));
         let visible = link(p, fd);
         reserved(visible);
         release(fd);
@@ -132,7 +132,7 @@ fn uprobe_links() {
         release(visible);
         assert_eq!(fd_count(), count - 1);
         assert_eq!(fcntl(owned, 1), -1);
-        assert!(bpftime_handler(owned, 0).is_null() && bpftime_handler(fd, 4).is_null());
+        assert!(!has_handler(owned, 0) && !has_handler(fd, 4));
         release(p);
         let long = CString::new(std::format!("/{}", "x".repeat(2047))).unwrap();
         fail(uprobe(&long, getpid()), 36);
@@ -466,7 +466,7 @@ fn syscall_entry_layouts() {
                 if addr == 0 {
                     release(p)
                 }
-                assert!(bpftime_handler(p, 3).is_null());
+                assert!(!has_handler(p, 3));
                 release(fd);
             }
         }

@@ -10,6 +10,7 @@ pub(crate) use crate::shm::perf;
 pub(crate) use crate::shm::{hash, ring as ringbuf};
 
 pub use dispatch::*;
+pub(crate) use dispatch::{map_apply as apply, map_lookup as lookup};
 pub(crate) use hash::StackTraceMap;
 
 #[derive(Clone, Copy)]

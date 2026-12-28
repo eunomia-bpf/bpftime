@@ -56,21 +56,22 @@ fn ptr<T: ?Sized>(x: &T) -> *const u8 {
 fn out<T: ?Sized>(x: &mut T) -> Data {
     core::ptr::from_mut(x).cast()
 }
-unsafe fn put<K, V: ?Sized>(fd: i32, k: &K, v: &V, f: u64, sys: bool) -> i64 {
-    unsafe { bpftime_map_update_elem_with_origin(fd, ptr(k), ptr(v), f, sys) }
+unsafe fn put<K, V: ?Sized>(fd: i32, key: &K, val: &V, flags: u64, sys: bool) -> i64 {
+    unsafe { apply(fd, 1, ptr(key), ptr(val).cast_mut(), flags, sys) }
 }
 #[track_caller]
 unsafe fn assert_put_any<K, V: ?Sized>(fd: i32, k: &K, v: &V, sys: bool) {
     assert_eq!(unsafe { put(fd, k, v, ANY, sys) }, 0, "fd {fd}");
 }
-unsafe fn lookup<K>(fd: i32, k: &K, sys: bool) -> Key {
-    unsafe { bpftime_map_lookup_elem_with_origin(fd, ptr(k), sys) }
+unsafe fn lookup<K>(fd: i32, key: &K, sys: bool) -> Key {
+    let cpu = if sys { -1 } else { i32::MIN };
+    unsafe { dispatch::map_lookup(fd, ptr(key), cpu, &mut 0) }
 }
 unsafe fn take<K, V: ?Sized>(key: &K, value: &mut V) -> i64 {
-    unsafe { bpftime_map_apply(FD, 3, ptr(key), out(value), 0, true) }
+    unsafe { apply(FD, 3, ptr(key), out(value), 0, true) }
 }
-unsafe fn delete<K>(fd: i32, k: &K, sys: bool) -> i64 {
-    unsafe { bpftime_map_delete_elem_with_origin(fd, ptr(k), sys) }
+unsafe fn delete<K>(fd: i32, key: &K, sys: bool) -> i64 {
+    unsafe { apply(fd, 2, ptr(key), null_mut(), 0, sys) }
 }
 unsafe fn read<T: Copy + Default>(p: Key) -> T {
     assert!(!p.is_null());
@@ -151,7 +152,7 @@ fixture! { in_shm, access_flags_depend_on_origin, || unsafe {
                     (1, 5, false, 0), (1, 5, true, -EPERM), (1, 6, true, 0), (1, 7, false, 0),
                     (2, 5, true, 0), (2, 6, true, -EPERM), (2, 7, false, 0),
                 ] {
-                    let call = || bpftime_map_apply(fd, op, null(), out(&mut v), ANY, sys);
+                    let call = || apply(fd, op, null(), out(&mut v), ANY, sys);
                     assert_eq!(preserves_errno(call), rc);
                 }
                 return;
@@ -209,7 +210,7 @@ fixture! { in_shm, live_map_inputs_during_updates, || unsafe {
                 let mut next = [0u32; 2];
                 let rc = next_key(FD, key, out(&mut next));
                 assert!(rc == -ENOENT as i32 || (ty == HASH && rc == 0 && keys.contains(&next)));
-                assert_eq!(bpftime_map_delete_elem_with_origin(FD, key, false), 0);
+                assert_eq!(apply(FD, 2, key, null_mut(), 0, false), 0);
                 for k in keys.iter().filter(|&k| lookup(FD, k, false).is_null()) {
                     assert_eq!(put(FD, k, &0, NOEXIST, false), 0);
                 }
@@ -290,7 +291,7 @@ fixture! { in_shm, bloom_live_array_value_during_updates, || unsafe {
             let live = bpftime_map_lookup_elem(1, ptr(&0u32));
             assert!(!live.is_null());
             let insert = || bpftime_map_update_elem(FD, null(), live, ANY);
-            let peek = || bpftime_map_apply(FD, 6, null(), live.cast_mut(), ANY, true);
+            let peek = || apply(FD, 6, null(), live.cast_mut(), ANY, true);
             // Only the final byte changes, including across hash blocks.
             let (zero, mut other) = ([0u8; 519], [0u8; 519]);
             other[size as usize - 1] = 1;
@@ -313,7 +314,7 @@ fixture! { in_shm, bloom_validation_flags_and_distribution, || unsafe {
         if rc == FD { bpftime_close(FD) }
     }
     with_maps(&[(FD, filter(4, 100, 5))], || preserves_errno(|| {
-        let op = |code, value, flags| bpftime_map_apply(FD, code, null(), value, flags, false);
+        let op = |code, value, flags| apply(FD, code, null(), value, flags, false);
         assert_eq!(op(6, out(&mut 42), ANY), -ENOENT);
         for mut x in [42, 123] {
             for code in [5, 6] { assert_eq!(op(code, out(&mut x), ANY), 0) }
@@ -321,7 +322,7 @@ fixture! { in_shm, bloom_validation_flags_and_distribution, || unsafe {
         assert_eq!(op(5, out(&mut 42), EXIST), -EINVAL);
         assert_eq!(op(6, null_mut(), ANY), -EINVAL);
         assert_eq!(op(7, out(&mut 42), ANY), -ENOTSUP);
-        assert_eq!(bpftime_map_delete_elem_with_origin(FD, null(), false), -EOPNOTSUPP);
+        assert_eq!(apply(FD, 2, null(), null_mut(), 0, false), -EOPNOTSUPP);
     }));
     // An odd multiplier permutes the input space so probes never overlap inserts.
     let sample = |i: u64| i.wrapping_mul(0x9e3779b97f4a7c15).wrapping_add(12345);
@@ -388,14 +389,14 @@ unsafe fn fault(k: Key, erase: bool) {
     unsafe {
         kill_on_fault(|| {
             pages(1, |buf, _| {
-                bpftime_map_apply(FD, if erase { 3 } else { 1 }, k, buf as Data, ANY, true);
+                apply(FD, if erase { 3 } else { 1 }, k, buf as Data, ANY, true);
             });
         })
     };
 }
 
-unsafe fn next_key(fd: i32, k: Key, v: Data) -> i32 {
-    (unsafe { bpftime_map_apply(fd, 4, k, v, 0, true) }) as i32
+unsafe fn next_key(fd: i32, key: Key, val: Data) -> i32 {
+    (unsafe { apply(fd, 4, key, val, 0, true) }) as i32
 }
 unsafe fn keys(fd: i32, n: usize) -> Vec<u32> {
     let mut result = vec![0; n];
@@ -518,32 +519,27 @@ fixture! { in_shm, stack_collisions_reuse_and_recycling, || unsafe {
 mod native;
 
 // Keep the program and its instruction buffer live until all executions finish.
-fn program(name: &CStr, code: &mut [u64], run: impl FnOnce(&mut ProgState)) {
-    unsafe {
-        let mut p: ProgState = core::mem::zeroed();
-        p.name = name.as_ptr();
-        p.data = code.as_mut_ptr().cast();
-        p.count = code.len();
-        run(&mut p);
-        bpftime_rs_prog_unload(&mut p, true);
-    }
+fn program(name: &CStr, code: &[u64], run: impl FnOnce(&mut ProgState)) {
+    let bytes: Vec<u8> = code.iter().flat_map(|word| word.to_ne_bytes()).collect();
+    let prog = StandaloneProg::alloc(-1, name.to_bytes(), &bytes, 0).unwrap();
+    run(unsafe { &mut *prog.0 });
 }
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fixture! { in_shm, signal_load_with_live_program, || unsafe {
-    let vm = (*bpftime_config()).vm_name.as_ptr();
-    for backend in [null(), vm] {
-        program(c"signal", &mut [0xb7 | (42 << 32), 0x95], |p| {
-            bpftime_rs_prog_init(p, vm);
-            assert_eq!(bpftime_rs_load(p, false, backend), 0);
-            let shared = ptr(p) as usize;
+    let vm = CStr::from_ptr((*config_ptr()).vm_name.as_ptr());
+    for jit in [false, true] {
+        program(c"signal", &[0xb7 | (42 << 32), 0x95], |prog| {
+            prog.init_vm(b"signal", &mut [], Some(vm));
+            assert_eq!(load_prog(Ok(prog), jit), 0);
+            let shared = ptr(prog) as usize;
             parallel(2, |writer| {
-                let p = &*(shared as *const ProgState);
+                let prog_ref = &*(shared as *const ProgState);
                 let mut result = 0;
-                let mut exec = |signal| rs_exec(p, &mut [], &mut result, signal);
+                let mut exec = |signal| rs_exec(prog_ref, &mut [], &mut result, signal);
                 if writer == 1 {
                     assert_eq!(exec(true), -ENOTSUP as i32);
-                    assert_eq!(bpftime_rs_load(core::ptr::from_ref(p).cast_mut(), true, null()), 0);
+                    assert_eq!(load_prog(Err(prog_ref), false), 0);
                     assert_eq!(exec(true), 0);
                 } else {
                     for _ in 0..1024 {
@@ -557,18 +553,19 @@ fixture! { in_shm, signal_load_with_live_program, || unsafe {
 }}
 
 fixture! { in_shm, device_helpers_bypass_host_registration, || unsafe {
-    let vm = (*bpftime_config()).vm_name.as_ptr();
+    let vm = CStr::from_ptr((*config_ptr()).vm_name.as_ptr());
     for (name, id, jit) in [
         (c"cuda__unreg", 503, false), (c"helper__rocm", 506, false), (c"helper__rocm", 506, true),
     ] {
-        let mut code = [0xb7u64, id << 32 | 0x85, 0x95];
-        program(name, &mut code, |p| {
-            (p.cuda, p.rocm) = (id == 503, id == 506);
-            bpftime_rs_prog_init(p, vm);
-            assert_eq!(p.data.cast::<u64>().add(1).read() >> 32, id);
-            assert_eq!(bpftime_rs_load(p, false, if jit { vm } else { null() }), 0);
-            assert_eq!(bpftime_rs_load(p, true, null()), -ENOTSUP as i32);
-            assert_eq!(bpftime_rs_exec(p, null_mut(), 0, &mut 0, false, null()), -EINVAL as i32);
+        let code = [0xb7u64, id << 32 | 0x85, 0x95];
+        program(name, &code, |prog| {
+            (prog.cuda, prog.rocm) = (id == 503, id == 506);
+            prog.init_vm(name.to_bytes(), &mut [], Some(vm));
+            let raw = prog.data.unwrap().as_ptr().cast::<u64>();
+            assert_eq!(raw.add(1).read_unaligned() >> 32, id);
+            assert_eq!(load_prog(Ok(prog), jit), 0);
+            assert_eq!(load_prog(Err(prog), false), -ENOTSUP as i32);
+            assert_eq!(rs_exec(prog, &mut [], &mut 0, false), -EINVAL as i32);
         });
     }
 }}
@@ -614,8 +611,8 @@ fixture! { in_shm, duplicate_queue_recovers_after_owner_death, || unsafe {
     assert_eq!(maps_dup(6, 7), 7);
     let lock = |fd| with_map_lock(fd, 0, core::ptr::from_ref);
     assert!(lock(6).is_some() && lock(6) == lock(7));
-    let push = |fd, mut v: u64| bpftime_map_apply(fd, 5, null(), out(&mut v), EXIST, true);
-    let pop = |fd, v: &mut u64| bpftime_map_apply(fd, 7, null(), out(v), 0, true);
+    let push = |fd, mut val: u64| apply(fd, 5, null(), out(&mut val), EXIST, true);
+    let pop = |fd, val: &mut u64| apply(fd, 7, null(), out(val), 0, true);
     parallel_rounds(4, 2000, |id, i| {
         let fd = 6 + (id & 1) as i32;
         retry_busy(|| push(fd, u64::from(id * 10000 + i)));
@@ -656,9 +653,9 @@ fn handler_bounds() {
         assert_eq!(probe(0), 0);
         for fd in [128, 129] {
             assert_eq!(probe(fd), -ENOSPC as i32);
-            assert!(bpftime_handler(fd, 0).is_null());
+            assert!(!has_handler(fd, 0));
         }
-        assert!(bpftime_handler(-1, 0).is_null() && !bpftime_handler(0, 4).is_null());
+        assert!(!has_handler(-1, 0) && has_handler(0, 4));
         let alloc = |fd, name: &CStr| bpftime_maps_create(fd, name.as_ptr(), attr(ARRAY, 4, 4, 1));
         for fd in (3..128).rev() {
             assert_eq!(alloc(-1, c"bounds"), fd);
@@ -669,7 +666,7 @@ fn handler_bounds() {
 }
 
 fn external_backend(backend: &'static dyn MapBackend) {
-    unsafe { (*bpftime_config()).allow_non_buildin_map_types = true };
+    unsafe { (*config_ptr()).allow_non_buildin_map_types = true };
     // The isolated process installs its callbacks before dispatch.
     register_extension_backend(2000, backend);
 }
@@ -693,7 +690,7 @@ fixture! { in_shm, reserved_slot_reclaimed_after_disposal, || unsafe {
             // Leave a complete payload at RESERVED, as if the publisher died.
             let slots = segment::table();
             assert!(hm::claim_live(&slots[3]) && hm::installed(&slots[3]));
-            assert!(bpftime_handler(3, 0).is_null());
+            assert!(!has_handler(3, 0));
             assert_eq!(bpftime_reserve_fd(), 4);
             bpftime_epoch(true);
         } else {
@@ -792,7 +789,7 @@ fixture! { in_shm, abandoned_reservations_and_external_callbacks, || unsafe {
             _exit(1);
         });
         let collision = || {
-            assert!(bpftime_handler(fd, 0).is_null());
+            assert!(!has_handler(fd, 0));
             assert_eq!(bpftime_maps_create(fd, c"taken".as_ptr(), array), -EEXIST as i32);
         };
         collision();
@@ -831,18 +828,19 @@ fixture! { in_shm, handler_inputs_and_spill_reuse, || unsafe {
     let probe = |s: &CStr, off| bpftime_uprobe_create(11, process::id() as i32, s.as_ptr(), off, false, 0);
     assert_eq!(preserves_errno(|| probe(c"libc.so.6", u64::MAX)), -EINVAL as i32);
     assert_eq!(probe(&limit, 0), -ENAMETOOLONG);
-    assert!((10..=11).all(|fd| bpftime_handler(fd, 0).is_null()));
-    assert!(bpftime_aot(10, word, 8).is_null());
-    assert_eq!(bpftime_progs_create(10, word, 1, c"prog".as_ptr(), 0), 10);
+    assert!((10..=11).all(|fd| !has_handler(fd, 0)));
+    assert!(handler_fields(10, 3, |hdr| object_slice(hdr).is_some()).is_none());
     for byte in [1u8, 2] {
-        assert_eq!(read::<u8>(bpftime_aot(10, &byte, 1)), byte);
-        assert_eq!(read::<u8>(bpftime_aot(10, null(), 0)), byte);
+        assert_eq!(publish_program(10, &0u64.to_ne_bytes(), b"prog", 0, &[byte]), 10);
+        let stored = handler_fields(10, 3, |hdr| object_slice(hdr).map(|sl| read::<u8>(sl.ptr())));
+        assert_eq!(stored, Some(Some(byte)));
+        bpftime_close(10);
     }
     let kprobe = |label: &CStr| probe_event(12, 0, label.to_bytes(), 0, 8, 0);
     assert_eq!(kprobe(&limit), -ENAMETOOLONG);
     for _ in 0..2 {
         assert_eq!(kprobe(&long), 12);
-        assert!(bpftime_handler(12, 4).as_ref().is_some_and(|handler| handler.spill >= 0));
+        assert!(handler_fields(12, 4, |handler| handler.spill >= 0) == Some(true));
         assert!(handler_fields(12, 0, |handler| handler.label_cstr() == long.as_c_str()).unwrap());
         bpftime_close(12);
     }
@@ -854,13 +852,13 @@ fixture! { in_shm, perf_link_ignores_lddw_payload, || unsafe {
     let code = [(3u64 << 32) | 0x2018, (4u64 << 32) | 0x1018];
     assert_eq!(bpftime_progs_create(5, ptr(&code), 2, c"read".as_ptr(), 2), 5);
     assert_eq!([3, 4].map(bpftime_is_map_referenced_by_prog), [1, 0]);
-    let link = |target| bpftime_link_create(6, out(&mut [5u32, target, 41, 0, 0, 0]).cast());
+    let link = |target| bpftime_link_create(6, 5, target, 41, 0);
     assert_eq!(preserves_errno(|| link(4)), -EBADF);
     assert_eq!(probe_event(7, 0, &[], 1, 2, 0), 7);
     assert_eq!(link(7), 6);
     bpftime_close(5);
     assert_eq!(bpftime_is_map_referenced_by_prog(3), 0);
-    assert!(bpftime_handler(6, 0).is_null());
+    assert!(!has_handler(6, 0));
 }}
 
 #[test]
@@ -870,7 +868,7 @@ fn exhaustion_preserves_attached_maps() {
         assert_put_any(5, &0, &42, true);
         let big = attr(ARRAY, 4, 4096, 4096);
         assert_eq!(bpftime_maps_create(6, c"big".as_ptr(), big), -ENOMEM as i32);
-        assert!(bpftime_handler(6, 0).is_null());
+        assert!(!has_handler(6, 0));
         let code = vec![0u64; 600000];
         let rc = bpftime_progs_create(5, code.as_ptr().cast(), code.len(), c"big".as_ptr(), 0);
         assert_eq!(rc, -ENOMEM as i32);
@@ -894,20 +892,20 @@ fn set_affinity(cpu: i32) -> i32 {
 }
 
 fixture! { in_shm, map_free_local_program_runs_without_shared_memory, || unsafe {
-    let vm_name = (*bpftime_config()).vm_name;
+    let vm_name = with_config(|cfg| cfg.vm_name);
     bpftime_remove_global_shm();
     bpftime_initialize_global_shm(2); // SHM_NO_CREATE
     assert!(bpftime_global_shm_is_initialized());
     assert_eq!(bpftime_capacity(), 0);
-    assert_eq!((*bpftime_config()).vm_name, vm_name);
-    program(c"map_free_local", &mut [0xb7 | (42 << 32), 0x95], |prog| {
-        let vm = (*bpftime_config()).vm_name.as_ptr();
-        bpftime_rs_prog_init(prog, vm);
+    assert_eq!(with_config(|cfg| cfg.vm_name), vm_name);
+    program(c"map_free_local", &[0xb7 | (42 << 32), 0x95], |prog| {
+        let vm = CStr::from_ptr((*config_ptr()).vm_name.as_ptr());
+        prog.init_vm(b"map_free_local", &mut [], Some(vm));
         prog.register_groups([true, true, false]);
         assert!(prog.vm.is_some());
-        assert_eq!(bpftime_rs_load(prog, false, vm), 0);
+        assert_eq!(load_prog(Ok(prog), true), 0);
         let mut result = 0;
-        assert_eq!(bpftime_rs_exec(prog, null_mut(), 0, &mut result, false, null()), 0);
+        assert_eq!(rs_exec(prog, &mut [], &mut result, false), 0);
         assert_eq!(result, 42);
     });
 }}
@@ -928,19 +926,25 @@ fixture!(in_shm, no_vcpu_slots_fall_back_to_host_cpu, || {
 type CpuProbe = Helper;
 type RunProbe<'a> = &'a (dyn Fn(&mut i32) -> u64 + Sync + 'a);
 fn with_cpu_probe(name: &CStr, id: u32, helper: CpuProbe, test: impl FnOnce(RunProbe<'_>)) {
-    let mut code = [0x1161, (id as u64) << 32 | 0x85, 0x95];
-    program(name, &mut code, |p| unsafe {
-        let vm = (*bpftime_config()).vm_name.as_ptr();
-        bpftime_rs_prog_init(p, vm);
-        let mut register = |index| register_helper(p, index, c"cpu_probe", helper);
+    let code = [0x1161, (id as u64) << 32 | 0x85, 0x95];
+    program(name, &code, |prog| unsafe {
+        let vm = CStr::from_ptr((*config_ptr()).vm_name.as_ptr());
+        prog.init_vm(name.to_bytes(), &mut [], Some(vm));
+        let mut register = |index| register_helper(prog, index, c"cpu_probe", helper);
         assert_eq!(register(1024), INVALID);
         assert_eq!(register(id), 0);
-        assert_eq!(bpftime_rs_load(p, false, vm), 0);
-        let prog = ptr(p) as usize;
+        assert_eq!(load_prog(Ok(prog), true), 0);
+        let prog_addr = ptr(prog) as usize;
         test(&|arg| {
             let mut result = 0;
-            let ctx = out(arg).cast();
-            let rc = bpftime_rs_exec(prog as _, ctx, 4, &mut result, false, null());
+            let mut bytes = arg.to_ne_bytes();
+            let rc = rs_exec(
+                &*(prog_addr as *const ProgState),
+                &mut bytes,
+                &mut result,
+                false,
+            );
+            *arg = i32::from_ne_bytes(bytes);
             assert_eq!(rc, 0);
             result
         });

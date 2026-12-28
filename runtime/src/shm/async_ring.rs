@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#![forbid(unsafe_code)]
 use super::lock::{self, ShmLock};
 use core::ffi::c_char;
 record! { AsyncRule { is_index: bool, prog_index: i32, nth: u8, pattern: [c_char; 32] }, Default }
@@ -9,7 +10,7 @@ record! { AsyncFrame {
     ktime_ns: u64, attach_cookie: u64, func_ip: u64, ctx_buf: [u8; 320],
 } }
 use crate::shm::segment::{mapped, Header};
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) use crate::sys::shm::release_vcpu;
 use crate::sys::shm::ring;
 use core::ptr::null_mut;

@@ -61,17 +61,17 @@ fn dlopen_hook(ctx: Addr, arm: bool) {
     static HOOKS: [AtomicI32; 3] = [const { AtomicI32::new(0) }; 3];
     static EPOCH: AtomicUsize = AtomicUsize::new(0);
     fn on_dlopen(phase: usize, _: &mut [u8]) -> Result<u64, i32> {
-        let state = some_or_return!(unsafe { helper_tls().as_mut() }, Ok(0));
-        let (ep, raw) = (EPOCH.load(Acquire) & MASK, state.dlopen_state);
+        let state = some_or_return!(thread_state(), Ok(0));
+        let (ep, raw) = (EPOCH.load(Acquire) & MASK, state.dlopen_state.get());
         let st = if raw >> SHIFT == ep { raw & MASK } else { 0 };
         let steps = [st | 1, (st << 1) & MASK, (st >> 1) & !1];
         let &next = some_or_return!(steps.get(phase.wrapping_sub(1)), Ok(0));
-        state.dlopen_state = (ep << SHIFT) | next;
+        state.dlopen_state.set((ep << SHIFT) | next);
         if phase == 3 && (st & 2) != 0 && next == 0 && ACTIVE.load(Acquire) == getpid() {
             // Nested dlopen calls hit STATE == UPDATING and return BUSY immediately.
             run(UPDATING, || {
                 return_if!(ACTIVE.load(Acquire) != getpid(), 0);
-                bpftime_attach_ctx_attach_uninstantiated(CTX.load(Acquire))
+                ctx_run(CTX.load(Acquire), 1, -1)
             });
         }
         Ok(0)
@@ -123,7 +123,7 @@ fn detach(ctx: Addr) -> i32 {
     ACTIVE.store(0, Release);
     dlopen_hook(ctx, false);
     // Refresh reuses this mapping. Keep its PID registered until exit.
-    NonNull::new(ctx).map_or(0, |_| bpftime_attach_ctx_destroy_all(ctx))
+    NonNull::new(ctx).map_or(0, |_| ctx_run(ctx, 5, -1))
 }
 
 fn update_session(data: Option<&[u8]>, retry: bool) -> i32 {
@@ -152,20 +152,20 @@ fn refresh(args: &[u8]) -> i32 {
     let ok = |rc| (rc >= 0).then_some(()).ok_or(rc);
     let ctx = CTX.load(Acquire);
     if ctx.is_null() {
-        status!(unsafe { open_shm() });
+        status!(unsafe { initialize_global_shm(1, false) });
     } else if !cfg!(target_os = "linux") || has_backend(ctx, 2) {
         // The last registered backend distinguishes a pinned partial setup.
         status!(ok(detach(ctx)));
         return arm(ctx, args);
     }
-    status!(ok(bpftime_attach_ctx_destroy(ctx)));
-    let ctx = bpftime_attach_ctx_create();
+    status!(ok(close_context(ctx)));
+    let ctx = create_context();
     CTX.store(ctx, Release);
     return_if!(initialize(ctx, args), 0);
     // Busy callbacks pin both the mapping and the context for a retry.
-    status!(ok(bpftime_attach_ctx_destroy(ctx)));
+    status!(ok(close_context(ctx)));
     CTX.store(null_mut(), Release);
-    unsafe { bpftime_destroy_global_shm() };
+    unsafe { detach_global_shm() };
     INVALID
 }
 
@@ -204,7 +204,7 @@ fn arm(ctx: Addr, args: &[u8]) -> i32 {
     suppress_callbacks(old);
     let pid = getpid();
     if failed < 0 || STATE.load(Acquire) == EXITING || !bpftime_agent_pid(pid, true) {
-        bpftime_attach_ctx_destroy_all(ctx);
+        ctx_run(ctx, 5, -1);
         return if failed < 0 { failed } else { -11 };
     }
 
@@ -341,8 +341,8 @@ fn exit_during_update() {
         "BPFTIME_GLOBAL_SHM_NAME",
         std::format!("bpftime-exit-{pid}"),
     );
-    unsafe { bpftime_initialize_global_shm(0) };
-    assert!(bpftime_global_shm_is_initialized());
+    unsafe { initialize_global_shm(0, false) }.unwrap();
+    assert!(is_shm_initialized());
     let registered = || {
         with_pid_slots(false, |slots| {
             slots.iter().any(|slot| slot.load(Acquire) == pid)
@@ -374,7 +374,7 @@ fn exit_during_update() {
     assert_eq!(STATE.load(Acquire), EXITING);
     assert_eq!(ACTIVE.load(Acquire), 0);
     assert!(!registered());
-    assert_eq!(bpftime_attach_ctx_destroy(CTX.swap(null_mut(), AcqRel)), 0);
-    unsafe { bpftime_destroy_global_shm() };
-    bpftime_remove_global_shm();
+    assert_eq!(close_context(CTX.swap(null_mut(), AcqRel)), 0);
+    unsafe { detach_global_shm() };
+    remove_global_shm();
 }

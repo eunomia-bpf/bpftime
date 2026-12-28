@@ -108,7 +108,7 @@ macro_rules! export {
 // The header generator selects the records used by native callers.
 macro_rules! record {
     ($name:ident { $($field:ident: $ty:ty = $default:expr),+ $(,)? }) => {
-        record!($name { $($field: $ty),+ });
+        record!($name { $($field: $ty),+ }, Clone, Copy);
         impl Default for $name {
             fn default() -> Self { Self { $($field: $default),+ } }
         }
@@ -157,7 +157,7 @@ pub mod sys;
 
 pub use attach::owner::*;
 pub use bpftime_vm::Helper;
-pub use config::{apply as apply_config, bootstrap, BootstrapConfig, RuntimeConfig};
+pub use config::{apply as apply_config, bootstrap, helper_groups, BootstrapConfig, RuntimeConfig};
 pub use ffi::*;
 pub use handler::{ring::*, table::*};
 pub use helper::{adapters::*, valid_buffer};
@@ -180,10 +180,9 @@ pub use sys::lock::{init_once, lock, try_with, wait_while, wake, Bss};
 pub use sys::platform::{
     bpftime_possible_cpus, bpftime_vcpu_slot_count, my_sched_getcpu, tls as execution_tls,
 };
-pub use sys::task::tls as helper_tls;
 pub use sys::task::{
-    bpftime_callback_state, set_override, suppress_callbacks, with_callback, with_callback_context,
-    with_override, Callbacks, PerfSample, ThreadState, ZERO_STACK,
+    bpftime_callback_state, set_override, suppress_callbacks, thread_state, with_callback,
+    with_callback_context, with_override, Callbacks, PerfSample, ThreadState, ZERO_STACK,
 };
 pub use sys::{errno_slot, host_errno, process_attach_callbacks_suppressed};
 
@@ -194,10 +193,7 @@ use shm::hash::BloomFilter;
 #[cfg(test)]
 use shm::perf::PerfRing;
 pub use shm::segment::Slab;
-use sys::{
-    os::local_pid,
-    task::{tls, PROCESS},
-};
+use sys::{os::local_pid, task::PROCESS};
 pub type Addr = *mut c_void;
 pub type Str = *const c_char;
 pub type Path = [u8; 4096];

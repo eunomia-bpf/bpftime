@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: MIT
-use bpftime_runtime::{ProgState, bpftime_rs_prog_aot, register_helper, rs_exec, rs_prog_unload};
+use bpftime_runtime::{load_aot_bytes, register_helper, rs_exec, rs_prog_unload, ProgState};
 use std::io::{self, Read};
 use std::process::ExitCode;
 
 fn bytes(input: &str) -> Option<Vec<u8>> {
     input
         .split_whitespace()
-        .map(|s| u8::from_str_radix(s, 16).ok())
+        .map(|tok| u8::from_str_radix(tok, 16).ok())
         .collect()
 }
 
@@ -23,11 +23,11 @@ fn run() -> Option<u64> {
         return None;
     }
     let object = bpftime_aot::compiler::compile(&code)?;
-    let mut prog: ProgState = unsafe { core::mem::zeroed() };
+    let mut prog = ProgState::default();
     prog.init_vm(&[], &mut [], Some(c"ubpf"));
     let mut out = 0;
     let ok = register_helper(&mut prog, 5, c"ktime_get_ns", noop) == 0
-        && unsafe { bpftime_rs_prog_aot(&mut prog, object.as_ptr(), object.len()) } == 0
+        && load_aot_bytes(&mut prog, &object) == 0
         && unsafe { rs_exec(&prog, &mut memory, &mut out, false) } == 0;
     rs_prog_unload(&mut prog, true);
     ok.then_some(out)

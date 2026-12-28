@@ -159,7 +159,7 @@ impl<const N: usize> Output<N> {
 }
 pub fn message(level: i32, bytes: &[u8]) {
     return_if!(!ENABLED.load(Acquire));
-    return_if!(bpftime_global_shm_is_initialized(), log_emit(level, bytes));
+    return_if!(is_shm_initialized(), log_emit(level, bytes));
     with_output(|out| {
         return_if!(out.staged >= out.batch.len());
         let record = &mut out.batch[out.staged];
@@ -235,9 +235,9 @@ mod tests {
             };
             assert_eq!(dup2(dest, 2), 2);
             if case != "busy" {
-                bpftime_initialize_global_shm(0)
+                let _ = initialize_global_shm(0, false);
             } else {
-                bpftime_destroy_global_shm()
+                detach_global_shm();
             }
             setup(b"console", 2, false);
             assert!(ENABLED.load(Acquire));
@@ -291,7 +291,7 @@ mod tests {
     #[test]
     fn file_batches_and_rotation() {
         isolated(&["direct", "redirect", "rotate"], |case| unsafe {
-            bpftime_initialize_global_shm(0);
+            let _ = initialize_global_shm(0, false);
             let path = format!("/tmp/bpftime-log-{}", getpid());
             let file = fs::File::create_new(&path).unwrap();
             if case == "rotate" {

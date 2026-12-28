@@ -31,7 +31,7 @@ fixture! { isolated, task_probes_read_the_calling_thread, || unsafe {
             assert_eq!(task.group_leader, address as usize);
             assert_eq!(task.stack, crate::ZERO_STACK.as_ptr() as usize);
             assert_eq!(task.stack % crate::tests::getpagesize() as usize, 0);
-            let sample_ref = (*tls()).sample.as_ref();
+            let sample_ref = thread_state().unwrap().sample.get().as_ref();
             assert_eq!(task.flags, sample_ref.map_or(0, |row| row.task_flags));
             if let Some(row) = sample_ref.filter(|row| row.nr_threads > 0) {
                 let mut count = 0u32;
@@ -72,11 +72,10 @@ fixture! { isolated, task_probes_read_the_calling_thread, || unsafe {
             pid: 123, tid: i as i32 + 1, fsbase: 0x12345678 + i as u64,
             task_flags: 0x400000, nr_threads: i + 1, ..Default::default()
         };
-        let t = tls();
-        assert!(!t.is_null());
-        (*t).sample = &sample;
+        let state = thread_state().unwrap();
+        state.sample.set(&sample);
         check(i + 1, 123, sample.fsbase);
-        (*t).sample = core::ptr::null();
+        state.sample.set(core::ptr::null());
         check(sys::os::tid(), process::id(), sys::task::tp());
         assert!(callback_active());
         assert_eq!(my_sched_getcpu(), i as i32);
@@ -92,22 +91,20 @@ fixture! { isolated, task_probes_read_the_calling_thread, || unsafe {
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 fixture!(shared, current_task_requires_builtin_btf, || unsafe {
-    let config = bpftime_config();
+    let config = config_ptr();
     (*config).external_btf = true;
     assert_eq!(current_task(), 0);
     (*config).external_btf = false;
-    let t = tls();
-    assert!(!t.is_null());
-    assert_eq!(current_task(), &raw const (*t).task as u64);
+    let state = thread_state().unwrap();
+    assert_eq!(current_task(), state.task.get() as u64);
 });
 
 fixture!(isolated, probe_writes_preserve_runtime_tables, || unsafe {
     let preceding = core::ptr::from_ref(&PROCESS) as usize - 1;
     assert!(!overlaps(preceding, 1, &PROCESS));
     assert!(overlaps(preceding, 2, &PROCESS));
-    let t = tls();
-    assert!(!t.is_null());
-    let task = &raw mut (*t).task;
+    let state = thread_state().unwrap();
+    let task = state.task.get();
     for dst in [
         (&raw mut (*task).comm).cast::<u8>(),
         task.add(1).cast(),
@@ -253,7 +250,7 @@ mod window {
                 (d as *const u64).read()
             };
             let store = |i, v| (slot(i) as *mut u64).write(v);
-            let cfg = bpftime_config();
+            let cfg = config_ptr();
             cfg.write(crate::config::defaults(b"", b""));
             event(|| {
                 assert_eq!(load(255), 0);

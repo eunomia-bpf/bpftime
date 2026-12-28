@@ -38,9 +38,11 @@ fn main() {
         let load_error = *errno;
         assert_eq!((probe, probe_error), (-1, 22));
         assert!(fd >= 0, "load failed with errno {load_error}");
-        if let Some(host) = std::env::args_os().nth(1) {
+        let mut host_args = std::env::args_os().skip(1);
+        if let Some(host) = host_args.next() {
             assert!(std::process::Command::new(host)
-                .arg(fd.to_string())
+                .args(host_args)
+                .env("BPFTIME_AOT_FD", fd.to_string())
                 .env_remove("LD_PRELOAD")
                 .status()
                 .unwrap()
