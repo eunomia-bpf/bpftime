@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 use bpftime_runtime::{
-    bpftime_rs_prog_aot, register_helper, rs_exec, rs_prog_init, rs_prog_unload, ProgState,
+    bpftime_rs_prog_aot, register_helper, rs_exec, rs_prog_unload, ProgState,
 };
 use std::io::{self, Read};
 use std::process::ExitCode;
@@ -24,11 +24,11 @@ fn run() -> Option<u64> {
     let object = bpftime_aot::compiler::compile(&code)?;
     unsafe {
         let mut p: ProgState = core::mem::zeroed();
-        rs_prog_init(&mut p, c"ubpf".as_ptr());
+        p.init_vm(b"", &mut [], Some(c"ubpf"));
         let mut out = 0;
-        let ok = register_helper(&mut p, 5, c"ktime_get_ns".as_ptr(), noop as *mut _) == 0
+        let ok = register_helper(&mut p, 5, c"ktime_get_ns", noop) == 0
             && bpftime_rs_prog_aot(&mut p, object.as_ptr(), object.len()) == 0
-            && rs_exec(&p, memory.as_mut_ptr().cast(), memory.len(), &mut out, false, core::ptr::null()) == 0;
+            && rs_exec(&p, &mut memory, &mut out, false) == 0;
         rs_prog_unload(&mut p, true);
         ok.then_some(out)
     }
