@@ -6,7 +6,7 @@ use os::*;
 use state::{Slot, Tls};
 
 static PREVIOUS: AtomicPtr<SigAction> = AtomicPtr::new(null_mut());
-type SigHandler = extern "C" fn(i32, *mut SigInfo, Ptr);
+type SigHandler = unsafe extern "C" fn(i32, *mut SigInfo, Ptr);
 
 // A return probe always lands on the same breakpoint in executable text.
 #[unsafe(naked)]
@@ -14,11 +14,13 @@ pub(super) extern "C" fn trampoline() {
     core::arch::naked_asm!(".long {}", const arch::BREAK);
 }
 
+extern "C" {
+    fn sigaction(sig: i32, new: Option<&SigAction>, old: Option<&mut SigAction>) -> i32;
+}
+
 pub(super) fn sigtrap(new: Option<&SigAction>, old: Option<&mut SigAction>) -> Result<(), i32> {
-    let n = new.map_or(null(), |a| from_ref(a).cast());
-    let o = old.map_or(null_mut(), |a| core::ptr::from_mut(a).cast());
-    return_if!(unsafe { sigaction(SIGTRAP, n, o) } != 0, Err(-EIO));
-    Ok(())
+    let rc = unsafe { sigaction(SIGTRAP, new, old) };
+    (rc == 0).then_some(()).ok_or(-EIO)
 }
 
 pub(super) fn install() -> Result<(), i32> {
@@ -53,9 +55,8 @@ fn tls() -> &'static Tls {
 
 fn swap_depth(next: Option<u32>) -> Option<u32> {
     let st = unsafe { bpftime_callback_state().as_mut()? };
-    let prev = st.signal_depth;
-    st.signal_depth = next.unwrap_or_else(|| prev.wrapping_add(1));
-    Some(prev)
+    let val = next.unwrap_or_else(|| st.signal_depth.wrapping_add(1));
+    Some(core::mem::replace(&mut st.signal_depth, val))
 }
 
 fn with_depth(f: impl FnOnce(bool)) {
@@ -80,34 +81,38 @@ pub(super) fn value(arg: Option<u32>) -> Option<u64> {
     .flatten()
 }
 
-unsafe extern "C" fn on_trap(sig: i32, info: *mut SigInfo, ctx: Ptr) {
+// At an x86 function entry the return address is on the caller's stack.
+fn return_slot(regs: &mut arch::Gprs) -> Option<&mut u64> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let slot = regs[arch::SP] as *mut u64;
+        return_if!(!slot.is_aligned(), None);
+        unsafe { slot.as_mut() }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    Some(&mut regs[arch::RA])
+}
+
+fn trap(sig: i32, info: Option<&SigInfo>, ctx: Option<&mut UContext>, fwd: impl FnOnce(usize)) {
     with_depth(|outer| {
-        if unsafe { info.as_ref() }.is_none_or(|i| i.si_code > 0)
-            && unsafe { ctx.cast::<UContext>().as_mut() }.is_some_and(|u| {
-                // At an x86 function entry the return address is on the caller's stack.
-                #[cfg(target_arch = "x86_64")]
-                let p = u.regs[arch::SP] as *mut u64;
-                #[cfg(target_arch = "x86_64")]
-                let q = if p.is_aligned() { p } else { null_mut() };
-                #[cfg(target_arch = "x86_64")]
-                return state::dispatch(tls(), &mut u.regs, outer, |_| unsafe { q.as_mut() });
-                #[cfg(not(target_arch = "x86_64"))]
-                state::dispatch(tls(), &mut u.regs, outer, |r| Some(&mut r[arch::RA]))
-            })
-        {
-            return;
-        }
+        let handled = info.is_none_or(|meta| meta.si_code > 0)
+            && ctx.is_some_and(|uc| state::dispatch(tls(), &mut uc.regs, outer, return_slot));
+        return_if!(handled);
         // Forward the original signal frame for host and non-breakpoint traps.
-        let p = some_or_return!(unsafe { PREVIOUS.load(Acquire).as_ref() });
-        match p.sa_sigaction {
+        let prev = some_or_return!(unsafe { PREVIOUS.load(Acquire).as_ref() });
+        match prev.sa_sigaction {
             SIG_IGN => {}
-            SIG_DFL => _ = (sigtrap(Some(p), None), unsafe { raise(sig) }),
-            f if p.sa_flags & SA_SIGINFO != 0 => unsafe {
-                core::mem::transmute::<usize, SigHandler>(f)(sig, info, ctx)
-            },
-            f => unsafe { core::mem::transmute::<usize, extern "C" fn(i32)>(f)(sig) },
+            SIG_DFL => _ = (sigtrap(Some(prev), None), raise(sig)),
+            func if prev.sa_flags & SA_SIGINFO != 0 => fwd(func),
+            func => unsafe { core::mem::transmute::<usize, unsafe extern "C" fn(i32)>(func)(sig) },
         }
     });
+}
+
+unsafe extern "C" fn on_trap(sig: i32, info: *mut SigInfo, ctx: Ptr) {
+    let (meta, uctx) = unsafe { (info.as_ref(), ctx.cast::<UContext>().as_mut()) };
+    let fwd = |raw| unsafe { core::mem::transmute::<usize, SigHandler>(raw)(sig, info, ctx) };
+    trap(sig, meta, uctx, fwd);
 }
 
 #[test]
