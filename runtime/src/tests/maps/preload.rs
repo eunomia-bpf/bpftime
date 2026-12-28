@@ -259,8 +259,15 @@ fixture!(session, dead_allocator_owner, || unsafe {
 });
 
 fn waiting() -> Child {
+    waiting_for("startup-wait", None)
+}
+fn waiting_for(mode: &str, expected_fd: Option<&str>) -> Child {
     let ready = dir().join("ready");
-    let mut srv = server("startup-wait")
+    let mut command = server(mode);
+    if let Some(fd) = expected_fd {
+        command.env("BPFTIME_TEST_EXPECT_FD", fd);
+    }
+    let mut srv = command
         .env("BPFTIME_HELPER_READY_FILE", &ready)
         .env("BPFTIME_HELPER_RELEASE_FILE", dir().join("release"))
         .spawn()
@@ -380,6 +387,41 @@ fixture!(session, last_peer_killed, || {
     release(srv);
     assert!(exists());
 });
+
+fixture!(
+    session,
+    restart_with_live_client_reuses_next_free_slot,
+    || {
+        let server0 = waiting_for("load-wait", Some("3"));
+        let mut peer = helper("/bin/cat", "-", AGENT)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        peer.stdin.as_mut().unwrap().write_all(b"x").unwrap();
+        peer.stdout.as_mut().unwrap().read_exact(&mut [0]).unwrap();
+        let client = peer.id() as i32;
+        assert!(with_pid_slots(false, |slots| {
+            slots.iter().any(|slot| slot.load(Relaxed) == client)
+        })
+        .unwrap());
+        release(server0);
+        assert!(handler_fields(3, 3, |_| ()).is_some());
+        assert!(!crate::sys::shm::dead(client));
+        assert!(!segment::mapped().unwrap().idle());
+
+        let old = fs::File::open(shm_path()).unwrap();
+        run(
+            &mut server("load-prog").env("BPFTIME_TEST_EXPECT_FD", "4"),
+            0,
+        );
+        assert!(same_segment(&old));
+
+        peer.stdin.as_mut().unwrap().write_all(b"y").unwrap();
+        peer.stdout.as_mut().unwrap().read_exact(&mut [0]).unwrap();
+        drop(peer.stdin.take());
+        check(peer.wait_with_output().unwrap(), 0);
+    }
+);
 
 fixture!(session, live_cursor_and_crashed_server, || unsafe {
     use super::ring::*;
