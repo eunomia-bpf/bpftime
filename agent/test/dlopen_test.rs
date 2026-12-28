@@ -179,8 +179,7 @@ fn forked_probes() {
     child.wait();
     leave_shm(pid, true);
 
-    let clients = unsafe { pid_slots(false) }.unwrap();
-    let peers = || clients.iter().filter(|s| s.load(Acquire) > 0).count();
+    let peers = || with_pid_slots(false, |slots| live_pids(slots).count()).unwrap();
     assert_eq!(peers(), 1);
     assert!(path.exists());
     assert_eq!(A.hits(), 2);
@@ -346,7 +345,7 @@ mod transformer {
         A.create(5); // BPF_PROG_TYPE_TRACEPOINT
         const SYS_GETPGID: u64 = 121;
         let enter = 0x40000000 + 2 * (SYS_GETPGID + 1);
-        A.link(unsafe { probe_event(-1, -1, null(), enter, 2, 0) });
+        A.link(probe_event(-1, -1, &[], enter, 2, 0));
         let mut cmd = transform(HELPER);
         cmd.env_remove("BPFTIME_SKIP_TEXT_SEGMENT_TRACER");
         unsafe {

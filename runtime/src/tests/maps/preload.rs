@@ -286,10 +286,11 @@ fixture!(session, live_peers_keep_segment, || {
     for server in [false, true] {
         clear();
         let srv = waiting();
-        let slots = unsafe { pid_slots(server) }.unwrap();
-        assert!(pid_set::add(slots, process::id() as i32));
+        assert!(with_pid_slots(server, |slots| pid_set::add(slots, process::id() as i32)).unwrap());
         release(srv);
-        assert!(pid_set::remove(slots, process::id() as i32));
+        assert!(
+            with_pid_slots(server, |slots| pid_set::remove(slots, process::id() as i32)).unwrap()
+        );
         assert!(exists());
     }
 });
@@ -309,9 +310,11 @@ fn waiting_peer(mode: &str, ready: &mut [u8]) -> Child {
         peer.stdin.as_mut().unwrap().write_all(b"x").unwrap();
     }
     peer.stdout.as_mut().unwrap().read_exact(ready).unwrap();
-    let slots = unsafe { pid_slots(false) }.unwrap();
     let pid = peer.id() as i32;
-    assert!(slots.iter().any(|slot| slot.load(Relaxed) == pid));
+    assert!(with_pid_slots(false, |slots| slots
+        .iter()
+        .any(|slot| slot.load(Relaxed) == pid))
+    .unwrap());
     release(srv);
     assert!(exists());
     peer
@@ -380,8 +383,7 @@ fixture!(session, last_peer_killed, || {
 
 fixture!(session, live_cursor_and_crashed_server, || unsafe {
     use super::ring::*;
-    let slots = pid_slots(true).unwrap();
-    assert!(pid_set::add(slots, process::id() as i32));
+    assert!(with_pid_slots(true, |slots| pid_set::add(slots, process::id() as i32)).unwrap());
     ring();
     let initial = [0u64, 1, 2].map(u64::to_ne_bytes);
     for v in &initial {

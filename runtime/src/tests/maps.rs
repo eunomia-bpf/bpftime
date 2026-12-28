@@ -439,7 +439,7 @@ fixture! { in_shm, colliding_names_and_duplicate_lifetime, || unsafe {
     for (i, name) in [c"libc_malloc_cal", c"same", c""].into_iter().enumerate() {
         for fd in [1, 2].map(|n| n + 2 * i as i32) {
             assert_eq!(bpftime_maps_create(fd, name.as_ptr(), a), fd);
-            assert_eq!(CStr::from_ptr(bpftime_handler_name(fd)), name);
+            assert!(handler_fields(fd, 0, |handler| handler.label_cstr() == name).unwrap());
             assert_put_any(fd, &1, &(99 + fd as u64), false);
         }
     }
@@ -652,7 +652,7 @@ fn handler_bounds() {
         h.ring.store(0, Relaxed);
         assert_eq!(bpftime_async_ring(), ring);
         assert_eq!(bpftime_capacity(), 128);
-        let probe = |fd| probe_event(fd, 0, c"test".as_ptr(), 0, 8, 0);
+        let probe = |fd| probe_event(fd, 0, b"test", 0, 8, 0);
         assert_eq!(probe(0), 0);
         for fd in [128, 129] {
             assert_eq!(probe(fd), -ENOSPC as i32);
@@ -668,21 +668,24 @@ fn handler_bounds() {
     });
 }
 
-unsafe fn external_ops(ops: MapOps) {
+fn external_backend(backend: &'static dyn MapBackend) {
     unsafe { (*bpftime_config()).allow_non_buildin_map_types = true };
     // The isolated process installs its callbacks before dispatch.
-    assert_eq!(unsafe { register_map_ops(2000, ops) }, 0);
+    register_extension_backend(2000, backend);
 }
 
 fixture! { in_shm, reserved_slot_reclaimed_after_disposal, || unsafe {
     use crate::shm::handler_manager as hm;
     use core::sync::atomic::AtomicI32;
     static REUSE: AtomicI32 = AtomicI32::new(0);
-    unsafe extern "C" fn free(fd: i32) {
-        // Try to claim the fd during disposal.
-        REUSE.store(unsafe { bpftime_maps_create(fd, c"early".as_ptr(), attr(ARRAY, 4, 4, 1)) }, Relaxed);
+    struct FreeBackend;
+    impl MapBackend for FreeBackend {
+        fn destroy(&self, map: MapRef<'_>) {
+            // Try to claim the fd during disposal.
+            REUSE.store(create_map(map.fd, b"early", attr(ARRAY, 4, 4, 1)), Relaxed);
+        }
     }
-    external_ops(MapOps { free: Some(free), ..Default::default() });
+    external_backend(&FreeBackend);
     bpftime_fd_hooks(Some(core::convert::identity), None, None);
     for reset in [true, false] {
         create(3, attr(2000, 4, 8, 1));
@@ -762,15 +765,26 @@ fixture! { in_shm, reject_unversioned_map_layouts, || unsafe {
 }}
 
 fixture! { in_shm, abandoned_reservations_and_external_callbacks, || unsafe {
-    unsafe extern "C" fn abandon(_: i32, _: Name, _: MapAttr) -> i32 { unsafe { _exit(0) } }
-    unsafe extern "C" fn get(_: i32, k: Key, _: bool) -> Data {
-        static VALUES: [AtomicU64; 100] = [const { AtomicU64::new(0) }; 100];
-        VALUES[(unsafe { k.cast::<u32>().read_unaligned() }) as usize].as_ptr().cast()
+    struct AbandonBackend;
+    impl MapBackend for AbandonBackend {
+        fn create<'a>(&self, _: i32, _: &MapAttr, _: &mut Alloc<'a>) -> i32 {
+            unsafe { _exit(0) }
+        }
     }
-    unsafe extern "C" fn set(fd: i32, k: Key, v: Key, _: u64, sys: bool) -> i64 {
-        let entry = unsafe { AtomicU64::from_ptr(get(fd, k, sys).cast()) };
-        entry.store(unsafe { v.cast::<u64>().read_unaligned() }, Relaxed);
-        0
+    struct TableBackend;
+    impl MapBackend for TableBackend {
+        fn access<'a>(&self, _: MapRef<'a>, key: Option<&[u8]>, op: MapOp<'_>) -> MapResult<'a> {
+            use core::sync::atomic::AtomicU8;
+            static VALUES: [[AtomicU8; 8]; 100] = [const { [const { AtomicU8::new(0) }; 8] }; 100];
+            let idx = u32::from_ne_bytes(*key.and_then(|buf| buf.first_chunk::<4>()).unwrap());
+            let slot = &VALUES[idx as usize];
+            if let MapOp::Update(Some(val), _) = op {
+                slot.iter().zip(val).for_each(|(dst, byte)| dst.store(*byte, Relaxed));
+            }
+            matches!(op, MapOp::Lookup | MapOp::Update(Some(_), _))
+                .then_some(slot.as_slice())
+                .ok_or(-EOPNOTSUPP)
+        }
     }
     let high = bpftime_reserve_fd();
     assert!(high > 5);
@@ -778,7 +792,7 @@ fixture! { in_shm, abandoned_reservations_and_external_callbacks, || unsafe {
     create(5, array);
     for fd in [3, high] {
         run_child(0, || {
-            external_ops(MapOps { alloc: Some(abandon), ..Default::default() });
+            external_backend(&AbandonBackend);
             bpftime_maps_create(fd, c"abandoned".as_ptr(), external);
             _exit(1);
         });
@@ -799,7 +813,7 @@ fixture! { in_shm, abandoned_reservations_and_external_callbacks, || unsafe {
     bpftime_epoch(true);
     assert_eq!(bpftime_reserve_fd(), high);
     for fd in [3, 4, high] { create(fd, array) }
-    external_ops(MapOps { lookup: Some(get), update: Some(set), ..Default::default() });
+    external_backend(&TableBackend);
     // Opting into external maps must not claim a built-in device type.
     let device = attr(1513, 4, 8, 1);
     assert_eq!(bpftime_maps_create(FD, c"device".as_ptr(), device), -EOPNOTSUPP as i32);
@@ -829,12 +843,12 @@ fixture! { in_shm, handler_inputs_and_spill_reuse, || unsafe {
         assert_eq!(read::<u8>(bpftime_aot(10, &byte, 1)), byte);
         assert_eq!(read::<u8>(bpftime_aot(10, null(), 0)), byte);
     }
-    let kprobe = |s: &CStr| probe_event(12, 0, s.as_ptr(), 0, 8, 0);
+    let kprobe = |label: &CStr| probe_event(12, 0, label.to_bytes(), 0, 8, 0);
     assert_eq!(kprobe(&limit), -ENAMETOOLONG);
     for _ in 0..2 {
         assert_eq!(kprobe(&long), 12);
-        assert!(bpftime_handler(12, 4).as_ref().is_some_and(|h| h.spill >= 0));
-        assert_eq!(CStr::from_ptr(bpftime_handler_name(12)), long.as_c_str());
+        assert!(bpftime_handler(12, 4).as_ref().is_some_and(|handler| handler.spill >= 0));
+        assert!(handler_fields(12, 0, |handler| handler.label_cstr() == long.as_c_str()).unwrap());
         bpftime_close(12);
     }
 }}
@@ -847,7 +861,7 @@ fixture! { in_shm, perf_link_ignores_lddw_payload, || unsafe {
     assert_eq!([3, 4].map(bpftime_is_map_referenced_by_prog), [1, 0]);
     let link = |target| bpftime_link_create(6, out(&mut [5u32, target, 41, 0, 0, 0]).cast());
     assert_eq!(preserves_errno(|| link(4)), -EBADF);
-    assert_eq!(probe_event(7, 0, null(), 1, 2, 0), 7);
+    assert_eq!(probe_event(7, 0, &[], 1, 2, 0), 7);
     assert_eq!(link(7), 6);
     bpftime_close(5);
     assert_eq!(bpftime_is_map_referenced_by_prog(3), 0);
@@ -891,12 +905,12 @@ fixture! { in_shm, map_free_local_program_runs_without_shared_memory, || unsafe 
     assert!(bpftime_global_shm_is_initialized());
     assert_eq!(bpftime_capacity(), 0);
     assert_eq!((*bpftime_config()).vm_name, vm_name);
-    program(c"map_free_local", &mut [0xb7 | (42 << 32), 0x95], |p| {
-        let vm = bpftime_init_standalone(p);
-        assert!(p.vm.is_some());
-        assert_eq!(bpftime_rs_load(p, false, vm), 0);
+    program(c"map_free_local", &mut [0xb7 | (42 << 32), 0x95], |prog| {
+        let vm = init_standalone(prog);
+        assert!(prog.vm.is_some());
+        assert_eq!(bpftime_rs_load(prog, false, vm), 0);
         let mut result = 0;
-        assert_eq!(bpftime_rs_exec(p, null_mut(), 0, &mut result, false, null()), 0);
+        assert_eq!(bpftime_rs_exec(prog, null_mut(), 0, &mut result, false, null()), 0);
         assert_eq!(result, 42);
     });
 }}

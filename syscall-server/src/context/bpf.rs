@@ -133,9 +133,8 @@ macro_rules! map_fields {
 }
 fn create(map: &mut Map, n: usize) -> i32 {
     let make = |fd, name: &[u8; 16], attr| {
-        let mut label = [0; 17];
-        label[..16].copy_from_slice(name);
-        unsafe { bpftime_maps_create(fd, label.as_ptr().cast(), attr) }
+        let len = name.iter().position(|&byte| byte == 0).unwrap_or(16);
+        create_map(fd, &name[..len], attr)
     };
     let ty = map.ty;
     if kernel() {

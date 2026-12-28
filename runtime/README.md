@@ -70,12 +70,13 @@ Keep GPU/CUDA hooks, map IDs and symbol conventions out of the generic core.
 One attachment context owns backend registrations and merged dispatch.
 The software sampler uses the program table directly, without creating a context.
 
-The first static `DeviceHooks` table owns device state through teardown.
-The NVIDIA backend registers at load time and accepts repeated registration
-of that same table. Static map-only consumers link with `-u bpftime_nv_init`
-to pull the initializer from the archive before map creation. Device maps
-share `MapOps` element dispatch with external maps and keep their own slab
-lifetime. CPU-only builds reject device map creation with `-EOPNOTSUPP`.
+The first static `MapBackend` installed in the device slot owns device state
+through teardown. The NVIDIA backend registers at load time and accepts
+repeated registration of that same backend. Static map-only consumers link with
+`-u bpftime_nv_init` to pull the initializer from the archive before map
+creation. Device, kernel-shared, and external maps share `MapBackend` element
+dispatch and keep their own slab lifetime. CPU-only builds reject device map
+creation with `-EOPNOTSUPP`.
 
 ## Shared memory and lock policy
 

@@ -254,7 +254,7 @@ fn helper_preserves_affinity_and_errno() {
     let broken = map(1004, 1);
     for (fd, n, err) in [(-1, 16, -22), (shared, 449, -7), (broken, 16, -1)] {
         assert_eq!(
-            preserves_errno(|| unsafe { bpftime_shared_perf_event_output(fd, data.as_ptr(), n) }),
+            preserves_errno(|| shared_perf_event_output(fd, &data[..n])),
             err
         );
     }

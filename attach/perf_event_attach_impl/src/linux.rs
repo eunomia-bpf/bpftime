@@ -318,8 +318,9 @@ impl State {
         if empty || self.times[1] == 0 || now.wrapping_sub(self.times[1]) >= SECOND / 2 {
             let mut specs = Table::EMPTY;
             links.for_each(|s| _ = specs.insert(s, |x| (x.event, x.target)));
-            let slots = unsafe { pid_slots(false) }.unwrap_or_default();
-            self.reconcile(&specs, slots, now);
+            if with_pid_slots(false, |slots| self.reconcile(&specs, slots, now)).is_none() {
+                self.reconcile(&specs, &[], now);
+            }
         }
         return_if!(empty, count);
         self.drain();

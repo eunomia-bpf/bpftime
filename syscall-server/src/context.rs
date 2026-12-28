@@ -21,7 +21,7 @@ mod bpf;
 pub(super) mod fd;
 mod perf;
 
-use hooks::{add_probe, copy_attr, opt_cstr, pthread_self, Call, PerfAttr};
+use hooks::{copy_attr, opt_cstr, pthread_self, Call, PerfAttr};
 
 const NEXT: Ptr = (-1isize) as Ptr;
 const EFAULT: i32 = 14;

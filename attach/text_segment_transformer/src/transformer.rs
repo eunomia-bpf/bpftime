@@ -66,7 +66,7 @@ preload_main!(linux::dlsym, main = MAIN, |_| false, init_agent(None, None));
 
 fn log(level: i32, message: &[u8]) {
     if env(c"BPFTIME_LOG_OUTPUT", |v| v.is_some_and(|b| !b.is_empty())) {
-        unsafe { log_emit(level, message) };
+        log_emit(level, message);
     }
 }
 

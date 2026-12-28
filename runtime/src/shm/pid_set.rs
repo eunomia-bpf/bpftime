@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: MIT
 use core::sync::atomic::{AtomicI32, Ordering::*};
 
+pub fn live(slots: &[AtomicI32]) -> impl Iterator<Item = i32> + '_ {
+    slots
+        .iter()
+        .filter_map(|slot| Some(slot.load(Acquire)).filter(|&pid| pid > 0))
+}
+
 // Racing inserts and removals can transiently leave more than one match.
 pub fn remove(slots: &[AtomicI32], pid: i32) -> bool {
     let clear = |s: &AtomicI32| {

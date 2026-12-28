@@ -103,80 +103,13 @@ pub fn spawn_setup(cmd: &mut Command, env: Vec<CString>, keep_pipe: bool, mode: 
     unsafe { cmd.pre_exec(hook) };
 }
 
-// Shared-memory lifecycle, handler snapshot, publication, and standalone VM execution FFI.
+// Shared-memory session lifecycle FFI.
 pub fn shm_ctl(mode: i32) {
-    match mode {
-        -1 => unsafe { bpftime_remove_global_shm() },
-        -2 => unsafe { bpftime_destroy_global_shm() },
-        m => unsafe { bpftime_initialize_global_shm(m) },
-    }
-}
-pub fn shm_name() -> Vec<u8> {
-    // Startup populates the NUL-terminated SHM name before main.
-    let s = unsafe { CStr::from_ptr((*agent_config()).global_shm_name.as_ptr()) };
-    s.to_bytes().to_vec()
-}
-pub fn shm_pids(srv: bool) -> Option<Vec<i32>> {
-    let f = |a: &AtomicI32| Some(a.load(Ordering::Acquire)).filter(|&p| p > 0);
-    Some(unsafe { pid_slots(srv) }?.iter().filter_map(f).collect())
-}
-// Copy descriptor, bytecode, and name while the registry is quiescent.
-pub(crate) fn snapshot(fd: i32, k: i32, miss: &str) -> Result<(Handler, Vec<u64>, Option<String>)> {
-    let h = handler_fields(fd, k, Handler::snapshot).ok_or(miss)?;
-    let mut w = Vec::new();
-    if h.kind == 3 {
-        let ok = h.aux != 0 && h.aux.checked_mul(8) == Some(h.len) && !h.data().is_null();
-        ensure!(ok, "bad insns");
-        w.resize(h.aux, 0);
-        // The validated instruction byte span in SHM may be unaligned.
-        unsafe { copy_nonoverlapping(h.data(), w.as_mut_ptr().cast(), h.len) };
-    }
-    let p = bpftime_handler_name(fd);
-    let nm = (!p.is_null()).then(|| unsafe { CStr::from_ptr(p) }.to_str().map(str::to_owned));
-    Ok((h, w, nm.transpose()?))
-}
-pub(crate) fn publish_raw(fd: i32, def: &shm_json::Definition) -> i32 {
-    use shm_json::Definition::*;
-    match def {
-        Map(n, a) => unsafe { bpftime_maps_create(fd, n.as_ptr(), *a) },
-        Program(n, t, c) => {
-            let (p, nm) = (c.as_ptr().cast(), n.as_ptr());
-            unsafe { bpftime_progs_create(fd, p, c.len(), nm, *t) }
-        }
-        Event(t, id, n, v, a, _) => {
-            let np = n.as_deref().map_or(null(), CStr::as_ptr);
-            unsafe { probe_event(fd, *id, np, *v, *t, *a) }
-        }
-        Link(p, t) if *p >= 3 && *t >= 3 => attach_link(fd, *t, *p, None, 0),
-        Link(..) => -22,
-    }
-}
-#[cfg(feature = "cli")]
-pub(crate) fn exec(id: i32, d: &mut [u8], n: i32, m: &str) -> Result<(u64, u128)> {
-    let miss = format!("Invalid id {id} not a bpf program");
-    let (h, mut w, _) = snapshot(id, 3, &miss)?;
-    let t0 = std::time::Instant::now();
-    let (mut val, mut st) = (0u64, std::mem::MaybeUninit::<ProgState>::zeroed());
-    let p = unsafe { st.assume_init_mut() };
-    p.owner = (&raw const *p).cast();
-    (p.name, p.data, p.count) = (h.name.as_ptr(), w.as_mut_ptr().cast(), w.len());
-    (p.cuda, p.rocm) = (cfg!(feature = "cuda"), cfg!(feature = "rocm"));
-    // Borrow AOT bytes only after standalone VM setup; all modes share one unload.
-    let vm = unsafe { bpftime_init_standalone(p) };
-    let ld = if m == "AOT" {
-        let a = unsafe { bpftime_aot(id, null(), 0) };
-        (!a.is_null()).then(|| unsafe { bpftime_rs_prog_aot(p, a, h.aot_len as usize) })
+    if mode == -2 {
+        unsafe { bpftime_destroy_global_shm() };
     } else {
-        Some(unsafe { rs_load(p, false, if m == "JIT" { vm } else { null() }) })
-    };
-    let (dp, dl) = (d.as_mut_ptr().cast(), d.len());
-    let mut run = || unsafe { rs_exec(p, dp, dl, &mut val, false, null()) } >= 0;
-    let ok = matches!(ld, Some(0..)) && (0..n).all(|_| run());
-    rs_prog_unload(p, true);
-    let ld = ld.ok_or("AOT instructions not found")?;
-    ensure!(ld >= 0, "Failed to load eBPF program in {m} mode");
-    ensure!(ok, "Failed to execute eBPF program");
-    Ok((val, t0.elapsed().as_nanos() / n as u128))
+        unsafe { bpftime_initialize_global_shm(mode) };
+    }
 }
 
 // C ABI JSON snapshot entrypoints exported in `libbpftimetool.a`.
@@ -212,11 +145,11 @@ pub unsafe extern "C" fn bpftime_import_shm_handler_from_json(fd: i32, json: Tex
 
 // Frida injector and GLib main-context FFI.
 #[cfg(frida)]
-pub fn frida_with<T>(f: impl FnOnce() -> T) -> T {
+pub fn frida_with<T>(work: impl FnOnce() -> T) -> T {
     unsafe { frida_init() };
-    let r = f();
+    let res = work();
     unsafe { frida_deinit() };
-    r
+    res
 }
 #[cfg(all(frida, target_os = "linux", target_arch = "x86_64"))]
 pub fn frida_invoke(cb: extern "C" fn(Ptr) -> i32) {
@@ -238,12 +171,12 @@ pub fn frida_inject(pid: i32, blob: &[u8], dat: &CStr, inproc: bool) -> Result<u
     let (lib, ep) = (blob.as_ptr().cast_mut().cast(), c"bpftime_agent_main");
     let (e, d, mut err) = (ep.as_ptr(), dat.as_ptr(), null_mut());
     let id = unsafe { f_inj(inj, pid, lib, e, d, null_mut(), &mut err) };
-    #[cfg(target_os = "linux")]
     unsafe {
+        #[cfg(target_os = "linux")]
         _frida_g_bytes_unref(lib);
+        frida_injector_close_sync(inj, null_mut(), null_mut());
+        frida_unref(inj);
     }
-    unsafe { frida_injector_close_sync(inj, null_mut(), null_mut()) };
-    unsafe { frida_unref(inj) };
     return_if!(err.is_null(), Ok(id));
     let m = unsafe { c_os((*err).2) }.map(|s| s.to_string_lossy().into_owned());
     unsafe { g_error_free(err) };

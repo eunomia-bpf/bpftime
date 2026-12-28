@@ -4,7 +4,7 @@
 //! Only the C symbol shims and narrow kernel-forwarding helpers remain `unsafe`.
 use super::*;
 use bpftime_attach_common::linux::dlsym;
-use core::ptr::{copy_nonoverlapping, null};
+use core::ptr::copy_nonoverlapping;
 use core::sync::atomic::AtomicPtr;
 
 const TRACEFS_STAT: [i64; 15] = [0x74726163, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
@@ -52,10 +52,7 @@ pub(super) fn initialize(pid: i32) -> Option<()> {
     message(2, b"bpftime-syscall-server started");
     Some(())
 }
-// Safe boundary wrappers for perf event registration and ABI buffer reads.
-pub(super) fn add_probe(fd: i32, p: i32, s: Option<&CStr>, v: u64, ty: i32, n: usize) -> i32 {
-    unsafe { probe_event(fd, p, s.map_or(null(), CStr::as_ptr), v, ty, n) }
-}
+// Safe boundary wrappers for ABI buffer reads.
 /// # Safety
 /// Non-null `p` must remain a valid C string for the borrow.
 pub(super) unsafe fn opt_cstr<'a>(p: Name) -> Option<&'a CStr> {

@@ -4,13 +4,15 @@ use super::storage;
 use crate::{
     helper::valid_buffer,
     map::{Data, Key},
-    prog::instruction_bytes,
-    shm::{handler_manager as hm, pid_set, segment, session},
+    shm::{handler_manager as hm, segment, session},
     sys::{EBUSY, ENOMEM, ENOSPC},
     *,
 };
 use core::cell::UnsafeCell;
+use core::slice::from_raw_parts;
 use core::sync::atomic::{Ordering::*, *};
+type Reserve = fn(i32) -> i32;
+type FreeFd = fn(i32);
 type Epoll = extern "C" fn(i32) -> i32;
 type Dup = fn(i32, i32, i32, Ptr) -> i32;
 use segment::{mapped, table, Mapped};
@@ -35,10 +37,13 @@ impl Handler {
         return_if!(self.ty != 1 || self.custom, None);
         mapped()?.payload(self.offset, self.len)
     }
-    pub(crate) fn label(&self) -> Name {
-        mapped()
-            .and_then(|m| m.names.get(self.spill as usize))
-            .map_or(self.name.as_ptr(), |n| n.name.get().cast())
+    pub fn label_cstr(&self) -> &CStr {
+        let spill = mapped().and_then(|hdr| hdr.names.get(self.spill as usize));
+        unsafe { CStr::from_ptr(spill.map_or(self.name.as_ptr(), |ent| ent.name.get().cast())) }
+    }
+    pub fn insns(&self) -> Option<&[u8]> {
+        let ok = self.kind == 3 && self.aux != 0 && self.aux.checked_mul(8) == Some(self.len);
+        (ok && !self.data().is_null()).then(|| unsafe { from_raw_parts(self.data(), self.len) })
     }
 }
 // All process-local config/hook state zero-inits in .bss (`mode_bias` = 2 - mode).
@@ -59,6 +64,9 @@ pub fn agent_config() -> *const BootstrapConfig {
 }
 pub(crate) fn shm_name() -> Name {
     unsafe { (&raw const (*agent_config()).global_shm_name).cast() }
+}
+pub fn with_shm_name<T>(read: impl FnOnce(&[u8]) -> T) -> T {
+    read(unsafe { name_bytes(shm_name()) })
 }
 pub fn config_ptr() -> *mut RuntimeConfig {
     mapped().map_or(STATE.local.get(), |h| h.config.get())
@@ -103,9 +111,8 @@ pub fn bpftime_epoch(advance: bool) -> u64 {
     }
     n
 }
-pub unsafe fn pid_slots(server: bool) -> Option<&'static [AtomicI32]> {
-    let h = mapped()?;
-    Some(if server { &h.servers } else { &h.clients })
+pub fn with_pid_slots<T>(server: bool, read: impl FnOnce(&[AtomicI32]) -> T) -> Option<T> {
+    mapped().map(|hdr| read(if server { &hdr.servers } else { &hdr.clients }))
 }
 
 // Decision: open/reset /dev/shm/<name> directly via O_CREAT|O_EXCL; no /tmp lock files.
@@ -122,7 +129,7 @@ pub unsafe fn open_server_shm(pid: i32, external_btf: bool) -> Result<bool, i32>
         return_if!(!sys::shm::unlink_current(h, name), Err(-EBUSY as i32));
         h = open(4)?; // SHM_CREATE_ONLY
     }
-    return_if!(!pid_set::add(&h.servers, pid), Err(-ENOSPC as i32));
+    return_if!(!shm::pid_set::add(&h.servers, pid), Err(-ENOSPC as i32));
     if h.created {
         h.managed.store(true, Release);
     }
@@ -199,10 +206,11 @@ pub(crate) fn object(h: &Handler) -> Option<(Data, usize)> {
     let len = h.aot_len as usize;
     Some((mapped()?.payload(h.value as usize, len)?, len))
 }
-unsafe fn store(view: &Mapped, src: Key, len: usize) -> Result<usize, i32> {
-    let off = view.allocate(len, 8).ok_or(-ENOMEM as i32)?;
+fn store(view: &Mapped, src: &[u8]) -> Result<usize, i32> {
+    let off = view.allocate(src.len(), 8).ok_or(-ENOMEM as i32)?;
     // The fresh reservation is private until the handler publishes its offset.
-    unsafe { view.offset(off).copy_from_nonoverlapping(src, len) };
+    let dst = view.offset(off);
+    unsafe { dst.copy_from_nonoverlapping(src.as_ptr(), src.len()) };
     Ok(off)
 }
 pub unsafe fn aot(fd: i32, src: Key, len: usize) -> Data {
@@ -213,7 +221,8 @@ pub unsafe fn aot(fd: i32, src: Key, len: usize) -> Data {
     return_if!(!valid_buffer(src as u64, len as u64), null_mut());
     // The writer owns this live program slot through replacement.
     let slot = view.slot(fd);
-    let off = some_or_return!(unsafe { store(view, src, len) }.ok(), null_mut());
+    let bytes = unsafe { from_raw_parts(src, len) };
+    let off = some_or_return!(store(view, bytes).ok(), null_mut());
     unsafe { ((*slot).value, (*slot).aot_len) = (off as u64, len as u64) };
     segment::deallocate(old);
     view.offset(off)
@@ -374,50 +383,43 @@ pub fn bpftime_map_dup3(fd: i32, to: i32, flags: i32, dup: Dup) -> i32 {
 pub(crate) fn update_pid(slots: &[AtomicI32], pid: i32, insert: bool) -> bool {
     return_if!(pid <= 0, false);
     if insert {
-        pid_set::add(slots, pid)
+        shm::pid_set::add(slots, pid)
     } else {
-        pid_set::remove(slots, pid)
+        shm::pid_set::remove(slots, pid)
     }
 }
 pub(crate) unsafe fn detach_global_shm() -> bool {
     // Keep the mapping alive until an in-flight drain has finished copying.
     return_if!(!bind_log_ring(null_mut()), false);
     if session::INITIALIZED.swap(false, AcqRel) {
-        if let Some((d, h)) = storage::device().zip(mapped()) {
-            unsafe { (d.before_unmap)(h.offset(0)) };
+        if let Some(dev) = storage::backend(true) {
+            dev.before_unmap();
         }
         unsafe { segment::close_session() };
     }
     STATE.mode_bias.store(2, Release);
     true
 }
-type Reserve = fn(i32) -> i32;
-type FreeFd = fn(i32);
-
-pub unsafe extern "C" fn bpftime_publish_prog(
-    fd: i32,
-    code: Key,
-    n: usize,
-    name: Name,
-    ty: i32,
-    object: Key,
-    object_len: usize,
-) -> i32 {
-    let len = some_or_return!(instruction_bytes(code, n), INVALID);
-    return_if!(len == 0, INVALID);
-    let name = unsafe { name_bytes(name) };
+pub fn create_map(fd: i32, name: &[u8], attr: MapAttr) -> i32 {
     return_if!(name.len() >= 40, -sys::ENAMETOOLONG);
-    return_if!(!valid_buffer(object as u64, object_len as u64), INVALID);
+    let mut handler = Handler::new(1, name);
+    (handler.id, handler.ty, handler.attr) = (-1, attr.ty, attr);
+    handler.install(fd)
+}
+pub fn publish_program(fd: i32, code: &[u8], name: &[u8], prog_type: i32, object: &[u8]) -> i32 {
+    return_if!(code.is_empty() || !code.len().is_multiple_of(8), INVALID);
+    return_if!(name.len() >= 40, -sys::ENAMETOOLONG);
     Handler::install_fd(fd, |view| {
-        let mut h = Handler::new(3, name);
-        (h.ty, h.aux, h.len, h.aot_len) = (ty, n, len, object_len as u64);
+        let mut slot = Handler::new(3, name);
+        (slot.ty, slot.aux, slot.len, slot.aot_len) =
+            (prog_type, code.len() / 8, code.len(), object.len() as u64);
         // Both validated spans remain live until publication returns.
-        h.offset = unsafe { store(view, code, len) }?;
-        if object_len > 0 {
-            let saved = unsafe { store(view, object, object_len) };
-            h.value = saved.inspect_err(|_| segment::deallocate(h.data()))? as u64;
+        slot.offset = store(view, code)?;
+        if !object.is_empty() {
+            slot.value =
+                store(view, object).inspect_err(|_| segment::deallocate(slot.data()))? as u64;
         }
-        Ok(h)
+        Ok(slot)
     })
 }
 pub fn maps_dup(old: i32, new: i32) -> i32 {
@@ -457,8 +459,7 @@ pub(crate) fn event(fd: i32, ty: i32, name: &[u8], probe: Option<(i32, u64, usiz
     h.enabled = (!custom && ty >= 1008).into();
     shm::perf::finish(h.spill, h.install(fd), release_name)
 }
-pub unsafe fn probe_event(fd: i32, pid: i32, name: Name, value: u64, ty: i32, aux: usize) -> i32 {
-    let name = unsafe { name_bytes(name) };
+pub fn probe_event(fd: i32, pid: i32, name: &[u8], value: u64, ty: i32, aux: usize) -> i32 {
     let rc = event(fd, ty, name, Some((pid, value, aux)));
     return_if!(rc < 0 || !matches!(ty, 6 | 7), rc);
     let fmt = c"Created uprobe/uretprobe perf event handler, module name %s, offset %llx";

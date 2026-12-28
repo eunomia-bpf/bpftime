@@ -89,7 +89,7 @@ pub fn local<T>(value: T) -> Result<NonNull<T>, i32> {
     unsafe { ptr.write(value) };
     Ok(ptr)
 }
-fn local_bytes<T>(bytes: usize) -> Result<NonNull<T>, i32> {
+pub(crate) fn local_bytes<T>(bytes: usize) -> Result<NonNull<T>, i32> {
     #[cfg(target_os = "linux")]
     let ptr = crate::linux::MappedRegion::writable(bytes)?.leak() as *mut T;
     #[cfg(target_os = "macos")]
@@ -138,9 +138,8 @@ fn prepare(g: &mut AttachGuard, fd: i32, desc: &(u64, Handler), late: bool) -> R
     slot.ticket.store(*ticket, Release);
     return_if!(!matches!(owner, Owner::Empty(_)), Ok(owner));
     let result = match h.kind {
-        3 => {
-            load_handler(fd, desc).map(|p| (slot.published.store(p, Release), Owner::Program(p)).1)
-        }
+        3 => load_handler(fd, desc)
+            .map(|prog| (slot.published.store(prog, Release), Owner::Program(prog)).1),
         4 if h.ty != 1 => backend(h.ty)
             .ok_or(MISSING)
             .and_then(|b| b.parse(h, late).map(|p| Owner::Event(b, p))),
@@ -257,11 +256,9 @@ fn handler(fd: i32, kind: i32) -> Result<(u64, Handler), i32> {
     return_if!(stale, Err(MISSING));
     Ok((ticket, h))
 }
-fn load_handler(fd: i32, (ticket, h): &(u64, Handler)) -> Result<Program, i32> {
-    return_if!(h.aux == 0 || h.len / 8 != h.aux, Err(INVALID));
-    let bytes = prog::instruction_bytes(h.data(), h.aux).ok_or(INVALID)?;
-    let code = unsafe { slice::from_raw_parts(h.data(), bytes) };
-    load(fd, Ok(*ticket), &h.name.map(|ch| ch as u8), code)
+fn load_handler(fd: i32, (ticket, handler): &(u64, Handler)) -> Result<Program, i32> {
+    let code = handler.insns().ok_or(INVALID)?;
+    load(fd, Ok(*ticket), handler.label_cstr().to_bytes(), code)
 }
 /// Standalone compiled program registered with one backend's `Attach::helpers()`.
 pub struct StandaloneProg(Program);
@@ -293,7 +290,7 @@ fn load(fd: i32, mode: Result<u64, &dyn Attach>, name: &[u8], code: &[u8]) -> Re
     // Both sources cover the copy. Only this fresh private mapping is writable.
     let (prog, tail) = unsafe { (&mut *ptr, slice::from_raw_parts_mut(label, 40 + bytes)) };
     let (name_buf, code_buf) = tail.split_at_mut_checked(40).ok_or(INVALID)?;
-    let name_len = name.len().min(40);
+    let name_len = name.len().min(39);
     name_buf[..name_len].copy_from_slice(&name[..name_len]);
     code_buf.copy_from_slice(code);
     (prog.name, prog.owner, prog.count) = (label.cast(), ptr.cast(), bytes / 8);
@@ -480,7 +477,7 @@ fn initialize(g: &mut AttachGuard, action: i32) -> i32 {
             None => break,
         }
     }
-    unsafe { log_emit(3, &buf[..len]) };
+    log_emit(3, &buf[..len]);
     failures
 }
 pub fn refresh_samples() {

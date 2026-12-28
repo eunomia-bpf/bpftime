@@ -15,5 +15,5 @@ mod perf;
 static REGISTER: extern "C" fn() = register;
 pub extern "C" fn register() {
     #[cfg(target_os = "linux")]
-    bpftime_runtime::install_kernel_hooks(&maps::HOOKS);
+    bpftime_runtime::register_map_backend(false, &maps::BACKEND);
 }

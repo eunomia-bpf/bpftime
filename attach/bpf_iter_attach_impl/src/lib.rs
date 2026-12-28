@@ -25,7 +25,7 @@ use bpftime_runtime::sys::{EFAULT, EINVAL, ENOSPC, EOPNOTSUPP};
 use bpftime_runtime::{btf::ITER_TASK, linux, maps, *};
 use core::ffi::CStr;
 use core::mem::offset_of;
-use core::ptr::{from_mut, null, null_mut};
+use core::ptr::{from_mut, null_mut};
 use core::sync::atomic::{AtomicU64, Ordering::*};
 
 // The 8 MiB limit is local policy. Reserve one extra byte for formatting.
@@ -297,7 +297,6 @@ fn with_sealed_blob(
 }
 
 // Validate a private copy of caller bytecode, seal into fd, and publish to runtime.
-#[allow(unsafe_code)]
 pub fn load(fd: i32, btf: u32, code: u64, count: u32, name: &CStr) -> i32 {
     return_if!(btf != ITER_TASK, -38);
     return_if!(count == 0 || count > 1 << 20, -22);
@@ -306,9 +305,7 @@ pub fn load(fd: i32, btf: u32, code: u64, count: u32, name: &CStr) -> i32 {
         verify_iter(bytes)?;
         StandaloneProg::prepare(fd, name, bytes, &Iter)?;
         seal_blob(fd, PROGRAM, name.to_bytes(), bytes)?;
-        let (ptr, insns, label) = (bytes.as_ptr(), bytes.len() / 8, name.as_ptr());
-        // SAFETY: `bytes` holds `count` valid 8-byte instructions and `name` is NUL-terminated.
-        Ok(unsafe { bpftime_publish_prog(fd, ptr, insns, label, 26, null(), 0) })
+        Ok(publish_program(fd, bytes, name.to_bytes(), 26, &[]))
     })
     .flatten()
     .unwrap_or_else(|err| err)
@@ -421,7 +418,6 @@ pub fn link(fd: i32, prog: i32, ptr: u64, len: u32) -> i32 {
 
 // Positive targets select a thread group, negative targets a single TID.
 // With no target, prefer registered processes, otherwise the caller's effective UID.
-#[allow(unsafe_code)]
 fn visit(target: i32, run: &mut impl FnMut(i32, i32)) {
     let mut group = |pid| ids(pid, |tid| run(pid, tid));
     if target < 0 {
@@ -433,17 +429,13 @@ fn visit(target: i32, run: &mut impl FnMut(i32, i32)) {
     } else if target > 0 {
         group(target);
     } else {
-        // SAFETY: `pid_slots(false)` returns a shared view of the registered agent PID table.
-        let slots = unsafe { pid_slots(false) }.unwrap_or(&[]);
-        let mut seen = false;
-        for slot in slots {
-            let pid = slot.load(Acquire);
-            if pid > 0 {
-                seen = true;
+        let seen = with_pid_slots(false, |slots| {
+            live_pids(slots).fold(false, |_, pid| {
                 group(pid);
-            }
-        }
-        return_if!(seen);
+                true
+            })
+        });
+        return_if!(seen.unwrap_or(false));
         let euid = linux::euid();
         ids(0, |pid| {
             if same_uid(pid, euid) {

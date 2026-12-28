@@ -53,7 +53,7 @@ pub(super) fn open(call: Call) -> i32 {
         if uprobe {
             let mut path = [[0; 4096]; 2];
             let p = resolve_probe(s, &mut path);
-            return add_probe(-1, p32, Some(p), a.offset, 6 + i32::from(is_ret), cnt);
+            return probe_event(-1, p32, p.to_bytes(), a.offset, 6 + i32::from(is_ret), cnt);
         }
         #[cfg(feature = "rocm")]
         if let Some(symbol) = s.to_bytes().strip_prefix(b"rocm__") {
@@ -62,7 +62,8 @@ pub(super) fn open(call: Call) -> i32 {
             let l = join(&mut buf, &[prefix.as_bytes(), symbol]).and_then(|_| cstr(&buf));
             return l.map_or(-36, |l| custom_event(-1, 1018, l));
         }
-        let create = |fd, p| add_probe(fd, 0, Some(p), a.offset, 8 + i32::from(is_ret), cnt);
+        let kind = 8 + i32::from(is_ret);
+        let create = |fd, text: &CStr| probe_event(fd, 0, text.to_bytes(), a.offset, kind, cnt);
         return_if!(!kernel(), create(-1, s));
         let ok = s.to_bytes().starts_with(b"cuda_") && sz <= size_of::<PerfAttr>();
         return_if!(!ok, forward());
@@ -77,18 +78,19 @@ pub(super) fn open(call: Call) -> i32 {
         return_if!(kernel() || !matches!(fd, -1 | -13), fd);
     }
     if matches!(a.ty, 1008 | 1009) {
-        return add_probe(-1, p32, a.name(), a.offset, a.ty, 0);
+        let label = a.name().map_or(&[][..], CStr::to_bytes);
+        return probe_event(-1, p32, label, a.offset, a.ty, 0);
     }
     let enabled = a.bits & 1 == 0;
     if a.ty == 2 && !kernel() {
         let id = utils::tracepoint_id(a.config as u32);
-        let fd = add_probe(-1, p32, None, id as i32 as u64, a.ty, 0);
+        let fd = probe_event(-1, p32, &[], id as i32 as u64, a.ty, 0);
         (fd >= 0 && id == utils::BPF_ENTRY && enabled).then(|| set_event_enabled(fd, true));
         return fd;
     }
     return_if!(a.ty != 1 || !matches!(a.config, 0 | 1 | 9 | 10), forward());
     let fd = fd::create(hooks::eventfd2(), |fd| {
-        add_probe(fd, c32, None, a.config, a.ty, a.sample as i32 as usize)
+        probe_event(fd, c32, &[], a.config, a.ty, a.sample as i32 as usize)
     });
     return_if!(fd < 0, fd);
     configure_perf(fd, a.rate, a.bits & (1 << 10) != 0, p32, enabled);

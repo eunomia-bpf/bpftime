@@ -113,7 +113,7 @@ fn uprobe_links() {
         let fd = uprobe(&path, getpid());
         reserved(fd);
         assert!(handler_fields(fd, 4, |h| h.spill).unwrap() >= 0);
-        assert_eq!(CStr::from_ptr(bpftime_handler_name(fd)), path.as_c_str());
+        assert!(handler_fields(fd, 4, |handler| handler.label_cstr() == path.as_c_str()).unwrap());
         let count = fd_count();
         let attach = |prog: i32| call(IOCTL, [fd.into(), 0x40042408, prog.into(), 0, 0, 0]);
         fail(attach(-1), ENOENT);

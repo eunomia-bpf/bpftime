@@ -76,9 +76,7 @@ pub(crate) fn with_log_ring<R: Default>(f: impl FnOnce(&LogRing) -> R) -> R {
     DRAINS.fetch_sub(1, Ordering::SeqCst);
     out
 }
-/// # Safety
-/// Kept `unsafe` for caller compatibility while synchronizing through `DRAINS`.
-pub unsafe fn log_emit(level: i32, data: &[u8]) {
+pub fn log_emit(level: i32, data: &[u8]) {
     with_log_ring(|ring| _ = ring.push(level, data));
 }
 pub fn drain_logs(out: &mut [LogRecord]) -> usize {

@@ -345,7 +345,7 @@ pub fn factory(ctx: Addr) -> i32 {
         ffi::log(4, "CUDA backend unavailable");
     }
     let prev = ACTIVE.lock().unwrap().replace(Arc::new(RwLock::new(ready)));
-    let rc = register_attach(ctx, ffi::HOOKS.types, &CudaAttach);
+    let rc = register_attach(ctx, &[8, 9], &CudaAttach);
     if rc < 0 {
         *ACTIVE.lock().unwrap() = prev;
         return rc;

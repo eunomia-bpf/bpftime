@@ -24,11 +24,7 @@ pub use maps::poll_ringbuf;
 pub use ptx::set_late_ptx;
 pub use runtime::factory as bpftime_cuda_factory;
 
-#[cfg(all(test, native))]
-use bpftime_runtime::DeviceHooks;
 use bpftime_runtime::{Addr, Str};
-#[cfg(all(test, native))]
-use ffi::HOOKS;
 
 #[cfg(all(test, native))]
 mod native;

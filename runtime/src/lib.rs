@@ -168,10 +168,11 @@ pub use map::dispatch::{
 };
 pub use map::hash::{hash_bytes, next_prime as hash_next_prime};
 pub use map::MapAttr;
-pub use prog::{tail::drop_targets, vm::*};
+pub use prog::vm::*;
 pub use shm::{
     async_ring::*,
     lock::{bpftime_shm_lock_try_acquire, bpftime_shm_lock_trylock_skips},
+    pid_set::live as live_pids,
     segment::{created as bpftime_created, state_mapping},
     session::{rules as async_rules, *},
 };

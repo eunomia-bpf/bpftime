@@ -19,9 +19,9 @@ pub(crate) struct Pending {
 
 /// # Safety
 /// Supply the head of a live, exclusively owned program cache.
-pub unsafe fn drop_targets(mut p: *const ProgState) {
-    while let Some(prog) = unsafe { p.as_ref() } {
-        p = prog.next.cast();
+pub(crate) unsafe fn drop_targets(mut node: *const ProgState) {
+    while let Some(prog) = unsafe { node.as_ref() } {
+        node = prog.next.cast();
         unsafe { destroy_program(prog.owner) };
     }
 }
@@ -54,11 +54,11 @@ pub(crate) unsafe fn run(ctx: u64, map: i32, index: i32) -> i64 {
     }
     let pending = some_or_return!(unsafe { (slot as *mut Pending).as_mut() }, -1);
     if !user {
-        let mut ret = 0;
-        let rc = kernel().map_or(-1, |k| unsafe { (k.run)(fd, dst.cast(), size, &mut ret) });
+        let bytes = scratch.map(u64::to_ne_bytes);
+        let res = backend(false).map_or(Err(-1), |be| be.run_prog(fd, bytes.as_flattened()));
         #[cfg(target_os = "linux")]
         sys::shm::close(fd);
-        return_if!(rc < 0, -1);
+        let Ok(ret) = res else { return -1 };
         return (pending.ret = Some(ret), 0).1;
     }
     // Nested calls share the thread state. Keep only the program borrowed.

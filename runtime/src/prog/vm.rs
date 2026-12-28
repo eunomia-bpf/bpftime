@@ -156,11 +156,69 @@ pub(super) fn program_error(p: &ProgState, fmt: &CStr, rc: i32, once: bool) -> i
     rc
 }
 
-pub unsafe fn bpftime_init_standalone(p: &mut ProgState) -> Name {
-    let vm = unsafe { config_ptr().as_ref() }.map_or(null(), |c| c.vm_name.as_ptr());
-    unsafe { rs_prog_init(p, vm) };
-    p.register_groups([true, true, false]);
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) unsafe fn init_standalone(prog: &mut ProgState) -> Name {
+    let vm = unsafe { config_ptr().as_ref() }.map_or(null(), |cfg| cfg.vm_name.as_ptr());
+    unsafe { rs_prog_init(prog, vm) };
+    prog.register_groups([true, true, false]);
     vm
+}
+
+/// Load and run published program `fd` `rep` times in a private VM copy.
+/// `mode` bits `0..2`: `0` = interpret, `1` = JIT, `2` = AOT, `3` = server `BPF_PROG_TEST_RUN`;
+/// bit 2 = CUDA, bit 3 = ROCm.
+pub fn run_program(fd: i32, buf: &mut [u8], rep: u32, mode: u8) -> Result<(u64, u64), i32> {
+    let handler = handler_fields(fd, 3, Handler::snapshot).ok_or(-sys::EBADF)?;
+    let (kind, insns) = (mode & 3, handler.insns().ok_or(-sys::EFAULT as i32)?);
+    let pair = || execution_tls().zip(unsafe { helper_tls().as_mut() });
+    let mut tls = (kind == 3).then(pair).flatten();
+    return_if!(kind == 3 && tls.is_none(), Err(-sys::ENOSPC as i32));
+    let copy = attach::owner::local_bytes::<u8>(insns.len())?.as_ptr();
+    unsafe { core::ptr::copy_nonoverlapping(insns.as_ptr(), copy, insns.len()) };
+    let (mut prog, start): (ProgState, u64) = (unsafe { core::mem::zeroed() }, clock(1));
+    (prog.owner, prog.name, prog.data) = ((&raw const prog).cast(), handler.name.as_ptr(), copy);
+    (prog.count, prog.cuda, prog.rocm) = (handler.aux, mode & 4 != 0, mode & 8 != 0);
+    let vm = unsafe { config_ptr().as_ref() }.map_or(null(), |cfg| cfg.vm_name.as_ptr());
+    unsafe { rs_prog_init(&mut prog, vm) };
+    if kind != 3 {
+        prog.register_groups([true, true, false]);
+    }
+    let rc = match kind {
+        3 => (prog.fd = fd, unsafe { load_program(&mut prog) }).1,
+        2 => get(fd, 3).and_then(object).map_or(MISSING, |pair| unsafe {
+            bpftime_rs_prog_aot(&mut prog, pair.0, pair.1)
+        }),
+        _ => load_prog(Ok(&mut prog), kind == 1 && !vm.is_null()),
+    };
+    let out = (|| {
+        return_if!(
+            rc < 0,
+            Err(if kind == 2 && rc == MISSING {
+                rc
+            } else {
+                INVALID
+            })
+        );
+        let ptr = [null_mut(), buf.as_mut_ptr().cast()][usize::from(!buf.is_empty())];
+        let (mut rv, mut head, mut outer, mut prev, mut t0) = (0, null(), false, null_mut(), start);
+        if let Some((cpu, helpers)) = tls.as_mut() {
+            (outer, t0) = (cpu.enter(false), clock(1));
+            prev = core::mem::replace(&mut helpers.cache, &raw mut head);
+        }
+        let ok = (0..rep)
+            .all(|_| unsafe { rs_exec(&prog, ptr, buf.len(), &mut rv, false, null()) } >= 0);
+        let ns = clock(1).wrapping_sub(t0) / u64::from(rep.max(1));
+        if let Some((cpu, helpers)) = tls {
+            helpers.cache = prev;
+            unsafe { tail::drop_targets(head.cast()) };
+            outer.then(|| cpu.leave());
+        }
+        ok.then_some((rv, ns))
+            .ok_or(if kind == 3 { INVALID } else { -sys::abi::EIO })
+    })();
+    rs_prog_unload(&mut prog, true);
+    unsafe { sys::shm::munmap(copy, insns.len()) };
+    out
 }
 
 pub use aot::bpftime_rs_prog_aot;
@@ -215,7 +273,7 @@ fn load_prog(mut target: Result<&mut ProgState, &ProgState>, jit: bool) -> i32 {
             .is_some_and(|(_, f)| !signal || signal_safe(id, f as Ptr))
     });
     if pc < insns.len() {
-        unsafe { log_emit(4, name_bytes(state.name)) };
+        log_emit(4, unsafe { name_bytes(state.name) });
         return if signal { UNSUPPORTED } else { INVALID };
     }
     let safe = !state.aot && (signal || jit) && audit::ubpf_jit_safe(insns.iter().copied());
@@ -411,20 +469,20 @@ pub fn bpftime_is_map_referenced_by_prog(fd: i32) -> i32 {
 extern "C" fn in_segment(_: Ptr, addr: u64, n: u64) -> bool {
     shm::segment::bounds(addr, n)
 }
-pub unsafe fn load_program(p: &mut ProgState) -> i32 {
-    p.ticket = fd_ticket(p.fd);
+pub(crate) unsafe fn load_program(prog: &mut ProgState) -> i32 {
+    prog.ticket = fd_ticket(prog.fd);
     let cfg = some_or_return!(unsafe { config_ptr().as_ref() }, INVALID);
-    p.register_groups([
+    prog.register_groups([
         cfg.enable_kernel_helper_group,
         cfg.enable_shm_maps_helper_group,
         cfg.enable_ufunc_helper_group,
     ]);
     #[cfg(feature = "llvm-aot")]
-    if cfg.jit_enabled && !p.is_device() {
-        if let Some(h) = get(p.fd, 3).filter(|h| h.value != 0 || h.aot_len != 0) {
-            let (bytes, len) = object(h).unwrap_or((null_mut(), 0));
-            return unsafe { bpftime_rs_prog_aot(p, bytes, len) };
+    if cfg.jit_enabled && !prog.is_device() {
+        if let Some(slot) = get(prog.fd, 3).filter(|slot| slot.value != 0 || slot.aot_len != 0) {
+            let (bytes, len) = object(slot).unwrap_or((null_mut(), 0));
+            return unsafe { bpftime_rs_prog_aot(prog, bytes, len) };
         }
     }
-    load_prog(Ok(p), cfg.jit_enabled)
+    load_prog(Ok(prog), cfg.jit_enabled)
 }
