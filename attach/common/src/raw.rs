@@ -51,39 +51,36 @@ mod linux_raw {
                 in("al") 0x90u8, inout("rsi") jump.as_ptr() => _, options(nostack))
         };
     }
-    pub struct DlHandle(Addr);
-    // SAFETY: The loader reference is process-wide. Only the loader accesses
-    // the opaque pointer, and Drop releases the reference exactly once.
+    // Non-null handle keeps Option<DlHandle> pointer-sized.
+    pub struct DlHandle(core::ptr::NonNull<core::ffi::c_void>);
+    // SAFETY: The loader reference is process-wide and non-null. Only the loader
+    // accesses the opaque pointer, and Drop releases the reference exactly once.
     unsafe impl Send for DlHandle {}
     unsafe impl Sync for DlHandle {}
     impl DlHandle {
         /// # Safety
         /// The library must be safe to initialize here and unload on any thread.
         pub unsafe fn open(path: &core::ffi::CStr, flags: i32) -> Option<Self> {
-            unsafe { Self::from_raw(dlopen(path.as_ptr(), flags)) }
-        }
-        /// # Safety
-        /// Transfer one successful dlopen reference, or pass null on failure.
-        /// The library must be safe to unload on any thread.
-        pub unsafe fn from_raw(handle: Addr) -> Option<Self> {
-            (!handle.is_null()).then(|| Self(handle))
+            core::ptr::NonNull::new(unsafe { dlopen(path.as_ptr(), flags) }).map(Self)
         }
         pub fn as_raw(&self) -> Addr {
-            self.0
+            self.0.as_ptr()
         }
     }
     impl Drop for DlHandle {
         fn drop(&mut self) {
-            unsafe { dlclose(self.0) };
+            unsafe { dlclose(self.0.as_ptr()) };
         }
     }
 
     pub type Argv = *mut Str;
     pub type Main = unsafe extern "C" fn(i32, Argv, Argv) -> i32;
-    pub type Start = unsafe extern "C" fn(Main, i32, Argv, Addr, Addr, Addr, Addr) -> i32;
+    pub type Start = unsafe extern "C" fn(Option<Main>, i32, Argv, Addr, Addr, Addr, Addr) -> i32;
 
     /// Resolve RTLD_NEXT in the interposing object. The server prepares before
     /// libc startup. The other libraries defer initialization until host main.
+    /// Nullable `Option<Main>` avoids null-fn UB if `bpftime_hooked_main` runs
+    /// before `__libc_start_main` stores the entry point or if null is passed.
     #[macro_export]
     macro_rules! preload_main {
         ($lookup:path $(, before = $prepare:expr)? $(, main = $original:ident, $skip:expr, $init:expr)?) => {
@@ -93,15 +90,16 @@ mod linux_raw {
 
                 #[no_mangle]
                 unsafe extern "C" fn bpftime_hooked_main(argc: i32, argv: $crate::raw::Argv, envp: $crate::raw::Argv) -> i32 {
+                    let main: Option<$crate::raw::Main> = unsafe { core::mem::transmute($original.load(core::sync::atomic::Ordering::Acquire)) };
+                    let main = $crate::some_or_return!(main, -1);
                     $init;
-                    let main: $crate::raw::Main = unsafe { core::mem::transmute($original.load(core::sync::atomic::Ordering::Acquire)) };
                     unsafe { main(argc, argv, envp) }
                 }
             )?
 
             #[no_mangle]
             unsafe extern "C" fn __libc_start_main(
-                main: $crate::raw::Main, argc: i32, argv: $crate::raw::Argv,
+                main: Option<$crate::raw::Main>, argc: i32, argv: $crate::raw::Argv,
                 init: $crate::Addr, fini: $crate::Addr, rtld_fini: $crate::Addr, stack: $crate::Addr,
             ) -> i32 {
                 let symbol = unsafe { $lookup(usize::MAX as $crate::Addr, c"__libc_start_main".as_ptr()) };
@@ -109,10 +107,12 @@ mod linux_raw {
                 let start = $crate::some_or_return!(start, -1);
                 $($prepare;)?
                 $(
-                    $original.store(main as $crate::Addr, core::sync::atomic::Ordering::Release);
-                    let arg = (argc > 0 && !argv.is_null() && !unsafe { (*argv).is_null() })
-                        .then(|| unsafe { core::ffi::CStr::from_ptr(*argv) });
-                    let main = if $skip(arg) { main } else { bpftime_hooked_main };
+                    let main = main.map(|orig| {
+                        $original.store(orig as $crate::Addr, core::sync::atomic::Ordering::Release);
+                        let arg_ptr = if argc > 0 { unsafe { argv.as_ref() }.copied() } else { None };
+                        let arg = arg_ptr.filter(|ptr| !ptr.is_null()).map(|ptr| unsafe { core::ffi::CStr::from_ptr(ptr) });
+                        if $skip(arg) { orig } else { bpftime_hooked_main }
+                    });
                 )?
                 unsafe { start(main, argc, argv, init, fini, rtld_fini, stack) }
             }
@@ -122,6 +122,7 @@ mod linux_raw {
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn page_zero_layout() {
+        assert_eq!(size_of::<Option<DlHandle>>(), size_of::<Addr>());
         let mut page = [0; 4096];
         let jump = [0x50, 0x48, 0xb8, 1, 2, 3, 4, 5, 6, 7, 8, 0xff, 0xe0];
         unsafe { write_page(page.as_mut_ptr(), 512, &jump) };
