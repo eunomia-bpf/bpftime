@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MIT
 use super::*;
 use crate::context::tests::*;
-use bpftime_vm::insn as ins;
+use bpftime_vm::{insn as ins, Insn};
 use std::{ffi::CString, fs};
 
-unsafe fn bpf<T>(cmd: i32, a: &mut T) -> i32 {
-    let arg = ptr(a) as i64;
+unsafe fn bpf<T>(cmd: i32, attr: &mut T) -> i32 {
+    let arg = ptr(attr) as i64;
     unsafe { call(BPF, [cmd.into(), arg, size_of::<T>() as i64, 0, 0, 0]) }
 }
 const EXIT: Insn = ins(0x95, 0, 0, 0);
@@ -13,8 +13,8 @@ fn prog(ty: i32, code: &[Insn]) -> i32 {
     let mut attr = Load {
         ty,
         count: code.len() as u32,
-        code: code.as_ptr(),
-        license: c"GPL".as_ptr(),
+        code: code.as_ptr() as u64,
+        license: c"GPL".as_ptr() as u64,
         ..Load::default()
     };
     check(unsafe { bpf(LOAD, &mut attr) })
@@ -40,8 +40,8 @@ fn link(prog: i32, target: i32) -> i32 {
     };
     unsafe { bpf(LINK, &mut attr) }
 }
-fn ptr<T>(v: &mut T) -> *mut u8 {
-    core::ptr::from_mut(v).cast()
+fn ptr<T>(val: &mut T) -> u64 {
+    core::ptr::from_mut(val) as u64
 }
 fn element<K, V>(fd: i32, key: &mut K, value: &mut V) -> Element {
     Element {
@@ -249,7 +249,7 @@ fn prog_test_run_buffers() {
                 run.data_out = ptr(&mut out);
                 run.data_capacity = 8;
                 fail(bpf(TEST_RUN, &mut run), EINVAL);
-                run.data_out = null_mut();
+                run.data_out = 0;
                 run.flags = 1;
                 fail(bpf(TEST_RUN, &mut run), EINVAL);
             }
@@ -443,7 +443,7 @@ fn syscall_entry_layouts() {
                     v[request] = getpid() as u32;
                     let mut op = element(fd, &mut key, v);
                     assert_eq!(
-                        bpftime_map_update_elem(fd, op.key.cast(), op.value.cast(), 0),
+                        bpftime_map_update_elem(fd, op.key as *const u8, op.value as *const u8, 0),
                         0
                     );
                     assert_eq!(bpf(LOOKUP, &mut op), 0);

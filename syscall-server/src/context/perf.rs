@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 #![forbid(unsafe_code)]
 //! Perf event dispatch and software sampler lifecycle.
-//! All ABI pointer reads stay behind `sys::Call` and `sys::PerfAttr`.
+//! All ABI pointer reads stay behind `hooks::Call` and `hooks::PerfAttr`.
 use super::*;
 
 // Only the Linux x86_64 and arm64 backends provide a software sampler.
@@ -38,7 +38,7 @@ fn resolve_probe<'a>(name: &'a CStr, out: &'a mut [Path; 2]) -> &'a CStr {
     cstr(&out[0]).unwrap_or(name)
 }
 pub(super) fn open(call: Call) -> i32 {
-    let forward = || call.forward() as i32;
+    let forward = || call.forward(false) as i32;
     return_if!(!active(), forward());
     let (a, sz) = some_or_return!(call.perf_open(), forward());
     let (_, [_, pid, cpu, ..]) = call.parts();
@@ -82,7 +82,7 @@ pub(super) fn open(call: Call) -> i32 {
     }
     return_if!(a.ty != 1 || !matches!(a.config, 0 | 1 | 9 | 10), forward());
     if a.config == 9 {
-        let fd = call.perf_raw();
+        let fd = call.forward(true) as i32;
         return_if!(kernel() || !matches!(fd, -1 | -13), fd);
     }
     let fd = fd::create(fd::bounded(io(Io::EventFd()) as i32, 3), |fd| {
@@ -95,7 +95,7 @@ pub(super) fn open(call: Call) -> i32 {
     fd
 }
 pub(super) fn control(call: Call) -> i32 {
-    return_if!(!active(), call.forward() as i32);
+    return_if!(!active(), call.forward(false) as i32);
     let (_, [fd, req, arg, ..]) = call.parts();
     let (fd, req, perf) = (fd as i32, req as u64, is_perf_event(fd as i32));
     let dummy = || handler_fields(fd, 4, |item| item.ty == 1 && item.value == 9) == Some(true);
@@ -108,8 +108,8 @@ pub(super) fn control(call: Call) -> i32 {
         0x40042408 if perf => {
             return bpf::attach(attach_link(-1, fd, arg as i32, None, getpid())).min(0);
         }
-        0x80082407 if !bpftime_perf_data(fd).is_null() => return call.ioctl_u64(fd as u64),
+        0x80082407 if !bpftime_perf_data(fd).is_null() => return call.write_perf_id(fd as u64),
         _ => {}
     }
-    call.forward() as i32
+    call.forward(false) as i32
 }

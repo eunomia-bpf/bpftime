@@ -65,19 +65,19 @@ fn next(old: u64, fd: i32) -> u64 {
     pair(fd, (high(old).wrapping_add(1) & !PUBLISHING).max(1))
 }
 
-fn source(fd: i32, ring_only: bool) -> Ptr {
+fn source(fd: i32, ring_only: bool) -> usize {
     // A program can retain a runtime handle after the user closes its fd.
     #[cfg(all(target_os = "linux", any(native_tests, feature = "context")))]
-    return_if!(context::fd::deferred(fd), null_mut());
-    return_if!(map_type(fd) == RINGBUF, bpftime_map_storage(fd).cast());
-    return_if!(ring_only, null_mut());
-    bpftime_perf_data(fd).cast()
+    return_if!(context::fd::deferred(fd), 0);
+    return_if!(map_type(fd) == RINGBUF, bpftime_map_storage(fd) as usize);
+    return_if!(ring_only, 0);
+    bpftime_perf_data(fd) as usize
 }
 
 pub fn add(fd: i32, ep: i32, data: impl FnOnce() -> u64, ring_only: bool) -> i32 {
     let owner = some_or_return!(owner(ep), -EINVAL);
     let original = source(fd, ring_only);
-    return_if!(original.is_null(), -EINVAL);
+    return_if!(original == 0, -EINVAL);
     let pid = PUBLISHING | getpid() as u32;
     let claim = pair(fd, pid);
     for [src, own, dat] in &ENTRIES {
@@ -107,7 +107,7 @@ pub fn add(fd: i32, ep: i32, data: impl FnOnce() -> u64, ring_only: bool) -> i32
 // A busy replacement slot is hidden from lookup. Keep its old ring identity
 // so registrations can follow a surviving alias.
 #[cfg(all(target_os = "linux", any(test, feature = "context")))]
-pub fn on_replace(fd: i32, mut ring: Ptr) {
+pub fn on_replace(fd: i32, mut ring: usize) {
     return_if!(fd < 0 || close(fd));
     let mut alias = None;
     for [src, ..] in &ENTRIES {
@@ -125,12 +125,12 @@ pub fn on_replace(fd: i32, mut ring: Ptr) {
             }
         }
         let other = alias.get_or_insert_with(|| {
-            if ring.is_null() {
-                ring = bpftime_map_storage(fd).cast();
+            if ring == 0 {
+                ring = bpftime_map_storage(fd) as usize;
             }
-            return_if!(ring.is_null(), EMPTY);
+            return_if!(ring == 0, EMPTY);
             live_fds()
-                .find(|&i| i != fd && source(i, true) == ring)
+                .find(|&idx| idx != fd && source(idx, true) == ring)
                 .unwrap_or(EMPTY)
         });
         replace(src, old, next(old, *other));
