@@ -66,20 +66,12 @@ impl<F> core::ops::Deref for Fixture<'_, F> {
         &self.trace
     }
 }
-impl<F> Drop for Fixture<'_, F> {
-    fn drop(&mut self) {
-        let _ = with_attach_writer(|g| unsafe {
-            let _ = self.points.clear(g, None, |_| {});
-            self.points.reclaim(g);
-        });
-    }
-}
 fn trace<R, F: Fn(usize, &[u8]) -> R>(callback: &F) -> Fixture<'_, F> {
-    let _lock = WRITER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _lock = WRITER_LOCK.lock().unwrap_or_else(|err| err.into_inner());
     Fixture {
         trace: Trace::new(),
         next: Cell::new(0),
-        links: (0..=CAPACITY).map(|i| (i, callback)).collect(),
+        links: (0..=CAPACITY).map(|idx| (idx, callback)).collect(),
         _lock,
     }
 }
@@ -304,34 +296,39 @@ fn reentry_detach_and_trampoline_teardown() {
     let nested = RefCell::new(Vec::new());
     let id = Cell::new(0);
     let record = |_, _: &[u8]| {
-        let n = dispatch();
-        nested.borrow_mut().push(n);
-        if n == 3 {
+        let count = dispatch();
+        nested.borrow_mut().push(count);
+        if count == 3 {
             let key = id.get();
-            let check = move || unsafe {
-                assert_eq!(
-                    CURRENT.load(Acquire).as_ref().unwrap().detach(key),
-                    -linux::EBUSY
-                );
-            };
+            let check = move || assert_eq!(INSTANCE.detach(key), -linux::EBUSY);
             check();
             thread::spawn(check).join().unwrap();
         }
     };
-    assert!(CURRENT.load(Acquire).is_null());
-    let mut t = trace(&record);
-    id.set(attach(&t, 2, DEFAULT));
-    CURRENT.store(&raw mut t.trace, Release);
-    assert_eq!(CURRENT.load(Acquire), &raw mut t.trace);
+    let _lock = WRITER_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+    assert!(!ACTIVE.load(Acquire));
+    fn make_cb<F: Fn(usize, &[u8])>(cb: &F) -> Callback {
+        fn run<F: Fn(usize, &[u8])>(data: usize, buf: &mut [u8]) -> Result<u64, i32> {
+            let func = unsafe { &*(data as *const F) };
+            func(0, buf);
+            Ok(0)
+        }
+        Callback::Fn(run::<F>, core::ptr::from_ref(cb) as usize)
+    }
+    let link_id = INSTANCE.attach(2, DEFAULT, make_cb(&record));
+    assert!(link_id > 0);
+    id.set(link_id);
+    bpftime_trace_start();
+    assert!(ACTIVE.load(Acquire));
     assert_eq!((dispatch(), CALLS.load(Relaxed)), (2, 2));
     assert_eq!(*nested.borrow(), [1]);
     assert_eq!(dispatch(), 4);
-    detach(&t, id.get());
+    detach(&INSTANCE, id.get());
     assert_eq!(dispatch(), 5);
     assert_eq!(nested.take(), [1, 3]);
     bpftime_trace_end();
-    assert!(CURRENT.load(Acquire).is_null());
+    assert!(!ACTIVE.load(Acquire));
     assert_eq!((dispatch(), CALLS.load(Relaxed)), (6, 6));
-    ORIGINAL.store(null_mut(), Release);
+    ORIGINAL.store(None);
     assert_eq!(dispatch(), -38);
 }

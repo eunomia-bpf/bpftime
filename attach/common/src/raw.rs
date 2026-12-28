@@ -4,40 +4,99 @@
 #[cfg(target_os = "linux")]
 mod linux_raw {
     use crate::{elf, Addr, Str};
-    pub use bpftime_runtime::elf::symbol;
-    pub use bpftime_runtime::linux::*;
+    pub use bpftime_runtime::{elf::symbol, linux::*};
+    use bpftime_runtime::{with_attach_writer, AttachGuard, Callback, Dispatch, Points};
+    use core::ptr::{from_ref, with_exposed_provenance_mut, without_provenance_mut, NonNull};
+    use core::{ffi::*, mem::transmute, num::NonZeroUsize, sync::atomic::*};
+    use Ordering::*;
 
-    // Both ends of the trampoline use the same ten-word C ABI.
-    #[macro_export]
-    macro_rules! syscall_entry {
-        ($(#[$attr:meta])* $name:ident($call:ident) $body:block) => {
-            $(#[$attr])*
-            extern "C" fn $name(nr: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64,
-                                ip: i64, sp: i64, bp: i64) -> i64 {
-                let $call = [nr, a, b, c, d, e, f, ip, sp, bp];
-                $body
-            }
-        };
-    }
     pub type Hook = Option<extern "C" fn(i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64>;
 
+    pub fn call_hook(hook: Hook, [nr, a0, a1, a2, a3, a4, a5, ip, sp, bp]: [i64; 10]) -> i64 {
+        hook.map_or(-ENOSYS, |func| func(nr, a0, a1, a2, a3, a4, a5, ip, sp, bp))
+    }
+    /// Atomic syscall hook slot accepting only typed `Hook` function pointers.
+    pub struct AtomicHook(AtomicUsize);
+    impl AtomicHook {
+        pub const fn empty() -> Self {
+            Self(AtomicUsize::new(0))
+        }
+        pub fn store(&self, hook: Hook) {
+            self.0.store(hook.map_or(0, |func| func as usize), Release);
+        }
+        pub fn call(&self, call: [i64; 10]) -> i64 {
+            // SAFETY: `store` only writes 0 (`None`) or a live `Hook` code address.
+            let hook = unsafe { transmute::<usize, Hook>(self.0.load(Acquire)) };
+            call_hook(hook, call)
+        }
+    }
+    type Alt = fn(usize, i32) -> Option<usize>;
+    /// Owns `Points<usize>` and an atomic index into its `Dispatch` nodes.
+    pub struct SlotTable<const N: usize, const CAP: usize>(Points<usize>, [AtomicPtr<Dispatch>; N]);
+    impl<const N: usize, const CAP: usize> SlotTable<N, CAP> {
+        pub const fn empty() -> Self {
+            let slots = [const { AtomicPtr::new(without_provenance_mut(0)) }; N];
+            Self(Points::new(), slots)
+        }
+        pub fn get(&self, idx: usize) -> Option<&Dispatch> {
+            // SAFETY: `self.1` only holds null or `Dispatch` pointers owned by `self.0`.
+            unsafe { self.1[idx].load(Acquire).as_ref() }
+        }
+        fn set(&self, pair: [Option<usize>; 2], disp: Option<&Dispatch>) {
+            let ptr = disp.map_or(without_provenance_mut(0), |item| from_ref(item).cast_mut());
+            for idx in pair.into_iter().flatten() {
+                self.1[idx].store(ptr, Release);
+            }
+        }
+        pub fn attach(
+            &self,
+            wr: &mut AttachGuard,
+            (key, abi): (usize, i32),
+            cb: Callback,
+            alt: Alt,
+        ) -> Result<i32, i32> {
+            let full = self.0.link_count(wr) >= CAP;
+            crate::return_if!(full, Err(-ENOSPC));
+            let arm = |slot: &mut usize, disp: &Dispatch, _: Option<i32>| {
+                *slot = key;
+                self.set([Some(key), alt(key, abi)], Some(disp));
+                (0, false)
+            };
+            self.0.attach(wr, (0, key as i32), abi, cb, arm)
+        }
+        pub fn detach(&self, wr: &mut AttachGuard, id: i32, alt: Alt) -> i32 {
+            self.0.detach(wr, id, |key, abi, last| {
+                self.set([last.then_some(*key), alt(*key, abi)], None);
+                0
+            })
+        }
+    }
+    impl<const N: usize, const CAP: usize> Drop for SlotTable<N, CAP> {
+        fn drop(&mut self) {
+            let _ = with_attach_writer(|wr| {
+                let null = without_provenance_mut(0);
+                self.1.iter().for_each(|slot| slot.store(null, Release));
+                // SAFETY: `&mut self` excludes all readers holding `&Dispatch` from `get`.
+                let _ = unsafe { self.0.clear(wr, None, |_| {}) };
+                unsafe { self.0.reclaim(wr) };
+            });
+        }
+    }
     /// # Safety
     /// The pointer must be null or a live syscall hook with the trampoline ABI.
     #[inline]
-    pub unsafe fn invoke(ptr: *mut (), call: &[i64; 10]) -> i64 {
-        let [nr, a, b, c, d, e, f, ip, sp, bp] = *call;
-        let hook = unsafe { core::mem::transmute::<*mut (), Hook>(ptr) };
-        hook.map_or(-ENOSYS, |hook| hook(nr, a, b, c, d, e, f, ip, sp, bp))
+    pub unsafe fn invoke(ptr: Addr, call: &[i64; 10]) -> i64 {
+        call_hook(unsafe { transmute::<Addr, Hook>(ptr) }, *call)
     }
 
     type PhdrCb = unsafe extern "C" fn(&elf::Module, usize, Addr) -> i32;
-    unsafe extern "C" {
+    extern "C" {
         pub fn dlopen(path: Str, flags: i32) -> Addr;
         pub fn dlmopen(ns: isize, path: Str, flags: i32) -> Addr;
         pub fn dlsym(handle: Addr, name: Str) -> Addr;
         fn dlclose(handle: Addr) -> i32;
         pub fn dladdr(addr: Addr, info: &mut elf::DlInfo) -> i32;
-        pub fn dl_iterate_phdr(v: PhdrCb, data: Addr) -> i32;
+        pub fn dl_iterate_phdr(visit: PhdrCb, data: Addr) -> i32;
     }
 
     /// Rust cannot dereference a null pointer, even when page zero is mapped.
@@ -47,35 +106,44 @@ mod linux_raw {
     pub unsafe fn write_page(page: *mut u8, count: usize, jump: &[u8; 13]) {
         unsafe {
             core::arch::asm!("rep stosb", "mov rcx, 13", "rep movsb",
-                inout("rdi") page => _, inout("rcx") count => _,
-                in("al") 0x90u8, inout("rsi") jump.as_ptr() => _, options(nostack))
+            inout("rdi") page => _, inout("rcx") count => _,
+            in("al") 0x90u8, inout("rsi") jump.as_ptr() => _, options(nostack))
         };
     }
-    // Non-null handle keeps Option<DlHandle> pointer-sized.
-    pub struct DlHandle(core::ptr::NonNull<core::ffi::c_void>);
-    // SAFETY: The loader reference is process-wide and non-null. Only the loader
-    // accesses the opaque pointer, and Drop releases the reference exactly once.
-    unsafe impl Send for DlHandle {}
-    unsafe impl Sync for DlHandle {}
+    // Non-null handle keeps Option<DlHandle> pointer-sized and automatically Send + Sync.
+    pub struct DlHandle(NonZeroUsize);
     impl DlHandle {
         /// # Safety
         /// The library must be safe to initialize here and unload on any thread.
-        pub unsafe fn open(path: &core::ffi::CStr, flags: i32) -> Option<Self> {
-            core::ptr::NonNull::new(unsafe { dlopen(path.as_ptr(), flags) }).map(Self)
+        pub unsafe fn open(path: &CStr, flags: i32) -> Option<Self> {
+            NonZeroUsize::new(unsafe { dlopen(path.as_ptr(), flags) }.expose_provenance()).map(Self)
         }
         pub fn as_raw(&self) -> Addr {
-            self.0.as_ptr()
+            with_exposed_provenance_mut(self.0.get())
         }
     }
     impl Drop for DlHandle {
         fn drop(&mut self) {
-            unsafe { dlclose(self.0.as_ptr()) };
+            unsafe { dlclose(self.as_raw()) };
         }
     }
 
-    pub type Argv = *mut Str;
+    pub type Argv = Option<NonNull<Option<NonNull<c_char>>>>;
     pub type Main = unsafe extern "C" fn(i32, Argv, Argv) -> i32;
     pub type Start = unsafe extern "C" fn(Option<Main>, i32, Argv, Addr, Addr, Addr, Addr) -> i32;
+
+    // Both ends of the trampoline use the same ten-word C ABI.
+    #[macro_export]
+    macro_rules! syscall_entry {
+        ($(#[$attr:meta])* $name:ident($call:ident) $body:block) => {
+            $(#[$attr])*
+            extern "C" fn $name(nr: i64, a0: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64,
+                                ip: i64, sp: i64, bp: i64) -> i64 {
+                let $call = [nr, a0, a1, a2, a3, a4, a5, ip, sp, bp];
+                $body
+            }
+        };
+    }
 
     /// Resolve RTLD_NEXT in the interposing object. The server prepares before
     /// libc startup. The other libraries defer initialization until host main.
@@ -83,39 +151,34 @@ mod linux_raw {
     /// before `__libc_start_main` stores the entry point or if null is passed.
     #[macro_export]
     macro_rules! preload_main {
-        ($lookup:path $(, before = $prepare:expr)? $(, main = $original:ident, $skip:expr, $init:expr)?) => {
-            $(
-                static $original: core::sync::atomic::AtomicPtr<core::ffi::c_void> =
-                    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
-
+        ($lookup:path $(, before = $prepare:expr)?
+         $(, main = $original:ident, $skip:expr, $init:expr)?) => {
+            $(static $original: core::sync::atomic::AtomicPtr<core::ffi::c_void> =
+                core::sync::atomic::AtomicPtr::new(core::ptr::without_provenance_mut(0));)?
+            #[allow(unused_imports)]
+            const _: () = {
+                use core::{ffi::CStr, mem::transmute, sync::atomic::Ordering::*};
+                use $crate::{raw::{Argv, Main, Start}, some_or_return, Addr};
+                $(#[no_mangle]
+                unsafe extern "C" fn bpftime_hooked_main(argc: i32, argv: Argv, envp: Argv) -> i32 {
+                    let main = unsafe { transmute::<Addr, Option<Main>>($original.load(Acquire)) };
+                    main.map_or(-1, |entry| { $init; unsafe { entry(argc, argv, envp) } })
+                })?
                 #[no_mangle]
-                unsafe extern "C" fn bpftime_hooked_main(argc: i32, argv: $crate::raw::Argv, envp: $crate::raw::Argv) -> i32 {
-                    let main: Option<$crate::raw::Main> = unsafe { core::mem::transmute($original.load(core::sync::atomic::Ordering::Acquire)) };
-                    let main = $crate::some_or_return!(main, -1);
-                    $init;
-                    unsafe { main(argc, argv, envp) }
+                unsafe extern "C" fn __libc_start_main(main: Option<Main>, argc: i32, argv: Argv,
+                    init: Addr, fini: Addr, rtld: Addr, stack: Addr) -> i32 {
+                    let sym = unsafe { $lookup(usize::MAX as Addr, c"__libc_start_main".as_ptr()) };
+                    let start = some_or_return!(unsafe { transmute::<Addr, Option<Start>>(sym) }, -1);
+                    $($prepare;)?
+                    $(let main = main.map(|orig| {
+                        $original.store(orig as Addr, Release);
+                        let arg0 = unsafe { argv.filter(|_| argc > 0).and_then(|ptr| *ptr.as_ref())
+                            .map(|ptr| CStr::from_ptr(ptr.as_ptr())) };
+                        if $skip(arg0) { orig } else { bpftime_hooked_main }
+                    });)?
+                    unsafe { start(main, argc, argv, init, fini, rtld, stack) }
                 }
-            )?
-
-            #[no_mangle]
-            unsafe extern "C" fn __libc_start_main(
-                main: Option<$crate::raw::Main>, argc: i32, argv: $crate::raw::Argv,
-                init: $crate::Addr, fini: $crate::Addr, rtld_fini: $crate::Addr, stack: $crate::Addr,
-            ) -> i32 {
-                let symbol = unsafe { $lookup(usize::MAX as $crate::Addr, c"__libc_start_main".as_ptr()) };
-                let start: Option<$crate::raw::Start> = unsafe { core::mem::transmute(symbol) };
-                let start = $crate::some_or_return!(start, -1);
-                $($prepare;)?
-                $(
-                    let main = main.map(|orig| {
-                        $original.store(orig as $crate::Addr, core::sync::atomic::Ordering::Release);
-                        let arg_ptr = if argc > 0 { unsafe { argv.as_ref() }.copied() } else { None };
-                        let arg = arg_ptr.filter(|ptr| !ptr.is_null()).map(|ptr| unsafe { core::ffi::CStr::from_ptr(ptr) });
-                        if $skip(arg) { orig } else { bpftime_hooked_main }
-                    });
-                )?
-                unsafe { start(main, argc, argv, init, fini, rtld_fini, stack) }
-            }
+            };
         };
     }
 
@@ -161,6 +224,6 @@ extern "C" fn uprobe_helper<Reader: UprobeRead, const ID: u32>(
     crate::return_if!(ID == 186, value);
     crate::return_if!(!bpftime_runtime::valid_buffer(out, 8), -EINVAL as u64);
     // SAFETY: `valid_buffer` verified a non-null 8-byte output range supplied by the eBPF caller.
-    unsafe { (out as *mut u64).write_unaligned(value) };
+    unsafe { core::ptr::with_exposed_provenance_mut::<u64>(out as usize).write_unaligned(value) };
     0
 }

@@ -77,8 +77,8 @@ impl Helpers {
         let Some(id) = id else {
             return Some((63, self.lddw.2? as usize));
         };
-        let f = |(i, &(k, a))| (k == Some(id) && a != 0).then_some((i, a));
-        self.slots.iter().enumerate().find_map(f)
+        let match_id = |(idx, &(key, addr))| (key == Some(id) && addr != 0).then_some((idx, addr));
+        self.slots.iter().enumerate().find_map(match_id)
     }
     pub fn patch(&self, code: &mut [Insn]) -> Result<(), PatchError> {
         let (fd, idx, val, var, addr) = self.lddw;
