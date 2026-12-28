@@ -25,7 +25,7 @@ use bpftime_runtime::sys::{EFAULT, EINVAL, ENOSPC, EOPNOTSUPP};
 use bpftime_runtime::{btf::ITER_TASK, linux, maps, *};
 use core::ffi::CStr;
 use core::mem::offset_of;
-use core::ptr::{from_mut, null_mut};
+use core::ptr::from_mut;
 use core::sync::atomic::{AtomicU64, Ordering::*};
 
 // The 8 MiB limit is local policy. Reserve one extra byte for formatting.
@@ -44,15 +44,6 @@ const REACH_BIT: u64 = 1 << 63;
 static NONCE: AtomicU64 = AtomicU64::new(0);
 static SESSION: AtomicU64 = AtomicU64::new(0);
 
-// A sweep owns this cursor and both buffers until the last invocation returns.
-#[repr(C)]
-struct Seq {
-    out: *mut u8,
-    used: usize,
-    task: *mut TaskStruct,
-    tid: i32,
-}
-
 struct Iter;
 impl Attach for Iter {
     fn helpers(&self) -> HelperList {
@@ -64,36 +55,30 @@ impl Attach for Iter {
     }
 }
 
-#[allow(unsafe_code)]
-fn with_seq(run: impl FnOnce(&mut Seq) -> i64) -> i64 {
-    // A null cursor and an unavailable thread slot both mean no active sweep.
-    // SAFETY: `iter_slot()` points to the active sweep's stack-local `Seq` on this thread.
-    unsafe { iter_slot().cast::<Seq>().as_mut() }.map_or(-EOPNOTSUPP, run)
-}
-
+// A sweep owns this cursor and both buffers until the last invocation returns.
+// A null cursor and an unavailable thread slot both mean no active sweep.
 // The sweep owns the cursor. Only advance it after a complete transfer.
-fn append(seq_addr: u64, write: impl FnOnce(*mut u8, usize) -> i64) -> i64 {
-    with_seq(|state| {
-        return_if!(seq_addr != from_mut(state) as u64, -EINVAL);
-        let remaining = CAP.saturating_sub(state.used);
-        let written = write(state.out.wrapping_add(state.used), remaining);
+fn append(seq_addr: u64, write: impl FnOnce(&mut [u8], usize) -> i64) -> i64 {
+    with_active_iter(|token, (out, used, _)| {
+        return_if!(seq_addr != token, -EINVAL);
+        let remaining = CAP.saturating_sub(**used);
+        let written = write(out.get_mut(**used..).unwrap_or_default(), remaining);
         return_if!(written <= 0, written);
         return_if!(written as usize > remaining, -EOVERFLOW);
-        state.used += written as usize;
+        **used += written as usize;
         0
     })
+    .unwrap_or(-EOPNOTSUPP)
 }
 
 // The kernel checks the source even for unchecked builds.
-#[allow(unsafe_code)]
 extern "C" fn seq_write(seq_addr: u64, data: u64, len: u64, _: u64, _: u64) -> u64 {
     append(seq_addr, |dst, remaining| {
         return_if!(len == 0, 0);
         return_if!(len as usize > remaining, -EOVERFLOW);
         return_if!(!valid_buffer(data, len), -EINVAL);
-        // SAFETY: `dst` covers `remaining >= len` writable bytes in the active sweep output buffer.
-        let dest = unsafe { core::slice::from_raw_parts_mut(dst, len as usize) };
-        let status = copy_into(dest, data as usize);
+        let target = some_or_return!(dst.get_mut(..len as usize), -EOVERFLOW);
+        let status = copy_into(target, data as usize);
         return_if!(status != 0, status);
         len as i64
     }) as u64
@@ -101,19 +86,20 @@ extern "C" fn seq_write(seq_addr: u64, data: u64, len: u64, _: u64, _: u64) -> u
 
 #[allow(unsafe_code)]
 extern "C" fn seq_printf(seq_addr: u64, fmt: u64, size: u64, data: u64, len: u64) -> u64 {
-    append(seq_addr, |out_ptr, remaining| {
+    append(seq_addr, |dst, remaining| {
         let valid = size != 0 && valid_buffer(fmt, size) && valid_args(len);
         return_if!(!valid, -EINVAL);
         // Snapshot format and arguments before parsing, even for a mutable source.
         let mut args = [0u8; 96];
         let arg_dst = some_or_return!(args.get_mut(..len as usize), -EINVAL);
         return_if!(len != 0 && copy_into(arg_dst, data as usize) != 0, -EFAULT);
-        let (out_addr, cap, words) = (out_ptr as u64, remaining as u64 + 1, args.as_ptr() as u64);
+        let cap = (remaining + 1).min(dst.len()) as u64;
+        let (out_addr, words) = (dst.as_mut_ptr() as u64, args.as_ptr() as u64);
         let run = |fmt_buf: &mut [u8]| {
             return_if!(copy_into(fmt_buf, fmt as usize) != 0, -EFAULT);
             return_if!(fmt_buf.last() != Some(&0), -EINVAL);
             let fmt_ptr = fmt_buf.as_ptr() as u64;
-            // SAFETY: `out_addr` covers `cap` bytes (CAP + 8 total) and `fmt_buf`/`words` are local snapshots.
+            // SAFETY: `out_addr` covers `cap` bytes of `dst`; `fmt_buf`/`words` are local.
             let written = unsafe { snprintf(out_addr, cap, fmt_ptr, words, len) } as i64;
             written - i64::from(written > 0)
         };
@@ -127,15 +113,14 @@ extern "C" fn seq_printf(seq_addr: u64, fmt: u64, size: u64, data: u64, len: u64
 #[allow(unsafe_code)]
 extern "C" fn copy_task(dst: u64, size: u64, src: u64, task_addr: u64, flags: u64) -> u64 {
     let byte_len = size as u32;
-    let tid = with_seq(|state| {
-        let bad = flags != 0 || task_addr == 0 || task_addr as usize != state.task as usize;
+    let tid = with_active_iter(|_, (_, _, [active_task, active_tid])| {
+        let tid = *active_tid as i32;
+        let bad = flags != 0 || task_addr == 0 || task_addr != *active_task || tid <= 0;
         return_if!(bad || !valid_buffer(dst, u64::from(byte_len)), -EINVAL);
-        // SAFETY: `state.task` is non-null and points to the active sweep's live `TaskStruct`.
-        let task_pid = unsafe { (*state.task).pid };
-        return_if!(state.tid <= 0 || task_pid != state.tid as u32, -EINVAL);
         return_if!(byte_len == 0, 0);
-        i64::from(state.tid)
-    });
+        i64::from(tid)
+    })
+    .unwrap_or(-EOPNOTSUPP);
     return_if!(tid <= 0, tid as u64);
     // SAFETY: `valid_buffer` checked `dst..dst + byte_len` and `probe_read_task` uses checked VM I/O.
     unsafe { probe_read_task(tid as i32, dst as usize, src as usize, byte_len as usize) as u64 }
@@ -153,8 +138,9 @@ fn populated(start: usize, end: usize) -> bool {
         (offset_of!(TaskStruct, nivcsw), 8),
         (offset_of!(TaskStruct, se.sum_exec_runtime), 8),
     ];
-    let ok = |&(off, len): &(usize, usize)| start >= off && end <= off + len;
-    FIELDS.iter().any(ok)
+    FIELDS
+        .iter()
+        .any(|&(off, len)| start >= off && end <= off + len)
 }
 
 // Four bits per register. A forward join retains only facts common to both
@@ -198,8 +184,10 @@ fn check_loads(code: &[u8], states: &mut [[u8; 8]]) -> bool {
                 };
             }
             2 | 3 => {
-                let bad = dst != 40 || off < -512 || off > -width || op & 0xe0 != 0x60;
-                return_if!(bad, false);
+                return_if!(
+                    dst != 40 || off < -512 || off > -width || op & 0xe0 != 0x60,
+                    false
+                );
                 continue;
             }
             5 | 6 if op == 0x95 => {
@@ -214,8 +202,10 @@ fn check_loads(code: &[u8], states: &mut [[u8; 8]]) -> bool {
             5 | 6 => {
                 // Only JA and conditional jumps use the signed 16-bit offset.
                 // JMP32 JA (0x06) uses imm32 instead.
-                let bad = off < 0 || (op != 0x05 && !matches!(op >> 4, 1..=7 | 10..=13));
-                return_if!(bad, false);
+                return_if!(
+                    off < 0 || (op != 0x05 && !matches!(op >> 4, 1..=7 | 10..=13)),
+                    false
+                );
                 let branch = some_or_return!(states.get_mut(pc + 1 + off as usize), false);
                 let mut taken = regs;
                 if (regs >> dst) & 15 == MAYBE_TASK_TAG && word[4..] == [0; 4] {
@@ -336,8 +326,9 @@ fn scan(read: impl FnMut(&mut [u8]) -> usize, mut visit: impl FnMut(&[u8]) -> bo
 }
 
 fn fields(file: Option<linux::OwnedFd>, visit: impl FnMut(&[u8]) -> bool) {
-    let f = some_or_return!(file);
-    scan(|b| f.read(b), visit);
+    if let Some(fd) = file {
+        scan(|buf| fd.read(buf), visit);
+    }
 }
 
 // Populate the synthetic `TaskStruct` fields readable by `iter/task` programs.
@@ -352,9 +343,8 @@ fn snapshot(pid: i32, tid: i32) -> Option<TaskStruct> {
         task.nivcsw = field(line, b"nonvoluntary_ctxt_switches:").unwrap_or(task.nivcsw);
         false
     });
-    let first = read(pid, tid, c"schedstat", &mut buf)
-        .split(|&byte| byte == b' ')
-        .next();
+    let sched = read(pid, tid, c"schedstat", &mut buf);
+    let first = sched.split(|&byte| byte == b' ').next();
     task.se.sum_exec_runtime = first.and_then(|word| number(word, 10)).unwrap_or(0);
     Some(task)
 }
@@ -363,30 +353,34 @@ fn snapshot(pid: i32, tid: i32) -> Option<TaskStruct> {
 fn pidfd(fd: u32) -> Result<i32, i32> {
     let fd = i32::try_from(fd).map_err(|_| -9)?;
     let (mut num, mut path) = (core::fmt::NumBuffer::new(), [0; 32]);
-    let d = fd.format_into(&mut num).as_bytes();
-    maps::join(&mut path, &[b"/proc/self/fdinfo/", d]).ok_or(-9)?;
-    let p = CStr::from_bytes_until_nul(&path).map_err(|_| -9)?;
+    let digits = fd.format_into(&mut num).as_bytes();
+    maps::join(&mut path, &[b"/proc/self/fdinfo/", digits]).ok_or(-9)?;
+    let fdinfo = CStr::from_bytes_until_nul(&path).map_err(|_| -9)?;
     let mut res = Err(-22);
-    fields(Some(linux::OwnedFd::open(p, 0).ok_or(-9)?), |line| {
+    fields(Some(linux::OwnedFd::open(fdinfo, 0).ok_or(-9)?), |line| {
         return_if!(!line.starts_with(b"Pid:"), false);
-        let v = field(line, b"Pid:").unwrap_or(0);
-        res = i32::try_from(v).ok().filter(|&p| p > 0).ok_or(-3);
+        let pid_val = field(line, b"Pid:").unwrap_or(0);
+        res = i32::try_from(pid_val).ok().filter(|&pid| pid > 0).ok_or(-3);
         true
     });
     let pid = res?;
     // Retry EINTR once. ENOSYS is reserved for forwarding unsupported links.
     let probe = |call: fn(i32) -> isize| {
-        let ret = call(fd);
-        let ret = if ret == -4 { call(fd) } else { ret };
-        return_if!(ret == -38, -95);
-        ret as i32
+        let mut ret = call(fd);
+        (ret == -4).then(|| ret = call(fd));
+        if ret == -38 {
+            -95
+        } else {
+            ret as i32
+        }
     };
     // pidfd_send_signal(fd, 0) checks the original task even if fdinfo shows its old PID.
-    let r = probe(|f| linux::pidfd_send_signal(f, 0));
-    return_if!(!matches!(r, 0 | -1), Err(r));
+    let sig_rc = probe(|raw_fd| linux::pidfd_send_signal(raw_fd, 0));
+    return_if!(!matches!(sig_rc, 0 | -1), Err(sig_rc));
     // An unreaped zombie still accepts signal 0, and its pidfd is readable.
-    let r = probe(|f| linux::ppoll(f, POLLIN as i16));
-    (r == 0).then_some(pid).ok_or(if r < 0 { r } else { -3 })
+    let poll_rc = probe(|raw_fd| linux::ppoll(raw_fd, POLLIN as i16));
+    let err = if poll_rc >= 0 { -3 } else { poll_rc };
+    (poll_rc == 0).then_some(pid).ok_or(err)
 }
 
 // Decode `bpf_iter_link_info.task` (`tid`, `pid`, or `pidfd`) from caller memory.
@@ -395,13 +389,11 @@ fn selector(ptr: u64, len: u32) -> Result<i32, i32> {
     return_if!((ptr != 0 && len == 0) || !len.is_multiple_of(4), Err(-22));
     let mut info = [[0u8; 4]; 4];
     let dst = info.as_flattened_mut().get_mut(..len as usize).ok_or(-14)?;
-    return_if!(
-        !dst.is_empty() && copy_into(dst, ptr as usize) != 0,
-        Err(-14)
-    );
+    let bad_copy = !dst.is_empty() && copy_into(dst, ptr as usize) != 0;
+    return_if!(bad_copy, Err(-14));
     let [tid, pid, pfd, pad] = info.map(u32::from_ne_bytes);
-    let n = u8::from(tid != 0) + u8::from(pid != 0) + u8::from(pfd != 0);
-    let bad = pad != 0 || n > 1 || tid.max(pid) > i32::MAX as u32;
+    let count = u8::from(tid != 0) + u8::from(pid != 0) + u8::from(pfd != 0);
+    let bad = pad != 0 || count > 1 || tid.max(pid) > i32::MAX as u32;
     return_if!(bad, Err(-22));
     return_if!(pfd != 0, pidfd(pfd));
     Ok(pid as i32 - tid as i32)
@@ -430,17 +422,12 @@ fn visit(target: i32, run: &mut impl FnMut(i32, i32)) {
         group(target);
     } else {
         let seen = with_pid_slots(false, |slots| {
-            live_pids(slots).fold(false, |_, pid| {
-                group(pid);
-                true
-            })
+            live_pids(slots).inspect(|&pid| group(pid)).count() > 0
         });
-        return_if!(seen.unwrap_or(false));
+        return_if!(seen == Some(true));
         let euid = linux::euid();
         ids(0, |pid| {
-            if same_uid(pid, euid) {
-                group(pid);
-            }
+            same_uid(pid, euid).then(|| group(pid));
         });
     }
 }
@@ -453,27 +440,22 @@ pub fn create(fd: i32, flags: u32) -> i32 {
         verify_iter(code)?;
         let prog = StandaloneProg::prepare(fd, name, code, &Iter)?;
         linux::with_anon(CAP + 8, |out| {
-            #[repr(C)]
-            struct Meta(*mut Seq, u64, u64);
             let session = SESSION.fetch_add(1, Relaxed) + 1;
             let (mut seq_num, mut used, mut rc) = (0u64, 0usize, 0i32);
             let mut run = |pid, tid| {
                 return_if!(rc < 0);
-                let mut task = if tid > 0 { snapshot(pid, tid) } else { None };
+                let mut task = (tid > 0).then(|| snapshot(pid, tid)).flatten();
                 return_if!(tid > 0 && task.is_none());
-                let task_ptr = task.as_mut().map_or(null_mut(), from_mut);
-                let mut seq = Seq {
-                    out: out.as_mut_ptr(),
-                    used,
-                    task: task_ptr,
-                    tid,
-                };
-                let mut meta = Meta(&raw mut seq, session, seq_num);
-                let mut ctx: [*mut u8; 2] = [(&raw mut meta).cast(), task_ptr.cast()];
-                // SAFETY: `prog` passed `verify_iter` and `seq`/`meta`/`ctx` stay live during `exec`.
-                let ran = unsafe { with_iter_slot((&raw mut seq).cast(), || prog.exec(&mut ctx)) };
+                let task_addr = task.as_mut().map_or(0u64, |item| from_mut(item) as u64);
+                let mut slot = (out as &mut [u8], &mut used, [task_addr, tid as u64]);
+                let ran = with_iter_buf(&mut slot, |token| {
+                    let mut meta = [token, session, seq_num];
+                    let mut ctx = [from_mut(&mut meta) as u64, task_addr];
+                    // SAFETY: `prog` passed `verify_iter`; `meta`/`task`/`ctx` stay live in `exec`.
+                    unsafe { prog.exec(&mut ctx) }
+                });
                 rc = ran.unwrap_or(-ENOSPC as i32);
-                (used, seq_num) = (seq.used, seq_num + 1);
+                seq_num += 1;
             };
             visit(target, &mut run);
             run(0, 0); // EOF, including empty selections.
@@ -581,7 +563,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(unsafe_code)]
     fn iter_helpers_require_the_active_record() {
         let write_seq = |seq_addr, data, len| seq_write(seq_addr, data, len, 0, 0);
         let mut task = TaskStruct {
@@ -589,36 +570,26 @@ mod tests {
             ..Default::default()
         };
         let mut buf = [0x55u8; 8];
-        let dst = buf.as_mut_ptr() as u64;
-        let mut seq_record = Seq {
-            out: buf.as_mut_ptr(),
-            used: 0,
-            task: &raw mut task,
-            tid: task.pid as i32,
-        };
-        let seq_addr = &raw mut seq_record as u64;
-        assert_eq!(write_seq(seq_addr, 0, 0) as i64, -EOPNOTSUPP);
-        let seq_ptr = (&raw mut seq_record).cast::<u8>();
-        let ran = unsafe {
-            with_iter_slot(seq_ptr, || {
-                let data = b"abc".as_ptr() as u64;
-                assert_eq!(write_seq(1, data, 3) as i64, -EINVAL);
-                assert_eq!(write_seq(seq_addr, 0, 0), 0);
-                assert_eq!(write_seq(seq_addr, 1, 3) as i64, -EFAULT);
-                assert_eq!(seq_printf(seq_addr, 1, 4, 0, 0) as i64, -EFAULT);
-                assert_eq!(write_seq(seq_addr, data, 3), 0);
-                assert_eq!(write_seq(seq_addr, data, CAP as u64) as i64, -EOVERFLOW);
-                assert_eq!(seq_record.used, 3);
-                assert_eq!(&buf, b"abcUUUUU");
-                let task_ptr = seq_record.task as u64;
-                assert_eq!(copy_task(dst, 8, 1, task_ptr + 1, 0) as i64, -EINVAL);
-                assert_eq!(copy_task(dst, 8, 1, task_ptr, 1) as i64, -EINVAL);
-                let before = bpftime_runtime::host_errno();
-                assert_eq!(copy_task(dst, 8, 1, task_ptr, 0) as i64, -EFAULT);
-                assert_eq!(bpftime_runtime::host_errno(), before);
-                assert_eq!(buf, [0; 8]);
-            })
-        };
+        let (dst, task_addr) = (buf.as_mut_ptr() as u64, from_mut(&mut task) as u64);
+        assert_eq!(write_seq(1, 0, 0) as i64, -EOPNOTSUPP);
+        let mut used = 0;
+        let mut slot = (&mut buf[..], &mut used, [task_addr, task.pid as u64]);
+        let ran = with_iter_buf(&mut slot, |seq_addr| {
+            let data = b"abc".as_ptr() as u64;
+            assert_eq!(write_seq(1, data, 3) as i64, -EINVAL);
+            assert_eq!(write_seq(seq_addr, 0, 0), 0);
+            assert_eq!(write_seq(seq_addr, 1, 3) as i64, -EFAULT);
+            assert_eq!(seq_printf(seq_addr, 1, 4, 0, 0) as i64, -EFAULT);
+            assert_eq!(write_seq(seq_addr, data, 3), 0);
+            assert_eq!(write_seq(seq_addr, data, CAP as u64) as i64, -EOVERFLOW);
+            assert_eq!(copy_task(dst, 8, 1, task_addr + 1, 0) as i64, -EINVAL);
+            assert_eq!(copy_task(dst, 8, 1, task_addr, 1) as i64, -EINVAL);
+            let before = bpftime_runtime::host_errno();
+            assert_eq!(copy_task(dst, 8, 1, task_addr, 0) as i64, -EFAULT);
+            assert_eq!(bpftime_runtime::host_errno(), before);
+        });
         assert!(ran.is_some());
+        assert_eq!(used, 3);
+        assert_eq!(buf, [0; 8]);
     }
 }

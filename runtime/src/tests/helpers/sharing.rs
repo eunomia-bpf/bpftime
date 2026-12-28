@@ -435,20 +435,27 @@ fixture!(shared, signal_backend_helper_admission, || {
     static BACKEND: SignalBackend = SignalBackend;
     let ctx = create_context();
     assert_eq!(register_attach(ctx, &[42], &BACKEND), 0);
-    for (id, _, func) in HELPERS {
+    for (id, label, func) in HELPERS {
         let mut code = [u64::from(id) << 32 | 0x85, 0x95];
-        let mut p: ProgState = unsafe { core::mem::zeroed() };
-        (p.name, p.data, p.count) = (c"test".as_ptr(), code.as_mut_ptr().cast(), code.len());
-        let (name, ptr) = (p.name, func as Ptr);
+        let mut prog: ProgState = unsafe { core::mem::zeroed() };
+        (prog.name, prog.data, prog.count) =
+            (c"test".as_ptr(), code.as_mut_ptr().cast(), code.len());
+        let ptr = func as Ptr;
         unsafe {
-            rs_prog_init(&mut p, (*config_ptr()).vm_name.as_ptr());
-            assert_eq!(register_helper(&mut p, id, name, trace_printk as Ptr), 0);
-            assert_eq!(rs_load(&mut p, false, null_mut()), 0);
-            assert_eq!(rs_load(&mut p, true, null_mut()), -ENOTSUP as i32);
+            let vm = CStr::from_ptr((*config_ptr()).vm_name.as_ptr());
+            let insns = core::slice::from_raw_parts_mut(prog.data.cast(), prog.count);
+            prog.init_vm(b"test", insns, Some(vm));
+            let bad_fn = core::mem::transmute::<Ptr, Helper>(trace_printk as Ptr);
+            assert_eq!(register_helper(&mut prog, id, label, bad_fn), 0);
+            assert_eq!(bpftime_rs_load(&mut prog, false, null_mut()), 0);
+            assert_eq!(
+                bpftime_rs_load(&mut prog, true, null_mut()),
+                -ENOTSUP as i32
+            );
             // A replacement invalidates the previous load before readmission.
-            assert_eq!(register_helper(&mut p, id, name, ptr), 0);
-            assert_eq!(rs_load(&mut p, true, null_mut()), INVALID);
-            rs_prog_unload(&mut p, true);
+            assert_eq!(register_helper(&mut prog, id, label, func), 0);
+            assert_eq!(bpftime_rs_load(&mut prog, true, null_mut()), INVALID);
+            rs_prog_unload(&mut prog, true);
         }
         assert!(signal_safe(id, ptr) && !signal_safe(id, trace_printk as _));
     }

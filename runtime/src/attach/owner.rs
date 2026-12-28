@@ -12,12 +12,8 @@ use shm::segment;
 use sys::{platform, EFAULT, ENOTSUP};
 #[path = "ops.rs"]
 mod ops;
+pub use ops::*;
 pub(crate) use ops::{allow_helper, walk_stack};
-pub use ops::{
-    attach_callback, detach_callback, has_backend, iter_slot, notify_backends, register_attach,
-    register_attach_locked, with_iter_slot, Attach, HelperList, ATTACH_DEVICE, ATTACH_SIGNAL,
-    ATTACH_UPROBE, ATTACH_UPROBE_SYM,
-};
 use ops::{register_helpers, Backend};
 const EXIST: i32 = -sys::EEXIST as i32;
 
@@ -78,10 +74,11 @@ fn link<T>(read: impl FnOnce(&Link) -> T) -> Option<T> {
     unsafe { execution_tls()?.entry.get().2.cast::<Link>().as_ref() }.map(read)
 }
 pub(crate) fn callback(want_ip: bool) -> Option<u64> {
-    let (cb, ev) = unsafe { (bpftime_callback_state().as_ref()?, sample()) };
-    if let Some(ev) = ev.filter(|_| cb.signal_depth == 0 || cb.depth == 0) {
-        return_if!(want_ip, Some(ev.func_ip));
-        return ev.has_cookie.then_some(ev.attach_cookie);
+    let cb = unsafe { bpftime_callback_state().as_ref()? };
+    let allow = cb.signal_depth == 0 || cb.depth == 0;
+    let pick = |ev: &PerfSample| (ev.func_ip, ev.has_cookie.then_some(ev.attach_cookie));
+    if let Some((ip, cookie)) = allow.then(|| helper::adapters::with_sample(pick)).flatten() {
+        return if want_ip { Some(ip) } else { cookie };
     }
     return_if!(!want_ip, link(|item| item.cookie)?);
     Some(cb.ip as u64)
@@ -94,7 +91,7 @@ pub fn local<T>(value: T) -> Result<NonNull<T>, i32> {
     unsafe { ptr.write(value) };
     Ok(ptr)
 }
-pub(crate) fn local_bytes<T>(bytes: usize) -> Result<NonNull<T>, i32> {
+fn local_bytes<T>(bytes: usize) -> Result<NonNull<T>, i32> {
     #[cfg(target_os = "linux")]
     let ptr = crate::linux::MappedRegion::writable(bytes)?.leak() as *mut T;
     #[cfg(target_os = "macos")]
@@ -105,7 +102,7 @@ pub(crate) fn local_bytes<T>(bytes: usize) -> Result<NonNull<T>, i32> {
     #[cfg(target_os = "macos")]
     let ptr = unsafe { sys::shm::mmap(null_mut(), bytes, p, f, -1, 0) }.cast::<T>();
     NonNull::new(ptr)
-        .filter(|p| p.as_ptr() as isize != -1)
+        .filter(|nn| nn.as_ptr() as isize != -1)
         .ok_or(NOMEM)
 }
 pub(super) fn context() -> Ptr {
@@ -189,7 +186,7 @@ impl Context {
         // Finish signal compilation before handing the link to the backend.
         return_if!(is_dev != prog_ref.is_device(), Err(INVALID));
         if imp.flags() & ATTACH_SIGNAL != 0 {
-            let rc = unsafe { rs_load(program, true, null_mut()) };
+            let rc = prog::vm::load_prog(Err(prog_ref), false);
             return_if!(rc < 0, Err(rc));
         }
         let link = local(Link {
@@ -219,23 +216,27 @@ impl Context {
     }
 }
 
-/// # Safety
-/// `sample` and `data` must remain valid for the duration of the program invocation.
-pub unsafe fn exec_sample<T>(fd: i32, ticket: u64, sample: &PerfSample, data: &mut [T]) {
-    let tls_ptr = tls();
-    return_if!(tls_ptr.is_null());
+fn exec_sample_bytes(fd: i32, ticket: u64, sample: &PerfSample, bytes: &mut [u8]) {
+    let live = some_or_return!(unsafe { tls().as_mut() });
     // Keep only the sample field's address across nested callbacks.
-    let old = unsafe { (&raw mut (*tls_ptr).sample).replace(sample) };
+    let old = core::mem::replace(&mut live.sample, core::ptr::from_ref(sample));
     let mut exec = |prog: &ProgState| {
-        return_if!(ticket != 0 && prog.ticket != ticket);
-        let (ctx, len) = (data.as_mut_ptr().cast(), size_of_val(data));
-        unsafe { rs_exec(prog, ctx, len, &mut 0, false, null_mut()) };
+        let matched = ticket == 0 || prog.ticket == ticket;
+        matched.then(|| unsafe { rs_exec(prog, bytes, &mut 0, false) });
     };
     if attached_program(fd, &mut exec).is_none() {
         refresh_samples();
         attached_program(fd, exec);
     }
-    unsafe { (*tls_ptr).sample = old };
+    if let Some(state) = unsafe { tls().as_mut() } {
+        state.sample = old;
+    }
+}
+/// # Safety
+/// `sample` and `data` must remain valid for the duration of the program invocation.
+pub unsafe fn exec_sample<T>(fd: i32, ticket: u64, sample: &PerfSample, data: &mut [T]) {
+    let bytes = unsafe { slice::from_raw_parts_mut(data.as_mut_ptr().cast(), size_of_val(data)) };
+    exec_sample_bytes(fd, ticket, sample, bytes);
 }
 pub(crate) fn attached_program<T>(fd: i32, f: impl FnOnce(&ProgState) -> T) -> Option<T> {
     CTX.readers.with_lease(|| {
@@ -262,12 +263,12 @@ fn handler(fd: i32, kind: i32) -> Result<(u64, Handler), i32> {
     return_if!(stale, Err(MISSING));
     Ok((ticket, h))
 }
-fn load_handler(fd: i32, (ticket, handler): &(u64, Handler)) -> Result<Program, i32> {
-    let code = handler.insns().ok_or(INVALID)?;
-    load(fd, Ok(*ticket), handler.label_cstr().to_bytes(), code)
+fn load_handler(fd: i32, (ticket, hdr): &(u64, Handler)) -> Result<Program, i32> {
+    let code = hdr.insns().ok_or(INVALID)?;
+    load(fd, Ok(*ticket), hdr.label_cstr().to_bytes(), code)
 }
 /// Standalone compiled program registered with one backend's `Attach::helpers()`.
-pub struct StandaloneProg(Program);
+pub struct StandaloneProg(pub(crate) Program);
 impl Drop for StandaloneProg {
     fn drop(&mut self) {
         unsafe { destroy_program(self.0.cast()) };
@@ -276,66 +277,72 @@ impl Drop for StandaloneProg {
 impl StandaloneProg {
     /// Compile a private bytecode copy with `attach`'s helpers before publishing.
     pub fn prepare(fd: i32, name: &CStr, code: &[u8], attach: &dyn Attach) -> Result<Self, i32> {
-        let bytes = name.to_bytes();
-        load(fd, Err(attach), &bytes[..bytes.len().min(39)], code).map(Self)
+        load(fd, Err(attach), name.to_bytes(), code).map(Self)
     }
     /// # Safety
     /// `ctx` must be valid for `size_of::<T>()` and match the program's expected context.
     pub unsafe fn exec<T>(&self, ctx: &mut T) -> i32 {
         let prog = some_or_return!(unsafe { self.0.as_ref() }, INVALID);
-        let (ptr, len) = ((&raw mut *ctx).cast(), size_of::<T>());
-        unsafe { rs_exec(prog, ptr, len, &mut 0, false, null_mut()) }
+        let ptr = core::ptr::from_mut(ctx).cast();
+        let mem = unsafe { slice::from_raw_parts_mut(ptr, size_of::<T>()) };
+        unsafe { rs_exec(prog, mem, &mut 0, false) }
+    }
+    pub(crate) fn alloc(fd: i32, name: &[u8], code: &[u8], dev: u8) -> Result<Self, i32> {
+        let bytes = code.len();
+        let bad = bytes == 0 || !bytes.is_multiple_of(8) || bytes > u32::MAX as usize;
+        return_if!(bad, Err(INVALID));
+        // The VM may relocate instructions. Never modify the shared handler.
+        let ptr = local_bytes::<ProgState>(size_of::<ProgState>() + 40 + bytes)?.as_ptr();
+        let label = ptr.wrapping_add(1).cast::<u8>();
+        // Both sources cover the copy. Only this fresh private mapping is writable.
+        let (prog, tail) = unsafe { (&mut *ptr, slice::from_raw_parts_mut(label, 40 + bytes)) };
+        let (name_buf, code_buf) = tail.split_at_mut_checked(40).ok_or(INVALID)?;
+        let name_len = name.len().min(39);
+        name_buf[..name_len].copy_from_slice(&name[..name_len]);
+        code_buf.copy_from_slice(code);
+        (prog.name, prog.owner, prog.count) = (label.cast(), ptr.cast(), bytes / 8);
+        (prog.data, prog.cuda, prog.rocm) = (code_buf.as_mut_ptr(), dev & 4 != 0, dev & 8 != 0);
+        let vm = unsafe { config_ptr().as_ref() }
+            .map(|conf| unsafe { CStr::from_ptr(conf.vm_name.as_ptr()) });
+        let insns = unsafe { slice::from_raw_parts_mut(prog.data.cast(), prog.count) };
+        prog.init_vm(&name[..name_len], insns, vm);
+        prog.fd = fd;
+        Ok(Self(ptr))
     }
 }
 fn load(fd: i32, mode: Result<u64, &dyn Attach>, name: &[u8], code: &[u8]) -> Result<Program, i32> {
-    let bytes = code.len();
-    let bad = bytes == 0 || !bytes.is_multiple_of(8) || bytes > u32::MAX as usize;
-    return_if!(bad, Err(INVALID));
-    let ptr = local_bytes::<ProgState>(size_of::<ProgState>() + 40 + bytes)?.as_ptr();
-    let label = ptr.wrapping_add(1).cast::<u8>();
-    // Both sources cover the copy. Only this fresh private mapping is writable.
-    let (prog, tail) = unsafe { (&mut *ptr, slice::from_raw_parts_mut(label, 40 + bytes)) };
-    let (name_buf, code_buf) = tail.split_at_mut_checked(40).ok_or(INVALID)?;
-    let name_len = name.len().min(39);
-    name_buf[..name_len].copy_from_slice(&name[..name_len]);
-    code_buf.copy_from_slice(code);
-    (prog.name, prog.owner, prog.count) = (label.cast(), ptr.cast(), bytes / 8);
-    prog.data = code_buf.as_mut_ptr();
     let has_dev = |entry: &Backend| entry.impl_.flags() & ATTACH_DEVICE != 0;
-    prog.cuda = mode.is_ok() && CTX.backends().any(has_dev);
-    unsafe { rs_prog_init(prog, (*config_ptr()).vm_name.as_ptr()) };
-    prog.fd = fd;
+    let dev = u8::from(mode.is_ok() && CTX.backends().any(has_dev)) * 4;
+    let prog = StandaloneProg::alloc(fd, name, code, dev)?;
     // Helpers borrow the unpublished VM synchronously.
-    let mut rc = register_helpers(prog, mode.err());
-    if rc == 0 {
-        rc = unsafe { load_program(prog) };
-    }
+    let state = unsafe { &mut *prog.0 };
+    let mut rc = register_helpers(state, mode.err());
+    (rc == 0).then(|| rc = load_program(state));
     let fresh = mode.ok().is_none_or(|ticket| ticket == fd_ticket(fd));
-    return_if!(rc >= 0 && fresh, Ok(ptr));
-    unsafe { destroy_program(ptr.cast()) };
+    return_if!(rc >= 0 && fresh, Ok(core::mem::ManuallyDrop::new(prog).0));
     Err(if rc < 0 { rc } else { MISSING })
 }
 pub(crate) fn create_program(fd: i32) -> Program {
-    let load = || handler(fd, 3).and_then(|desc| load_handler(fd, &desc));
-    CTX.readers.with_lease(|| load().unwrap_or(null_mut()))
+    let make = || handler(fd, 3).and_then(|desc| load_handler(fd, &desc));
+    CTX.readers.with_lease(|| make().unwrap_or_default())
 }
-pub(crate) fn run_link(fd: i32, ticket: u64, mem: Ptr, len: usize) -> Result<u64, i32> {
+pub(crate) fn run_link(fd: i32, ticket: u64, mem: &mut [u8]) -> Result<u64, i32> {
     return_if!(CTX.frozen.load(Relaxed), Err(MISSING));
     CTX.readers.with_lease(|| {
         let slot = CTX.slots().get(fd as usize).ok_or(MISSING)?;
         return_if!(slot.ticket.load(Acquire) != ticket, Err(MISSING));
         let raw = slot.link.load(Acquire);
         let link = unsafe { raw.as_ref() }.ok_or(MISSING)?;
-        let tls_ref = platform::tls().ok_or(-sys::ENOSPC as i32)?;
         let wrong_pid = link.target_pid > 0 && link.target_pid != local_pid();
-        let stale = !link.bindings.iter().all(|&(fd, tk)| tk == fd_ticket(fd));
+        let stale = !link.bindings.iter().all(|&(id, tk)| tk == fd_ticket(id));
         return_if!(wrong_pid || stale, Err(MISSING));
         let (signal, mut out) = (link.backend.impl_.flags() & ATTACH_SIGNAL != 0, 0u64);
-        let prev = tls_ref.entry.replace((mem as u64, len, raw.cast()));
-        let rc = with_window(|| unsafe {
-            rs_exec(&*link.program, mem, len, &mut out, signal, raw.cast())
-        });
-        tls_ref.entry.set(prev);
+        let tls_cpu = platform::tls().ok_or(-sys::ENOSPC as i32)?;
+        let raw_base = mem.as_ptr() as u64;
+        let base = if mem.is_empty() { 0 } else { raw_base };
+        let prev = tls_cpu.entry.replace((base, mem.len(), raw.cast()));
+        let rc = with_window(|| unsafe { rs_exec(&*link.program, mem, &mut out, signal) });
+        tls_cpu.entry.set(prev);
         (rc >= 0).then_some(out).ok_or(rc)
     })
 }
@@ -481,10 +488,7 @@ pub fn refresh_samples() {
 }
 // The sampler only owns the table while no context handles exist.
 pub fn release_samples() {
-    with_attach_writer(|guard| {
-        return_if!(!context().is_null());
-        reset(guard, 6, false);
-    });
+    with_attach_writer(|guard| context().is_null().then(|| reset(guard, 6, false)));
 }
 
 #[cfg(test)]

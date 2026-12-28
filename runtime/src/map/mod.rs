@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 // Raw spans into shared storage or caller-provided (possibly unaligned) buffers.
 pub(crate) type Data = *mut u8;
 pub(crate) type Key = *const u8;
@@ -7,7 +8,47 @@ pub(crate) mod dispatch;
 #[cfg(test)]
 pub(crate) use crate::shm::perf;
 pub(crate) use crate::shm::{hash, ring as ringbuf};
-pub(crate) mod stack_trace;
+
+pub use dispatch::*;
+pub(crate) use hash::StackTraceMap;
+
+#[derive(Clone, Copy)]
+pub struct MapRef<'a> {
+    pub fd: i32,
+    pub ty: i32,
+    pub storage: &'a [core::sync::atomic::AtomicU8],
+}
+pub type Alloc<'a> = dyn FnMut(usize) -> Option<&'a mut [u8]> + 'a;
+pub type MapResult<'a> = Result<&'a [core::sync::atomic::AtomicU8], i64>;
+/// Element operation routed to a `MapBackend`.
+pub enum MapOp<'a> {
+    Lookup,
+    Update(Option<&'a [u8]>, u64),
+    Delete,
+    NextKey(&'a mut [u8]),
+}
+/// Safe backend interface for built-in device, kernel-shared, and external maps.
+/// Backends own their slab payload layout and stay installed through context teardown.
+pub trait MapBackend: Sync {
+    fn create<'a>(&self, _fd: i32, _attr: &MapAttr, _alloc: &mut Alloc<'a>) -> i32 {
+        0
+    }
+    fn destroy(&self, _map: MapRef<'_>) {}
+    fn access<'a>(&self, _map: MapRef<'a>, _key: Option<&[u8]>, _op: MapOp<'_>) -> MapResult<'a> {
+        Err(-crate::sys::EOPNOTSUPP)
+    }
+    fn sizes(&self, _map: MapRef<'_>, key: u32, value: u32) -> (usize, usize) {
+        (key as usize, value as usize)
+    }
+    fn before_unmap(&self) {}
+    fn output(&self, _storage: &[core::sync::atomic::AtomicU8], _data: &[u8]) -> i32 {
+        -crate::sys::ENOTSUP as i32
+    }
+    fn run_prog(&self, _fd: i32, _ctx: &[u8]) -> Result<u64, i32> {
+        Err(-crate::sys::ENOTSUP as i32)
+    }
+    fn after_fork(&self) {}
+}
 
 #[cfg(all(test, target_os = "linux"))]
 #[path = "../tests/maps.rs"]

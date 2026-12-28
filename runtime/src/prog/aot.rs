@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 #![allow(unsafe_code)]
 use super::vm::{program_error, ProgState};
-use crate::{map::Key, *};
+use crate::*;
 use bpftime_vm::Vm;
 
 /// Owned AOT code mapping with the exact `(void *, size_t)` C layout; all-zero is empty.
@@ -94,22 +94,22 @@ fn load(p: &mut ProgState, data: Key, len: usize) -> Option<usize> {
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
-pub unsafe fn bpftime_rs_prog_aot(p: &mut ProgState, data: Key, len: usize) -> i32 {
-    p.reset(true);
+pub unsafe fn bpftime_rs_prog_aot(prog: &mut ProgState, data: Key, len: usize) -> i32 {
+    prog.reset(true);
     #[cfg(target_os = "linux")]
-    let entry = load(p, data, len);
+    let entry = load(prog, data, len);
     #[cfg(not(target_os = "linux"))]
-    let entry = None;
-    p.set_native(entry);
-    p.loaded = entry.is_some();
-    return_if!(p.loaded, 0);
-    program_error(p, c"Program %s AOT load failed", -1, false)
+    let entry: Option<usize> = None;
+    prog.set_native(entry);
+    prog.loaded = entry.is_some();
+    return_if!(prog.loaded, 0);
+    program_error(prog, c"Program %s AOT load failed", -1, false)
 }
 
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 #[test]
 fn load_text_and_large_text() {
-    use super::vm::{register_helper, rs_prog_init, rs_prog_unload};
+    use super::vm::{register_helper, rs_prog_unload};
     use crate::elf::Object;
     // ELF64 with one string table shared by sections and symbols.
     let mut elf = [0u8; 240 + 6 * 64];
@@ -128,14 +128,11 @@ fn load_text_and_large_text() {
         (0, 2, 0, 80, 72, 1, 1, 24),           // symbols
         (12, 4, 0x40, 152, 24, 4, 3, 24),      // .rela.ltext
     ];
-    for (s, (name, kind, flags, off, size, link, info, stride)) in elf[240 + 64..]
-        .as_chunks_mut::<64>()
-        .0
-        .iter_mut()
-        .zip(sections)
+    let chunks = elf[240 + 64..].as_chunks_mut::<64>().0;
+    for (sec, (name, kind, flags, off, size, link, info, stride)) in chunks.iter_mut().zip(sections)
     {
-        s[8..12].copy_from_slice(&flags.to_le_bytes());
-        (s[0], s[4], s[24], s[32], s[40], s[44], s[56]) =
+        sec[8..12].copy_from_slice(&flags.to_le_bytes());
+        (sec[0], sec[4], sec[24], sec[32], sec[40], sec[44], sec[56]) =
             (name, kind, off, size, link, info, stride);
     }
     // bpf_main, helper 14, and R_X86_64_64 for the movabs immediate.
@@ -145,26 +142,28 @@ fn load_text_and_large_text() {
     elf[64..66].copy_from_slice(&[0x48, 0xb8]); // movabs $helper, %rax
     elf[74..76].copy_from_slice(&[0xff, 0xe0]); // jmp *%rax
 
-    extern "C" fn helper(_: Ptr, n: usize) -> u64 {
-        n as u64 + 1
+    extern "C" fn helper(_: u64, num: u64, _: u64, _: u64, _: u64) -> u64 {
+        num + 1
     }
     let run = |bytes: &[u8]| unsafe {
-        let mut p: ProgState = core::mem::zeroed();
-        rs_prog_init(&mut p, c"ubpf".as_ptr());
+        let mut prog: ProgState = core::mem::zeroed();
+        prog.init_vm(&[], &mut [], Some(c"ubpf"));
+        assert_eq!(register_helper(&mut prog, 14, c"helper", helper), 0);
         assert_eq!(
-            register_helper(&mut p, 14, c"helper".as_ptr(), helper as Ptr),
+            bpftime_rs_prog_aot(&mut prog, bytes.as_ptr(), bytes.len()),
             0
         );
-        assert_eq!(bpftime_rs_prog_aot(&mut p, bytes.as_ptr(), bytes.len()), 0);
-        let Some(vm) = p.vm.as_deref() else { panic!() };
-        assert!(signal_safe(&p, vm, |id, f| id == 14 && f == helper as Ptr));
-        assert!(!signal_safe(&p, vm, |_, _| false));
+        let Some(vm) = prog.vm.as_deref() else {
+            panic!()
+        };
+        assert!(signal_safe(&prog, vm, |id, addr| id == 14 && addr == helper as Ptr));
+        assert!(!signal_safe(&prog, vm, |_, _| false));
         let entry: unsafe extern "C" fn(Ptr, usize) -> u64 =
-            core::mem::transmute(p.native.load(core::sync::atomic::Ordering::Acquire));
+            core::mem::transmute(prog.native.load(core::sync::atomic::Ordering::Acquire));
         assert_eq!(entry(null_mut(), 41), 42);
-        assert!(bpftime_rs_prog_aot(&mut p, bytes.as_ptr(), 1) < 0);
-        assert!(p.aot_map.0.is_null());
-        rs_prog_unload(&mut p, true);
+        assert!(bpftime_rs_prog_aot(&mut prog, bytes.as_ptr(), 1) < 0);
+        assert!(prog.aot_map.0.is_null());
+        rs_prog_unload(&mut prog, true);
     };
     run(&elf);
     const TEXT_SIZE: usize = 240 + 2 * 64 + 32;

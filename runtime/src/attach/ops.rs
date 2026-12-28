@@ -2,6 +2,7 @@
 //! Single safe attach interface implemented by Rust backends and the C FFI adapter.
 #![allow(unsafe_code)]
 use super::*;
+use core::ptr::{from_mut, without_provenance, without_provenance_mut};
 
 pub const ATTACH_SIGNAL: u8 = 1;
 pub const ATTACH_UPROBE: u8 = 2;
@@ -97,25 +98,23 @@ pub fn has_backend(ctx: Ptr, ty: i32) -> bool {
         .with_lease(|| live(ctx) && backend(ty).is_some())
 }
 
-pub fn attach_callback(ctx: Ptr, ty: i32, event: usize, cb: Callback) -> i32 {
-    let run = |guard: &mut AttachGuard| {
-        backend(ty).filter(|_| live(ctx)).map_or(MISSING, |entry| {
-            entry
-                .impl_
-                .attach(guard, cb, event, ty)
-                .unwrap_or_else(|err| err)
-        })
-    };
-    with_attach_writer(run).unwrap_or(BUSY)
-}
-
-pub fn detach_callback(ctx: Ptr, ty: i32, id: i32) -> i32 {
+fn with_backend(ctx: Ptr, ty: i32, run: impl FnOnce(&mut AttachGuard, &dyn Attach) -> i32) -> i32 {
     with_attach_writer(|guard| {
         backend(ty)
             .filter(|_| live(ctx))
-            .map_or(MISSING, |entry| entry.impl_.detach(guard, id))
+            .map_or(MISSING, |entry| run(guard, entry.impl_))
     })
     .unwrap_or(BUSY)
+}
+
+pub fn attach_callback(ctx: Ptr, ty: i32, event: usize, cb: Callback) -> i32 {
+    with_backend(ctx, ty, |guard, imp| {
+        imp.attach(guard, cb, event, ty).unwrap_or_else(|err| err)
+    })
+}
+
+pub fn detach_callback(ctx: Ptr, ty: i32, id: i32) -> i32 {
+    with_backend(ctx, ty, |guard, imp| imp.detach(guard, id))
 }
 
 impl Backend {
@@ -132,26 +131,37 @@ impl Backend {
             (parts[0], parts[1]) = (name.to_bytes(), b":");
         }
         maps::join(&mut buf, &parts).ok_or(INVALID)?;
-        self.impl_
-            .parse(CStr::from_bytes_until_nul(&buf).map_err(|_| INVALID)?)
+        let spec = CStr::from_bytes_until_nul(&buf).map_err(|_| INVALID)?;
+        self.impl_.parse(spec)
     }
 }
 
-pub fn iter_slot() -> *mut u8 {
-    unsafe { tls().as_ref() }.map_or(null_mut(), |state| state.iter)
+pub type IterSlot<'a> = (&'a mut [u8], &'a mut usize, [u64; 2]);
+
+/// Bind a stack-local iterator buffer for `run` and pass its token ID.
+pub fn with_iter_buf<R>(slot: &mut IterSlot<'_>, run: impl FnOnce(u64) -> R) -> Option<R> {
+    let (live, ptr) = (unsafe { tls().as_mut() }?, from_mut(slot).cast());
+    let saved = (live.sample, live.iter);
+    (live.sample, live.iter) = (without_provenance(0), ptr);
+    let _guard = core::mem::DropGuard::new(saved, |prev| {
+        if let Some(cur) = unsafe { tls().as_mut() } {
+            (cur.sample, cur.iter) = prev;
+        }
+    });
+    Some(run(ptr as u64))
 }
 
-/// # Safety
-/// `ptr` must remain valid for the active iterator consumer's expected state type during `run`.
-pub unsafe fn with_iter_slot<R>(ptr: *mut u8, run: impl FnOnce() -> R) -> Option<R> {
-    let state = unsafe { tls().as_mut() }?;
-    let prev = (state.sample, state.iter);
-    (state.sample, state.iter) = (core::ptr::null(), ptr);
-    let out = run();
-    if let Some(live) = unsafe { tls().as_mut() } {
-        (live.sample, live.iter) = prev;
-    }
-    Some(out)
+/// Borrow the active thread-local iterator buffer exclusively (rejecting reentrant calls).
+pub fn with_active_iter<R>(run: impl FnOnce(u64, &mut IterSlot<'_>) -> R) -> Option<R> {
+    let live = unsafe { tls().as_mut() }.filter(|st| st.iter.addr() > 1)?;
+    let ptr = core::mem::replace(&mut live.iter, without_provenance_mut(1));
+    let _guard = core::mem::DropGuard::new(ptr, |iter| {
+        if let Some(cur) = unsafe { tls().as_mut() } {
+            cur.iter = iter;
+        }
+    });
+    let slot = unsafe { ptr.cast::<IterSlot<'_>>().as_mut() }?;
+    Some(run(ptr as u64, slot))
 }
 
 pub fn notify_backends(args: Option<&[u8]>, start: bool) {
@@ -162,11 +172,8 @@ pub fn notify_backends(args: Option<&[u8]>, start: bool) {
 pub(super) fn register_helpers(prog: &mut ProgState, extra: Option<&dyn Attach>) -> i32 {
     let one = extra.map_or(&[][..], Attach::helpers);
     let list = CTX.backends().filter(|_| extra.is_none());
-    for &(id, name, func) in one
-        .iter()
-        .chain(list.flat_map(|entry| entry.impl_.helpers()))
-    {
-        let rc = unsafe { register_helper(prog, id, name.as_ptr(), func as Ptr) };
+    for &(id, name, func) in one.iter().chain(list.flat_map(|ent| ent.impl_.helpers())) {
+        let rc = register_helper(prog, id, name, func);
         return_if!(rc != 0, rc);
     }
     0
@@ -182,11 +189,11 @@ pub(crate) fn allow_helper(id: u32, addr: Ptr) -> bool {
 }
 
 pub(crate) fn walk_stack(out: &mut [u64; 127]) -> i32 {
-    let frames = CTX.readers.with_lease(|| {
+    let read = || {
         let active = link(|item| item.backend.impl_.stack(out)).flatten();
         active.or_else(|| CTX.backends().find_map(|entry| entry.impl_.stack(out)))
-    });
-    let count = some_or_return!(frames, -ENOTSUP as i32);
+    };
+    let count = some_or_return!(CTX.readers.with_lease(read), -ENOTSUP as i32);
     return_if!(count > out.len() as i32, -EFAULT as i32);
     count
 }
@@ -198,12 +205,6 @@ fn uprobe_parser_receives_module_and_offset() {
         fn parse(&self, arg: &CStr) -> Result<usize, i32> {
             return_if!(arg.to_bytes() != b"/proc/self/exe:123", Err(INVALID));
             Ok(1)
-        }
-        fn attach(&self, _: &mut AttachGuard, _: Callback, _: usize, _: i32) -> Result<i32, i32> {
-            Ok(0)
-        }
-        fn detach(&self, _: &mut AttachGuard, _: i32) -> i32 {
-            0
         }
     }
     static TEST: TestAttach = TestAttach;

@@ -5,7 +5,7 @@ use super::adapters::{vm_helper, with_sample, words};
 use super::{algorithms::*, valid_buffer};
 use crate::*;
 use core::{ptr::copy, sync::atomic::Ordering::Relaxed};
-use map::{stack_trace, Data, Key};
+use map::{dispatch::STACK_TRACE, fill_stack_trace, Data, Key};
 use sys::{os::probe_copy, platform, task::ProbeWindow, ShmSlice, EFAULT, EINVAL};
 
 // One snapshot per outer event, shared by nested tail calls. The backing
@@ -27,18 +27,19 @@ enum Read<'a> {
     Refill(&'a mut ProbeWindow, usize, usize),
 }
 
+// Safe because `win` is an exclusive `&mut ProbeWindow` and `transfer` validates `dst`.
 // Keep the syscall and its iovecs off the stack on hits.
 #[cfg(target_os = "linux")]
 #[inline(never)]
-unsafe fn refill(w: &mut ProbeWindow, dst: usize, n: usize, behind: usize, fetch: usize) -> i64 {
+fn refill(win: &mut ProbeWindow, dst: usize, len: usize, behind: usize, fetch: usize) -> i64 {
     // Land the requested bytes through the kernel so a bad destination
     // fails the fill. Complete the snapshot only after that succeeded.
-    let (b, end) = (w.storage.as_mut_ptr() as usize, behind + n);
-    let local = [[b, behind], [dst, n], [b + end, fetch - end]];
-    let got = unsafe { sys::os::transfer(local_pid(), &local, [w.base, fetch], false) };
+    let (base, end) = (win.storage.as_mut_ptr() as usize, behind + len);
+    let local = [[base, behind], [dst, len], [base + end, fetch - end]];
+    let got = unsafe { sys::os::transfer(local_pid(), &local, [win.base, fetch], false) };
     return_if!(got < end || got > fetch, -EFAULT);
-    unsafe { copy(dst as Key, (b + behind) as Data, n) };
-    w.len = got;
+    unsafe { copy(dst as Key, (base + behind) as Data, len) };
+    win.len = got;
     0
 }
 
@@ -173,7 +174,7 @@ pub unsafe fn probe(dst: usize, len: usize, src: usize) -> i64 {
     match status!(probe_plan(dst, len, src, &mut stub)) {
         Read::Copy(pid, addr, chk, _) => unsafe { transfer(pid, dst, addr, len, chk, false) },
         #[cfg(target_os = "linux")]
-        Read::Refill(win, behind, fetch) => unsafe { refill(win, dst, len, behind, fetch) },
+        Read::Refill(win, behind, fetch) => refill(win, dst, len, behind, fetch),
     }
 }
 
@@ -339,16 +340,20 @@ vm_helper!(pub trace_printk(fmt, sz, a, b, c) => unsafe { format_output(0, sz, f
 vm_helper!(pub(crate) trace_vprintk(fmt: u64, sz: u64, data: u64, len: u64) -> u64 => unsafe { format_output(0, sz, fmt, data, len, true) } as u64);
 vm_helper!(pub snprintf(dst, sz, fmt, data, len) => unsafe { format_output(dst, sz, fmt, data, len, false) } as u64);
 
-vm_helper!(pub get_stackid(_: u64, map: u64, flags: u64, _: u64, _: u64) -> i64 => {
+pub extern "C" fn get_stackid(_: u64, map: u64, flags: u64, _: u64, _: u64) -> i64 {
     return_if!(flags & 256 == 0, -sys::ENOTSUP);
     let mut buf = [0; 127];
-    let n = walk_stack(&mut buf);
-    return_if!(n < 0, n as i64);
-    let skip = (flags as usize & 255).min(n as usize);
-    let frames = some_or_return!(buf.get(skip..n as usize), -EINVAL);
-    let h = some_or_return!(unsafe { stack_map(map_fd(map)) }, -EINVAL);
-    stack_trace::fill(&h, frames, flags)
-});
+    let count = walk_stack(&mut buf);
+    return_if!(count < 0, count as i64);
+    let skip = (flags as usize & 255).min(count as usize);
+    let frames = some_or_return!(buf.get(skip..count as usize), -EINVAL);
+    let fill = |s: sys::View<'_, Slab>| {
+        (s.plan.ty == STACK_TRACE).then(|| fill_stack_trace(&s, frames, flags))
+    };
+    map::with_slab(map_fd(map), fill)
+        .flatten()
+        .unwrap_or(-EINVAL)
+}
 
 vm_helper!(pub bpftime_get_stack(_: u64, addr: u64, size: usize, flags: u64, _: u64) -> i64 => {
     return_if!(flags & (256 | 2048) != 256, -sys::ENOTSUP);
