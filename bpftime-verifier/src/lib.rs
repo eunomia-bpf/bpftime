@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! Per-thread platform data for verifying raw eBPF instructions.
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
-use std::cell::RefCell;
-use std::collections::{BTreeMap, TryReserveError};
-use std::ffi::{c_char, CStr, CString};
-use std::{mem::MaybeUninit, ptr, slice};
+use std::{cell::RefCell, collections::*, ffi::*, mem::MaybeUninit, ptr::NonNull, slice};
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,8 +61,9 @@ pub struct Prototype {
     pub args: [Argument; 5],
 }
 
+type HelperMap = BTreeMap<i32, Option<Prototype>>;
 thread_local! {
-    static HELPERS: RefCell<BTreeMap<i32, Option<Prototype>>> = const { RefCell::new(BTreeMap::new()) };
+    static HELPERS: RefCell<HelperMap> = const { RefCell::new(BTreeMap::new()) };
     static MAPS: RefCell<Vec<MapDescriptor>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -82,10 +80,13 @@ pub fn maps() -> Vec<MapDescriptor> {
     MAPS.with_borrow(Clone::clone)
 }
 
+type OptStr = Option<NonNull<c_char>>;
+type MapLookup = unsafe extern "C" fn(i32, &mut [u32; 4]) -> bool;
+
 #[no_mangle]
 #[allow(unsafe_code)]
 extern "C" fn bpftime_helper_allowed(id: i32) -> bool {
-    HELPERS.with_borrow(|h| h.contains_key(&id))
+    HELPERS.with_borrow(|helpers| helpers.contains_key(&id))
 }
 
 #[no_mangle]
@@ -94,33 +95,29 @@ extern "C" fn bpftime_helper_proto(
     id: i32,
     result: &mut MaybeUninit<Return>,
     args: &mut MaybeUninit<[Argument; 5]>,
-) -> *const c_char {
+) -> OptStr {
     HELPERS.with_borrow(|helpers| {
-        let Some(Some(p)) = helpers.get(&id) else {
-            return ptr::null();
-        };
+        let proto = helpers.get(&id)?.as_ref()?;
         // The caller supplies writable storage, not necessarily valid enum values.
-        result.write(p.result);
-        args.write(p.args);
-        p.name.as_ptr()
+        result.write(proto.result);
+        args.write(proto.args);
+        Some(NonNull::from(proto.name.as_bytes_with_nul()).cast())
     })
 }
 
-type MapLookup = unsafe extern "C" fn(i32, *mut [u32; 4]) -> bool;
-
 extern "C" {
     fn bpftime_prevail(
-        code: *const u8,
-        n: usize,
-        section: *const c_char,
-        maps: *const MapDescriptor,
+        code: NonNull<u8>,
         count: usize,
+        section: NonNull<c_char>,
+        maps: NonNull<MapDescriptor>,
+        map_count: usize,
         lookup: Option<MapLookup>,
-    ) -> *const c_char;
+    ) -> OptStr;
 }
 
 pub fn verify(code: &[u64], section: &CStr) -> Result<(), String> {
-    let bytes: Vec<u8> = code.iter().flat_map(|w| w.to_ne_bytes()).collect();
+    let bytes: Vec<u8> = code.iter().flat_map(|word| word.to_ne_bytes()).collect();
     verify_with(&bytes, section, None)
 }
 
@@ -130,64 +127,69 @@ fn verify_with(code: &[u8], section: &CStr, lookup: Option<MapLookup>) -> Result
         return Err("Empty program".into());
     }
     let prefixes = ["uprobe", "uretprobe", "kprobe/", "kretprobe/", "tracepoint"];
-    let name = section.to_bytes();
-    if !prefixes.iter().any(|s| name.starts_with(s.as_bytes())) {
+    let raw = section.to_bytes();
+    if !prefixes.iter().any(|pfx| raw.starts_with(pfx.as_bytes())) {
         let name = section.to_string_lossy();
         return Err(format!("Unsupported section by bpftime: {name}"));
     }
-    let (ptr, len, sec) = (code.as_ptr(), code.len() / 8, section.as_ptr());
-    let err = MAPS.with_borrow(|m| {
+    let (ptr, count) = (NonNull::from(code).cast(), code.len() / 8);
+    let sec = NonNull::from(section.to_bytes_with_nul()).cast();
+    let err = MAPS.with_borrow(|maps| {
         // Native bpftime policy; `lookup` resolves decoded map fds when supplied.
-        unsafe { bpftime_prevail(ptr, len, sec, m.as_ptr(), m.len(), lookup) }
+        let desc = NonNull::from(maps.as_slice()).cast();
+        unsafe { bpftime_prevail(ptr, count, sec, desc, maps.len(), lookup) }
     });
-    if err.is_null() {
-        return Ok(());
-    }
-    let msg = unsafe { CStr::from_ptr(err) };
-    Err(msg.to_string_lossy().into_owned())
+    let Some(msg) = err else { return Ok(()) };
+    let text = unsafe { CStr::from_ptr(msg.as_ptr()) };
+    Err(text.to_string_lossy().into_owned())
 }
 
-fn load_helpers(next: impl Fn(u32, usize, bool, &mut i32) -> Option<Option<CString>>) {
-    use Argument::{Anything, ReadableOrNull, Unused};
-    set_helpers((1..=3).flat_map(|group| {
-        let next = &next;
-        (0..).map_while(move |i| {
-            let mut id = 0;
-            let prototype = next(group, i, group == 3, &mut id)?.map(|name| Prototype {
-                name,
-                result: Return::Integer,
-                args: match id {
-                    1000 => [Anything, ReadableOrNull, Unused, Unused, Unused],
-                    _ => [ReadableOrNull, Unused, Unused, Unused, Unused],
-                },
-            });
-            Some((id, prototype))
-        })
-    }));
+fn verify_ffi<'a>(
+    input: Option<(&[u8], &CStr)>,
+    lookup: MapLookup,
+    next: &impl Fn(u32, usize, &mut i32) -> Option<&'a CStr>,
+    on_err: impl FnOnce(NonNull<u8>, usize),
+) -> bool {
+    input.is_some_and(|(code, section)| {
+        use Argument::{Anything, ReadableOrNull, Unused};
+        set_helpers((1..=3).flat_map(|group| {
+            (0..).map_while(move |idx| {
+                let mut id = 0;
+                let name = next(group, idx, &mut id)?;
+                let proto = (group == 3).then(|| Prototype {
+                    name: name.to_owned(),
+                    result: Return::Integer,
+                    args: match id {
+                        1000 => [Anything, ReadableOrNull, Unused, Unused, Unused],
+                        _ => [ReadableOrNull, Unused, Unused, Unused, Unused],
+                    },
+                });
+                Some((id, proto))
+            })
+        }));
+        verify_with(code, section, Some(lookup))
+            .inspect_err(|err| on_err(NonNull::from(err.as_bytes()).cast(), err.len()))
+            .is_ok()
+    })
 }
 
 // Preload callbacks and instruction bytes are borrowed for this call only.
 #[no_mangle]
 #[allow(unsafe_code)]
 unsafe extern "C" fn bpftime_verify_program(
-    code: *const u8,
-    n: usize,
-    section: *const c_char,
-    helper: unsafe extern "C" fn(u32, usize, *mut i32) -> *const c_char,
+    code: Option<NonNull<u8>>,
+    count: usize,
+    section: OptStr,
+    helper: unsafe extern "C" fn(u32, usize, &mut i32) -> OptStr,
     map: MapLookup,
-    report: unsafe extern "C" fn(*const u8, usize),
+    report: unsafe extern "C" fn(NonNull<u8>, usize),
 ) -> bool {
-    if code.is_null() || section.is_null() || n > isize::MAX as usize / 8 {
-        return false;
-    }
-    load_helpers(|g, i, named, id| {
-        let p = unsafe { helper(g, i, id) };
-        (!p.is_null()).then(|| named.then(|| unsafe { CStr::from_ptr(p) }.to_owned()))
-    });
-    let code = unsafe { slice::from_raw_parts(code, n * 8) };
-    verify_with(code, unsafe { CStr::from_ptr(section) }, Some(map))
-        .inspect_err(|e| unsafe { report(e.as_ptr(), e.len()) })
-        .is_ok()
+    let cstr = |ptr: NonNull<c_char>| unsafe { CStr::from_ptr(ptr.as_ptr()) };
+    let valid = code.zip(section.filter(|_| count <= isize::MAX as usize / 8));
+    let bytes = valid.map(|(buf, _)| unsafe { slice::from_raw_parts(buf.as_ptr(), count * 8) });
+    let next = |grp: u32, idx: usize, id: &mut i32| unsafe { helper(grp, idx, id) }.map(cstr);
+    let fail = |ptr, len| unsafe { report(ptr, len) };
+    verify_ffi(bytes.zip(valid.map(|(_, ptr)| cstr(ptr))), map, &next, fail)
 }
 
 /// Prepare descriptors before publishing handlers. Commit with `set_maps`
@@ -198,7 +200,7 @@ pub fn snapshot_maps(rows: &[[u32; 5]]) -> Result<Vec<MapDescriptor>, TryReserve
         next.try_reserve_exact(maps.len().saturating_add(rows.len()))?;
         next.extend_from_slice(maps);
         for descriptor in rows.iter().copied().map(MapDescriptor::from) {
-            match next.iter_mut().find(|m| m.fd == descriptor.fd) {
+            match next.iter_mut().find(|entry| entry.fd == descriptor.fd) {
                 Some(old) => *old = descriptor,
                 None => next.push(descriptor),
             }
