@@ -5,7 +5,7 @@ use super::*;
 pub(super) use bpftime_runtime::maps::join;
 pub(super) use bpftime_runtime::sys::{abi, os::getpid, os::stat};
 #[cfg(target_os = "linux")]
-use core::mem::MaybeUninit;
+pub(super) use core::mem::MaybeUninit;
 use core::sync::atomic::AtomicBool;
 #[cfg(any(test, target_os = "linux"))]
 use core::sync::atomic::AtomicU32;
@@ -57,9 +57,6 @@ pub(super) fn posix(rc: i32) -> i32 {
     return_if!(rc >= 0, rc);
     bpftime_runtime::errno_slot().set(rc.wrapping_neg());
     -1
-}
-pub(super) fn emit_log(level: i32, bytes: &[u8]) {
-    log_emit(level, bytes)
 }
 // The compiled logger probes stdout before accepting the configured sink.
 // Only references within the preload library bind here. The host keeps its

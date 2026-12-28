@@ -16,8 +16,6 @@ extern "C" {
     fn _exit(code: i32) -> !;
     fn kill(pid: i32, sig: i32) -> i32;
     fn waitpid(pid: i32, status: &mut i32, flags: i32) -> i32;
-    fn bpf_map_create(kind: i32, name: Name, key: u32, val: u32, n: u32, opts: *const u64) -> i32;
-    fn bpf_map_lookup_elem(fd: i32, key: &u32, value: &mut u32) -> i32;
 }
 
 pub fn preserves_errno<T>(run: impl FnOnce() -> T) -> T {
@@ -37,19 +35,36 @@ impl AsRawFd for KernelMap {
 }
 
 pub fn kernel_map(kind: i32, name: &CStr, n: u32, flags: u32) -> std::io::Result<KernelMap> {
-    // The extensible options prefix ends with map_flags at offset 28.
-    let opts = [32u64, 0, 0, u64::from(flags) << 32];
-    let ptr = if flags == 0 { null() } else { opts.as_ptr() };
-    let fd = unsafe { bpf_map_create(kind, name.as_ptr(), 4, 4, n, ptr) };
-    return_if!(fd < 0, Err(std::io::Error::last_os_error()));
+    let mut raw = [0u8; 48];
+    raw[0..4].copy_from_slice(&kind.to_ne_bytes());
+    raw[4..8].copy_from_slice(&4u32.to_ne_bytes());
+    raw[8..12].copy_from_slice(&4u32.to_ne_bytes());
+    raw[12..16].copy_from_slice(&n.to_ne_bytes());
+    raw[16..20].copy_from_slice(&flags.to_ne_bytes());
+    let text = name.to_bytes();
+    let len = text.len().min(15);
+    raw[28..28 + len].copy_from_slice(&text[..len]);
+    let mut attr = core::array::from_fn::<u64, 6, _>(|idx| {
+        u64::from_ne_bytes(raw[idx * 8..(idx + 1) * 8].try_into().unwrap())
+    });
+    let fd =
+        unsafe { bpftime_runtime::sys!(SYS_BPF, 0, attr.as_mut_ptr(), size_of_val(&attr)) } as i32;
+    return_if!(fd < 0, Err(std::io::Error::from_raw_os_error(-fd)));
     Ok(KernelMap(unsafe { OwnedFd::from_raw_fd(fd) }, kind))
 }
 
 pub fn kernel_value(map: &KernelMap, key: u32) -> u32 {
     // Only single-value hash (1) and array (2) maps write exactly four bytes.
     assert!(matches!(map.1, 1 | 2));
-    let mut value = 0;
-    let rc = unsafe { bpf_map_lookup_elem(map.as_raw_fd(), &key, &mut value) };
+    let mut value = 0u32;
+    let mut attr = [
+        u64::from(map.as_raw_fd() as u32),
+        (&raw const key) as u64,
+        (&raw mut value) as u64,
+        0,
+    ];
+    let rc =
+        unsafe { bpftime_runtime::sys!(SYS_BPF, 1, attr.as_mut_ptr(), size_of_val(&attr)) } as i32;
     assert_eq!(rc, 0);
     value
 }

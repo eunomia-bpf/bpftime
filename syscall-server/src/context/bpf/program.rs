@@ -43,37 +43,40 @@ fn verify_program(kind: i32, code: &[u8]) -> Result<(), i32> {
     };
     let mode = unsafe { (*bpftime_config()).verifier_mode };
     return_if!(mode == 2, Ok(()));
-    type H = unsafe extern "C" fn(u32, usize, *mut i32) -> Name;
-    type M = unsafe extern "C" fn(i32, *mut [u32; 4]) -> bool;
-    type R = unsafe extern "C" fn(*const u8, usize);
-    unsafe extern "C" fn helper(g: u32, i: usize, id: *mut i32) -> Name {
-        let c = unsafe { &*bpftime_config() };
-        let ok = (g == 1 && c.enable_kernel_helper_group)
-            || (g == 2 && c.enable_shm_maps_helper_group)
-            || (g == 3 && c.enable_ufunc_helper_group);
-        let entry = some_or_return!(
-            ok.then(|| helper_entries(g).get(i)).flatten(),
-            core::ptr::null()
-        );
-        unsafe { id.write(entry.id as i32) };
+    type Hf = extern "C" fn(u32, usize, Option<&mut MaybeUninit<i32>>) -> Name;
+    type Mf = extern "C" fn(i32, Option<&mut MaybeUninit<[u32; 4]>>) -> bool;
+    type Rf = unsafe extern "C" fn(*const u8, usize);
+    extern "C" fn helper(grp: u32, idx: usize, out: Option<&mut MaybeUninit<i32>>) -> Name {
+        let cfg = unsafe { &*bpftime_config() };
+        let ok = (grp == 1 && cfg.enable_kernel_helper_group)
+            || (grp == 2 && cfg.enable_shm_maps_helper_group)
+            || (grp == 3 && cfg.enable_ufunc_helper_group);
+        let Some(entry) = ok.then(|| helper_entries(grp).get(idx)).flatten() else {
+            return core::ptr::null();
+        };
+        if let Some(slot) = out {
+            slot.write(entry.id as i32);
+        }
         entry.name
     }
-    unsafe extern "C" fn map(fd: i32, out: *mut [u32; 4]) -> bool {
-        let a = some_or_return!(handler_fields(fd, 1, |h| h.attr), false);
-        unsafe { out.write([a.ty as u32, a.key_size, a.value_size, a.max_ents]) };
+    extern "C" fn map(fd: i32, out: Option<&mut MaybeUninit<[u32; 4]>>) -> bool {
+        let md = some_or_return!(handler_fields(fd, 1, |hdl| hdl.attr), false);
+        if let Some(slot) = out {
+            slot.write([md.ty as u32, md.key_size, md.value_size, md.max_ents]);
+        }
         true
     }
-    unsafe extern "C" fn report(p: *const u8, n: usize) {
+    unsafe extern "C" fn report(ptr: *const u8, len: usize) {
         let lvl = 3 + i32::from(unsafe { (*bpftime_config()).verifier_mode } == 1);
-        log_output::message(lvl, unsafe { core::slice::from_raw_parts(p, n) });
+        log_output::message(lvl, unsafe { core::slice::from_raw_parts(ptr, len) });
     }
-    let p = provider(c"bpftime_verify_program");
-    let Some(f) = (unsafe { symbol!(p, (*const u64, usize, Name, H, M, R) -> bool) }) else {
+    let sym = provider(c"bpftime_verify_program");
+    let Some(fun) = (unsafe { symbol!(sym, (*const u64, usize, Name, Hf, Mf, Rf) -> bool) }) else {
         log_output::message(4, b"Verifier unavailable");
         return Err(-38);
     };
-    let (ptr, n) = (code.as_ptr().cast(), code.len() / 8);
-    let ok = unsafe { f(ptr, n, sec.as_ptr(), helper, map, report) };
+    let (ptr, cnt) = (code.as_ptr().cast(), code.len() / 8);
+    let ok = unsafe { fun(ptr, cnt, sec.as_ptr(), helper, map, report) };
     (ok || mode != 1).then_some(()).ok_or(-EINVAL)
 }
 // Match the complete program name. The regex storage stays on the stack;
@@ -232,11 +235,11 @@ pub(super) fn raw_trace(r: &RawTrace, host: impl FnOnce() -> i32) -> i32 {
 }
 pub(super) fn enter(cmd: i32, p: Ptr, n: usize, tid: u32) {
     // An active execution already has a tail-call cache on this thread.
-    let tls = helper_tls();
-    return_if!(tls.is_null() || !unsafe { (*tls).cache }.is_null());
+    let tls = some_or_return!(core::ptr::NonNull::new(helper_tls()));
+    return_if!(unsafe { !(*tls.as_ptr()).cache.is_null() });
     let enabled = |id| id <= 0 || id == tid as i32 || (tid == 0 && id == identity() as i32);
     // A notification worker runs on behalf of the blocked syscall thread.
-    let saved = unsafe { core::ptr::replace(&raw mut (*tls).caller, tid) };
+    let saved = unsafe { core::ptr::replace(&raw mut (*tls.as_ptr()).caller, tid) };
     for (prog, target) in entries() {
         let raw = target == SYS_ENTER;
         if !raw && !enabled_event_target(target).is_some_and(enabled) {
@@ -248,7 +251,7 @@ pub(super) fn enter(cmd: i32, p: Ptr, n: usize, tid: u32) {
         let len = if raw { 16 } else { 64 };
         let _ = unsafe { run_program(prog, &mut ctx.as_flattened_mut()[..len], 1, RUN_MODE) };
     }
-    unsafe { (*tls).caller = saved };
+    unsafe { (*tls.as_ptr()).caller = saved };
 }
 pub(super) fn link_attach(cmd: i32, l: &mut Link, mirror: bool, host: impl FnOnce() -> i32) -> i32 {
     // BPF_PROG_ATTACH reverses the first two fields of BPF_LINK_CREATE.

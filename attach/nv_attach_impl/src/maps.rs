@@ -7,11 +7,9 @@ use crate::mailbox;
 use bpftime_runtime::linux::{EEXIST, EINVAL, ENOENT, ENOMEM, EOPNOTSUPP as ENOTSUP};
 use bpftime_runtime::*;
 use std::slice::{from_raw_parts, from_raw_parts_mut};
-use std::sync::atomic::{fence, AtomicU64, AtomicU8, Ordering::*};
+use std::sync::atomic::{fence, AtomicU32, AtomicU64, AtomicU8, Ordering::*};
 
 pub(super) type Data = *mut u8;
-#[cfg(any(not(test), native))]
-pub(super) type Key = *const u8;
 
 const KERNEL: u32 = bpftime_runtime::GPU_KERNEL_SHARED_ARRAY_MAP as u32;
 const HASH: u32 = 1501;
@@ -126,6 +124,12 @@ fn check_create(id: i32, attr: &MapAttr) -> Result<(u32, usize, usize), i32> {
 pub(crate) struct GpuMaps;
 pub(crate) static BACKEND: GpuMaps = GpuMaps;
 
+pub(crate) fn atomic_write(slot: &[AtomicU8], src: Option<&[u8]>) {
+    for (pos, dst) in slot.iter().enumerate() {
+        dst.store(src.map_or(0, |buf| buf[pos]), Relaxed);
+    }
+}
+
 impl MapBackend for GpuMaps {
     fn create<'a>(&self, id: i32, attr: &MapAttr, alloc: &mut Alloc<'a>) -> i32 {
         let (kind, entries, size) = status!(check_create(id, attr));
@@ -220,13 +224,12 @@ impl MapBackend for GpuMaps {
             if !map.device() {
                 let slot = &tail[..len][off..off + map.stride];
                 if matches!(op, MapOp::Update(..) | MapOp::Delete) {
-                    for (pos, dst) in slot.iter().enumerate() {
-                        dst.store(src_val.map_or(0, |src| src[pos]), Relaxed);
-                    }
+                    atomic_write(slot, src_val);
                 }
                 return (fence(if write { Release } else { Acquire }), Ok(slot)).1;
             }
-            let (imported, total) = (bpftime_mode() == 1, map.stride * map.entries);
+            let imported = bpftime_mode() == 1;
+            let total = map.stride.checked_mul(map.entries).ok_or(EINV)?;
             let buf = unsafe { from_raw_parts_mut(scratch.as_ptr().cast_mut().cast(), map.stride) };
             match map.view(imported, |view| view.transfer(total, off, src_val, buf)) {
                 Some(true) => Ok(scratch),
@@ -254,22 +257,25 @@ pub fn release(map: &Map, retire: bool) {
 // Each thread owns an aligned (head, tail, dirty) header followed by entries; stop at the first
 // dirty or unaligned slot.
 fn drain(map: &Map, data: &[AtomicU8], mut emit: impl FnMut(&[u8])) {
-    return_if!(map.entries == 0);
+    let payload_max = some_or_return!(map.stride.checked_sub(8).filter(|_| map.entries != 0));
     let tbytes = some_or_return!(ring_thread_bytes(map.stride, map.entries));
     let base = data.as_ptr().cast_mut().cast::<u8>();
     fence(Acquire);
     for thread_idx in 0..map.threads {
-        let hdr = base.wrapping_add(thread_idx * tbytes);
-        let w = hdr.cast::<AtomicU64>();
-        if !w.is_aligned() || unsafe { hdr.add(16).cast::<u32>().read_unaligned() } != 0 {
+        let off = some_or_return!(thread_idx.checked_mul(tbytes));
+        return_if!(off.checked_add(tbytes).is_none_or(|end| end > data.len()));
+        let hdr = base.wrapping_add(off);
+        let words = hdr.cast::<AtomicU64>();
+        if !words.is_aligned() || unsafe { (&*hdr.add(16).cast::<AtomicU32>()).load(Acquire) } != 0
+        {
             break;
         }
-        let (head, tail) = unsafe { (&*w, &*w.add(1)) };
+        let (head, tail) = unsafe { (&*words, &*words.add(1)) };
         if head.load(Acquire) != tail.load(Acquire) {
             let slot = head.fetch_add(1, SeqCst) as usize % map.entries;
             let page = hdr.wrapping_add(HEADER + slot * map.stride);
             let len = unsafe { page.cast::<u64>().read_unaligned() };
-            if len <= (map.stride - 8) as u64 {
+            if len <= payload_max as u64 {
                 emit(unsafe { from_raw_parts(page.wrapping_add(8), len as usize) });
             }
         }

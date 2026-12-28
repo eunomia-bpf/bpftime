@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 #![allow(unsafe_code)]
 //! Program loading, execution, relocation and async eligibility.
-use super::{aot, aot::AotMap, audit, instruction_bytes, tail};
+use super::{aot, aot::AotMap, aot::EMPTY_AOT, audit, instruction_bytes, tail};
 use crate::{helper::adapters::words as instructions, helper::algorithms::map_fd, map::Key, *};
 use bpftime_vm::*;
 use core::ptr::null;
@@ -29,7 +29,7 @@ impl ProgState {
     pub fn reset(&mut self, aot: bool) {
         self.signal_ready.store(false, Release);
         if !aot {
-            aot::unload(self);
+            (self.aot_mask, self.aot_map) = (0, EMPTY_AOT);
         }
         (self.aot, self.async_bits) = (aot, 0);
         self.async_cache.store(0, Relaxed);
@@ -170,13 +170,15 @@ pub(crate) unsafe fn init_standalone(prog: &mut ProgState) -> Name {
 /// Executes native AOT/JIT code from SHM against `buf`; SHM code must be trusted and `buf` must match the program ABI.
 pub unsafe fn run_program(fd: i32, buf: &mut [u8], rep: u32, mode: u8) -> Result<(u64, u64), i32> {
     let handler = handler_fields(fd, 3, Handler::snapshot).ok_or(-sys::EBADF)?;
-    let (kind, insns) = (mode & 3, handler.insns().ok_or(-sys::EFAULT as i32)?);
-    let pair = || execution_tls().zip(unsafe { helper_tls().as_mut() });
-    let mut tls = (kind == 3).then(pair).flatten();
+    let (kind, code) = (mode & 3, handler.data());
+    let bad = handler.aux == 0 || instruction_bytes(code, handler.aux) != Some(handler.len);
+    return_if!(bad, Err(-sys::EFAULT as i32));
+    let pair = || execution_tls().zip(core::ptr::NonNull::new(helper_tls()));
+    let tls = (kind == 3).then(pair).flatten();
     return_if!(kind == 3 && tls.is_none(), Err(-sys::ENOSPC as i32));
     // The VM may relocate instructions. Never modify the shared handler.
-    let copy = attach::owner::local_bytes::<u8>(insns.len())?.as_ptr();
-    unsafe { core::ptr::copy_nonoverlapping(insns.as_ptr(), copy, insns.len()) };
+    let copy = attach::owner::local_bytes::<u8>(handler.len)?.as_ptr();
+    unsafe { sys::atomic_load_bytes(code, copy, handler.len) };
     let (mut prog, start): (ProgState, u64) = (unsafe { core::mem::zeroed() }, clock(1));
     (prog.owner, prog.name, prog.data) = ((&raw const prog).cast(), handler.name.as_ptr(), copy);
     (prog.count, prog.cuda, prog.rocm) = (handler.aux, mode & 4 != 0, mode & 8 != 0);
@@ -198,15 +200,15 @@ pub unsafe fn run_program(fd: i32, buf: &mut [u8], rep: u32, mode: u8) -> Result
         return_if!(rc < 0, Err(load_err));
         let ptr = [null_mut(), buf.as_mut_ptr().cast()][usize::from(!buf.is_empty())];
         let (mut rv, mut head, mut outer, mut prev, mut t0) = (0, null(), false, null_mut(), start);
-        if let Some((cpu, helpers)) = tls.as_mut() {
+        if let Some((cpu, helpers)) = tls {
             (outer, t0) = (cpu.enter(false), clock(1));
-            prev = core::mem::replace(&mut helpers.cache, &raw mut head);
+            prev = unsafe { (&raw mut (*helpers.as_ptr()).cache).replace(&raw mut head) };
         }
         let ok = (0..rep)
             .all(|_| unsafe { rs_exec(&prog, ptr, buf.len(), &mut rv, false, null()) } >= 0);
         let ns = clock(1).wrapping_sub(t0) / u64::from(rep.max(1));
         if let Some((cpu, helpers)) = tls {
-            helpers.cache = prev;
+            unsafe { (&raw mut (*helpers.as_ptr()).cache).write(prev) };
             unsafe { tail::drop_targets(head.cast()) };
             outer.then(|| cpu.leave());
         }
@@ -214,7 +216,7 @@ pub unsafe fn run_program(fd: i32, buf: &mut [u8], rep: u32, mode: u8) -> Result
         ok.then_some((rv, ns)).ok_or(exec_err)
     })();
     rs_prog_unload(&mut prog, true);
-    unsafe { sys::shm::munmap(copy, insns.len()) };
+    unsafe { sys::shm::munmap(copy, handler.len) };
     out
 }
 
@@ -224,7 +226,7 @@ pub fn rs_prog_unload(p: &mut ProgState, destroy: bool) -> i32 {
     p.loaded = false;
     return_if!(!destroy && !p.aot && !p.native.load(Acquire).is_null(), 0);
     p.set_native(None);
-    aot::unload(p);
+    (p.aot_mask, p.aot_map) = (0, EMPTY_AOT);
     if destroy {
         p.vm = None;
     } else if let Some(vm) = p.vm.as_deref_mut() {

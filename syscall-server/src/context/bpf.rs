@@ -132,10 +132,8 @@ macro_rules! map_fields {
     };
 }
 fn create(map: &mut Map, n: usize) -> i32 {
-    let make = |fd, name: &[u8; 16], attr| {
-        let len = name.iter().position(|&byte| byte == 0).unwrap_or(16);
-        create_map(fd, &name[..len], attr)
-    };
+    let make =
+        |fd, name: &[u8; 16], attr| create_map(fd, cstr(name).map_or(name, CStr::to_bytes), attr);
     let ty = map.ty;
     if kernel() {
         (map.ty == GPU_KERNEL_SHARED_ARRAY_MAP).then(|| map.ty = ARRAY_MAP);

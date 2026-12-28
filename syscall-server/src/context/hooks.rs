@@ -8,6 +8,8 @@ use core::ptr::copy_nonoverlapping;
 use core::sync::atomic::AtomicPtr;
 
 const TRACEFS_STAT: [i64; 15] = [0x74726163, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+pub(super) const NEXT: Ptr = (-1isize) as Ptr;
+pub(super) const MAP_FAILED: Ptr = NEXT;
 
 // POSIX dlsym returns a nullable code address. Only the caller knows the
 // symbol's ABI, so conversion still requires an unsafe context at the call.
@@ -432,10 +434,12 @@ mod rootless {
         arm(false)
     }
     /// # Safety
-    /// `resident`, when non-null, must be writable as an `i32`.
+    /// `resident`, when non-null, must be writable as an `i32` (marked resident before arming).
     #[no_mangle]
-    unsafe extern "C" fn bpftime_syscall_server_main(_: Name, resident: *mut i32) {
-        (!resident.is_null()).then(|| unsafe { *resident = 1 });
+    extern "C" fn bpftime_syscall_server_main(_: Name, resident: Option<&mut MaybeUninit<i32>>) {
+        if let Some(slot) = resident {
+            slot.write(1);
+        }
         arm(true)
     }
     bpftime_attach_common::preload_main!(dlsym, before = constructor());

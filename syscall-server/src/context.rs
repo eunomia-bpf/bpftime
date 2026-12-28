@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#![cfg_attr(not(test), deny(unsafe_code))]
 //! One context per process. Handler results use the kernel convention until
 //! the caller selects a POSIX entry point or the raw notification interface.
 use super::*;
@@ -23,10 +24,8 @@ mod perf;
 
 use hooks::{copy_attr, opt_cstr, pthread_self, Call, PerfAttr};
 
-const NEXT: Ptr = (-1isize) as Ptr;
 const EFAULT: i32 = 14;
 const ENOSYS: i32 = 38;
-const MAP_FAILED: Ptr = (-1isize) as Ptr;
 // init_once uses 0 for idle, -pid for setup, 1 for disabled and 2 for ready.
 static STATE: AtomicU32 = AtomicU32::new(0);
 static KERNEL: AtomicBool = AtomicBool::new(false);
@@ -90,7 +89,7 @@ fn active() -> bool {
 }
 
 #[cfg(all(test, native_tests))]
-use hooks::{fopen, mmap, munmap};
+use hooks::{fopen, mmap, munmap, MAP_FAILED, NEXT};
 #[cfg(all(test, native_tests))]
 #[allow(unsafe_code)]
 pub(crate) mod tests;
