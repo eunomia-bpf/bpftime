@@ -120,7 +120,7 @@ fn mappings() {
         unmap(consumer, page);
         unmap(producer, 3 * page);
         release(rb);
-        let sw = check(probe_event(-1, 0, core::ptr::null(), 0, 1, 0));
+        let sw = check(probe_event(-1, 0, b"", 0, 1, 0));
         let perf = map(sw, 2 * page, 3, 0);
         assert!(perf > 0);
         unmap(perf, 2 * page);
@@ -301,10 +301,9 @@ fn backing_paths() {
             drop(file);
             let h = bpftime_handler(fd, 4).cast::<Handler>().as_ref().unwrap();
             assert_eq!((h.id, h.value), (getpid(), 16));
-            assert_eq!(
-                CStr::from_ptr(bpftime_handler_name(fd)).to_bytes(),
-                real.as_bytes()
-            );
+            assert!(handler_fields(fd, 0, |slot| slot.label_cstr().to_bytes()
+                == real.as_bytes())
+            .unwrap());
             release(fd);
         }
         let name = format!("/tmp/bpftime-map-{}", getpid());
@@ -349,10 +348,9 @@ fn backing_paths() {
             assert_eq!(raw(prctl, 38, 1, 0, 0, 0, 0), 0);
             assert_eq!(raw(prctl, 22, 2, prog.as_ptr() as i64, 0, 0, 0), 0);
             let id = check(uprobe(&path, -1));
-            assert_eq!(
-                CStr::from_ptr(bpftime_handler_name(id)).to_bytes(),
-                name.as_bytes()
-            );
+            assert!(handler_fields(id, 0, |slot| slot.label_cstr().to_bytes()
+                == name.as_bytes())
+            .unwrap());
             release(id);
         }
         for bad in [c"/etc/hostname", c"/proc/999999/map_files/1-2"] {

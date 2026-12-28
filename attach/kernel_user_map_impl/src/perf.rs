@@ -99,21 +99,27 @@ pub(super) fn new(slot: u32, attr: MapAttr) -> Perf {
     }
 }
 pub(super) const PAYLOAD: i32 = 448;
-pub(super) fn publish(m: &Perf, size: usize, copy: impl FnOnce(*mut u8)) -> Result<(), i32> {
+pub(super) fn publish(map: &Perf, data: &[u8]) -> Result<(), i32> {
+    let size = data.len();
     return_if!(size > PAYLOAD as usize, Err(-7));
-    return_if!(m.ring_id <= 0, Err(-EPERM));
+    return_if!(map.ring_id <= 0, Err(-EPERM));
     let make = || {
-        let fd = open(m.ring_id)?;
+        let fd = open(map.ring_id)?;
         let rb = unsafe { user_ring_buffer__new(fd.as_raw(), null_mut()) };
         return_if!(!rb.is_null(), Ok(rb));
-        Err(-Some(errno()).filter(|&e| e != 0).unwrap_or(ENOMEM))
+        Err(-Some(errno()).filter(|&err| err != 0).unwrap_or(ENOMEM))
     };
-    let rb = ring(&RINGS, m.id, make, |p| unsafe { user_ring_buffer__free(p) })?;
+    let rb = ring(&RINGS, map.id, make, |ptr| unsafe {
+        user_ring_buffer__free(ptr)
+    })?;
     let dst = unsafe { user_ring_buffer__reserve(rb, (size + 8) as u32) };
     return_if!(dst.is_null(), Err(-errno()));
     unsafe { dst.cast::<u64>().write_unaligned(size as u64) };
     if size != 0 {
-        copy(dst.wrapping_add(8));
+        unsafe {
+            dst.wrapping_add(8)
+                .copy_from_nonoverlapping(data.as_ptr(), size)
+        };
     }
     unsafe { user_ring_buffer__submit(rb, dst) };
     Ok(())

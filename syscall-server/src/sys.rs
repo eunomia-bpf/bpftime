@@ -59,7 +59,7 @@ pub(super) fn posix(rc: i32) -> i32 {
     -1
 }
 pub(super) fn emit_log(level: i32, bytes: &[u8]) {
-    unsafe { log_emit(level, bytes) }
+    log_emit(level, bytes)
 }
 // The compiled logger probes stdout before accepting the configured sink.
 // Only references within the preload library bind here. The host keeps its

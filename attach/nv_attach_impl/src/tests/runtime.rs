@@ -41,28 +41,27 @@ fn reports_only_unpatched_probe_kernels() {
 }
 
 #[cfg(all(test, native))]
-#[allow(unsafe_code)]
 #[test]
 fn backend_can_register_again_after_teardown() {
-    unsafe {
-        let _lock = crate::native::SHM.lock().unwrap();
-        static OTHER: crate::DeviceHooks = crate::DeviceHooks { ..crate::HOOKS };
-        assert!(crate::register());
-        assert!(!bpftime_runtime::install_device_hooks(&OTHER));
-        for _ in 0..2 {
-            let raw = bpftime_attach_ctx_create();
-            assert!(!raw.is_null());
-            let ctx = crate::OnDrop(move || {
-                close_context(raw);
-            });
-            assert_eq!(crate::bpftime_cuda_factory(raw), 0);
-            assert!(ACTIVE
-                .lock()
-                .unwrap()
-                .as_ref()
-                .is_some_and(|b| b.read().unwrap().is_some()));
-            drop(ctx);
-            assert!(ACTIVE.lock().unwrap().is_none());
-        }
+    struct OtherBackend;
+    impl bpftime_runtime::MapBackend for OtherBackend {}
+    static OTHER: OtherBackend = OtherBackend;
+    let _lock = crate::native::SHM.lock().unwrap();
+    assert!(crate::register());
+    assert!(!bpftime_runtime::register_map_backend(true, &OTHER));
+    for _ in 0..2 {
+        let raw = bpftime_attach_ctx_create();
+        assert!(!raw.is_null());
+        let ctx = crate::OnDrop(move || {
+            close_context(raw);
+        });
+        assert_eq!(crate::bpftime_cuda_factory(raw), 0);
+        assert!(ACTIVE
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|backend| backend.read().unwrap().is_some()));
+        drop(ctx);
+        assert!(ACTIVE.lock().unwrap().is_none());
     }
 }

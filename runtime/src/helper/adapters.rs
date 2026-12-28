@@ -278,8 +278,8 @@ vm_helper!(pub bpf_perf_event_output(_, m, _, d, sz) => {
     let slab = some_or_return!(unsafe { map_slab(fd) }, u64::MAX);
     #[cfg(target_os = "linux")]
     if slab.plan.ty == 1004 {
-        let hooks = some_or_return!(kernel(), u64::MAX);
-        return result(unsafe { (hooks.output)(slab.data().cast(), data, size) } as i32);
+        let payload = if size == 0 { &[] } else { unsafe { core::slice::from_raw_parts(data, size) } };
+        return result(shared_perf_event_output(fd, payload));
     }
     let slots = some_or_return!(slab.descriptors(map::dispatch::PERF_EVENT_ARRAY), u64::MAX);
     let event = some_or_return!(slots.get(bpftime_get_perf_output_cpu() as usize), u64::MAX).load(Acquire);

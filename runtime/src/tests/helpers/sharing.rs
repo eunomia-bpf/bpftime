@@ -89,7 +89,7 @@ fixture!(
 
 fixture!(shared, reused_descriptor_and_abandoned_install, || unsafe {
     let slots = segment::table();
-    let open = || probe_event(7, 1, core::ptr::null(), 1, 2, 0);
+    let open = || probe_event(7, 1, &[], 1, 2, 0);
     assert_eq!(open(), 7);
     let old = fd_ticket(7);
     let bindings = [(7, old); 3];
@@ -228,10 +228,10 @@ mod linux {
         for _ in 0..2 {
             assert!(bpftime_agent_pid(getpid(), true));
         }
-        assert!(pid_slots(false)
-            .unwrap()
-            .iter()
-            .any(|slot| slot.load(Acquire) == getpid()));
+        assert!(with_pid_slots(false, |slots| {
+            slots.iter().any(|slot| slot.load(Acquire) == getpid())
+        })
+        .unwrap());
         assert!(bpftime_agent_pid(getpid(), false));
     });
 

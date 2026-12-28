@@ -7,7 +7,7 @@ use crate::maps::{Data, Key};
 use crate::{device::Handle, mailbox::Mailbox, maps::Info, Addr, OnDrop, Str};
 use bpftime_attach_common::elf as host;
 use bpftime_attach_common::linux::{dlsym, DlHandle};
-use bpftime_runtime::{install_device_hooks, log_emit, return_if, tls, DeviceHooks, MapOps};
+use bpftime_runtime::{log_emit, register_map_backend, return_if, tls};
 use std::cell::Cell;
 use std::ffi::{c_char, c_void, CStr, CString, OsStr};
 use std::{mem::size_of_val, os::unix::ffi::OsStrExt, path::PathBuf, ptr::null_mut, sync::Once};
@@ -85,7 +85,7 @@ extern "C" {
     pub fn cudaFreeHost(host: *mut Mailbox) -> i32;
     pub fn cudaHostGetDevicePointer(out: &mut usize, base: Addr, flags: u32) -> i32;
     pub fn cudaHostRegister(ptr: Addr, bytes: usize, flags: u32) -> i32;
-    fn cudaHostUnregister(base: Addr) -> i32;
+    pub fn cudaHostUnregister(base: Addr) -> i32;
     pub fn cuPointerGetAttribute(out: Addr, attr: i32, ptr: u64) -> i32;
     fn nvPTXCompilerCreate(out: &mut usize, len: usize, ptx: Str) -> i32;
     fn nvPTXCompilerDestroy(handle: &mut usize) -> i32;
@@ -130,8 +130,8 @@ pub(crate) fn output<T: Default>(query: impl FnOnce(&mut T) -> i32) -> Option<T>
 fn handle(call: impl FnOnce(&mut usize) -> i32) -> Option<usize> {
     output(call).filter(|&h| h != 0)
 }
-pub(crate) fn log(level: i32, s: &str) {
-    unsafe { log_emit(level, s.as_bytes()) }
+pub(crate) fn log(level: i32, text: &str) {
+    log_emit(level, text.as_bytes());
 }
 pub(crate) fn temp() -> Option<PathBuf> {
     let mut template = *b"/tmp/bpftime-fatbin-work.XXXXXX\0";
@@ -333,11 +333,6 @@ pub(crate) fn run_pass(id: usize, src: &str, k: &str, w: &[u64]) -> Result<Optio
     }
 }
 
-// Quiesce the watcher and drop CUDA views before unmapping the shared-memory region.
-unsafe fn before_unmap(base: *mut u8) {
-    crate::mailbox::quiesce(|| _ = unsafe { cudaHostUnregister(base.cast()) });
-}
-
 // Map-only static consumers link with -u bpftime_nv_init to pull this slot.
 // Ordinary unit tests link without the CUDA driver.
 #[cfg(any(not(test), native))]
@@ -353,21 +348,5 @@ static REGISTER: extern "C" fn() = {
 };
 
 pub fn register() -> bool {
-    // SAFETY: the static callbacks pair map and mailbox creation with their own teardown.
-    unsafe { install_device_hooks(&HOOKS) }
+    register_map_backend(true, &crate::maps::BACKEND)
 }
-pub(crate) static HOOKS: DeviceHooks = DeviceHooks {
-    maps: MapOps {
-        alloc: None,
-        free: None,
-        lookup: Some(crate::maps::lookup),
-        update: Some(crate::maps::update),
-        delete: Some(crate::maps::delete),
-        next: Some(crate::maps::next_key),
-    },
-    create: crate::maps::create,
-    destroy: crate::maps::destroy,
-    threads: crate::maps::thread_count,
-    before_unmap,
-    types: &[8, 9],
-};

@@ -20,6 +20,11 @@ pub fn path<'a>(buf: &'a mut [u8; 265], name: &[u8]) -> Result<&'a CStr, i32> {
         .for_each(|(d, b)| *d = *b);
     CStr::from_bytes_until_nul(buf).map_err(|_| crate::INVALID)
 }
+pub fn shm_status(name: &[u8]) -> i32 {
+    let fd = crate::sys::shm::segment(status!(path(&mut [0; 265], name)), false, true);
+    return_if!(fd < 0, fd);
+    crate::sys::shm::close(fd)
+}
 
 pub fn rules(spec: &[u8]) -> impl Iterator<Item = AsyncRule> + '_ {
     spec.split(|&b| b == b',')

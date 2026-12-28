@@ -44,22 +44,24 @@ fn mapped_external_kernel_lookup_returns_region_pointer() {
         bytes: 4096,
         registered: OnceLock::new(),
     };
-    let mut scratch = [0xAAu8; 8];
-    let ptr = view.access(&mut scratch, 1, Op::Lookup).unwrap();
-    unsafe {
-        assert!(
-            ptr == (base + 8) as Data
-                && ptr != scratch.as_mut_ptr()
-                && std::slice::from_raw_parts(ptr, 8) == [11, 12, 13, 14, 15, 16, 17, 18]
-        );
-        let next = [9u8; 8];
-        assert_eq!(
-            view.access(&mut scratch, 1, Op::Update(&next, 0)).unwrap(),
-            ptr
-        );
-        assert_eq!(std::slice::from_raw_parts(ptr, 8), next);
-        assert_eq!(view.access(&mut scratch, 1, Op::Delete).unwrap(), ptr);
-        assert_eq!(std::slice::from_raw_parts(ptr, 8), [0u8; 8]);
+    let scratch = [const { AtomicU8::new(0xAA) }; 8];
+    let read = |slice: &[AtomicU8]| {
+        slice
+            .iter()
+            .map(|byte| byte.load(Relaxed))
+            .collect::<Vec<_>>()
+    };
+    let entry = view.access(&scratch, 1, MapOp::Lookup).unwrap();
+    assert_eq!(entry.as_ptr() as usize, base + 8);
+    assert_ne!(entry.as_ptr(), scratch.as_ptr());
+    assert_eq!(read(entry), [11, 12, 13, 14, 15, 16, 17, 18]);
+    let next = [9u8; 8];
+    for (op, want) in [
+        (MapOp::Update(Some(&next), 0), next),
+        (MapOp::Delete, [0; 8]),
+    ] {
+        let got = view.access(&scratch, 1, op).unwrap();
+        assert_eq!((got.as_ptr(), read(got)), (entry.as_ptr(), want.to_vec()));
     }
-    assert_eq!(scratch, [0xAAu8; 8]);
+    assert_eq!(read(&scratch), [0xAA; 8]);
 }

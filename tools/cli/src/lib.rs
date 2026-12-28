@@ -80,11 +80,13 @@ pub fn parse_int(v: &OsStr) -> std::result::Result<i32, String> {
 }
 
 pub fn shm_path() -> std::result::Result<PathBuf, &'static str> {
-    let raw = ffi::shm_name();
-    let n = OsStr::from_bytes(raw.strip_prefix(b"/").unwrap_or(&raw));
-    let p = Path::new(n);
-    return_if!(p.file_name() != Some(n), Err("trace: invalid SHM name"));
-    Ok(Path::new("/dev/shm").join(n))
+    with_shm_name(|raw| {
+        let name = OsStr::from_bytes(raw.strip_prefix(b"/").unwrap_or(raw));
+        let valid = Path::new(name).file_name() == Some(name);
+        valid
+            .then(|| Path::new("/dev/shm").join(name))
+            .ok_or("trace: invalid SHM name")
+    })
 }
 
 pub fn open_shm(create: bool) -> Result<()> {
@@ -96,12 +98,12 @@ pub fn open_shm(create: bool) -> Result<()> {
 }
 
 pub(crate) fn publish(plan: &shm_json::Plan) -> Result<()> {
-    use shm_json::Definition::{Event, Link};
+    use shm_json::Definition::{Event, Link, Map, Program};
     #[cfg(feature = "verifier")]
     let maps = {
         let mut rows = Vec::new();
         for (&fd, d) in plan {
-            if let shm_json::Definition::Map(_, a) = d {
+            if let Map(_, a) = d {
                 rows.push([fd as u32, a.ty as u32, a.key_size, a.value_size, a.max_ents]);
             }
         }
@@ -113,11 +115,17 @@ pub(crate) fn publish(plan: &shm_json::Plan) -> Result<()> {
     let link = |(_, d): &(_, &shm_json::Definition)| matches!(d, Link(..));
     let (a, b) = (plan.iter().filter(|r| !link(r)), plan.iter().filter(link));
     let ord = a.chain(b);
-    for (i, (&fd, def)) in ord.clone().enumerate() {
-        let rc = ffi::publish_raw(fd, def);
+    for (idx, (&fd, def)) in ord.clone().enumerate() {
+        let rc = match def {
+            Map(name, attr) => create_map(fd, name.as_bytes(), *attr),
+            Program(name, ty, code) => publish_program(fd, code, name.as_bytes(), *ty, &[]),
+            Event(ty, id, nm, val, aux, _) => probe_event(fd, *id, nm.as_bytes(), *val, *ty, *aux),
+            Link(prog, tgt) if *prog >= 3 && *tgt >= 3 => attach_link(fd, *tgt, *prog, None, 0),
+            Link(..) => -22,
+        };
         if rc != fd {
             // Undo only earlier publications from this import batch.
-            ord.take(i).for_each(|(&id, _)| bpftime_unpublish(id));
+            ord.take(idx).for_each(|(&id, _)| bpftime_unpublish(id));
             return Err(io::Error::from_raw_os_error(-rc).into());
         }
         if let Event(.., en) = def {
@@ -199,12 +207,12 @@ fn tool_cmd(p: &str, args: &[impl AsRef<OsStr>]) -> Result<i32> {
         }
         ("remove", []) => {
             let Some(fd) = fd else {
-                ffi::shm_ctl(-1);
+                bpftime_remove_global_shm();
                 return Ok(0);
             };
             open_shm(false)?;
-            let up = |p| ffi::kill_pid(p, 0) == 0 || host_errno() != 3;
-            let busy = ffi::shm_pids(true).into_iter().flatten().any(up);
+            let up = |pid| ffi::kill_pid(pid, 0) == 0 || host_errno() != 3;
+            let busy = with_pid_slots(true, |slots| live_pids(slots).any(up)).unwrap_or(false);
             ensure!(!busy, "loader running");
             ensure!(is_program(fd), "{fd} is not a program id");
             bpftime_close(fd);
@@ -224,7 +232,16 @@ fn tool_cmd(p: &str, args: &[impl AsRef<OsStr>]) -> Result<i32> {
             let mut buf = std::fs::read(path).map_err(|_| "Unable to open data in file")?;
             open_shm(false)?;
             ensure!(id < bpftime_capacity() as i32, "Invalid id {id} not exist");
-            let (val, ns) = ffi::exec(id, &mut buf, n, mode)?;
+            let dev = u8::from(cfg!(feature = "cuda")) * 4 + u8::from(cfg!(feature = "rocm")) * 8;
+            let flags = u8::from(mode == "JIT") + 2 * u8::from(mode == "AOT") + dev;
+            let (val, ns) =
+                ffi::run_prog(id, &mut buf, n as u32, flags).map_err(|rc| match rc {
+                    -9 => format!("Invalid id {id} not a bpf program"),
+                    -14 => "bad insns".into(),
+                    -2 => "AOT instructions not found".into(),
+                    INVALID => format!("Failed to load eBPF program in {mode} mode"),
+                    _ => "Failed to execute eBPF program".into(),
+                })?;
             println!("Time taken: {ns} ns\nReturn value: {val}");
             Ok(0)
         }
@@ -275,7 +292,7 @@ mod tests {
         impl Drop for Session {
             fn drop(&mut self) {
                 ffi::shm_ctl(-2);
-                ffi::shm_ctl(-1);
+                bpftime_remove_global_shm();
             }
         }
         ffi::shm_ctl(4);

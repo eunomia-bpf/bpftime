@@ -14,7 +14,9 @@ fn detach_one(pid: i32, agent: &Path, ctx: &str) -> i32 {
 pub(crate) fn detach(agent: &Path) -> i32 {
     return_if!(bpftimetool::open_shm(false).is_err(), 0);
     #[cfg(target_os = "linux")]
-    match bpftimetool::ffi::shm_pids(false) {
+    match bpftime_runtime::with_pid_slots(false, |slots| {
+        bpftime_runtime::live_pids(slots).collect::<Vec<_>>()
+    }) {
         None => 1,
         Some(xs) if xs.is_empty() => {
             log!(LOG_INFO, "No attached process found.");

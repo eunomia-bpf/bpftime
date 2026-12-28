@@ -3,12 +3,12 @@
 //! Never carry a context, stream, or mapped fd across processes; the slab
 //! stores only export handles, slots, and generations.
 use crate::ffi::*;
-use crate::maps::{Data, Map, Op, PER_THREAD};
+use crate::maps::{Data, Map, PER_THREAD};
 use crate::{gdr::Mapping, ptx, OnDrop};
 use bpftime_attach_common::linux::{getpagesize, MappedRegion};
-use bpftime_runtime::{host_errno, return_if, some_or_return};
+use bpftime_runtime::{host_errno, return_if, some_or_return, MapOp, MapResult};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::sync::atomic::{fence, AtomicUsize, Ordering::*};
+use std::sync::atomic::{fence, AtomicU8, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Mutex, OnceLock};
 
 // Exported CUDA IPC handle bytes shared through the map slab.
@@ -99,8 +99,10 @@ impl View {
         if self.base == 0 {
             self.ctx = 0;
             let pref = preferred_device();
-            let n = output(cuDeviceGetCount).unwrap_or(0).max(1);
-            let devs = pref.into_iter().chain((0..n).filter(|&i| Some(i) != pref));
+            let count = output(cuDeviceGetCount).unwrap_or(0).max(1);
+            let devs = pref
+                .into_iter()
+                .chain((0..count).filter(|&idx| Some(idx) != pref));
             for (dev, ctx) in devs.filter_map(primary) {
                 if let Some(p) = (unsafe { cuCtxSetCurrent(ctx) } == 0).then(open).flatten() {
                     (self.base, self.ctx, self.retained) = (p, ctx, dev + 1);
@@ -191,33 +193,34 @@ impl KernelView {
     }
 
     // Read or mutate one external kernel-map entry via mmap when mapped, or via bpf() syscalls.
-    pub(crate) fn access(&self, data: &mut [u8], index: u32, op: Op<'_>) -> Result<Data, i32> {
-        let size = data.len();
+    pub(crate) fn access<'a>(&self, dst: &'a [AtomicU8], idx: u32, op: MapOp<'_>) -> MapResult<'a> {
+        let size = dst.len();
         if let Some(region) = &self.region {
-            let ptr = region.as_ptr().wrapping_add(index as usize * size);
+            let ptr = region.as_ptr().wrapping_add(idx as usize * size);
             let slot = unsafe { std::slice::from_raw_parts_mut(ptr, size) };
             match op {
-                Op::Update(src, _) => slot.copy_from_slice(src),
-                Op::Delete => slot.fill(0),
+                MapOp::Update(Some(src), _) => slot.copy_from_slice(&src[..size]),
+                MapOp::Delete => slot.fill(0),
                 _ => (),
             }
-            return Ok(ptr);
+            return Ok(unsafe { std::slice::from_raw_parts(ptr.cast(), size) });
         }
         #[cfg(all(test, not(native)))]
         {
-            let _ = (index, op);
+            let _ = (idx, op);
             Err(-95)
         }
         #[cfg(any(not(test), native))]
         {
-            let (fd, dst) = (self.fd.as_raw_fd(), data.as_mut_ptr());
+            use MapOp::*;
+            let (fd, out) = (self.fd.as_raw_fd(), dst.as_ptr().cast_mut().cast());
             let rc = match op {
-                Op::Lookup => unsafe { bpf_map_lookup_elem(fd, &index, dst) },
-                Op::Update(s, f) => unsafe { bpf_map_update_elem(fd, &index, s.as_ptr(), f) },
-                Op::Delete => unsafe { bpf_map_delete_elem(fd, &index) },
-                Op::Next(_) => return Err(-22),
+                Lookup => unsafe { bpf_map_lookup_elem(fd, &idx, out) },
+                Update(Some(src), fl) => unsafe { bpf_map_update_elem(fd, &idx, src.as_ptr(), fl) },
+                Delete => unsafe { bpf_map_delete_elem(fd, &idx) },
+                _ => return Err(-22),
             };
-            (rc >= 0).then_some(dst).ok_or(rc)
+            (rc >= 0).then_some(dst).ok_or(i64::from(rc))
         }
     }
 }
@@ -352,7 +355,7 @@ pub(crate) fn map_context() {
         *ctx = dev0()
             .and_then(|d| output(|o| cuCtxCreate_v2(o, 0, d)))
             .unwrap_or(0);
-    } else if output(cuCtxGetCurrent).is_some_and(|c| c != *ctx) {
+    } else if output(cuCtxGetCurrent).is_some_and(|cur| cur != *ctx) {
         unsafe { cuCtxPushCurrent_v2(*ctx) };
     }
 }
