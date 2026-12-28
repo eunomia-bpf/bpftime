@@ -87,6 +87,29 @@ fixture!(
     }
 );
 
+fixture!(shared, perf_link_close_preserves_target, || unsafe {
+    let code = [0xb7u64, 0x95];
+    let add_prog =
+        |fd, name: &CStr| bpftime_progs_create(fd, code.as_ptr().cast(), 2, name.as_ptr(), 2);
+    assert_eq!((add_prog(4, c"close"), add_prog(7, c"sibling")), (4, 7));
+    assert_eq!(bpftime_uprobe_create(5, -1, c"".as_ptr(), 0, false, 0), 5);
+    assert_eq!(
+        (
+            attach_link(6, 5, 4, Some(0), 0),
+            attach_link(8, 5, 7, Some(0), 0)
+        ),
+        (6, 8)
+    );
+    bpftime_close(6);
+    assert!(is_perf_event(5) && is_program(4) && has_handler(8, 2));
+    assert_eq!(attach_link(6, 5, 4, Some(0), 0), 6);
+    bpftime_close(4);
+    assert!(!has_handler(6, 2) && is_perf_event(5) && has_handler(8, 2) && is_program(7));
+    bpftime_close(5);
+    assert!(!is_perf_event(5) && !has_handler(8, 2) && is_program(7));
+    bpftime_close(7);
+});
+
 fixture!(shared, reused_descriptor_and_abandoned_install, || unsafe {
     let slots = segment::table();
     let open = || probe_event(7, 1, &[], 1, 2, 0);
@@ -346,51 +369,44 @@ fixture!(shared, fork_excludes_writers, || unsafe {
 });
 
 fixture!(shared, signal_backend_helper_admission, || {
+    const HELPERS: [(u32, &CStr, Helper); 4] = [
+        (183, c"a", get_func_ip),
+        (184, c"b", get_attach_cookie),
+        (186, c"c", get_current_pid_tgid),
+        (205, c"d", get_func_ip),
+    ];
     struct SignalBackend;
     impl Attach for SignalBackend {
         fn flags(&self) -> u8 {
             ATTACH_SIGNAL
         }
         fn helpers(&self) -> &'static [(u32, &'static CStr, Helper)] {
-            &[
-                (183, c"a", get_func_ip),
-                (184, c"b", get_attach_cookie),
-                (186, c"c", get_current_pid_tgid),
-                (205, c"d", get_func_ip),
-            ]
+            &HELPERS
         }
     }
     static BACKEND: SignalBackend = SignalBackend;
     let ctx = create_context();
     assert_eq!(register_attach(ctx, &[42], &BACKEND), 0);
-    for (id, f) in [
-        (183, get_func_ip as Ptr),
-        (184, get_attach_cookie as Ptr),
-        (186, get_current_pid_tgid as Ptr),
-        (205, get_func_ip as Ptr),
-    ] {
+    for (id, _, func) in HELPERS {
         let mut code = [u64::from(id) << 32 | 0x85, 0x95];
         let mut p: ProgState = unsafe { core::mem::zeroed() };
         (p.name, p.data, p.count) = (c"test".as_ptr(), code.as_mut_ptr().cast(), code.len());
-        let name = p.name;
+        let (name, ptr) = (p.name, func as Ptr);
         unsafe {
             rs_prog_init(&mut p, (*config_ptr()).vm_name.as_ptr());
             assert_eq!(register_helper(&mut p, id, name, trace_printk as Ptr), 0);
             assert_eq!(rs_load(&mut p, false, null_mut()), 0);
             assert_eq!(rs_load(&mut p, true, null_mut()), -ENOTSUP as i32);
             // A replacement invalidates the previous load before readmission.
-            assert_eq!(register_helper(&mut p, id, name, f), 0);
+            assert_eq!(register_helper(&mut p, id, name, ptr), 0);
             assert_eq!(rs_load(&mut p, true, null_mut()), INVALID);
             rs_prog_unload(&mut p, true);
         }
-        assert!(signal_safe(id, f));
-        assert!(!signal_safe(id, trace_printk as _));
+        assert!(signal_safe(id, ptr) && !signal_safe(id, trace_printk as _));
     }
-    assert!(!signal_safe(183, get_attach_cookie as _));
-    assert!(signal_safe(173, get_func_ip as _));
+    assert!(!signal_safe(183, get_attach_cookie as _) && signal_safe(173, get_func_ip as _));
     assert_eq!(close_context(ctx), 0);
-    assert!(!signal_safe(183, get_func_ip as _));
-    assert!(!signal_safe(205, get_func_ip as _));
+    assert!(!signal_safe(183, get_func_ip as _) && !signal_safe(205, get_func_ip as _));
 });
 
 fixture!(isolated, concurrent_registration, || unsafe {

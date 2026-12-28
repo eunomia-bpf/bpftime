@@ -35,6 +35,16 @@ INVALID_PROGRAM = {
 }
 
 
+def expect_run(cli, env, args, status=0, need=(), absent=(), cwd=None):
+    result = run(cli, env, *args, cwd=cwd)
+    assert result.returncode == status, (args, result.returncode, result.stdout)
+    for snippet in need:
+        assert snippet in result.stdout, (args, snippet, result.stdout)
+    for snippet in absent:
+        assert snippet not in result.stdout, (args, snippet, result.stdout)
+    return result
+
+
 def check_json_round_trip(cli, env, data, shm_path):
     # Program fd 7 already exists. Load the target before linking, but put the
     # link at a lower fd so the exported JSON has a forward reference.
@@ -54,12 +64,10 @@ def check_json_round_trip(cli, env, data, shm_path):
         },
     }
     for fd, record in records.items():
-        result = run(cli, env, "load", fd, json.dumps(record))
-        assert result.returncode == 0, (fd, result.stdout)
+        expect_run(cli, env, ("load", fd, json.dumps(record)))
 
     def export_and_check(path):
-        result = run(cli, env, "export", str(path))
-        assert result.returncode == 0, result.stdout
+        expect_run(cli, env, ("export", str(path)))
         state = json.loads(path.read_text())
         assert set(state) == {"7", *records}, sorted(state)
         for fd, record in records.items():
@@ -75,30 +83,25 @@ def check_json_round_trip(cli, env, data, shm_path):
 
     original = data.with_name("original.json")
     export_and_check(original)
-    result = run(cli, env, "remove")
-    assert result.returncode == 0 and not shm_path.exists(), result.stdout
-    result = run(cli, env, "import", str(original))
-    assert result.returncode == 0, result.stdout
+    expect_run(cli, env, ("remove",))
+    assert not shm_path.exists(), shm_path
+    expect_run(cli, env, ("import", str(original)))
     export_and_check(data.with_name("restored.json"))
 
     # The restored program is executable, not just present in the export. No
     # probe is attached; run the same in-memory counter as the argument tests.
-    result = run(cli, env, "run", "7", str(data), "repeat", "3")
-    assert result.returncode == 0, result.stdout
-    assert "Return value: 3\n" in result.stdout, result.stdout
+    expect_run(cli, env, ("run", "7", str(data), "repeat", "3"), need=("Return value: 3\n",))
 
-    # remove --prog drops the program, its link and the perf event the link
-    # attaches to; the map and the segment stay.
+    # remove --prog drops the program and its link. The independently
+    # imported map and perf event remain until explicit session cleanup.
     for value in ("8", "99"):
-        result = run(cli, env, "remove", "--prog", value)
-        assert result.returncode == 1, result.stdout
-        assert "is not a program id" in result.stdout, result.stdout
-    result = run(cli, env, "remove", "--prog", "7")
-    assert result.returncode == 0 and shm_path.exists(), result.stdout
+        expect_run(cli, env, ("remove", "--prog", value), 1, need=("is not a program id",))
+    expect_run(cli, env, ("remove", "--prog", "7"))
+    assert shm_path.exists(), shm_path
     remaining = data.with_name("after-remove.json")
-    result = run(cli, env, "export", str(remaining))
-    assert result.returncode == 0, result.stdout
-    assert set(json.loads(remaining.read_text())) == {"8"}, remaining.read_text()
+    expect_run(cli, env, ("export", str(remaining)))
+    state = json.loads(remaining.read_text())
+    assert set(state) == {"8", "9"} and state["9"] == records["9"], state
 
 
 def main():
@@ -114,8 +117,7 @@ def main():
         data = Path(directory) / "input.bin"
         data.write_bytes(struct.pack("<I", 0))
         try:
-            result = run(cli, env, "load", "7", json.dumps(PROGRAM))
-            assert result.returncode == 0, result.stdout
+            expect_run(cli, env, ("load", "7", json.dumps(PROGRAM)))
 
             for args, status, message in (
                 (("run", "7", "input", "--repeat=2", "--help"), 0, "Usage: run "),
@@ -127,27 +129,26 @@ def main():
                 (("run", "7", "-x"), 1, "Error: Unknown argument: -x"),
                 (("run", "7", "--", "--help"), 1, "Error: Unknown argument: --"),
             ):
-                result = run(cli, env, *args)
-                assert result.returncode == status, (args, result.stdout)
+                result = expect_run(cli, env, args, status)
                 assert result.stdout.startswith(message), (args, result.stdout)
 
             for value in ("0", "-0", "-1", "typo", "", " ", "\t", "+", "-",
                           "2x", "3 ", "2147483648",
                           "99999999999999999999999999999",
                           "-99999999999999999999999999999"):
-                result = run(cli, env, "run", "7", str(data), "repeat", value)
                 # Require a normal diagnostic exit, never a signal/crash.
-                assert result.returncode == 1, (value, result.returncode, result.stdout)
-                assert "invalid repeat" in result.stdout, (value, result.stdout)
-                assert "Time taken:" not in result.stdout, result.stdout
+                expect_run(
+                    cli, env, ("run", "7", str(data), "repeat", value), 1,
+                    need=("invalid repeat",), absent=("Time taken:",),
+                )
 
             for options in (("repeat",), ("type",), ("--repeat",), ("--type",),
                             ("repeat", "2", "type"), ("repeat", "type", "JIT"),
                             ("--repeat", "--type", "JIT")):
-                result = run(cli, env, "run", "7", str(data), *options)
-                assert result.returncode == 1, (options, result.returncode, result.stdout)
-                assert "Usage:" in result.stdout, result.stdout
-                assert "Time taken:" not in result.stdout, result.stdout
+                expect_run(
+                    cli, env, ("run", "7", str(data), *options), 1,
+                    need=("Usage:",), absent=("Time taken:",),
+                )
 
             # Duplicate options (including legacy/canonical aliases) and
             # unknown arguments are rejected uniformly.
@@ -157,61 +158,44 @@ def main():
                             ("unknown", "3"), ("--unknown", "3"),
                             ("repeat", "3", "unknown", "JIT"),
                             ("type", "INVALID")):
-                result = run(cli, env, "run", "7", str(data), *options)
-                assert result.returncode == 1, (options, result.returncode, result.stdout)
-                assert "Error:" in result.stdout, result.stdout
+                expect_run(cli, env, ("run", "7", str(data), *options), 1, need=("Error:",))
 
-            for options, count in (((), 1), (("repeat", "1"), 1),
-                                   (("repeat", "3"), 3),
-                                   (("repeat", "+3"), 3),
-                                   (("repeat", " 3"), 3),
-                                   (("repeat", "003"), 3),
-                                   (("type", "JIT"), 1),
-                                   (("type", "JIT", "repeat", "3"), 3),
-                                   (("--repeat", "3", "--type", "JIT"), 3),
-                                   (("--repeat=3", "type", "JIT"), 3),
-                                   (("type", "JIT", "--repeat=3"), 3),
-                                   (("repeat", "3", "type", "JIT"), 3)):
-                result = run(cli, env, "run", "7", str(data), *options)
-                assert result.returncode == 0, (options, result.returncode, result.stdout)
-                assert f"Repeat N: {count} with run type JIT" in result.stdout, result.stdout
-                assert f"Return value: {count}\n" in result.stdout, result.stdout
-                assert "Time taken:" in result.stdout, result.stdout
+            for options, count in (
+                ((), 1), (("repeat", "1"), 1), (("repeat", "3"), 3), (("repeat", "+3"), 3),
+                (("repeat", " 3"), 3), (("repeat", "003"), 3), (("type", "JIT"), 1),
+                (("type", "JIT", "repeat", "3"), 3), (("--repeat", "3", "--type", "JIT"), 3),
+                (("--repeat=3", "type", "JIT"), 3), (("type", "JIT", "--repeat=3"), 3),
+                (("repeat", "3", "type", "JIT"), 3),
+            ):
+                expect_run(
+                    cli, env, ("run", "7", str(data), *options),
+                    need=(f"Repeat N: {count} with run type JIT", f"Return value: {count}\n", "Time taken:"),
+                )
             for name in ("type", "repeat"):
                 named_data = Path(directory) / name
                 named_data.write_bytes(struct.pack("<I", 0))
                 for prefix in ((), ("--repeat=3",), ("--repeat", "3")):
-                    result = run(cli, env, "run", *prefix, "7", name, cwd=directory)
                     count = 3 if prefix else 1
-                    assert result.returncode == 0, result.stdout
-                    assert f"Return value: {count}\n" in result.stdout, result.stdout
-                result = run(cli, env, "run", "7", "--repeat=3", name, cwd=directory)
-                assert result.returncode == 0 and "Return value: 3\n" in result.stdout, result.stdout
+                    expect_run(cli, env, ("run", *prefix, "7", name), need=(f"Return value: {count}\n",), cwd=directory)
+                expect_run(cli, env, ("run", "7", "--repeat=3", name), need=("Return value: 3\n",), cwd=directory)
             # A directory opens successfully with ifstream on Linux but
             # tellg() returns -1; reject it instead of crashing on resize.
-            result = run(cli, env, "run", "7", directory)
-            assert result.returncode == 1, (result.returncode, result.stdout)
-            assert "is a directory" in result.stdout, result.stdout
-            assert "Time taken:" not in result.stdout, result.stdout
-            result = run(cli, env, "run", "7", str(data), "repeat", "3", "type", "INTERPRET")
-            assert result.returncode == 0 and "Return value: 3\n" in result.stdout, result.stdout
-            result = run(cli, env, "run", "7", str(data), "type", "AOT")
-            assert result.returncode == 1 and "AOT instructions not found" in result.stdout, result.stdout
+            expect_run(cli, env, ("run", "7", directory), 1, need=("is a directory",), absent=("Time taken:",))
+            expect_run(cli, env, ("run", "7", str(data), "repeat", "3", "type", "INTERPRET"), need=("Return value: 3\n",))
+            expect_run(cli, env, ("run", "7", str(data), "type", "AOT"), 1, need=("AOT instructions not found",))
             check_json_round_trip(cli, env, data, shm_path)
 
             # An invalid opcode must fail load/exec instead of exiting 0
             # with a bogus "Return value:".
-            result = run(cli, env, "load", "10", json.dumps(INVALID_PROGRAM))
-            assert result.returncode == 0, result.stdout
+            expect_run(cli, env, ("load", "10", json.dumps(INVALID_PROGRAM)))
             for run_type in ("INTERPRET", "JIT"):
-                result = run(cli, env, "run", "10", str(data), "type", run_type)
-                assert result.returncode == 1, (run_type, result.returncode, result.stdout)
-                assert "Return value:" not in result.stdout, result.stdout
-                assert "Time taken:" not in result.stdout, result.stdout
+                expect_run(
+                    cli, env, ("run", "10", str(data), "type", run_type), 1,
+                    absent=("Return value:", "Time taken:"),
+                )
 
         finally:
-            result = run(cli, env, "remove")
-            assert result.returncode == 0, result.stdout
+            expect_run(cli, env, ("remove",))
             assert not shm_path.exists(), f"leaked {shm_path}"
     print("PASS: bpftimetool run validation, execution and JSON graph round-trip")
 
