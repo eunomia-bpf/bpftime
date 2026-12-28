@@ -158,7 +158,7 @@ mod linux {
         };
         write(&std::format!("Groups:{}\n\n", " 12345".repeat(1024)), 40000);
         env::set_var("BPFTIME_HOST_PROCFS", &root);
-        defaults();
+        defaults(false);
         let first = (40001u64 << 32) | 40002;
         assert_eq!(identity(), first);
         write("", 50000);

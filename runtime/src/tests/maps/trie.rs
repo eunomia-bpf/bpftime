@@ -6,7 +6,7 @@ fn ip(bits: u32, bytes: [u8; 4]) -> [u32; 2] {
 }
 fn count() -> u64 {
     let slab = unsafe { map_slab(FD) }.unwrap();
-    let trie = unsafe { segment::Trie::at(&slab) }.unwrap();
+    let trie = segment::Trie::at(&slab).unwrap();
     trie.n_entries.load(Relaxed)
 }
 

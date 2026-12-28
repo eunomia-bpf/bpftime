@@ -316,51 +316,46 @@ fn perf_event_admission() {
 }
 #[test]
 fn split_sample_preserves_slack_and_wraps_the_raw_size() {
-    let mut data = [0u8; 32];
+    let data = [const { core::sync::atomic::AtomicU8::new(0) }; 32];
     let (head, tail) = (AtomicU64::new(24), AtomicU64::new(24));
     let buf = [1, 2, 3, 4];
-    let base = data.as_mut_ptr();
     let ring = PerfRing {
         head: &head,
         tail: &tail,
-        base,
+        base: sys::ShmSlice(&data),
         capacity: 32,
     };
-    let append = || unsafe { ring.append(perf::sample, buf.as_ptr(), 4) };
+    let append = || ring.append(perf::sample_bytes, &buf);
     assert_eq!(append(), 0);
     assert_eq!(append(), -sys::ENOSPC as i32);
     assert_eq!(head.load(Relaxed), 40);
-    assert_eq!(data[24..28], perf::PERF_RECORD_SAMPLE.to_ne_bytes());
-    assert_eq!(data[..4], 4u32.to_ne_bytes());
-    assert_eq!(data[4..8], buf);
+    let snapshot: [u8; 32] = core::array::from_fn(|idx| data[idx].load(Relaxed));
+    assert_eq!(snapshot[24..28], perf::PERF_RECORD_SAMPLE.to_ne_bytes());
+    assert_eq!(snapshot[..4], 4u32.to_ne_bytes());
+    assert_eq!(snapshot[4..8], buf);
 
     // A full ring keeps both the pending loss and the new drop.
     let lost = AtomicU64::new(1);
-    let rc = unsafe { ring.output(&lost, buf.as_ptr(), 4) };
+    let rc = ring.output(&lost, &buf);
     assert_eq!((rc, lost.into_inner(), head.load(Relaxed)), (0, 2, 40));
 }
 
 #[test]
 fn missing_storage_fails_before_access() {
-    use core::ptr::null_mut;
     unsafe {
         assert!(!update_pid(&[], 1, true));
         assert_eq!(handler_manager::next_live(&[], 0), -1);
-        assert!(hash::lookup(
-            sys::View::from_region(null_mut(), 0, 0),
-            &1,
-            null_mut(),
-            false
-        )
-        .is_null());
+        assert!(
+            sys::View::<hash::Map>::from_region(core::ptr::NonNull::dangling(), 0, 0).is_none()
+        );
         let empty = Slab::default();
         let empty = sys::View::<Slab>::from_region(
-            (&raw const empty).cast_mut().cast(),
+            core::ptr::NonNull::from(&empty).cast(),
             size_of::<Slab>(),
             0,
         )
         .unwrap_or_else(|| unreachable!());
-        let rc = empty.queue(&mut 1u8, 5, 0);
+        let rc = empty.queue(Some(sys::Input::Local(&[1])), None, 5, 0);
         assert_eq!(rc, Err(-sys::EINVAL));
         assert!(map::with_slab(-1, |_| ()).is_none());
         let err = if option_env!("BPFTIME_CHECK_READ") == Some("0") {
@@ -741,8 +736,8 @@ fn aot_host() {
     drop(host_owned);
 
     // Inspect the AOT ELF published by syscall-server for `fd`.
-    let hdr_ptr = shm::segment::mapped().unwrap().slot(fd);
-    let hdr = unsafe { &mut *hdr_ptr };
+    let hdr_cell = shm::segment::mapped().unwrap().slot(fd).unwrap();
+    let hdr = unsafe { &mut *hdr_cell.get() };
     let elf_ptr = object_slice(hdr).expect("aot object").ptr();
     assert!(hdr.aot_len > 64 && !elf_ptr.is_null());
     assert_eq!(

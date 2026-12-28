@@ -111,19 +111,16 @@ fn probe_abi_and_symbols(dir: &Path, is_linux: bool) {
     for &(t, s) in &specs[..if is_linux { 9 } else { 5 }] {
         for tok in s.split_whitespace() {
             let (n, e) = tok.split_once('=').unwrap_or((tok, tok));
-            let sys = t == "sys";
-            let k = if sys {
-                format!("SYS_{}", n.to_ascii_uppercase())
+            let (key, expr) = if t == "sys" {
+                (
+                    format!("SYS_{}", n.to_ascii_uppercase()),
+                    format!("SYS_{n}"),
+                )
             } else {
-                n.into()
-            };
-            let expr = if sys {
-                format!("SYS_{n}")
-            } else {
-                e.replace('~', " ")
+                (n.into(), e.replace('~', " "))
             };
             let _ = write!(c, "(uint64_t)({expr}),");
-            items.push((k, if sys { "i64" } else { t }));
+            items.push((key, if t == "sys" { "i64" } else { t }));
         }
     }
     for f in "st_dev st_ino st_nlink st_mode st_uid st_size".split(' ') {
@@ -138,12 +135,8 @@ fn probe_abi_and_symbols(dir: &Path, is_linux: bool) {
     let word = |i| to_u64(raw[base + i * 8..base + i * 8 + 8].try_into().unwrap());
     let mut rs = String::from("pub type Mutex = [u64; MUTEX_WORDS];\npub type MutexAttr = [u64; MUTEXATTR_WORDS];\npub type StatBuf = [u64; STAT_WORDS];\n");
     for (i, (n, t)) in items.iter().enumerate() {
-        let (v, s) = (word(i), usize::from(t.starts_with('i')));
-        let _ = writeln!(
-            rs,
-            "pub const {n}: {t} = {};",
-            [v as i128, v as i64 as i128][s]
-        );
+        let val = [word(i) as i128, word(i) as i64 as i128][usize::from(t.starts_with('i'))];
+        let _ = writeln!(rs, "pub const {n}: {t} = {val};");
     }
     let _ = write!(rs, "pub const STAT_FIELDS: [(usize, usize); 6] = [");
     for i in 0..6 {

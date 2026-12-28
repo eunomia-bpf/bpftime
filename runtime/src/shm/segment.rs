@@ -1,15 +1,90 @@
 // SPDX-License-Identifier: MIT
 //! Segment-relative addresses only. Publish magic after every fixed field is ready.
-use super::lock::ShmLock;
 pub(crate) use super::lpm_trie::Trie;
+use super::{lock::ShmLock, session};
 use crate::map::Data;
-pub(crate) use crate::sys::shm::{close_session, mapped, table, Mapped};
-pub use crate::sys::shm::{created, state_mapping};
-use crate::sys::{align_up, ShmSlice, View, EINVAL};
+pub use crate::sys::shm::{contains as bounds, state_mapping};
+use crate::sys::{align_up, shm, ShmSlice, View, EINVAL};
 use crate::{AsyncRing, AsyncSlot, Handler, LogRing, MapPlan, PerfData, RuntimeConfig};
 use core::cell::UnsafeCell;
 use core::sync::atomic::{Ordering::*, *};
 pub(crate) type Pids = [AtomicI32; 1024];
+pub(crate) type Mapped = shm::Region<Header, Handler, AsyncRing>;
+pub(super) static SESSION: shm::LiveSlot<Header, Handler, AsyncRing> = shm::LiveSlot::new();
+#[inline(always)]
+pub(crate) fn mapped() -> Option<&'static Mapped> {
+    SESSION.get()
+}
+/// Requires quiescence, including all borrows, leases and concurrent startup.
+#[allow(unsafe_code)]
+pub unsafe fn close_session() {
+    unsafe { SESSION.close() };
+}
+pub fn created() -> bool {
+    mapped().is_some_and(|seg| seg.created)
+}
+pub(crate) fn table() -> super::handler_manager::Slots<'static> {
+    mapped().map_or(&[], |seg| seg.table)
+}
+#[allow(unsafe_code)]
+fn create_async_ring(seg: &mut Mapped) -> Option<()> {
+    let ok = unsafe { seg.lock.init() } && seg.vcpus().iter().all(|lk| unsafe { lk.init() });
+    return_if!(!ok, None);
+    let arena_len = (seg.arena.len() & !7) as u64;
+    seg.word(seg.arena.start)?.store(arena_len, Release);
+    let (cpus, cfg) = (seg.cpus, seg.config());
+    let qsz = cfg.async_tail_call_queue_size;
+    let stack = cfg.async_tail_call_stack_size;
+    let raw = cfg.async_tail_call_rules.map(|ch| ch as u8);
+    let spec = raw.split(|&byte| byte == 0).next().unwrap_or_default();
+    let mut rules = session::rules(spec).peekable();
+    return_if!(rules.peek().is_none(), Some(()));
+    let cnt = 1usize << qsz.clamp(16, 512).ilog2();
+    let off = seg.allocate(AsyncRing::size(cnt, stack as usize), 8)?;
+    let (hdr, slots) = unsafe { seg.init_queue::<AsyncSlot>(off, cnt)? };
+    hdr.init((cpus, cnt as u32, stack), rules);
+    return_if!(!slots.iter().all(|slot| unsafe { slot.lock.init() }), None);
+    seg.ring.store(off, Relaxed);
+    Some(())
+}
+fn valid_queue(view: &View<AsyncRing>) -> bool {
+    let cap = view.capacity;
+    let need = AsyncRing::size(cap as usize, view.max_stack_bytes as usize);
+    cap.is_power_of_two() && cap <= 512 && view.mask == cap - 1 && need <= view.len()
+}
+#[allow(unsafe_code)]
+pub(super) fn open_mapped(mode: i32, name: &[u8], cfg: RuntimeConfig) -> Result<Mapped, i32> {
+    let mut buf = [0; 265];
+    let path = session::path(&mut buf, name)?;
+    let bytes = (cfg.shm_memory_size as usize) << 20;
+    let (mut region, created) = shm::open(path, mode, bytes, size_of::<Header>() + 8)?;
+    let (len, page) = (region.len, crate::sys::os::getpagesize() as usize);
+    let build = || {
+        // Header is zero-valid on creation; openers validate magic before trusting layout.
+        let hdr = match unsafe { region.header::<Header>(created) } {
+            Ok(hdr) => {
+                let cnt = (cfg.max_fd_count + 1) & !1;
+                let cpus = crate::bpftime_possible_cpus() as u32;
+                (hdr.count, hdr.first, hdr.size) = (cnt.into(), layout(cnt), len);
+                (hdr.config, hdr.page, hdr.cpus) = (UnsafeCell::new(cfg), page, cpus);
+                &*hdr
+            }
+            Err(hdr) => hdr,
+        };
+        return_if!(!created && hdr.magic.load(Acquire) != MAGIC, None);
+        let (cnt, first) = (hdr.count.load(Acquire), hdr.first);
+        let bad = hdr.size != len || hdr.page != page || hdr.cpus > 1024 || cnt > 1048576;
+        let bad_tbl = cnt & 1 != 0 || first != layout(cnt) || first > len - 8;
+        return_if!(bad || bad_tbl, None);
+        let mut seg = unsafe { Mapped::new(region, created, cnt, first) };
+        return_if!(seg.created && create_async_ring(&mut seg).is_none(), None);
+        let ok = unsafe { seg.attach_queue(seg.ring.load(Acquire), valid_queue) };
+        return_if!(!ok, None);
+        seg.created.then(|| seg.magic.store(MAGIC, Release));
+        Some(seg)
+    };
+    shm::or_unlink(path, created, build())
+}
 record! { Slab {
     refs: AtomicU32, seed: u32, state: AtomicU64, offset: usize, locks: usize, plan: MapPlan,
 }, Default }
@@ -22,26 +97,24 @@ impl Slab {
         (self.offset >= hdr && self.plan.bytes <= len.checked_sub(self.offset)?).then_some(())
     }
 }
+#[allow(unsafe_code)]
 impl Mapped {
     #[inline(always)]
-    #[allow(unsafe_code)]
-    pub(crate) unsafe fn entry(&self, fd: i32) -> Option<(&Handler, View<'_, Slab>)> {
-        let h = self.handler(fd, 1)?;
-        Some((h, unsafe { self.slab(h)? }))
+    pub(crate) fn entry(&self, fd: i32) -> Option<(&Handler, View<'_, Slab>)> {
+        self.handler(fd, 1)
+            .and_then(|ent| Some((ent, self.slab(ent)?)))
     }
     /// The caller keeps the map live or holds its exclusive teardown claim.
     #[inline(always)]
-    #[allow(unsafe_code)]
-    pub(crate) unsafe fn slab(&self, h: &Handler) -> Option<View<'_, Slab>> {
-        let base = self.payload::<Slab>(h.offset, h.len)?;
+    pub(crate) fn slab(&self, ent: &Handler) -> Option<View<'_, Slab>> {
+        let base = self.payload::<u8>(ent.offset, ent.len)?;
         // Retain the allocation pointer. A pointer derived from &Slab cannot
         // address the aligned locks and payload that follow the header.
-        let m = unsafe { View::<Slab>::from_region(base.cast(), h.len, 0)? };
-        m.valid(h.len).map(|()| m)
+        unsafe { View::<Slab>::from_region(base, ent.len, 0) }
+            .filter(|view| view.valid(ent.len).is_some())
     }
     // Each span includes its length word. Merge free neighbours before splitting.
     // Publish the tail before setting the busy bit so owner death leaves a chain.
-    #[allow(unsafe_code)]
     pub fn allocate(&self, bytes: usize, align: usize) -> Option<usize> {
         let size = self.arena.end;
         return_if!(!align.is_power_of_two() || align > size || bytes == 0, None);
@@ -69,38 +142,33 @@ impl Mapped {
             self.word(off - 8)?.store(start as u64, Relaxed);
             drop(guard);
             // The busy span is private until publication. Fault in its pages unlocked.
-            unsafe { self.offset(off).write_bytes(0, bytes) };
+            self.arena_slice(off, bytes)?.clear();
             return Some(off);
         }
         None
     }
 }
+#[allow(unsafe_code)]
 impl<'a> View<'a, Slab> {
     pub(crate) fn writer(&self) -> Result<super::lock::ShmLockGuard<'_>, i64> {
         Ok(self.locks().first().ok_or(-EINVAL)?.acquire()?)
-    }
-    pub(crate) fn retain(&self) {
-        self.refs.fetch_add(1, AcqRel);
     }
     #[inline(always)]
     pub(crate) fn data(&self) -> Data {
         self.offset(self.offset)
     }
-    #[allow(unsafe_code)]
     pub(crate) fn locks(&self) -> &'a [ShmLock] {
         // Reserve initializes exactly this many aligned locks after the header.
         unsafe { self.slice(size_of::<Slab>(), self.locks) }.unwrap_or_default()
     }
-    #[allow(unsafe_code)]
     pub(crate) fn bytes(&self) -> ShmSlice<'a> {
         // The published slab extent includes the plan's entire data region.
         unsafe { ShmSlice::new(self.data(), self.plan.bytes) }
     }
     /// The caller selects T from the backend that initialized this payload.
-    #[allow(unsafe_code)]
     #[inline(always)]
     pub(crate) unsafe fn payload<T>(&self) -> Option<View<'a, T>> {
-        unsafe { View::from_region(self.data(), self.plan.bytes, 0) }
+        unsafe { View::from_region(core::ptr::NonNull::new(self.data())?, self.plan.bytes, 0) }
     }
 }
 // The table geometry alone cannot detect incompatible out-of-line payloads.
@@ -120,9 +188,9 @@ pub(crate) const MAGIC: u64 = {
         L::new::<AsyncSlot>(),
     ];
     let mut tag = 0x42504654494d4508_u64;
-    while let [l, tail @ ..] = rest {
-        tag = (tag ^ l.size() as u64).wrapping_mul(0x100000001b3);
-        tag = (tag ^ l.align() as u64).wrapping_mul(0x100000001b3);
+    while let [lay, tail @ ..] = rest {
+        tag = (tag ^ lay.size() as u64).wrapping_mul(0x100000001b3);
+        tag = (tag ^ lay.align() as u64).wrapping_mul(0x100000001b3);
         rest = tail;
     }
     tag
@@ -135,13 +203,8 @@ record! { Header {
     page: usize, vcpu: [ShmLock;1024], names: [Spill;32], count: AtomicUsize, ring: AtomicUsize,
 } }
 record! { Spill { state: AtomicU32, name: UnsafeCell<[core::ffi::c_char;2048]> } }
-pub fn bounds(addr: u64, n: u64) -> bool {
-    let (p, len) = some_or_return!(state_mapping(), false);
-    let off = addr.wrapping_sub(p as u64);
-    off <= len as u64 && n <= len as u64 - off
-}
-pub(crate) fn layout(n: usize) -> usize {
-    size_of::<Header>() + n * (size_of::<AtomicU64>() + size_of::<Handler>())
+pub(crate) fn layout(count: usize) -> usize {
+    size_of::<Header>() + count * (size_of::<AtomicU64>() + size_of::<Handler>())
 }
 impl Header {
     #[allow(unsafe_code)]
@@ -155,55 +218,34 @@ impl Header {
 }
 #[cfg(test)]
 pub fn allocate(bytes: usize, align: usize) -> Option<*mut u8> {
-    let m = mapped()?;
-    Some(m.offset(m.allocate(bytes, align)?))
+    let seg = mapped()?;
+    Some(seg.offset(seg.allocate(bytes, align)?))
 }
-pub fn deallocate(p: *mut u8) {
-    let Some(h) = mapped() else { return };
-    let off = p.addr().wrapping_sub(h.offset(0).addr());
-    return_if!(off < h.arena.start + 16 || off >= h.arena.end);
-    let _guard = some_or_return!(h.lock.acquire_with_retries(255).ok());
-    let owner = some_or_return!(h.word(off - 8)).load(Relaxed) as usize;
-    _ = h
-        .word(owner)
-        .map(|w| w.store(w.load(Acquire) & !1, Release));
-}
-// Prefer vacant slots. Only a locked slot marked executing by a dead
-// collector may be reclaimed on the second pass. Queued work stays live.
-pub fn claim(hint: &core::cell::Cell<u32>) -> Option<(i32, i32)> {
-    let s = crate::sys::shm::ring()?;
-    (hint.get() == 0).then(|| hint.set(s.prod_seed.fetch_add(1, Relaxed).wrapping_add(1)));
-    let start = hint.replace(hint.get().wrapping_add(1));
-    super::ring::scan(start as usize, s.capacity as usize).find_map(|(idx, reclaim)| {
-        let idx = idx as u32;
-        let (lock, ready, executing) = s.flags(idx)?;
-        let available = || ready.load(Acquire) == 0 || reclaim && executing.load(Relaxed) != 0;
-        let guard = available().then(|| lock.take_if(available)).flatten()?;
-        if ready.load(Acquire) != 0 {
-            executing.store(0, Relaxed);
-            ready.store(0, Release);
-            s.dead_skipped.fetch_add(1, Relaxed);
-        }
-        core::mem::forget(guard);
-        Some((idx as i32, s.real_ncpu.wrapping_add(idx) as i32))
-    })
+pub fn deallocate(ptr: *mut u8) {
+    let Some(hdr) = mapped() else { return };
+    let off = ptr.addr().wrapping_sub(hdr.offset(0).addr());
+    return_if!(off < hdr.arena.start + 16 || off >= hdr.arena.end);
+    let _guard = some_or_return!(hdr.lock.acquire_with_retries(255).ok());
+    let owner = some_or_return!(hdr.word(off - 8)).load(Relaxed) as usize;
+    let word = some_or_return!(hdr.word(owner));
+    word.store(word.load(Acquire) & !1, Release);
 }
 #[test]
 fn slab_rejects_corrupt_lock_count_without_overflow() {
     let base = size_of::<Slab>().next_multiple_of(8);
-    let mut s = Slab {
+    let mut slab = Slab {
         offset: base,
         ..Default::default()
     };
-    assert!(s.valid(base).is_some() && s.valid(base - 1).is_none());
+    assert!(slab.valid(base).is_some() && slab.valid(base - 1).is_none());
     for locks in [super::hash::STRIPES + 1, usize::MAX] {
-        s.locks = locks;
-        assert!(s.valid(usize::MAX).is_none());
+        slab.locks = locks;
+        assert!(slab.valid(usize::MAX).is_none());
     }
-    s.locks = 1;
-    assert!(s.valid(base + size_of::<ShmLock>()).is_none());
-    (s.offset, s.plan.bytes) = ((base + size_of::<ShmLock>()).next_multiple_of(8), 16);
-    assert!(s.valid(s.offset + 15).is_none() && s.valid(s.offset + 16).is_some());
-    s.offset += 1;
-    assert!(s.valid(s.offset + 16).is_none());
+    slab.locks = 1;
+    assert!(slab.valid(base + size_of::<ShmLock>()).is_none());
+    (slab.offset, slab.plan.bytes) = ((base + size_of::<ShmLock>()).next_multiple_of(8), 16);
+    assert!(slab.valid(slab.offset + 15).is_none() && slab.valid(slab.offset + 16).is_some());
+    slab.offset += 1;
+    assert!(slab.valid(slab.offset + 16).is_none());
 }

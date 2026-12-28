@@ -1,17 +1,9 @@
 //! Raw storage views and transfers. Shared updates preserve atomic widths.
-use crate::map::{Data, Key};
-use core::ptr;
 use core::sync::atomic::{Ordering::*, *};
 
-pub fn fail(err: &mut i32, code: i64) -> Data {
+pub fn fail(err: &mut i32, code: i64) -> *mut u8 {
     *err = code as i32;
-    ptr::null_mut()
-}
-/// A null four-byte key restarts iteration at the first entry.
-#[inline(always)]
-pub unsafe fn read_key(key: Key) -> u32 {
-    return_if!(key.is_null(), u32::MAX);
-    unsafe { key.cast::<u32>().read_unaligned() }
+    Default::default()
 }
 /// The caller establishes the live extent once. Preserve the same atomic
 /// widths for reads, writes and comparisons, including unaligned tails.
@@ -19,11 +11,11 @@ pub unsafe fn read_key(key: Key) -> u32 {
 pub(crate) struct ShmSlice<'a>(pub &'a [AtomicU8]);
 impl<'a> ShmSlice<'a> {
     #[inline(always)]
-    pub unsafe fn new(p: Key, len: usize) -> Self {
-        Self(unsafe { core::slice::from_raw_parts(p.cast(), len) })
+    pub unsafe fn new(ptr: *const u8, len: usize) -> Self {
+        Self(unsafe { core::slice::from_raw_parts(ptr.cast(), len) })
     }
     #[inline(always)]
-    pub fn ptr(self) -> Data {
+    pub fn ptr(self) -> *mut u8 {
         self.0.as_ptr().cast_mut().cast()
     }
     #[inline(always)]
@@ -34,15 +26,15 @@ impl<'a> ShmSlice<'a> {
         Input::Shared(self.0)
     }
     pub fn store(self, src: &[u8]) {
-        unsafe { atomic_store_bytes(self.ptr(), src.as_ptr(), self.0.len().min(src.len())) }
+        store_bytes(self.0, Some(src));
     }
     pub fn copy(self, src: Input) {
-        for (d, w) in self.0.chunks(8).zip(src.blocks::<8>()) {
-            Self(d).store(&w);
+        for (dst, word) in self.0.chunks(8).zip(src.blocks::<8>()) {
+            Self(dst).store(&word);
         }
     }
     pub fn clear(self) {
-        unsafe { atomic_store_bytes(self.ptr(), ptr::null(), self.0.len()) }
+        store_bytes(self.0, None);
     }
 }
 // A caller's key may be unaligned or a live map value. Only shared storage
@@ -54,11 +46,11 @@ pub(crate) enum Input<'a> {
 }
 impl<'a> Input<'a> {
     #[inline(always)]
-    pub unsafe fn new(p: Key, len: usize) -> Self {
-        if crate::shm::segment::bounds(p as u64, len as u64) {
-            unsafe { ShmSlice::new(p, len) }.input()
+    pub unsafe fn new(ptr: *const u8, len: usize) -> Self {
+        if super::shm::contains(ptr as u64, len as u64) {
+            unsafe { ShmSlice::new(ptr, len) }.input()
         } else {
-            Self::Local(unsafe { core::slice::from_raw_parts(p, len) })
+            Self::Local(unsafe { core::slice::from_raw_parts(ptr, len) })
         }
     }
     pub fn len(self) -> usize {
@@ -71,30 +63,16 @@ impl<'a> Input<'a> {
     pub fn read(self, off: usize, dst: &mut [u8]) {
         return_if!(off.saturating_add(dst.len()) > self.len());
         match self {
-            Self::Local(s) => dst.copy_from_slice(&s[off..off + dst.len()]),
-            Self::Shared(s) => unsafe {
-                atomic_load_bytes(s.as_ptr().add(off).cast(), dst.as_mut_ptr(), dst.len())
-            },
+            Self::Local(slice) => dst.copy_from_slice(&slice[off..off + dst.len()]),
+            Self::Shared(slice) => load_bytes(&slice[off..off + dst.len()], dst),
         }
     }
     #[inline(always)]
     pub fn word(self) -> [u8; 8] {
         // Preserve one load for aligned short keys, including the IPv4 trie.
-        match self {
-            Self::Local(s) if s.len() == 4 => {
-                (u32::from_le_bytes(s.try_into().unwrap_or_default()) as u64).to_le_bytes()
-            }
-            Self::Local(s) if s.len() == 8 => s.try_into().unwrap_or_default(),
-            Self::Shared(s) if s.len() == 4 && s.as_ptr().cast::<u32>().is_aligned() => {
-                let n = unsafe { AtomicU32::from_ptr(s.as_ptr().cast_mut().cast()) }.load(Relaxed);
-                (n.to_le() as u64).to_le_bytes()
-            }
-            Self::Shared(s) if s.len() == 8 && s.as_ptr().cast::<u64>().is_aligned() => {
-                let n = unsafe { AtomicU64::from_ptr(s.as_ptr().cast_mut().cast()) };
-                n.load(Relaxed).to_ne_bytes()
-            }
-            _ => self.blocks().next().unwrap_or_default(),
-        }
+        let mut out = [0u8; 8];
+        self.read(0, &mut out[..self.len().min(8)]);
+        out
     }
     pub fn blocks<const N: usize>(self) -> impl Iterator<Item = [u8; N]> + Clone + 'a {
         (0..self.len()).step_by(N).map(move |off| {
@@ -113,53 +91,61 @@ impl<'a> Input<'a> {
 // Slot reuse requires matching atomic widths, even for comparisons. Local
 // pointers can be unaligned and a null store source means zero fill.
 macro_rules! chunk {
-    ($loop:tt, $n:literal, $atomic:ident, $ty:ty, $i:ident, $shared:ident, $local:ident,
-     $len:ident, |$word:ident, $ptr:ident| $body:block) => {
-        $loop $len - $i >= $n && ($shared.wrapping_add($i) as usize).is_multiple_of($n) {
-            let $word = unsafe { &*$shared.add($i).cast::<$atomic>() };
-            let $ptr = $local.wrapping_add($i).cast::<$ty>();
+    ($loop:tt, $n:literal, $atomic:ident, $ty:ty, $idx:ident, $shared:ident, $len:ident,
+     |$word:ident, $bytes:ident, $int:ident| $body:block) => {
+        $loop $len - $idx >= $n && ($shared.as_ptr().addr() + $idx).is_multiple_of($n) {
+            let $word = unsafe { &*$shared.as_ptr().add($idx).cast::<$atomic>() };
+            type $bytes = [u8; $n];
+            type $int = $ty;
             $body
-            $i += $n;
+            $idx += $n;
         }
     };
 }
-macro_rules! chunks {
-    ($i:ident, $($op:tt)*) => {
-        let mut $i = 0;
-        chunk!(while, 8, AtomicU64, u64, $i, $($op)*);
-        chunk!(if, 4, AtomicU32, u32, $i, $($op)*);
-        chunk!(if, 2, AtomicU16, u16, $i, $($op)*);
-        chunk!(while, 1, AtomicU8, u8, $i, $($op)*);
+macro_rules! for_chunks {
+    ($idx:ident, $($op:tt)*) => {
+        let mut $idx = 0;
+        chunk!(while, 8, AtomicU64, u64, $idx, $($op)*);
+        chunk!(if, 4, AtomicU32, u32, $idx, $($op)*);
+        chunk!(if, 2, AtomicU16, u16, $idx, $($op)*);
+        chunk!(while, 1, AtomicU8, u8, $idx, $($op)*);
     };
 }
 #[inline(always)]
-pub unsafe fn atomic_load_bytes(src: Key, dst: Data, len: usize) {
-    chunks!(i, src, dst, len, |word, out| {
-        unsafe { out.write_unaligned(word.load(Relaxed)) };
+fn load_bytes(src: &[AtomicU8], dst: &mut [u8]) {
+    let len = src.len().min(dst.len());
+    for_chunks!(idx, src, len, |word, Bytes, _Int| {
+        if let Some(out) = dst.get_mut(idx..idx + size_of::<Bytes>()) {
+            out.copy_from_slice(&word.load(Relaxed).to_ne_bytes());
+        }
     });
 }
 #[inline(always)]
-pub unsafe fn atomic_store_bytes(dst: Data, src: Key, len: usize) {
-    let zero = src.is_null();
-    chunks!(i, dst, src, len, |word, input| {
-        let value = if zero {
-            0
-        } else {
-            unsafe { input.read_unaligned() }
-        };
-        word.store(value, Relaxed);
+fn store_bytes(dst: &[AtomicU8], src: Option<&[u8]>) {
+    let len = src.map_or(dst.len(), |buf| dst.len().min(buf.len()));
+    for_chunks!(idx, dst, len, |word, Bytes, Int| {
+        let val = src.and_then(|buf| buf.get(idx..idx + size_of::<Bytes>())?.try_into().ok());
+        word.store(val.map_or(0, Int::from_ne_bytes), Relaxed);
     });
+}
+#[cfg(test)]
+#[inline(always)]
+pub unsafe fn atomic_load_bytes(src: *const u8, dst: *mut u8, len: usize) {
+    return_if!(len == 0);
+    let shared = unsafe { ShmSlice::new(src, len).0 };
+    load_bytes(shared, unsafe { core::slice::from_raw_parts_mut(dst, len) });
 }
 // Compare big-endian prefix bits. Writers must use the same atomic widths.
 #[inline(always)]
 pub fn atomic_prefix(node: &[AtomicU8], key: &[u8], bits: u32) -> usize {
     let limit = bits as usize;
-    let pairs = Input::Shared(node)
-        .blocks::<8>()
-        .zip(Input::Local(key).blocks());
-    for (i, (a, b)) in pairs.take(limit.div_ceil(64)).enumerate() {
-        let diff = u64::from_be_bytes(a) ^ u64::from_be_bytes(b);
-        return_if!(diff != 0, limit.min(i * 64 + diff.leading_zeros() as usize));
+    let lhs = Input::Shared(node).blocks::<8>();
+    let pairs = lhs.zip(Input::Local(key).blocks());
+    for (idx, (lhs, rhs)) in pairs.take(limit.div_ceil(64)).enumerate() {
+        let diff = u64::from_be_bytes(lhs) ^ u64::from_be_bytes(rhs);
+        if diff != 0 {
+            return limit.min(idx * 64 + diff.leading_zeros() as usize);
+        }
     }
     limit
 }
