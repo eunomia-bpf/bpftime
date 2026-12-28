@@ -23,6 +23,10 @@ run_cmd do
     for name in data.constNames do
       let some info := env.find? name | throwError "missing declaration {name}"
       declarations := declarations + 1
+      match info with
+      | .axiomInfo _ => throwError "forbidden axiom declaration {name}"
+      | .opaqueInfo _ => throwError "forbidden opaque declaration {name}"
+      | _ => pure ()
       for a in ← collectAxioms name do
         unless #[``propext, ``Classical.choice, ``Quot.sound].contains a do
           throwError "{name} depends on {a}"
@@ -49,5 +53,5 @@ run_cmd do
   for (name, _) in bodies do
     unless reachable.contains name do throwError "Unreferenced extraction {name}"
   logInfo m!"{declarations} declarations audited, {theorems} verification theorems. Extracted functions named in theorem statements {functions.size - missing.size}/{functions.size}. Reachable definitions {bodies.size}."
-  if functions.size < 22 || !missing.isEmpty then
+  if functions.size < 23 || !missing.isEmpty then
     throwError "Missing coverage {missing}"

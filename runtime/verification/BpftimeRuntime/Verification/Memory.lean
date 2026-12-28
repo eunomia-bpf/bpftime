@@ -36,20 +36,23 @@ theorem large_record_rejected (p : Nat) (hp : 2^30 ≤ p) :
 
 theorem span_safe (cap pos : Nat) (hc : 0 < cap) :
     ∃ off first : Nat, Ring.span cap pos = ok (off,first) ∧ off < cap ∧ off + first = cap := by
-  have le : pos &&& (cap - 1) ≤ cap - 1 := Nat.and_le_right
-  have h : pos &&& (cap - 1) ≤ cap := by omega
-  refine ⟨pos &&& (cap - 1), cap - (pos &&& (cap - 1)), ?_, by omega, by omega⟩
-  simp [Ring.span, lift, UScalar.cast, Usize.checked_sub, show 1 ≤ cap from hc, h, ok]
+  let offset := pos % 18446744073709551616 &&& (cap - 1)
+  have le : offset ≤ cap - 1 := Nat.and_le_right
+  refine ⟨offset, cap - offset, ?_, by omega, by omega⟩
+  simp [Ring.span, lift, UScalar.cast, Usize.checked_sub, show 1 ≤ cap from hc, ok,
+    show offset ≤ cap by omega, offset]
 
 theorem end_safe {cap head tail n slack v : Nat}
-    (h : Ring.end cap head tail n slack = ok (.Ok v)) :
+    (hn : n < 2^64) (h : Ring.end cap head tail n slack = ok (.Ok v)) :
     tail ≤ head ∧ v = head + n ∧ v < 2^64 ∧ slack ≤ cap ∧ v - tail ≤ cap - slack := by
-  simp [Ring.end, UScalar.cast, lift, U64.checked_add, Usize.checked_add, checked,
+  simp [Ring.end, UScalar.cast, I64.neg, sys.abi.EINVAL, sys.abi.ENOSPC,
+    Nat.mod_eq_of_lt (show n < 18446744073709551616 from hn), lift, U64.checked_add, Usize.checked_add, checked,
     core.option.Option.filter,
     Ring.end.closure.Insts.CoreOpsFunctionFnOnceTupleShared3U64Bool.call_once,
     core.bool.Bool.then_some, core.option.Option.ok_or, core.result.Result.Insts.CoreOpsTry.branch,
     core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual, Usize.checked_sub,
     ok] at h
+  have bound := Nat.mod_le (cap - slack) 18446744073709551616
   by_cases ha : head + n < 18446744073709551616 <;> simp [ha] at h
   by_cases ht : tail ≤ head <;> simp [ht] at h
   have ht' : tail ≤ head + n := by omega
@@ -100,7 +103,7 @@ theorem scan_bounds (start cap i : Nat) (idx : i < 2*cap) (fit : start + 2*cap �
 
 theorem query_values (t h c : Nat) :
     query t h c 0 = ok (core.num.U64.wrapping_sub h t) ∧
-    query t h c 1 = ok c ∧ query t h c 2 = ok t ∧ query t h c 3 = ok h ∧
+    query t h c 1 = ok (c % 2^64) ∧ query t h c 2 = ok t ∧ query t h c 3 = ok h ∧
     ∀ n : Nat, query t h c (n+4) = ok 0 := by
   exact ⟨rfl, rfl, rfl, rfl, fun _ => rfl⟩
 
@@ -109,7 +112,8 @@ theorem stride_aligned (size : Nat) (hs : size < 2^32) :
     size ≤ roundUp size 8 ∧ roundUp size 8 ≤ 2^32 ∧ roundUp size 8 % 8 = 0 := by
   have h : roundUp size 8 ≤ 2^32 := by unfold roundUp; omega
   simp [map.dispatch.stride, UScalar.cast, core.num.Usize.next_multiple_of, lift, ok,
-    checked, show roundUp size 8 < 18446744073709551616 by omega]
+    checked, Nat.mod_eq_of_lt (show size < 18446744073709551616 by omega),
+    show roundUp size 8 < 18446744073709551616 by omega]
   unfold roundUp; omega
 
 theorem map_width (p : map.MapPlan) (slots : Nat) (hs : p.size < 2^32)
@@ -122,7 +126,7 @@ theorem map_width (p : map.MapPlan) (slots : Nat) (hs : p.size < 2^32)
   · simp [map.dispatch.MapPlan.width, e, ok, UScalar.cast]; exact Nat.lt_trans hs (by decide)
   · have le : roundUp p.size 8 * slots < 18446744073709551616 := by omega
     simp [map.dispatch.MapPlan.width, e, h.1, UScalar.cast, lift, ok, Usize.checked_mul,
-      checked, le]
+      checked, Nat.mod_eq_of_lt (show slots < 18446744073709551616 by omega), le]
     rw [Nat.mul_mod, h.2.2.2]; simp
 
 -- The array and queue cases in plan use count.checked_mul(width).
@@ -178,6 +182,10 @@ theorem query_available (t h c : Nat) (ordered : t ≤ h) (fits : h - t ≤ c) (
   refine ⟨?_, fits⟩
   rw [(query_values t h c).1]
   unfold core.num.U64.wrapping_sub
-  rw [show h + 2^64 - t = h - t + 2^64 by omega, Nat.add_mod_right,
+  have eq : h % 2^64 + 2^64 - t % 2^64 = h - t ∨
+      h % 2^64 + 2^64 - t % 2^64 = h - t + 2^64 := by omega
+  rcases eq with e | e <;> rw [e]
+  · exact congrArg ok (Nat.mod_eq_of_lt (by omega))
+  rw [Nat.add_mod_right,
     Nat.mod_eq_of_lt (show h - t < 2^64 by omega)]
 end bpftime_runtime

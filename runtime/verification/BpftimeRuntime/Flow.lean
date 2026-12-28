@@ -58,25 +58,45 @@ theorem cut_sound {f start target stop region}
     obtain ⟨n,hn,he⟩ := ih (c.2 _ edge) eq
     exact ⟨n, List.mem_cons_of_mem _ hn, he⟩
 
+-- The trace lists each executed block, excluding the endpoint as in Walk.
+def reaches (f : Body) (trace : List Nat) (target : Nat) : Bool :=
+  match trace with
+  | [] => true
+  | i :: t =>
+    match f.code[i]? with
+    | none => false
+    | some b => b.next.contains (t.headD target) && reaches f t target
+
+theorem walk_of_reaches {f trace target} (h : reaches f trace target = true) :
+    Walk f (trace.headD target) trace target := by
+  induction trace with
+  | nil => exact .nil target
+  | cons i t ih =>
+    cases e : f.code[i]? <;> simp only [reaches, e, Bool.and_eq_true, List.contains_iff_mem, Bool.false_eq_true] at h
+    exact .step e h.1 (ih h.2)
+
 def Requires (f : Body) (start target : Nat) (effect : String)
     (prior : Nat) (guard : String) : Prop :=
   event f target = some effect ∧ event f prior = some guard ∧
-  ∀ t, Walk f start t target → prior ∈ t
+  (∃ t, Walk f start t target) ∧ ∀ t, Walk f start t target → prior ∈ t
 
-theorem requires_of_cut {f start target effect prior guard} (region : List Nat)
+theorem requires_of_cut {f start target effect prior guard} (region tail : List Nat)
     (h : event f target = some effect ∧ event f prior = some guard ∧
-      cut f start target [prior] region = true) :
+      reaches f (start :: tail) target = true ∧ cut f start target [prior] region = true) :
     Requires f start target effect prior guard := by
-  refine ⟨h.1,h.2.1,fun _ path => ?_⟩
-  obtain ⟨_,mem,he⟩ := cut_sound h.2.2 path
+  obtain ⟨effect,guard,witness,cert⟩ := h
+  refine ⟨effect,guard,⟨_,walk_of_reaches witness⟩,fun _ path => ?_⟩
+  obtain ⟨_,mem,he⟩ := cut_sound cert path
   simpa [List.mem_singleton.mp he] using mem
 
-def Excludes (f : Body) (start target : Nat) : Prop := ∀ t, ¬Walk f start t target
+def Excludes (f : Body) (start target : Nat) (effect : String) : Prop :=
+  event f target = some effect ∧ ∀ t, ¬Walk f start t target
 
-theorem excludes_walk {f start target} (region : List Nat)
-    (h : cut f start target [] region = true) : Excludes f start target := by
-  intro t path
-  obtain ⟨_,_,he⟩ := cut_sound h path
+theorem excludes_walk {f start target effect} (region : List Nat)
+    (h : event f target = some effect ∧ cut f start target [] region = true) :
+    Excludes f start target effect := by
+  refine ⟨h.1, fun _ path => ?_⟩
+  obtain ⟨_,_,he⟩ := cut_sound h.2 path
   simp at he
 
 end Flow

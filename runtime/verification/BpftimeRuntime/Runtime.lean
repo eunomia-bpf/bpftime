@@ -22846,13 +22846,8 @@ def «shm_hash_next_prime_call_mut» : Body := ⟨[
 
 -- runtime/src/shm/lock.rs:69
 def «shm_lock_try_lease_slot_call_mut» : Body := ⟨[
-  ⟨"core::slice::get", [1, 8], "_3 = noretag move tupled_args._0; i = copy (*_3); _6 = &(*(*_1)._0) with_metadata(read (*_1)._0.metadata); _7 = copy i; _5 = core::slice::{[T]}::get<'40, RawLock, usize>[{built_in impl Sized for RawLock}, {built_in impl Sized for usize}, impl_SliceIndex_slice_for_usize<RawLock>[{built_in impl Sized for RawLock}]](move _6, move _7) -> bb1 (unwind: bb8);"⟩,
-  ⟨"Switch", [2, 6], "_9 = @discriminant(_5); switch move _9 -> 1isize: bb2, otherwise: bb6;"⟩,
-  ⟨"shm::lock::bpftime_shm_lock_try_acquire", [3, 8], "s_11 = &(_5 as variant Option::Some)._0; _8 = &shallow _5; _13 = &(*(*s_11)); _12 = bpftime_shm_lock_try_acquire<'50>(move _13) -> bb3 (unwind: bb8);"⟩,
-  ⟨"Switch", [4, 5], "if move _12 -> bb4 else -> bb5;"⟩,
-  ⟨"Goto", [7], "s_10 = copy (_5 as variant Option::Some)._0; _0 = const true; goto bb7;"⟩,
-  ⟨"Goto", [6], "goto bb6;"⟩,
-  ⟨"Goto", [7], "_0 = const false; goto bb7;"⟩,
+  ⟨"core::slice::get", [1, 3], "_3 = noretag move tupled_args._0; i = copy (*_3); _6 = &(*(*_1)._0) with_metadata(read (*_1)._0.metadata); _7 = copy i; _5 = core::slice::{[T]}::get<'24, RawLock, usize>[{built_in impl Sized for RawLock}, {built_in impl Sized for usize}, impl_SliceIndex_slice_for_usize<RawLock>[{built_in impl Sized for RawLock}]](move _6, move _7) -> bb1 (unwind: bb3);"⟩,
+  ⟨"core::option::is_some_and", [2, 3], "_0 = is_some_and<&'43 RawLock, for<'_0_1> bpftime_shm_lock_try_acquire<'_0_1>>[{built_in impl Sized for &'43 RawLock}, {built_in impl Sized for for<'_0_2> bpftime_shm_lock_try_acquire<'_0_2>}, {impl FnOnce<(&'_0 RawLock,)> for for<'_0_1> bpftime_shm_lock_try_acquire<'_0_1>}<'43>, {built_in impl Destruct for for<'_0_2> bpftime_shm_lock_try_acquire<'_0_2>}](move _5, const bpftime_shm_lock_try_acquire<'69>) -> bb2 (unwind: bb3);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
@@ -26891,6 +26886,12 @@ def «shm_lock_retry_call_mut» : Body := ⟨[
   ⟨"shm::lock::retry::call", [1, 2], "_3 = &(*state); _0 = {impl Fn<()> for bpftime_runtime::shm::lock::{RawLock}::retry::{closure}<'_0, '_1, '_2, '_3>}::call<'_0, '_1, '_2, '_3, '2>(move _3, move args) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
+
+-- runtime/src/shm/lock.rs:11
+def «shm_lock_call_once_2» : Body := ⟨[
+  ⟨"shm::lock::bpftime_shm_lock_try_acquire", [1, 2], "_0 = bpftime_shm_lock_try_acquire<'3>(move _2._0) -> bb1 (unwind: bb2);"⟩,
+  ⟨"Return", [], "return;"⟩,
+  ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩], by decide +kernel⟩
 
 -- runtime/src/shm/lpm_trie.rs:74
 def «shm_lpm_trie_valid_call_once_2» : Body := ⟨[

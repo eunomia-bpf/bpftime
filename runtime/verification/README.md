@@ -14,7 +14,6 @@ Run from this directory.
 ```sh
 cargo hax tools install
 ./extract.sh
-python3 check_proofs.py
 lake build
 ```
 
@@ -29,25 +28,28 @@ any certificates. Lake needs no network dependencies.
 * **Values.** `roots.txt` selects definitions in the actual crate.
   `values.py` adapts the generated imports, attributes, scalar notation and
   source paths, and reads the two structure sizes from the compiler layouts.
-  The audit finds 22/22 emitted functions, including closure bodies, directly
-  in theorem statements. All 46 named definitions, including constants,
+  The audit finds 23/23 emitted functions, including closure bodies, directly
+  in theorem statements. All 47 named definitions, including constants,
   match helpers and dictionaries, are reachable from those statements.
-* **Control flow.** `flow.py` lowers all 2,197 local bodies (20,924 blocks)
-  including closures, cleanup paths and initializers. Successors come from
-  ULLBC. The operation strings retain the disassembly apart from storage
-  markers, fake reads, whitespace and qualification of a perf symbol.
+* **Control flow.** `flow.py` lowers all 2,198 local bodies (20,922 blocks)
+  including closures, cleanup paths and initializers. Each successor set must
+  match the targets in the printed terminator. The operation strings
+  retain the disassembly apart from storage markers, fake reads,
+  whitespace and qualification of a perf symbol.
   Each body carries a kernel proof of nonempty code and in-bounds edges.
-  `Flow.Requires f start target effect prior guard` checks both event names
-  and proves every walk from start to target visited prior. A nonzero start
-  denotes a particular branch. `Excludes` rules out every such walk.
-  `RuntimeOrder.lean` has 147 ordering and 76 exclusion obligations plus
-  operand equalities. The regions in the proofs are independently checked
-  certificates. There is no trace-length cutoff.
-* **Audit.** The root imports all proof modules. The build checks 5,512
-  declarations for dependencies outside `propext`, `Classical.choice` and
-  `Quot.sound`. There are 54 named theorems in `Verification/` and four in
-  `Flow.lean`. Generated equation lemmas and structure projections do not
-  count toward function coverage.
+  `Flow.Requires` checks the guard and target events, verifies a witness
+  path and proves every walk to the target visits the guard first. A
+  nonzero start selects a branch. `Excludes` checks the target event and
+  rules out all walks from the selected start. The kernel checks the
+  regions without a trace-length cutoff. `RuntimeOrder.lean` has 172
+  ordering and 89 exclusion obligations plus operand equalities.
+  `Retry.lean` adds two ordering obligations for owner death.
+* **Audit.** The build checks 5,469 declarations. It rejects axiom and
+  opaque declarations in the imported proof modules and permits only
+  `propext`, `Classical.choice` and `Quot.sound` as axiom dependencies.
+  There are 58 named theorems in `Verification/` and five in `Flow.lean`.
+  Generated equation lemmas and structure projections do not count
+  toward function coverage.
 
 ## Contracts and limits
 
@@ -58,12 +60,32 @@ Ordinary acquisitions make at most `max(attempts, 1)` tries (1–255, default
 16). A changing stripe can use 16 batches of 16, up to 256 tries with at
 most 45 spin hints per delay. The bounds count work within the function,
 assuming calls return. Exhaustion reaches the skip increment and returns
-`-EBUSY`. Readiness precedes trylock. Owner death transfers a guard to
-`then_some` after the consistency call. Failure consumes the guard and its
-destructor calls release and unlock. This relies on Rust drop semantics and
-pthread behavior. A failed consistency repair can leave the OS mutex
-unrecoverable. Reentry selects the default path and normal callback return
-clears busy. The lease scan allows arbitrary per-slot success, empty slices
+`-EBUSY`. These bounds apply to cross-process SHM `retry` only.
+
+During initialization, a failed process-sharing request leaves `ok` false
+on the direct edge from block 7 to 10. Excluding the inconsistent next
+step to 11 proves that every path to mutex initialization calls
+`pthread_mutexattr_setrobust` first. Destruction checks readiness and
+clears the state only after successful destruction. `take_if` tests
+availability before acquisition and filters the result by testing again.
+
+Readiness precedes trylock. On owner death, block 6 moves the guard into
+`bool::then_some` after `pthread_mutex_consistent`. The result contains the
+guard exactly when the consistency call returns zero. On failure, Rust
+move and drop semantics govern destruction of the consumed argument.
+Block 7 checks a moved-from local and does no work.
+`LockOrder` checks the separate path from
+`ShmLockGuard::drop` through `release` to `pthread_mutex_unlock`. Failed
+repair can leave the OS mutex unrecoverable.
+
+`sys::lock::{wait_while, lock, init_once}` are unbounded, blocking
+process-private futex primitives. The proofs check acquisition order,
+the waiter bit on release, recursive entry and publication before wake.
+If setup unwinds, `init_once` leaves the busy value in place. The busy
+reset in `try_with` and TLS restoration in `run_link` cover normal return.
+The workspace uses `panic = "abort"` for development and release builds.
+
+The lease scan allows arbitrary per-slot success, empty slices
 and negative preferences. The final signed cast requires at most 2³¹ slots.
 The runtime vCPU array has 1,024.
 
@@ -72,10 +94,11 @@ counts. Uprobe scope requires a supported type and positive PID. The paths
 here are `pin`, `with_lease` and `scope`. The proofs cover conditional TLS
 publication and restoration, decrement, frozen dispatch, slot and ticket
 checks, PID and stale-link rejection, withdrawal, rollback and reader checks
-before teardown. Unsafe clear and reclaim still require external exclusion
-of native readers. These are local order properties. They leave memory
-ordering across threads, counter exhaustion and native callback lifetimes
-to the caller.
+before teardown. On detach failure the release store writes the pointer
+returned by the withdrawal swap back to the same slot. Unsafe clear and
+reclaim still require external exclusion of native readers. The caller
+remains responsible for memory ordering across threads, counter exhaustion
+and native callback lifetimes.
 
 **Shared memory.** A valid slab has an aligned offset, at most 64 locks,
 a checked header of 88 + 48 × locks bytes and an in-range payload. The
@@ -86,13 +109,18 @@ nodes and plan sizing. The value proofs cover rounding, per-CPU stride and
 width, checked array/queue extents and the doubled ring extent under the
 stated page and alignment bounds. Ring results cover power-of-two capacity,
 8-byte records, rejection at 2³⁰ bytes, span, end, query and two-lap scan.
-Use positive capacity, slack within capacity and representable scan
-arithmetic. Available bytes are bounded for ordered, capacity-consistent
-snapshots. Flag zero otherwise uses wrapping subtraction.
+Use positive capacity, slack within capacity, a reservation length below
+2⁶⁴ and representable scan arithmetic. Available bytes are bounded for
+ordered, capacity-consistent snapshots. Flag zero otherwise uses
+wrapping subtraction.
 
-**C ABI.** The 41 exports have a checked set of direct targets and three
-arithmetic assertions (two errno negations and a Boolean offset). The
-proofs cover buffer arithmetic, ticket packing and unpacking, guarded slice
+**C ABI.** The visibility flag covers 498 local definitions, including
+Rust APIs and seven mangled C-ABI callbacks outside `ffi.rs`. The
+extraction checks each explicitly named symbol for a C ABI and origin
+in `runtime/src/ffi.rs`. It also requires each visible definition there
+to have an explicit symbol. The proofs cover direct targets for all 41
+exports and three arithmetic assertions (two errno negations and a Boolean
+offset). They also cover buffer arithmetic, ticket packing, unpacking, slice
 construction, program and output checks, handler fallback, registration
 and rejected dispatch. Rejection certificates identify the assignment and
 unconditional jumps to return. Null and length checks cannot establish the
@@ -107,10 +135,20 @@ The compiler, both translations, the lowering scripts and the local
 interpretation in `Scalar.lean` and `External.lean` are trusted. Unsigned
 values use naturals and signed values use integers in their Rust domains.
 The outer option records arithmetic failure. The selected shifts have
-constant in-range counts. Atomic loads supply observations, and the value
-layer erases the skip counter effect checked in the graph. Walks allow
-every branch including unwind. Operand equalities bind guards to the
-source, while interpreting branch outcomes, standard library operations,
-drop glue and indirect calls uses their stated semantics. The proofs do
-not execute MIR, establish pointer provenance or prove crash recovery of
-the whole shared segment.
+constant in-range counts. For `is_some_and`, the zero-sized acquisition
+function item uses a Boolean receiver. Its extracted `FnOnce` body calls
+the same acquisition function for either value. Atomic loads supply
+observations. The graph checks the skip counter effect omitted from the
+value proofs. Raw walks allow every branch including unwind. Operand
+equalities bind guards to the source. Interpreting branch outcomes,
+standard library operations, drop glue and indirect calls relies on
+their stated semantics. The proofs do not execute MIR, establish pointer
+provenance or prove crash recovery of the whole shared segment.
+
+The unbounded, blocking process-private futex primitives
+`sys::lock::{wait_while, lock, init_once}` are outside the bounded SHM
+`retry` contract. No progress or unwind recovery is assumed for them.
+An unwind from setup bypasses clearing `busy` in `init_once`. Unwinding
+through `try_with` or `run_link` would bypass the busy reset or TLS
+restoration. With `panic = "abort"`, a Rust panic terminates the process
+without running unwind cleanup.

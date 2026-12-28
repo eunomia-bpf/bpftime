@@ -146,22 +146,24 @@ theorem exhausted_busy {t} (p : Walk shm_lock_retry 0 t 45) (noGuard : 23 ∉ t)
   · exact False.elim (noGuard mem)
   · exact ⟨skipped,mem⟩
 
--- The consistency result is the predicate for then_some. The consumed
--- guard is not returned on failure. Its destructor is checked in LockOrder.
-theorem owner_dead {t} (p : Walk sys_lock_take 5 t 16) (rc : Int) :
-    5 ∈ t ∧ 6 ∈ t ∧ 7 ∈ t ∧
+-- Block 6 moves the guard into then_some. Rust drops that argument on
+-- failure. The conditional drop of the moved local in block 7 does no work.
+theorem owner_dead :
+    ops sys_lock_take 4 = some "_9 = copy rc; _8 = move _9 == read EOWNERDEAD; if move _8 -> bb5 else -> bb13;" ∧
     ops sys_lock_take 5 = some "// EOWNERDEAD transfers ownership. Drop the guard if recovery fails. _11 = &(*self); _12 = PhantomData {  }; guard = ShmLockGuard { _0: move _11, _1: move _12 }; _15 = copy m; _14 = pthread_mutex_consistent(move _15) -> bb6 (unwind: bb11);" ∧
-    ∀ {α : Type} (guard : α), bpftime_runtime.core.bool.Bool.then_some (decide (rc = 0)) guard =
-      some (if rc = 0 then some guard else none) := by
-  have a : Requires sys_lock_take 5 16 "Return" 5 "sys::lock::pthread_mutex_consistent" :=
-    requires_of_cut [5] (by decide +kernel)
-  have b : Requires sys_lock_take 5 16 "Return" 6 "core::bool::then_some" :=
-    requires_of_cut [5,6,11,12,17] (by decide +kernel)
-  have c : Requires sys_lock_take 5 16 "Return" 7 "Drop" :=
-    requires_of_cut [5,6,7,9,10,11,12,17] (by decide +kernel)
-  refine ⟨a.2.2 _ p, b.2.2 _ p, c.2.2 _ p, by decide +kernel, ?_⟩
-  intro α guard
-  simp [bpftime_runtime.core.bool.Bool.then_some, bpftime_runtime.ok]
+    ops sys_lock_take 6 = some "_13 = move _14 == const 0i32; _16 = move guard; _0 = then_some<ShmLockGuard<'180>>[{built_in impl Sized for ShmLockGuard<'180>}, impl_Destruct_for_ShmLockGuard<'180>](move _13, move _16) -> bb7 (unwind: bb9);" ∧
+    Requires sys_lock_take 0 6 "core::bool::then_some" 5 "sys::lock::pthread_mutex_consistent" ∧
+    Requires sys_lock_take 5 16 "Return" 6 "core::bool::then_some" ∧
+    ∀ {α : Type} (guard : α) (rc : Int),
+      let result := bpftime_runtime.core.bool.Bool.then_some (decide (rc = 0)) guard
+      (result = some (some guard) ↔ rc = 0) ∧ (result = some none ↔ rc ≠ 0) := by
+  refine ⟨by decide +kernel,
+    by decide +kernel,
+    by decide +kernel,
+    requires_of_cut [0, 1, 2, 3, 4, 5, 13, 14, 15, 16, 17] [1, 2, 3, 4, 5] (by decide +kernel),
+    requires_of_cut [5, 6, 11, 12, 17] [6, 7, 8] (by decide +kernel), ?_⟩
+  intro α guard rc
+  by_cases h : rc = 0 <;> simp [bpftime_runtime.core.bool.Bool.then_some, bpftime_runtime.ok, h]
 
 theorem reentry_exit {t} (p : Walk sys_lock_try_with 0 t 8) :
     2 ∈ t ∨ 5 ∈ t := by

@@ -13,23 +13,29 @@ abbrev RustM := Option
 abbrev ok {α : Type} (a : α) : RustM α := some a
 abbrev lift {α : Type} (a : α) : RustM α := some a
 
-inductive Width | Usize | U64 | U32 | I32
+inductive Width | Usize | U64 | U32
+inductive SignedWidth | I32 | I64 | Isize
 def UScalar.cast (w : Width) (n : Nat) :=
   match w with
-  | .U32 | .I32 => n % 2^32
-  | _ => n
-def UScalar.hcast (_ : Width) (n : Nat) : Int :=
-  if n % 2^32 < 2^31 then Int.ofNat (n % 2^32) else Int.ofNat (n % 2^32) - 2^32
+  | .U32 => n % 2^32
+  | .Usize | .U64 => n % 2^64
+def UScalar.hcast (w : SignedWidth) (n : Nat) : Int :=
+  let bits := match w with | .I32 => 32 | .I64 | .Isize => 64
+  let v := n % 2^bits
+  if v < 2^(bits - 1) then Int.ofNat v else Int.ofNat v - 2^bits
 def IScalar.hcast (w : Width) (n : Int) : Nat :=
   (n % (if w matches .U32 then 2^32 else 2^64)).toNat
 def core.num.Isize.MAX : Int := 2^63 - 1
 def checked (n : Nat) := if n < 2^64 then some n else none
+def Usize.shl (n k : Nat) := if k < 64 then ok (n * 2^k) else none
+def Usize.shr (n k : Nat) := if k < 64 then ok (n / 2^k) else none
+def I64.neg (n : Int) := if n = -(2^63) then none else ok (-n)
 def Usize.checked_add (x y : Nat) := checked (x+y)
 abbrev U64.checked_add := Usize.checked_add
 def Usize.checked_mul (x y : Nat) := checked (x*y)
 def Usize.checked_sub (x y : Nat) := if y ≤ x then some (x-y) else none
 def Usize.checked_rem (x y : Nat) := if y = 0 then none else some (x%y)
-def core.num.U64.wrapping_sub (x y : Nat) := (x + 2^64 - y) % 2^64
+def core.num.U64.wrapping_sub (x y : Nat) := (x % 2^64 + 2^64 - y % 2^64) % 2^64
 def roundUp (n a : Nat) := ((n + a - 1) / a) * a
 def core.num.Usize.next_multiple_of (n a : Nat) :=
   if a = 0 then none else checked (roundUp n a)
@@ -94,6 +100,8 @@ def option.Option.ok_or {α ε : Type} (x : Option α) (e : ε) : RustM (result.
 def option.Option.map_or {C X Y : Type} (f : ops.function.FnOnce C X Y)
     (x : Option X) (d : Y) (c : C) :=
   match x with | some a => f.call_once c a | none => ok d
+def option.Option.is_some_and {C X : Type} (f : ops.function.FnOnce C X Bool)
+    (x : Option X) (c : C) := option.Option.map_or f x false c
 def option.Option.filter {C X : Type} (f : ops.function.FnOnce C X Bool)
     (x : Option X) (c : C) : RustM (Option X) := do
   let some v := x | return none

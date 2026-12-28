@@ -52,6 +52,10 @@ def graphs(charon):
             if meta["has_errors"] or "Unstructured" not in f["body"]:
                 raise ValueError(meta["name"])
             local.append(f)
+    # Rust visibility also covers mangled APIs and callbacks. Check every
+    # exported definition for an explicit external symbol, regardless of ABI.
+    exported = {f["def_id"] for f in local if f["item_meta"]["attr_info"]["exported"]}
+    print(f"{len(exported)} exported local definitions including mangled names")
     crate["ordered_decls"] = [{"Fun": {"NonRec": f["def_id"]}} for f in local]
     ordered = Path(".lake/ordered.ullbc")
     ordered.write_text(json.dumps(raw))
@@ -71,6 +75,13 @@ def graphs(charon):
             n += 1
             ident = f"{base}_{n}"
         seen.add(ident)
+        visible = f["def_id"] in exported
+        named = any({"NoMangle", "ExportName"}.intersection(a.get("Builtin", {}))
+                    for a in meta["attr_info"]["attributes"])
+        export = named or (visible and src == "runtime/src/ffi.rs")
+        if export and (not visible or not named or src != "runtime/src/ffi.rs"
+                       or "C" not in f["signature"]["abi"]):
+            raise ValueError(f"invalid C export {ident} in {src}")
         code = []
         for pc, block in enumerate(f["body"]["Unstructured"]["body"]):
             idx, ops = next(blocks)
@@ -79,9 +90,11 @@ def graphs(charon):
             event, edges = terminator(block["terminator"]["kind"], names)
             ops = " ".join(line.strip() for line in ops.splitlines()
                            if not line.strip().startswith(("storage_", "fake_read(")))
+            term = ops.rsplit("; ", 1)[-1]
+            printed = {int(n) for n in re.findall(r"bb(\d+)", term)}
+            if printed != set(edges):
+                raise ValueError((ident, pc, term, edges))
             code.append((event, edges, ops))
-        export = (src == "runtime/src/ffi.rs" and "C" in f["signature"]["abi"]
-                  and meta["attr_info"]["exported"])
         yield ident, src, span["beg"]["line"], code, export
     if next(blocks, None) is not None:
         raise ValueError("extra blocks")
@@ -106,8 +119,7 @@ def generate(charon, output):
         exports = [i for i, _, _, _, export in bodies if export]
         print("\ndef exports : List Body := [\n  " + ",\n  ".join(exports) + "]", file=out)
         print("\nend Flow.Runtime", file=out)
-    print(f"{len(bodies)} local bodies")
-
+    print(f"{len(bodies)} local bodies, {sum(len(b[3]) for b in bodies)} blocks, {len(exports)} exports")
 
 
 if __name__ == "__main__":

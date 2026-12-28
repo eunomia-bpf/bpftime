@@ -83,7 +83,7 @@ structure sys.lock.RawLock where
 def shm.lock.try_lease_slot.closure_1 := Unit
 
 /-- [bpftime_runtime::shm::lock::try_lease_slot::{closure}]
-    Source: 'runtime/src/shm/lock.rs', lines 69:25-69:96 -/
+    Source: 'runtime/src/shm/lock.rs', lines 69:25-69:84 -/
 @[reducible]
 def shm.lock.try_lease_slot.closure := Slice sys.lock.RawLock
 

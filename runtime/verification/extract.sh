@@ -9,13 +9,15 @@ esac
 base=$XDG_CACHE_HOME/hax/tools
 aeneas=$base/aeneas/build-cfd79c8
 charon=$base/charon/nightly-2026.12.03/charon
+rm -rf .lake/generated .lake/values_out
 mkdir -p .lake/generated/Extraction
 flags=()
-while read -r item; do flags+=("--start-from=$item"); done <roots.txt
+while IFS= read -r item || [[ -n $item ]]; do flags+=("--start-from=$item"); done <roots.txt
 cargo_args=(--locked --offline -p bpftime_runtime --lib)
-"$aeneas/charon" cargo --preset aeneas --sysroot default "${flags[@]}" \
+"$aeneas/charon" cargo --preset aeneas --no-dedup-serialized-ast --sysroot default "${flags[@]}" \
     --opaque crate::shm::lock::bpftime_shm_lock_try_acquire --opaque crate::shm::lock::skipped \
     --dest-file "$PWD/.lake/bpftime_runtime.llbc" -- "${cargo_args[@]}"
+python3 values.py --prepare
 "$aeneas/aeneas" -backend lean -no-progress-bar -split-files -sequential \
     -dest .lake/values_out .lake/bpftime_runtime.llbc
 python3 values.py .lake/generated/Extraction

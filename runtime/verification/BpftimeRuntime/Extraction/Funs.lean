@@ -5,9 +5,9 @@ open bpftime_runtime
 local infixl:65 " +? " => Usize.checked_add
 local infixl:65 " -? " => Usize.checked_sub
 local infixl:70 " *? " => Usize.checked_mul
-local infixl:75 " <<? " => fun n k : Nat => ok (n * 2^k)
-local infixl:75 " >>? " => fun n k : Nat => ok (n / 2^k)
-local prefix:75 "-. " => fun n : Int => ok (-n)
+local infixl:75 " <<? " => Usize.shl
+local infixl:75 " >>? " => Usize.shr
+local prefix:75 "-. " => I64.neg
 
 namespace bpftime_runtime
 
@@ -93,6 +93,22 @@ def shm.hash.STRIPES : Std.Usize := 64
     Visibility: public -/
 def shm.lock.DEFAULT_TRYLOCK_ATTEMPTS : Std.U8 := 16
 
+/-- [bpftime_runtime::shm::lock::{impl core::ops::function::FnOnce<(&'_0 bpftime_runtime::sys::lock::RawLock,), bool> for bool}::call_once]:
+    Source: 'runtime/src/shm/lock.rs', lines 11:0-13:1
+    Visibility: public -/
+def Bool.Insts.CoreOpsFunctionFnOnceTupleShared0RawLockBool.call_once
+  (b : Bool) (rl : sys.lock.RawLock) : RustM Bool := do
+  shm.lock.bpftime_shm_lock_try_acquire rl
+
+/-- Trait implementation: [bpftime_runtime::shm::lock::{impl core::ops::function::FnOnce<(&'_0 bpftime_runtime::sys::lock::RawLock,), bool> for bool}]
+    Source: 'runtime/src/shm/lock.rs', lines 11:0-13:1 -/
+@[reducible]
+def Bool.Insts.CoreOpsFunctionFnOnceTupleShared0RawLockBool :
+  core.ops.function.FnOnce Bool sys.lock.RawLock Bool := {
+  call_once :=
+    Bool.Insts.CoreOpsFunctionFnOnceTupleShared0RawLockBool.call_once
+}
+
 /-- [bpftime_runtime::shm::lock::try_lease_slot::{impl core::ops::function::FnOnce<(usize,), i32> for bpftime_runtime::shm::lock::try_lease_slot::{closure#1}<'_0>}::call_once]:
     Source: 'runtime/src/shm/lock.rs', lines 73:20-73:32 -/
 def
@@ -113,7 +129,7 @@ def shm.lock.try_lease_slot.closure_1.Insts.CoreOpsFunctionFnOnceTupleUsizeI32
 }
 
 /-- [bpftime_runtime::shm::lock::try_lease_slot::{impl core::ops::function::FnMut<(&'_2 usize,), bool> for bpftime_runtime::shm::lock::try_lease_slot::{closure}<'_0, '_1>}::call_mut]:
-    Source: 'runtime/src/shm/lock.rs', lines 69:25-69:96 -/
+    Source: 'runtime/src/shm/lock.rs', lines 69:25-69:84 -/
 def
   shm.lock.try_lease_slot.closure.Insts.CoreOpsFunctionFnMutTupleShared2UsizeBool.call_mut
   (c : shm.lock.try_lease_slot.closure) (tupled_args : Std.Usize) :
@@ -122,16 +138,13 @@ def
   let o ←
     core.slice.Slice.get (core.slice.index.SliceIndexUsizeSlice
       sys.lock.RawLock) c tupled_args
-  match o with
-  | none => ok (false, c)
-  | some s =>
-    let b ← shm.lock.bpftime_shm_lock_try_acquire s
-    if b
-    then ok (true, c)
-    else ok (false, c)
+  let b ←
+    core.option.Option.is_some_and
+      Bool.Insts.CoreOpsFunctionFnOnceTupleShared0RawLockBool o false
+  ok (b, c)
 
 /-- [bpftime_runtime::shm::lock::try_lease_slot::{impl core::ops::function::FnOnce<(&'_2 usize,), bool> for bpftime_runtime::shm::lock::try_lease_slot::{closure}<'_0, '_1>}::call_once]:
-    Source: 'runtime/src/shm/lock.rs', lines 69:25-69:96 -/
+    Source: 'runtime/src/shm/lock.rs', lines 69:25-69:84 -/
 def
   shm.lock.try_lease_slot.closure.Insts.CoreOpsFunctionFnOnceTupleShared2UsizeBool.call_once
   (c : shm.lock.try_lease_slot.closure) (i : Std.Usize) : RustM Bool := do
@@ -141,7 +154,7 @@ def
   ok b
 
 /-- Trait implementation: [bpftime_runtime::shm::lock::try_lease_slot::{impl core::ops::function::FnOnce<(&'_2 usize,), bool> for bpftime_runtime::shm::lock::try_lease_slot::{closure}<'_0, '_1>}]
-    Source: 'runtime/src/shm/lock.rs', lines 69:25-69:96 -/
+    Source: 'runtime/src/shm/lock.rs', lines 69:25-69:84 -/
 @[reducible]
 def
   shm.lock.try_lease_slot.closure.Insts.CoreOpsFunctionFnOnceTupleShared2UsizeBool
@@ -152,7 +165,7 @@ def
 }
 
 /-- Trait implementation: [bpftime_runtime::shm::lock::try_lease_slot::{impl core::ops::function::FnMut<(&'_2 usize,), bool> for bpftime_runtime::shm::lock::try_lease_slot::{closure}<'_0, '_1>}]
-    Source: 'runtime/src/shm/lock.rs', lines 69:25-69:96 -/
+    Source: 'runtime/src/shm/lock.rs', lines 69:25-69:84 -/
 @[reducible]
 def
   shm.lock.try_lease_slot.closure.Insts.CoreOpsFunctionFnMutTupleShared2UsizeBool

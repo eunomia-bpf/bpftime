@@ -12,12 +12,12 @@ theorem probe_scope (ev : handler.table.Handler) :
 theorem pin_generation (old gen : Nat) (exclusive : Bool) :
     attach.generation_busy old gen exclusive =
       ok (decide (old / 2^32 = gen ∧ (exclusive = false ∨ old % 2^32 ≠ 0))) := by
-  cases exclusive <;> simp [attach.generation_busy, ok, lift, UScalar.cast] <;> split <;> simp_all
+  cases exclusive <;> simp [attach.generation_busy, Usize.shr, ok, lift, UScalar.cast] <;> split <;> simp_all
   by_cases h : old % 4294967296 = 0 <;> simp [h]
 
 theorem link_fields (fd : Int) (ticket : Nat) (lo : -(2^31) ≤ fd) (hi : fd < 2^31) :
     ffi.link_fits fd ticket = ok true ↔ 0 ≤ fd ∧ fd < 2^16 ∧ ticket < 2^48 := by
-  simp [ffi.link_fits, IScalar.hcast, lift, ok]
+  simp [ffi.link_fits, Usize.shl, IScalar.hcast, lift, ok]
   split <;> simp_all
   · constructor
     · intro h; exact ⟨by omega, by omega, h⟩
@@ -41,16 +41,19 @@ theorem lease_cast (i : Nat) (hi : i < 2^31) :
   simp [CoreOpsFunctionFnOnceTupleUsizeI32.call_once, UScalar.hcast,
     Nat.mod_eq_of_lt (show i < 4294967296 by omega), show i < 2147483648 by omega]
 
+theorem lease_acquire (tag : Bool) (slot : sys.lock.RawLock) :
+    Bool.Insts.CoreOpsFunctionFnOnceTupleShared0RawLockBool.call_once tag slot =
+      bpftime_shm_lock_try_acquire slot := rfl
+
 theorem lease_probe (xs : List sys.lock.RawLock) (i : Nat) :
     let b := xs[i]?.any (·.mutex.acquired)
     CoreOpsFunctionFnMutTupleShared2UsizeBool.call_mut xs i = ok (b,xs) ∧
     CoreOpsFunctionFnOnceTupleShared2UsizeBool.call_once xs i = ok b := by
   simp [CoreOpsFunctionFnOnceTupleShared2UsizeBool.call_once,
     CoreOpsFunctionFnMutTupleShared2UsizeBool.call_mut, core.slice.Slice.get,
-    bpftime_shm_lock_try_acquire, ok]
+    core.option.Option.is_some_and, core.option.Option.map_or, ok]
   generalize hx : xs[i]? = x
-  cases x <;> simp
-  split <;> simp_all
+  cases x <;> exact ⟨rfl, rfl⟩
 
 theorem find_bound (xs : List sys.lock.RawLock) (r : List Nat) :
     ∃ slot rest, core.findStep CoreOpsFunctionFnMutTupleShared2UsizeBool xs r = ok (slot,rest) ∧
