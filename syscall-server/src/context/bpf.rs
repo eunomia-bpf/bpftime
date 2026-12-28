@@ -269,7 +269,7 @@ pub(super) fn handle_call(call: Call, tid: u32) -> i32 {
     return_if!(addr == 0 && len != 0, -EFAULT);
     // Reject or forward without inspecting the caller's memory.
     return_if!(cmd == TOKEN, -EINVAL);
-    return_if!(cmd == BTF_LOAD, fd::reserve(3));
+    return_if!(cmd == BTF_LOAD, bpftime_reserve_fd());
     let mirrored = matches!(cmd, CREATE | LOAD | ATTACH | TEST_RUN | LINK);
     return_if!(mirror && !mirrored, host());
     return_if!(cmd == FREEZE, 0);

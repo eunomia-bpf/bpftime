@@ -57,6 +57,21 @@ static int trigger_startup(void)
 
 static int trigger_startup_ok(int wait)
 {
+	if (wait >= 2) {
+		const struct bpf_insn code[] = {
+			{ .code = BPF_ALU64 | BPF_MOV | BPF_K, .imm = 0 },
+			{ .code = BPF_JMP | BPF_EXIT },
+		};
+		int prog_fd = LOAD(KPROBE, code);
+		const char *expected = getenv("BPFTIME_TEST_EXPECT_FD");
+		REQUIRE(prog_fd >= 0, 110,
+			fprintf(stderr, "BPF_PROG_LOAD: fd=%d errno=%d\n", prog_fd, errno));
+		REQUIRE(!expected || prog_fd == atoi(expected), 111,
+			fprintf(stderr, "BPF_PROG_LOAD: fd=%d, expected=%s\n", prog_fd, expected));
+		if (wait == 2)
+			return 0;
+	}
+
 	// The first successful open includes the console capability probe.
 	errno = EDOM;
 	int fd = open("/dev/null", O_RDONLY, 0);
@@ -69,7 +84,7 @@ static int trigger_startup_ok(int wait)
 	REQUIRE(getenv("BPFTIME_USED") && shm && *shm, 102);
 	int n = snprintf(path, sizeof(path), "/dev/shm/%s", shm);
 	REQUIRE(n >= 0 && (size_t)n < sizeof(path) && !access(path, F_OK), 102);
-	if (!wait)
+	if (wait == 0)
 		return 0;
 
 	const char *ready_file = getenv("BPFTIME_HELPER_READY_FILE"),
@@ -268,6 +283,8 @@ int main(int argc, char **argv)
 	RUN_CASE("startup", trigger_startup());
 	RUN_CASE("startup-ok", trigger_startup_ok(0));
 	RUN_CASE("startup-wait", trigger_startup_ok(1));
+	RUN_CASE("load-prog", trigger_startup_ok(2));
+	RUN_CASE("load-wait", trigger_startup_ok(3));
 	RUN_CASE("synthetic-fs", trigger_synthetic_file_caching());
 	RUN_CASE("perf-mmap", trigger_perf_mmap());
 	RUN_CASE("perf-dummy", check_perf_dummy_passthrough());
