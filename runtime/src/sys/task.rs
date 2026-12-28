@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 use super::platform;
 use crate::TaskStruct;
-use core::mem::{replace, DropGuard};
+use core::mem::DropGuard;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering::*};
 use core::{cell::*, ffi::*, ptr::*};
 
@@ -67,35 +67,32 @@ record!(PerfSample {
     has_cookie: bool, attach_cookie: u64, func_ip: u64, task_flags: u32, nr_threads: u32,
 }, Default);
 #[cfg(target_os = "linux")]
-record!(StackBounds {
-    lo: usize,
-    hi: usize
-});
+record! { StackBounds { lo: usize, hi: usize }, Clone, Copy, Default }
 record!(ProbeWindow {
     base: usize = 0,
     len: usize = 0,
     prev: usize = 0,
-    storage: [u8; 512] = [0; 512]
+    storage: [u8; 512] = [0; 512],
 });
 pub struct ThreadState {
-    pub task: TaskStruct,
-    pub signal: crate::btf::SignalStruct,
-    pub sample: *const PerfSample,
-    pub caller: u32,
-    pub depth: u32,
-    pub cache: *mut *const u8,
+    pub task: UnsafeCell<TaskStruct>,
+    pub signal: UnsafeCell<crate::btf::SignalStruct>,
+    pub sample: Cell<*const PerfSample>,
+    pub caller: Cell<u32>,
+    pub depth: Cell<u32>,
     pub(crate) host_tid: AtomicU32,
-    pub(crate) random: u64,
-    pub(crate) pushing: bool,
-    pub(crate) window: *mut ProbeWindow,
+    pub(crate) random: Cell<u64>,
+    pub(crate) pushing: Cell<bool>,
+    pub(crate) window: Cell<*mut ProbeWindow>,
     #[cfg(target_os = "linux")]
-    pub(crate) stack: StackBounds,
-    pub iter: *mut u8,
-    pub dlopen_state: usize,
+    pub(crate) stack: Cell<StackBounds>,
+    pub iter: Cell<*mut u8>,
+    pub cache: Cell<*const ()>,
+    pub dlopen_state: Cell<usize>,
 }
 pub(crate) type CallbackCtx = (*const (), Option<fn() -> core::any::TypeId>);
 pub(crate) struct Local {
-    pub(crate) helpers: UnsafeCell<ThreadState>,
+    pub(crate) helpers: ThreadState,
     scratch: UnsafeCell<i32>,
     execution: platform::Tls,
     pub(crate) callbacks: CallbackCells,
@@ -202,20 +199,38 @@ pub(crate) fn fill_slots() {
     assert!(claim(&exhausted).is_null());
     assert_eq!(exhausted.load(Acquire), dangling_mut());
 }
-pub fn tls() -> *mut ThreadState {
-    local().map_or(null_mut(), |t| t.helpers.get())
+/// Borrow the current thread's claimed helper state slot (never shared across threads).
+pub fn thread_state() -> Option<&'static ThreadState> {
+    Some(&local()?.helpers)
+}
+impl ThreadState {
+    /// Read fields of the active replay sample without escaping a lifetime.
+    pub(crate) fn with_sample<R>(&self, read: impl FnOnce(&PerfSample) -> R) -> Option<R> {
+        unsafe { self.sample.get().as_ref() }.map(read)
+    }
+    /// Borrow the active thread-local probe read cache window mutably during a probe call.
+    pub(crate) fn with_window_mut<R>(&self, edit: impl FnOnce(&mut ProbeWindow) -> R) -> Option<R> {
+        unsafe { self.window.get().as_mut() }.map(edit)
+    }
+}
+/// One snapshot per outer event, shared by nested tail calls without per-slot BSS bloat.
+pub(crate) fn with_window<T>(run: impl FnOnce() -> T) -> T {
+    let state = some_or_return!(thread_state(), run());
+    let mut window = ProbeWindow::default();
+    let prev = state.window.replace(&raw mut window);
+    let out = run();
+    state.window.set(prev);
+    out
 }
 pub fn current() -> u64 {
-    return_if!(!SUPPORTED, 0);
+    return_if!(!SUPPORTED || crate::with_config(|cfg| cfg.external_btf), 0);
+    let (state, id) = (some_or_return!(thread_state(), 0), crate::identity());
+    let pick = |ev: &PerfSample| (ev.fsbase, ev.task_flags, ev.nr_threads);
+    let (base, flags, threads) = state.with_sample(pick).unwrap_or_else(|| (tp(), 0, 0));
     // The active callback owns both the task bytes and the optional sample.
     unsafe {
-        return_if!((*crate::config_ptr()).external_btf, 0);
-        let state = some_or_return!(tls().as_mut(), 0);
-        let (id, sample) = (crate::identity(), state.sample.as_ref());
-        let base = sample.map_or_else(tp, |ev| ev.fsbase);
-        let (flags, threads) = sample.map_or((0, 0), |ev| (ev.task_flags, ev.nr_threads));
-        state.signal.nr_threads = threads;
-        let (task, sig) = (&mut state.task, from_ref(&state.signal) as usize);
+        (*state.signal.get()).nr_threads = threads;
+        let (task, sig) = (&mut *state.task.get(), state.signal.get() as usize);
         (task.pid, task.tgid, task.flags) = (id as u32, (id >> 32) as u32, flags);
         (task.thread.fsbase, task.thread.uw.tp_value) = (base, base);
         (task.stack, task.group_leader) = (ZERO_STACK.as_ptr() as usize, from_mut(task) as usize);
@@ -249,23 +264,22 @@ pub fn with_callback<A, R>(arg: A, f: impl FnOnce(A) -> R) -> Result<R, A> {
     cb.depth.set(0);
     Ok(out)
 }
-pub(crate) fn edit_tls<R>(edit: impl FnOnce(&mut ThreadState) -> R) -> Option<R> {
-    // SAFETY: `tls()` returns this thread's exclusive `ThreadState`; callers only swap fields.
-    Some(edit(unsafe { tls().as_mut() }?))
-}
 pub type IterSlot<'a> = (&'a mut [u8], &'a mut usize, [u64; 2]);
 /// Bind a stack-local iterator buffer for `run` and pass its token ID.
 pub fn with_iter_buf<R>(slot: &mut IterSlot<'_>, run: impl FnOnce(u64) -> R) -> Option<R> {
-    let ptr = from_mut(slot).cast();
-    let prev = edit_tls(|st| (replace(&mut st.sample, null()), replace(&mut st.iter, ptr)))?;
-    let _guard = DropGuard::new(prev, |old| _ = edit_tls(|st| (st.sample, st.iter) = old));
+    let (st, ptr) = (thread_state()?, from_mut(slot).cast());
+    let prev = (st.sample.replace(null()), st.iter.replace(ptr));
+    let _guard = DropGuard::new(prev, |(old_sample, old_iter)| {
+        st.sample.set(old_sample);
+        st.iter.set(old_iter);
+    });
     Some(run(ptr as u64))
 }
 /// Borrow the active thread-local iterator buffer exclusively (rejecting reentrant calls).
 pub fn with_active_iter<R>(run: impl FnOnce(u64, &mut IterSlot<'_>) -> R) -> Option<R> {
-    let busy = without_provenance_mut(1);
-    let ptr = edit_tls(|st| (st.iter.addr() > 1).then(|| replace(&mut st.iter, busy)))??;
-    let _guard = DropGuard::new(ptr, |old| _ = edit_tls(|st| st.iter = old));
+    let (st, busy) = (thread_state()?, without_provenance_mut(1));
+    let ptr = (st.iter.get().addr() > 1).then(|| st.iter.replace(busy))?;
+    let _guard = DropGuard::new(ptr, |old| st.iter.set(old));
     let slot = unsafe { ptr.cast::<IterSlot<'_>>().as_mut() }?;
     Some(run(ptr as u64, slot))
 }
@@ -306,7 +320,7 @@ pub(crate) unsafe fn reset_identity() {
     for slot in &THREADS {
         let old = slot.owner.load(Relaxed);
         if eq(slot, survivor) {
-            unsafe { (*slot.state.get()).helpers.get().write_bytes(0, 1) };
+            unsafe { (&raw mut (*slot.state.get()).helpers).write_bytes(0, 1) };
             #[cfg(target_os = "linux")]
             slot.owner.store(next_owner(old, super::os::tid()), Relaxed);
         } else if old != 0 {

@@ -41,19 +41,18 @@ fn verify_program(kind: i32, code: &[u8]) -> Result<(), i32> {
         5 => c"tracepoint",
         _ => return Ok(()),
     };
-    let mode = unsafe { (*bpftime_config()).verifier_mode };
+    let mode = with_config(|cfg| cfg.verifier_mode);
     return_if!(mode == 2, Ok(()));
     type Hf = extern "C" fn(u32, usize, Option<&mut MaybeUninit<i32>>) -> Name;
     type Mf = extern "C" fn(i32, Option<&mut MaybeUninit<[u32; 4]>>) -> bool;
     type Rf = unsafe extern "C" fn(*const u8, usize);
     extern "C" fn helper(grp: u32, idx: usize, out: Option<&mut MaybeUninit<i32>>) -> Name {
-        let cfg = unsafe { &*bpftime_config() };
-        let ok = (grp == 1 && cfg.enable_kernel_helper_group)
-            || (grp == 2 && cfg.enable_shm_maps_helper_group)
-            || (grp == 3 && cfg.enable_ufunc_helper_group);
-        let Some(entry) = ok.then(|| helper_entries(grp).get(idx)).flatten() else {
-            return core::ptr::null();
-        };
+        let on =
+            with_config(|cfg| helper_groups(cfg).get(grp.wrapping_sub(1) as usize) == Some(&true));
+        let entry = some_or_return!(
+            on.then(|| helper_entries(grp).get(idx)).flatten(),
+            core::ptr::null()
+        );
         if let Some(slot) = out {
             slot.write(entry.id as i32);
         }
@@ -67,7 +66,7 @@ fn verify_program(kind: i32, code: &[u8]) -> Result<(), i32> {
         true
     }
     unsafe extern "C" fn report(ptr: *const u8, len: usize) {
-        let lvl = 3 + i32::from(unsafe { (*bpftime_config()).verifier_mode } == 1);
+        let lvl = 3 + i32::from(with_config(|cfg| cfg.verifier_mode) == 1);
         log_output::message(lvl, unsafe { core::slice::from_raw_parts(ptr, len) });
     }
     let sym = provider(c"bpftime_verify_program");
@@ -94,16 +93,25 @@ fn matches_not_load(name: &CStr) -> bool {
 }
 fn store_prog(fd: i32, code: &[u8], name: &CStr, ty: i32) -> i32 {
     #[cfg(feature = "llvm-aot")]
-    type P = unsafe extern "C" fn(i32, *const u8, usize, Name, i32, *const u8, usize) -> i32;
-    #[cfg(feature = "llvm-aot")]
-    if code.len() >= 8 && unsafe { (*bpftime_config()).jit_enabled } {
-        let (ptr, cnt) = (code.as_ptr(), code.len() / 8);
+    if code.len() >= 8 && with_config(|cfg| cfg.jit_enabled) {
+        use core::{ptr::NonNull, slice::from_raw_parts as slice};
+        type Bytes = *const u8;
+        type Done = unsafe extern "C" fn(Ptr, Bytes, usize, Bytes, usize) -> i32;
+        unsafe extern "C" fn done(ctx: Ptr, ins: Bytes, il: usize, obj: Bytes, ol: usize) -> i32 {
+            let &(prog_fd, label, prog_ty) = unsafe { &*ctx.cast::<(i32, &[u8], i32)>() };
+            let span = |ptr: Bytes, len| NonNull::new(ptr.cast_mut()).filter(|_| len != 0);
+            let insns = span(ins, il).map_or(&[][..], |nn| unsafe { slice(nn.as_ptr(), il) });
+            let extra = span(obj, ol).map_or(&[][..], |nn| unsafe { slice(nn.as_ptr(), ol) });
+            publish_program(prog_fd, insns, label, prog_ty, extra)
+        }
         let (cuda, rocm) = (cfg!(feature = "cuda"), cfg!(feature = "rocm"));
         if device_program(name.to_bytes(), cuda, rocm) == (false, false) {
-            let p = provider(c"bpftime_compile_prog");
-            let f = unsafe { symbol!(p, (i32, *const u8, usize, Name, i32, P) -> i32) };
-            let f = some_or_return!(f, -38);
-            return unsafe { f(fd, ptr, cnt, name.as_ptr(), ty, bpftime_publish_prog) };
+            let sym = provider(c"bpftime_compile_prog");
+            let fun = unsafe { symbol!(sym, (Bytes, usize, Ptr, Done) -> i32) };
+            let fun = some_or_return!(fun, -38);
+            let mut ctx = (fd, name.to_bytes(), ty);
+            let arg = core::ptr::from_mut(&mut ctx).cast();
+            return unsafe { fun(code.as_ptr(), code.len(), arg, done) };
         }
     }
     publish_program(fd, code, name.to_bytes(), ty, &[])
@@ -231,15 +239,15 @@ pub(in crate::context) fn attach(fd: i32) -> i32 {
 pub(super) fn raw_trace(r: &RawTrace, host: impl FnOnce() -> i32) -> i32 {
     return_if!(unsafe { opt_cstr(r.name) } != Some(c"sys_enter"), host());
     return_if!(handler_fields(r.prog, 3, |h| h.ty) != Some(RAW_TP), -EINVAL);
-    attach(unsafe { bpftime_link_create(-1, [r.prog, SYS_ENTER, 0].as_mut_ptr().cast()) })
+    attach(create_link(-1, r.prog, SYS_ENTER, 0, 0))
 }
 pub(super) fn enter(cmd: i32, p: Ptr, n: usize, tid: u32) {
     // An active execution already has a tail-call cache on this thread.
-    let tls = some_or_return!(core::ptr::NonNull::new(helper_tls()));
-    return_if!(unsafe { !(*tls.as_ptr()).cache.is_null() });
+    let state = some_or_return!(thread_state());
+    return_if!(!state.cache.get().is_null());
     let enabled = |id| id <= 0 || id == tid as i32 || (tid == 0 && id == identity() as i32);
     // A notification worker runs on behalf of the blocked syscall thread.
-    let saved = unsafe { core::ptr::replace(&raw mut (*tls.as_ptr()).caller, tid) };
+    let saved = state.caller.replace(tid);
     for (prog, target) in entries() {
         let raw = target == SYS_ENTER;
         if !raw && !enabled_event_target(target).is_some_and(enabled) {
@@ -251,7 +259,7 @@ pub(super) fn enter(cmd: i32, p: Ptr, n: usize, tid: u32) {
         let len = if raw { 16 } else { 64 };
         let _ = unsafe { run_program(prog, &mut ctx.as_flattened_mut()[..len], 1, RUN_MODE) };
     }
-    unsafe { (*tls.as_ptr()).caller = saved };
+    state.caller.set(saved);
 }
 pub(super) fn link_attach(cmd: i32, l: &mut Link, mirror: bool, host: impl FnOnce() -> i32) -> i32 {
     // BPF_PROG_ATTACH reverses the first two fields of BPF_LINK_CREATE.
@@ -268,7 +276,7 @@ pub(super) fn link_attach(cmd: i32, l: &mut Link, mirror: bool, host: impl FnOnc
         return_if!(rc != -ENOSYS, rc);
     }
     // The runtime validates both fds and reads the perf cookie.
-    attach(unsafe { bpftime_link_create(-1, core::ptr::from_mut(l).cast()) })
+    attach(create_link(-1, l.prog, l.target, l.kind as u32, l.cookie))
 }
 #[cfg(all(test, native_tests))]
 use {core::mem::zeroed, hooks::close};

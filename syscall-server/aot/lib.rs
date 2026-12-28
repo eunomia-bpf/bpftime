@@ -3,7 +3,7 @@
 #![cfg(feature = "llvmbpf-compiler")]
 
 use llvmbpf_compiler::{compile_aot_object, Options};
-use std::ffi::c_char;
+use std::ffi::c_void;
 
 use bpftime_runtime::elf;
 
@@ -21,27 +21,22 @@ pub fn compile(code: &[u8]) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-type Publish =
-    unsafe extern "C" fn(i32, *const u8, usize, *const c_char, i32, *const u8, usize) -> i32;
+type Publish = unsafe extern "C" fn(*mut c_void, *const u8, usize, *const u8, usize) -> i32;
 
 #[no_mangle]
 unsafe extern "C" fn bpftime_compile_prog(
-    fd: i32,
     code: *const u8,
-    n: usize,
-    name: *const c_char,
-    ty: i32,
+    len: usize,
+    ctx: *mut c_void,
     publish: Publish,
 ) -> i32 {
     // Publish exactly the instruction snapshot used to produce the object.
-    let code = std::slice::from_raw_parts(code, n * 8).to_vec();
-    let object = compile(&code).unwrap_or_default();
+    let bytes = std::slice::from_raw_parts(code, len).to_vec();
+    let object = compile(&bytes).unwrap_or_default();
     publish(
-        fd,
-        code.as_ptr(),
-        n,
-        name,
-        ty,
+        ctx,
+        bytes.as_ptr(),
+        bytes.len(),
         object.as_ptr(),
         object.len(),
     )

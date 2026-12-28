@@ -7,9 +7,8 @@ use crate::{device::Handle, mailbox::Mailbox, maps, Addr, OnDrop};
 use bpftime_attach_common::elf as host;
 use bpftime_attach_common::linux::{dlsym, getpagesize, DlHandle, MappedRegion};
 use bpftime_runtime::{
-    bpftime_map_apply as map_apply, bpftime_map_lookup_elem_with_origin as map_lookup, config_ptr,
-    log_emit, register_map_backend, return_if, some_or_return, state_mapping, sys, trace_printk,
-    MapOp, MapResult, RuntimeConfig,
+    config_ptr, log_emit, map_apply, map_lookup, register_map_backend, return_if, some_or_return,
+    state_mapping, sys, trace_printk, MapOp, MapResult, RuntimeConfig,
 };
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::mem::{size_of_val, transmute, transmute_copy};
@@ -469,7 +468,7 @@ pub(crate) fn map_op(op: i32, fd: i32, key: &[AtomicU8], val: &[AtomicU8], flags
     let (kp, raw) = (key.as_ptr().cast(), val.as_ptr().cast_mut().cast());
     let vp = [without_provenance_mut(0), raw][usize::from(op == 2)];
     match op {
-        1 => unsafe { map_lookup(fd, kp, false) as u64 },
+        1 => unsafe { map_lookup(fd, kp, i32::MIN, &mut 0) as u64 },
         2 | 3 => unsafe { map_apply(fd, (op - 1) as u32, kp, vp, flags, false) as u64 },
         _ => 0,
     }

@@ -2,9 +2,9 @@
 #![no_std]
 use bpftime_attach_common::UprobeRead;
 use bpftime_runtime::{
-    bpftime_config, maps, register_attach_locked, return_if, some_or_return, with_attach_writer,
-    with_callback_context, Addr as Ptr, Attach, AttachGuard, Bss, Callback, Dispatch, HelperList,
-    Points, ATTACH_UPROBE, UPROBE_TYPES,
+    maps, register_attach_locked, return_if, some_or_return, with_attach_writer,
+    with_callback_context, with_config, Addr as Ptr, Attach, AttachGuard, Bss, Callback, Dispatch,
+    HelperList, Points, ATTACH_UPROBE, UPROBE_TYPES,
 };
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
@@ -80,7 +80,7 @@ impl Attach for Frida {
 #[export_name = "bpftime_frida_uprobe_register"]
 #[allow(unsafe_code)]
 pub extern "C" fn register(ctx: Ptr) -> i32 {
-    let fuzzy = unsafe { (*bpftime_config()).enable_frida_fuzzy_backtracer };
+    let fuzzy = with_config(|cfg| cfg.enable_frida_fuzzy_backtracer);
     let (status, _rollback) = with_attach_writer(|guard| {
         let slot = unsafe { &mut *MANAGER.0 .0.get() };
         return_if!(slot.is_some(), (-17, None));

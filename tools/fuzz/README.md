@@ -1,15 +1,11 @@
 # Fuzz targets
 
-libFuzzer targets for the bpftime runtime.
+Map operation fuzz replay runs directly in Rust (`replay_map_operations` in
+`runtime/src/tests/maps/native.rs`) through the shared runtime map APIs for
+both BPF helpers (`from_sys = false`) and intercepted `bpf()` syscalls
+(`from_sys = true`).
 
-## `bpftime_map_ops_fuzzer`
-
-`map_ops_fuzzer.c` creates a userspace map in a private shared-memory
-segment and runs a sequence of operations on it through `bpf_map_handler`.
-That is the dispatch used by the BPF helpers (`from_syscall=false`) and by the
-intercepted `bpf()` syscall (`from_syscall=true`).
-
-Input layout:
+## Map operation input layout
 
 | Byte(s) | Meaning |
 | ------- | ------- |
@@ -31,31 +27,5 @@ invalid-flag coverage exists on those two paths only. Bytes past the end of
 the input read as zero.
 
 The map attributes stay inside the ranges the kernel accepts at
-`BPF_MAP_CREATE`, so a crash points at a map backend and not at a missing
-create-time check. The shared-memory segment is named after the process id
-and removed at exit.
-
-## Building and running
-
-The targets need clang:
-
-```bash
-CC=clang CXX=clang++ cmake -Bbuild-fuzz -DBPFTIME_ENABLE_FUZZING=ON \
-    -DCMAKE_BUILD_TYPE=RelWithDebInfo
-cmake --build build-fuzz --target bpftime_map_ops_fuzzer
-mkdir -p corpus
-./build-fuzz/tools/fuzz/bpftime_map_ops_fuzzer corpus -max_len=4096
-```
-
-`BPFTIME_ENABLE_FUZZING` builds the whole tree with
-`-fsanitize=fuzzer-no-link,address,undefined`, so the runtime and map code
-get coverage feedback and sanitizer checks. Only the fuzzer executable links
-the libFuzzer driver. Use a separate build tree for it, as above; do not
-switch the option on inside an existing build directory, because every
-target in that tree (including `bpftime_runtime_tests`) is then
-instrumented.
-
-The unit-test target `bpftime_runtime_tests` compiles the same entry point
-and replays fixed inputs through it (`replay_map_operations` in
-`runtime/src/tests/maps/native.rs`). That keeps the
-harness building and running in the regular CI without clang.
+`BPF_MAP_CREATE`, so a failure points at a map backend and not at a missing
+create-time check. Run the full replay through `syscall-server/test/runtime.sh`.

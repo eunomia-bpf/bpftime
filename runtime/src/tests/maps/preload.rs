@@ -390,9 +390,9 @@ fixture!(session, live_cursor_and_crashed_server, || unsafe {
         reserve(8).submit(v);
     }
     assert_eq!(poll(), initial);
-    let vm = (*bpftime_config()).vm_name;
+    let vm = with_config(|cfg| cfg.vm_name);
     run(server("startup-ok").env("BPFTIME_VM_NAME", "reattach"), 0);
-    assert_eq!((*bpftime_config()).vm_name, vm);
+    assert_eq!(with_config(|cfg| cfg.vm_name), vm);
     assert!(poll().is_empty());
     reserve(8).submit(&3u64.to_ne_bytes());
     assert_eq!(poll(), [3u64.to_ne_bytes()]);

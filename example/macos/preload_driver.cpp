@@ -39,14 +39,13 @@ int main(int argc, char **argv)
 	cleanup_guard guard;
 	const std::string shm = "bpftime-preload-test-" + std::to_string(getpid());
 	if (setenv("BPFTIME_GLOBAL_SHM_NAME", shm.c_str(), 1) ||
-	    setenv("DYLD_INSERT_LIBRARIES", argv[1], 1))
+	    setenv("DYLD_INSERT_LIBRARIES", argv[1], 1) ||
+	    setenv("BPFTIME_VM_NAME", "ubpf", 1) ||
+	    setenv("BPFTIME_HELPER_GROUPS", "shm_map", 1) ||
+	    setenv("BPFTIME_DISABLE_JIT", "1", 1))
 		return fail("setenv failed");
 	bpftime_remove_global_shm();
 	bpftime_initialize_global_shm(shm_open_type::SHM_CREATE_ONLY);
-	auto config = bpftime_rs_config_defaults("ubpf", "");
-	config.jit_enabled = false;
-	config.enable_kernel_helper_group = false;
-	*bpftime_config() = config;
 	bpf_map_attr attr{ .type = static_cast<uint32_t>(
 				  BPF_MAP_TYPE_ARRAY),
 			   .key_size = sizeof(uint32_t),
@@ -92,11 +91,8 @@ int main(int argc, char **argv)
 	const int event_fd = bpftime_uprobe_create(
 		-1, static_cast<int>(guard.child), info.dli_fname, off, false, 0);
 	if (event_fd < 0) return fail("uprobe create failed");
-	bpf_link_create_args la{};
-	la.prog_fd = prog_fd;
-	la.target_fd = event_fd;
-	la.attach_type = BPFTIME_BPF_PERF_EVENT_ATTACH_TYPE;
-	const int link_fd = bpftime_link_create(-1, &la);
+	const int link_fd = bpftime_link_create(
+		-1, prog_fd, event_fd, BPFTIME_BPF_PERF_EVENT_ATTACH_TYPE, 0);
 	if (link_fd < 0) return fail("link create failed");
 	if (kill(guard.child, SIGCONT)) return fail("SIGCONT failed");
 	int status = 0;

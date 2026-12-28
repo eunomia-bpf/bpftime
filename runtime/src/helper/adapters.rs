@@ -42,13 +42,12 @@ pub fn clock(id: i32) -> u64 {
     sys::os::clock(id).unwrap_or(0)
 }
 
-// Read fields of the active replay sample without escaping a lifetime.
-pub(crate) fn with_sample<R>(read: impl FnOnce(&PerfSample) -> R) -> Option<R> {
-    unsafe { tls().as_ref()?.sample.as_ref() }.map(read)
+fn sample<R>(read: impl FnOnce(&PerfSample) -> R) -> Option<R> {
+    sys::task::thread_state()?.with_sample(read)
 }
 
 fn sample_clock(id: i32) -> u64 {
-    let ns = with_sample(|s| s.ktime_ns).unwrap_or(0);
+    let ns = sample(|ev| ev.ktime_ns).unwrap_or(0);
     return_if!(ns != 0, ns);
     clock(id)
 }
@@ -65,15 +64,15 @@ vm_helper!(get_numa_node_id => sys::os::cpu().1.into());
 vm_helper!(get_smp_processor_id => my_sched_getcpu().max(0) as u64);
 
 #[cold]
-fn prng_seed(state: &u64) -> u64 {
+fn prng_seed(state: &core::cell::Cell<u64>) -> u64 {
     // Mix clock, hardware counter, TLS and stack addresses.
     #[cfg(target_arch = "x86_64")]
     let hw = unsafe { core::arch::x86_64::_rdtsc() };
     #[cfg(target_arch = "aarch64")]
     let hw = {
-        let v: u64;
-        unsafe { core::arch::asm!("mrs {}, cntvct_el0", out(reg) v) };
-        v
+        let val: u64;
+        unsafe { core::arch::asm!("mrs {}, cntvct_el0", out(reg) val) };
+        val
     };
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     let hw = 0u64;
@@ -81,13 +80,14 @@ fn prng_seed(state: &u64) -> u64 {
 }
 
 vm_helper!(get_prandom_u32 => {
-    let s = some_or_return!(unsafe { tls().as_mut() }, 0);
-    let mut x = if s.random == 0 { prng_seed(&s.random) } else { s.random };
-    x ^= x >> 12;
-    x ^= x << 25;
-    x ^= x >> 27;
-    s.random = x;
-    x.wrapping_mul(0x2545F4914F6CDD1D) as u32 as u64
+    let st = some_or_return!(sys::task::thread_state(), 0);
+    let cur = st.random.get();
+    let mut word = if cur == 0 { prng_seed(&st.random) } else { cur };
+    word ^= word >> 12;
+    word ^= word << 25;
+    word ^= word >> 27;
+    st.random.set(word);
+    word.wrapping_mul(0x2545F4914F6CDD1D) as u32 as u64
 });
 
 // BPF buffers may be shared or unaligned. Read words by value and strings
@@ -125,13 +125,11 @@ pub fn identity() -> u64 {
 fn pid_tgid(translate: bool) -> u64 {
     use sys::os::{cached_id, tid};
     let (local, _owner) = some_or_return!(sys::task::slot(), pair(local_pid() as u32, tid()));
-    let t = local.helpers.get();
-    // The calling thread owns these fields. Keep no borrow across a TID lookup.
-    let (sample, caller, host) = unsafe { ((*t).sample.as_ref(), (*t).caller, &(*t).host_tid) };
-    if let Some(s) = sample.filter(|s| translate && s.pid > 0) {
-        return pair(s.pid as u32, s.tid as u32);
+    let state = &local.helpers;
+    if let Some((pid, tid_val)) = state.with_sample(|ev| (ev.pid, ev.tid)) {
+        return_if!(translate && pid > 0, pair(pid as u32, tid_val as u32));
     }
-    let pid = local_pid() as u32;
+    let (pid, caller, host) = (local_pid() as u32, state.caller.get(), &state.host_tid);
     return_if!(caller != 0, pair(pid, caller));
     #[cfg(target_os = "macos")]
     return pair(pid, cached_id(host, tid));
@@ -156,12 +154,14 @@ vm_helper!(get_current_task => current_task());
 
 // Publish a basename inside BSS once per image. The base itself means
 // "initializing": concurrent callers use their own stack without waiting.
-fn with_comm(dst: u64, size: usize, write: impl FnOnce(&[u8])) -> i64 {
-    return_if!(dst == 0 || !valid_buffer(dst, size as u64), -EFAULT);
-    return_if!(size == 0, -EINVAL);
+fn read_comm(buf: Option<(u64, usize)>, write: impl FnOnce(&[u8])) -> i64 {
+    if let Some((dst, len)) = buf {
+        return_if!(dst == 0 || !valid_buffer(dst, len as u64), -EFAULT);
+        return_if!(len == 0, -EINVAL);
+    }
     let cache = &PROCESS.comm;
-    let replay = with_sample(|s| s.comm).filter(|p| !p.is_null());
-    let mut name = replay.map_or_else(|| cache.load(Acquire), |p| p.cast_mut());
+    let replay = sample(|ev| ev.comm).filter(|ptr| !ptr.is_null());
+    let mut name = replay.map_or_else(|| cache.load(Acquire), |ptr| ptr.cast_mut());
     #[cfg(target_os = "macos")]
     if name.is_null() {
         name = sys::os::getprogname().cast_mut();
@@ -171,21 +171,22 @@ fn with_comm(dst: u64, size: usize, write: impl FnOnce(&[u8])) -> i64 {
     {
         let path = PROCESS.path.get().cast::<c_char>();
         if name.is_null() {
-            if let Err(p) = cache.compare_exchange(null_mut(), path, Acquire, Acquire) {
-                name = p;
+            if let Err(cur) = cache.compare_exchange(null_mut(), path, Acquire, Acquire) {
+                name = cur;
             } else {
                 // Only the winner owns the path buffer until publication.
                 let off = unsafe { sys::os::procfs::basename(&mut *PROCESS.path.get()) };
-                name = off.map_or(null_mut(), |o| path.wrapping_add(o));
+                name = off.map_or(null_mut(), |idx| path.wrapping_add(idx));
                 cache.store(name, Release);
             }
         }
         if name == path {
             let mut buf = [0u8; 31];
-            let r = sys::os::procfs::proc_reader(c"/proc/self/comm").map_or(0, |mut f| f(&mut buf));
-            let s = buf.get(..r).unwrap_or(&[]);
-            write(s.strip_suffix(b"\n").unwrap_or(s));
-            return if r == 0 { -sys::ENOENT } else { 0 };
+            let open = sys::os::procfs::proc_reader(c"/proc/self/comm");
+            let got = open.map_or(0, |mut read| read(&mut buf));
+            let text = buf.get(..got).unwrap_or(&[]);
+            write(text.strip_suffix(b"\n").unwrap_or(text));
+            return if got == 0 { -sys::ENOENT } else { 0 };
         }
     }
     let bytes = (!name.is_null()).then(|| unsafe { CStr::from_ptr(name) }.to_bytes());
@@ -194,9 +195,21 @@ fn with_comm(dst: u64, size: usize, write: impl FnOnce(&[u8])) -> i64 {
     -sys::ENOENT
 }
 
-pub(crate) unsafe fn comm(d: *mut c_char, n: usize) -> i64 {
-    let put = |b: &[u8]| unsafe { copy_padded(d.cast(), n, b.as_ptr(), b.len().min(n - 1)) };
-    with_comm(d as u64, n, put)
+// Copy the current task or replay sample comm into a validated raw output buffer.
+pub(crate) unsafe fn comm(dst: *mut c_char, len: usize) -> i64 {
+    read_comm(Some((dst as u64, len)), |src| unsafe {
+        copy_padded(dst.cast(), len, src.as_ptr(), src.len().min(len - 1));
+    })
+}
+// Safe slice variant used by async tail-call frame construction without raw pointers.
+pub(crate) fn comm_slice(out: &mut [c_char]) {
+    let _ = read_comm(None, |bytes| {
+        let take = bytes.len().min(out.len().saturating_sub(1));
+        for (dst, &src) in out[..take].iter_mut().zip(bytes) {
+            *dst = src as c_char;
+        }
+        out[take..].fill(0);
+    });
 }
 
 vm_helper!(pub(crate) get_current_comm(d, n, _, _, _) => unsafe { comm(d as _, n as _) } as u64);
@@ -302,17 +315,17 @@ fn commit(data: u64, discard: i32) -> u64 {
     let hdr = data.wrapping_sub(HEADER as u64);
     let ok = hdr.is_multiple_of(8) && shm::segment::bounds(hdr, HEADER as u64);
     return_if!(!ok, INVALID as u64);
-    let p = (hdr as *mut i32).wrapping_add(1);
-    unsafe { bpftime_ringbuf_submit(AtomicI32::from_ptr(p).load(Relaxed), data as Data, discard) };
+    let (ptr, raw) = ((hdr as *mut i32).wrapping_add(1), data as Data);
+    unsafe { bpftime_ringbuf_submit(AtomicI32::from_ptr(ptr).load(Relaxed), raw, discard) };
     0
 }
 
 vm_helper!(pub(crate) ringbuf_submit(data, _, _, _, _) => commit(data, 0));
 vm_helper!(pub(crate) ringbuf_discard(data, _, _, _, _) => commit(data, 1));
 vm_helper!(pub(crate) ringbuf_query(rb, flags, _, _, _) => {
-    let r = ring_view(map_fd(rb));
-    return_if!(r.data.is_null(), 0);
-    unsafe { shm::ring::query(sys::atom64(r.tail), sys::atom64(r.head), r.cap, flags) }
+    let view = ring_view(map_fd(rb));
+    return_if!(view.data.is_null(), 0);
+    unsafe { shm::ring::query(sys::atom64(view.tail), sys::atom64(view.head), view.cap, flags) }
 });
 
 pub fn bpftime_get_perf_output_cpu() -> i32 {

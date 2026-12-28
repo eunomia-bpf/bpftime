@@ -4,10 +4,8 @@ use crate::{ffi, maps, ptx};
 use bpftime_runtime::elf::MAGIC;
 use bpftime_runtime::{
     bpftime_close, bpftime_destroy_global_shm, bpftime_global_shm_is_initialized,
-    bpftime_initialize_global_shm, bpftime_map_delete_elem_with_origin as delete_elem,
-    bpftime_map_lookup_elem_with_origin as lookup_elem, bpftime_map_storage,
-    bpftime_map_update_elem_with_origin as update_elem, bpftime_map_value_size_from_syscall,
-    bpftime_maps_create, bpftime_rs_shm_remove, in_shm, maps_dup, state_mapping, MapAttr,
+    bpftime_initialize_global_shm, bpftime_map_storage, bpftime_maps_create, in_shm, map_apply,
+    map_lookup, map_value_size, maps_dup, remove_shm, state_mapping, MapAttr,
 };
 use std::{
     ffi::{CStr, CString},
@@ -58,7 +56,7 @@ impl Drop for State {
     fn drop(&mut self) {
         unsafe {
             bpftime_destroy_global_shm();
-            bpftime_rs_shm_remove(self.name.as_ptr());
+            remove_shm(self.name.as_bytes());
             std::env::remove_var("BPFTIME_GLOBAL_SHM_NAME");
         }
     }
@@ -121,6 +119,16 @@ macro_rules! unsafe_shm_test {
         }
     };
 }
+unsafe fn lookup_elem(fd: i32, key: *const u8, sys: bool) -> *const u8 {
+    unsafe { map_lookup(fd, key, if sys { -1 } else { i32::MIN }, &mut 0) }
+}
+unsafe fn update_elem(fd: i32, key: *const u8, val: *const u8, flags: u64, sys: bool) -> i64 {
+    unsafe { map_apply(fd, 1, key, val.cast_mut(), flags, sys) }
+}
+unsafe fn delete_elem(fd: i32, key: *const u8, sys: bool) -> i64 {
+    unsafe { map_apply(fd, 2, key, std::ptr::null_mut(), 0, sys) }
+}
+
 unsafe_shm_test!(host_array_reopen_and_reuse, state, {
     let key = std::ptr::from_ref(&1u32).cast();
     let lookup = |fd| lookup_elem(fd, key, true).cast::<u32>();
@@ -149,7 +157,7 @@ unsafe_shm_test!(host_array_reopen_and_reuse, state, {
     for kind in [1513, 1512] {
         a.ty = kind;
         assert_eq!(create(7, a), 7);
-        assert_eq!(bpftime_map_value_size_from_syscall(7), 4);
+        assert_eq!(map_value_size(7), Ok(4));
         assert!(lookup_elem(7, null(), true).is_null());
         assert_eq!(update_elem(7, null(), key, 0, true), -22);
         assert_eq!(delete_elem(7, null(), true), -22);
