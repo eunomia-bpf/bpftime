@@ -36,6 +36,9 @@ unsafe fn raw_mut<'a, T>(ptr: Ptr, len: usize) -> &'a mut [T] {
     return_if!(ptr.is_null() || len == 0, &mut []);
     unsafe { from_raw_parts_mut(ptr.cast(), len) }
 }
+fn link_fits(fd: i32, ticket: u64) -> bool {
+    fd as u32 <= 0xffff && ticket < (1 << 48)
+}
 impl Attach for CAttach {
     fn parse(&self, arg: &CStr) -> Result<usize, i32> {
         let ((ops, obj), mut data) = (self.live().ok_or(MISSING)?, null_mut());
@@ -60,7 +63,7 @@ impl Attach for CAttach {
         let Callback::Link(fd, tkt) = cb else {
             return Err(-ENOTSUP as i32);
         };
-        return_if!(fd as u32 > 0xffff || tkt >= (1 << 48), Err(INVALID));
+        return_if!(!link_fits(fd, tkt), Err(INVALID));
         let (ops, obj) = self.live().ok_or(MISSING)?;
         let data = ((tkt << 16) | fd as u64) as usize as Ptr;
         let rc = unsafe { ops.attach.ok_or(MISSING)?(obj, dispatch, data, event as Ptr, ty) };

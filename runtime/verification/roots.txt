@@ -1,0 +1,16 @@
+crate::sys::align_up
+crate::shm::ring::record_size
+crate::shm::ring::Ring::span
+crate::shm::segment::Slab::valid
+crate::map::dispatch::stride
+crate::helper::valid_buffer
+crate::shm::ring::Ring::end
+crate::shm::ring::Ring::new
+crate::shm::ring::scan
+crate::shm::ring::query
+crate::map::MapPlan::width
+crate::shm::lock::DEFAULT_TRYLOCK_ATTEMPTS
+crate::attach::owner::uprobe_pid
+crate::shm::lock::try_lease_slot
+crate::attach::generation_busy
+crate::ffi::link_fits

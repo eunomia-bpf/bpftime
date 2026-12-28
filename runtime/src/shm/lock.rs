@@ -66,7 +66,7 @@ impl ShmLock {
 pub fn try_lease_slot(slots: &[ShmLock], preferred: i32) -> i32 {
     let start = some_or_return!((preferred.max(0) as usize).checked_rem(slots.len()), -1);
     let mut scan = (start..slots.len()).chain(0..start);
-    let slot = scan.find(|&i| slots.get(i).is_some_and(bpftime_shm_lock_try_acquire));
+    let slot = scan.find(|&i| matches!(slots.get(i), Some(s) if bpftime_shm_lock_try_acquire(s)));
     if slot.is_none() {
         skipped();
     }
