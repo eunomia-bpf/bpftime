@@ -104,6 +104,7 @@ jobs:
           mkdir -p build/profraw
           export LLVM_PROFILE_FILE="$PWD/build/profraw/%b-%p-%m.profraw"
           export RUSTFLAGS="-C instrument-coverage"
+          make deps
           make build
           cargo test -p bpftime_perf_event --features native-tests --locked --offline --no-run
           cargo test --locked --offline -p bpftime_frida -p bpftime_syscall_trace -p bpftime_attach_common
