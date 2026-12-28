@@ -3,10 +3,8 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 #![deny(unsafe_code)]
 
-#[cfg(target_os = "linux")]
-pub use bpftime_runtime::linux::LongPath;
 pub use bpftime_runtime::{
-    maps, process_attach_callbacks_suppressed, return_if, some_or_return, Addr, Path, Str,
+    maps, process_attach_callbacks_suppressed, return_if, some_or_return, Addr, Str,
 };
 
 #[macro_use]
