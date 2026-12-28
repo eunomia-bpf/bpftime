@@ -10,7 +10,7 @@ pub(super) struct Task {
     pub(super) target: i32,
     pub(super) pid: i32,
     pub(super) tid: i32,
-    pub(super) meta: (u32, u32), // (task_flags, nr_threads)
+    pub(super) meta: Meta,
     pub(super) rate: u64,
     pub(super) freq: bool,
     pub(super) delta: u64,
@@ -23,7 +23,7 @@ pub(super) struct Activity {
     tid: i32,
     generation: u64,
     ticks: u64,
-    meta: (u32, u32),
+    meta: Meta,
     delta: u64,
     idle: u32,
 }
@@ -62,7 +62,7 @@ impl State {
                         tid,
                         ..Activity::default()
                     };
-                    let a = act.insert(fresh, |a| a.tid)?;
+                    let a = act.insert(fresh, |row| row.tid)?;
                     if a.generation != now {
                         update_stat(a, read(pid, tid, c"stat", &mut [0; 512]), now);
                     }
@@ -79,10 +79,7 @@ impl State {
         act.retain(|a| a.generation == now);
         let live = |pid| pids.contains(&pid) || specs.iter().any(|s| s.target == pid);
         let activity = |tid| act.iter().find(|a| a.tid == tid);
-        self.tls
-            .0
-            .retain(|row| live(row.0) && activity(row.1).is_some());
-        self.tls.1.retain(|row| live(row.0));
+        self.tls.reconcile(live, |tid| activity(tid).is_some());
         let filter = tasks.len() > 64;
         self.entries.retain(|entry| {
             let live = tasks.iter().find(|task| key(task) == key(&entry.task));
@@ -123,18 +120,17 @@ impl State {
         let (leaders, workers) = self.wall.items_mut().split_at_mut(main);
         let floor = workers.len() as u64 * (SECOND / 500);
         let due = |t: &&mut Task| t.due <= now;
-        let (mut exec_maps, cursor) = (Table::EMPTY, &mut self.cursors[1]);
+        let cursor = &mut self.cursors[1];
         *cursor %= workers.len().max(1);
         let (before, after) = workers.split_at_mut(*cursor);
         let background = after.iter_mut().chain(before).inspect(|_| *cursor += 1);
         let leaders = leaders.iter_mut().filter(due);
         for t in leaders.chain(background.filter(due).take(16)).take(256) {
             let min = if t.pid == t.tid { 0 } else { floor };
-            let rate = nonzero(t.rate, if t.freq { 20 } else { SECOND / 20 });
-            let period = if t.freq { SECOND / rate } else { rate };
+            let period = if t.freq { SECOND / t.rate } else { t.rate };
             t.due = now.wrapping_add(period.max(min).max(1_000_000));
-            if let Some(frame) = wall(*t, now, stack, &mut exec_maps) {
-                emit(&mut self.tls, frame, &comm(t.pid, t.tid));
+            if let Some(frame) = wall(*t, now, stack, &mut self.tls) {
+                emit(&mut self.tls, frame);
             }
         }
     }
@@ -145,7 +141,7 @@ fn failed_stat_read_preserves_cached_signal_metadata() {
     let mut row = Activity::default();
     let mut step = |stat, now| {
         update_stat(&mut row, stat, now);
-        (row.ticks, row.meta, row.delta, row.idle)
+        (row.ticks, (row.meta.0, row.meta.1), row.delta, row.idle)
     };
     let ok = b"4242 (worker) R 1 2 3 4 5 6 7 8 9 10 100 200 0 0 0 0 4";
     assert_eq!(step(ok, 1), (300, (6, 4), 1, 0));
