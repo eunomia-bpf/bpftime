@@ -12,19 +12,13 @@ static DEFERRED: [AtomicU64; 1 << 14] = [const { AtomicU64::new(0) }; 1 << 14];
 pub(super) fn release(fd: i32) {
     bpftime_runtime::sys::close(fd);
 }
-// Only scalar commands are valid here. Other fcntl requests may use pointers.
-pub(super) fn fcntl(fd: i32, cmd: i32, arg: i64) -> i32 {
-    return_if!(!matches!(cmd, 0 | 1 | DUP_CLOEXEC), -EINVAL);
-    return_if!(cmd == 1, io(Io::GetFd(fd)) as i32);
-    io(Io::DupFd(fd, cmd == DUP_CLOEXEC, arg)) as i32
-}
 pub(super) fn relocate(fd: i32, min: i32, cloexec: bool) -> i32 {
     return_if!(fd < 0 || fd >= min, fd);
     let to = io(Io::DupFd(fd, cloexec, min.into())) as i32;
     release(fd);
     to
 }
-fn bounded(fd: i32, min: i32) -> i32 {
+pub(super) fn bounded(fd: i32, min: i32) -> i32 {
     create(relocate(fd, min, true), |fd| {
         return_if!(fd as usize >= bpftime_capacity(), -ENOSPC);
         fd
@@ -79,8 +73,7 @@ pub(super) fn close_handle(fd: i32, worker: bool) -> i32 {
             return_if!(word.fetch_or(bit, SeqCst) & bit != 0, -EBADF);
             local_epoll::on_replace(fd, null_mut());
             fence(SeqCst);
-            let done = referenced(fd) || word.fetch_and(!bit, SeqCst) & bit == 0;
-            return_if!(done, 0);
+            return_if!(referenced(fd) || word.fetch_and(!bit, SeqCst) & bit == 0, 0);
         }
     }
     let program = is_program(fd);
@@ -111,7 +104,7 @@ fn reap(programs: bool) {
 }
 pub(super) fn dup2(fd: i32, to: i32) -> i32 {
     return_if!(fd != to, dup3(fd, to, 0));
-    let rc = fcntl(fd, 1, 0);
+    let rc = io(Io::GetFd(fd)) as i32;
     return_if!(rc < 0, rc);
     fd
 }
@@ -141,7 +134,7 @@ pub(super) fn dup(fd: i32, args: Option<(i32, i64)>) -> Option<i32> {
         // keeping plain dup independent of F_DUPFD on the first attempt.
         let to = match args {
             None if min == 0 => io(Io::Dup1(fd)) as i32,
-            _ => fcntl(fd, cmd, min),
+            _ => io(Io::DupFd(fd, cmd == DUP_CLOEXEC, min)) as i32,
         };
         let rc = create(to, |to| maps_dup(fd, to));
         return_if!(rc != -EEXIST || !(0..i32::MAX).contains(&to), Some(rc));

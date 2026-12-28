@@ -162,10 +162,6 @@ pub(super) unsafe fn original(n: i64, [a, b, c, d, e, f]: [i64; 6]) -> i64 {
 pub(super) fn host_close(fd: i32) -> i32 {
     native(unsafe { close::call(fd) })
 }
-pub(super) fn eventfd2() -> i32 {
-    let fl = (CLOEXEC | abi::O_NONBLOCK).into();
-    unsafe { original(EVENTFD2, [0, fl, 0, 0, 0, 0]) as i32 }
-}
 
 // Delay inspecting the caller's path until emulation or a permission failure.
 fn open_with<'a, T>(

@@ -109,6 +109,14 @@ pub(crate) fn ring() -> i32 {
 pub(crate) fn fd_count() -> usize {
     fs::read_dir("/proc/self/fd").unwrap().count()
 }
+pub(crate) fn deny_syscall(nr: i64) {
+    let eq = (nr as u64) << 32 | 0x100_0015;
+    let prog = [0x20, eq, 0x5_0001_0000_0006, 0x7fff_0000_0000_0006];
+    let spec = [4, prog.as_ptr() as u64];
+    let arg = spec.as_ptr() as i64;
+    assert_eq!(unsafe { raw(PRCTL, 38, 1, 0, 0, 0, 0) }, 0);
+    assert_eq!(unsafe { raw(PRCTL, 22, 2, arg, 0, 0, 0) }, 0);
+}
 pub(super) fn backing(fd: i32) -> String {
     fs::read_link(format!("/proc/self/fd/{fd}"))
         .unwrap()
@@ -118,7 +126,7 @@ pub(super) fn backing(fd: i32) -> String {
 }
 pub(crate) fn reserved(fd: i32) {
     assert!(fd >= 3);
-    assert_eq!(fd::fcntl(fd, 1, 0), 1);
+    assert_eq!(io(Io::GetFd(fd)), 1);
     assert_eq!(backing(fd), "/dev/null");
     for f in fs::read_dir("/proc/self/fd").unwrap().flatten() {
         if let Ok(path) = fs::read_link(f.path()) {

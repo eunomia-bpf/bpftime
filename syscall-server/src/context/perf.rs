@@ -65,17 +65,9 @@ pub(super) fn open(call: Call) -> i32 {
         let kind = 8 + i32::from(is_ret);
         let create = |fd, text: &CStr| probe_event(fd, 0, text.to_bytes(), a.offset, kind, cnt);
         return_if!(!kernel(), create(-1, s));
-        let ok = s.to_bytes().starts_with(b"cuda_") && sz <= size_of::<PerfAttr>();
-        return_if!(!ok, forward());
-        let p = some_or_return!(
-            CStr::from_bytes_with_nul(&s.to_bytes_with_nul()[5..]).ok(),
-            forward()
-        );
-        return fd::create(a.fwd_as(call, c"do_exit", 0), |fd| create(fd, p));
-    }
-    if a.ty == 1 && a.config == 9 {
-        let fd = call.perf_raw();
-        return_if!(kernel() || !matches!(fd, -1 | -13), fd);
+        let sym = s.to_bytes_with_nul().strip_prefix(b"cuda_").and_then(cstr);
+        let sym = some_or_return!(sym.filter(|_| sz <= size_of::<PerfAttr>()), forward());
+        return fd::create(a.fwd_as(call, c"do_exit", 0), |fd| create(fd, sym));
     }
     if matches!(a.ty, 1008 | 1009) {
         let label = a.name().map_or(&[][..], CStr::to_bytes);
@@ -89,7 +81,11 @@ pub(super) fn open(call: Call) -> i32 {
         return fd;
     }
     return_if!(a.ty != 1 || !matches!(a.config, 0 | 1 | 9 | 10), forward());
-    let fd = fd::create(hooks::eventfd2(), |fd| {
+    if a.config == 9 {
+        let fd = call.perf_raw();
+        return_if!(kernel() || !matches!(fd, -1 | -13), fd);
+    }
+    let fd = fd::create(fd::bounded(io(Io::EventFd()) as i32, 3), |fd| {
         probe_event(fd, c32, &[], a.config, a.ty, a.sample as i32 as usize)
     });
     return_if!(fd < 0, fd);
@@ -99,21 +95,21 @@ pub(super) fn open(call: Call) -> i32 {
     fd
 }
 pub(super) fn control(call: Call) -> i32 {
+    return_if!(!active(), call.forward() as i32);
     let (_, [fd, req, arg, ..]) = call.parts();
-    let (fd, req, arg) = (fd as i32, req as u64, arg as u64);
-    if active() {
-        let perf = is_perf_event(fd);
-        match req {
-            0x2400 | 0x2401 if !kernel() || perf => {
-                let rc = set_event_enabled(fd, req == 0x2400);
-                return_if!(rc >= 0, rc);
-            }
-            0x40042408 if perf => {
-                return bpf::attach(attach_link(-1, fd, arg as i32, None, getpid())).min(0);
-            }
-            0x80082407 if !bpftime_perf_data(fd).is_null() => return call.ioctl_u64(fd as u64),
-            _ => {}
+    let (fd, req, perf) = (fd as i32, req as u64, is_perf_event(fd as i32));
+    let dummy = || handler_fields(fd, 4, |item| item.ty == 1 && item.value == 9) == Some(true);
+    match req {
+        0x2400 | 0x2401 if !kernel() || perf => {
+            let rc = set_event_enabled(fd, req == 0x2400);
+            return_if!(rc >= 0, rc);
         }
+        0x2403 | 0x40042409 if perf && dummy() => return 0,
+        0x40042408 if perf => {
+            return bpf::attach(attach_link(-1, fd, arg as i32, None, getpid())).min(0);
+        }
+        0x80082407 if !bpftime_perf_data(fd).is_null() => return call.ioctl_u64(fd as u64),
+        _ => {}
     }
     call.forward() as i32
 }

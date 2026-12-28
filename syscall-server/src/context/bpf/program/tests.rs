@@ -172,6 +172,20 @@ fn low_fds_and_startup_failure() {
         assert!(fd >= 3 && fcntl(fd, 1) >= 0);
         assert!(backing(fd).contains("memfd:"));
         release(fd);
+        deny_syscall(PERF_EVENT_OPEN);
+        let open_sw = |cfg| {
+            let mut attr = [0u64; 16];
+            (attr[0], attr[1]) = (1 | (128 << 32), cfg);
+            let args = [attr.as_ptr() as i64, 0, -1, -1, 0, 0];
+            check(call(PERF_EVENT_OPEN, args))
+        };
+        let (dummy, clk) = (open_sw(9), open_sw(0));
+        assert!(dummy >= 3 && is_perf_event(dummy) && clk >= 3 && is_perf_event(clk));
+        for (req, arg) in [(0x2403, 0), (0x2403, 1), (0x40042409, 0), (0x40042409, 1)] {
+            assert_eq!(call(IOCTL, [dummy.into(), req, arg, 0, 0, 0]), 0);
+        }
+        assert!(call(IOCTL, [clk.into(), 0x2403, 0, 0, 0, 0]) < 0);
+        [dummy, clk].into_iter().for_each(release);
         std::process::exit(0)
     })
 }
