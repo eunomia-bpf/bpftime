@@ -181,7 +181,6 @@ fn open_with<'a, T>(
 }
 // Forward a validated openat frame through libc while honoring synthetic redirects.
 fn open_at(call: Call) -> i32 {
-    return_if!(call.0 != OPENAT, -EINVAL);
     let [at, file, fl, md, ..] = call.1;
     let run = |dir, path: Option<&CStr>| {
         let ptr = path.map_or(file as Name, CStr::as_ptr);
