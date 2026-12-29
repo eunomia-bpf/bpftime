@@ -59,6 +59,13 @@ up to 22 pending returns, pinning each site through its callback. Deeper
 calls skip return callbacks. On x86-64, saving extended registers takes
 2688 bytes of aligned stack.
 
+One context holds up to 1024 distinct target sites (`verihook` registry
+capacity). A 1025th site fails with `-ENOSPC` (`-28`); the agent keeps the
+other probes armed and logs `handler(s) could not be instantiated` and
+`Attach finished with … handler(s) not instantiated`. The log ring is
+silent unless `BPFTIME_LOG_OUTPUT` is set (for example `console`; see
+`runtime/README.md`).
+
 The `no_std` backend registers all four probe types through
 `bpftime_inline_hook::register`. Targets accept a decimal address,
 `module:decimal_file_offset` or `module:symbol`. An empty module denotes
