@@ -33,9 +33,9 @@ pub(super) fn create(fd: i32, make: impl FnOnce(i32) -> i32) -> i32 {
     (rc < 0).then(|| release(fd));
     rc
 }
-#[cfg(all(linux_sampler, feature = "bpftime_kernel_user_map"))]
+#[cfg(linux_sampler)]
 pub(super) fn with_iter_fd(make: impl FnOnce(i32) -> i32) -> i32 {
-    let fd = linux::memfd_create(c"bpf_iter", 3).map_or_else(|e| e, linux::OwnedFd::into_raw);
+    let fd = linux::memfd_create(c"bpf_iter", 3).map_or_else(|err| err, linux::OwnedFd::into_raw);
     create(bounded(fd, 3), make)
 }
 pub(super) fn dispose(fd: i32) {
