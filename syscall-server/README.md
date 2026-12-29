@@ -122,8 +122,8 @@ falls back to an empty eventfd ring only on userspace `EPERM`/`EACCES`.
 - `sample_freq` and `sample_period` are passed through. With neither set the
   defaults are 20 Hz (`freq = 1`) or a 50 ms period.
 - `BPFTIME_PERF_STACK_BYTES` sets the user stack limit per on-CPU sample
-  (default 32768, clamped to 1024..65528). Wall-clock samples also respect
-  this setting, capped at 8192 bytes. See the [reference](../usage.md#environment-variable-reference) for
+  (default 32768, clamped to 1024..65528). See the
+  [reference](../usage.md#environment-variable-reference) for
   `BPFTIME_PERF_RING_PAGES` and mapping retries.
 - The process must be allowed to open perf events on its targets
   (`kernel.perf_event_paranoid` <= 2 for user-only sampling of same-UID

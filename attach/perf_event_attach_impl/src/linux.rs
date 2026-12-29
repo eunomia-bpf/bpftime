@@ -80,20 +80,18 @@ fn drain_async() -> usize {
     drained
 }
 
-// Per-PID /proc cache: (pid, tid, fsbase), (pid, tls_backoff, exec_lo, exec_hi), r-xp ranges.
-struct Pid(i32, u64, usize, usize);
-struct Tls(Table<(i32, i32, u64)>, Table<Pid>, Table<(u64, u64)>);
+// Per-PID /proc TLS cache: (pid, tid, fsbase) and (pid, tls_backoff).
+struct Tls(Table<(i32, i32, u64)>, Table<(i32, u64)>);
 
-// Static scratch holds one perf sample or wall stack; TLS scans allocate
-// their 128 KiB read window transiently so static Sampler stays at ~64 KiB .bss.
+// Static scratch holds one perf sample; TLS scans allocate their 128 KiB
+// read window transiently so static Sampler stays at ~64 KiB .bss.
 struct State {
     activity: Table<Activity>,
     entries: Table<Entry>,
-    wall: Table<Task>,
     tls: Tls,
     scratch: [u8; 65536],
-    times: [u64; 2],     // [last_poll, last_reconcile]
-    cursors: [usize; 2], // [entries, wall]
+    times: [u64; 2], // [last_poll, last_reconcile]
+    cursor: usize,
 }
 
 // The collector starts with empty tables, counters and scratch space.
@@ -104,11 +102,10 @@ impl Sampler {
         let state = State {
             activity: Table::EMPTY,
             entries: Table::EMPTY,
-            wall: Table::EMPTY,
             tls: Tls::EMPTY,
             scratch: [0; 65536],
             times: [0; 2],
-            cursors: [0; 2],
+            cursor: 0,
         };
         Self(AtomicBool::new(false), Bss::new(state))
     }
@@ -292,42 +289,42 @@ impl State {
         };
         let mut links = live_fds().filter_map(link).peekable();
         let empty = links.peek().is_none();
-        let idle = self.entries.is_empty() && self.wall.is_empty();
+        let idle = self.entries.is_empty() && self.activity.is_empty() && self.times[1] == 0;
         return_if!(empty && idle, count);
         if empty || self.times[1] == 0 || now.wrapping_sub(self.times[1]) >= SECOND / 2 {
             let mut specs = Table::EMPTY;
-            links.for_each(|s| _ = specs.insert(s, |x| (x.event, x.target)));
+            links.for_each(|spec| _ = specs.insert(spec, |item| (item.event, item.target)));
             if with_pid_slots(false, |slots| self.reconcile(&specs, slots, now)).is_none() {
                 self.reconcile(&specs, &[], now);
             }
         }
         return_if!(empty, count);
         self.drain();
-        self.sample_wall();
         count
     }
 
     fn drain(&mut self) {
-        let n = self.entries.len();
-        return_if!(n == 0);
-        let start = self.cursors[0] % n;
-        self.cursors[0] = (start + 1) % n;
+        let total = self.entries.len();
+        return_if!(total == 0);
+        let start = self.cursor % total;
+        self.cursor = (start + 1) % total;
         let page = sys::getpagesize().max(1) as usize;
-        let (mut left, budget) = (256usize, (256 / n).max(4));
-        self.entries.iter().cycle().skip(start).take(n).any(|e| {
+        let (mut left, budget) = (256usize, (256 / total).max(4));
+        let mut iter = self.entries.iter().cycle().skip(start).take(total);
+        iter.any(|entry| {
             // The collector owns the mapping. Only copy published bytes before releasing tail.
             // perf_event_mmap_page publishes data_head and data_tail at 1024.
-            let base = e.map.as_ptr();
+            let base = entry.map.as_ptr();
             let [published, consumed]: &[AtomicU64; 2] = unsafe { &*base.add(1024).cast() };
             let (head, mut tail) = (published.load(Acquire), consumed.load(Relaxed));
             return_if!(tail >= head, false);
             let read = |at: u64, out: &mut [u8]| {
-                return_if!(out.len() > e.size || out.len() as u64 > head.saturating_sub(at));
-                let pos = at as usize & (e.size - 1);
-                let (a, b) = out.split_at_mut(out.len().min(e.size - pos));
+                return_if!(out.len() > entry.size || out.len() as u64 > head.saturating_sub(at));
+                let pos = at as usize & (entry.size - 1);
+                let (first, second) = out.split_at_mut(out.len().min(entry.size - pos));
                 // Copy only published ranges. The producer owns the rest.
                 let ring = base.wrapping_add(page);
-                for (src, dst) in [(ring.wrapping_add(pos), a), (ring, b)] {
+                for (src, dst) in [(ring.wrapping_add(pos), first), (ring, second)] {
                     unsafe { ptr::copy_nonoverlapping(src, dst.as_mut_ptr(), dst.len()) };
                 }
             };
@@ -336,14 +333,14 @@ impl State {
                 let mut header = [0; 8];
                 read(tail, &mut header);
                 let len = u16::from_ne_bytes([header[6], header[7]]) as usize;
-                if len < 8 || len > e.size || len as u64 > head - tail {
+                if len < 8 || len > entry.size || len as u64 > head - tail {
                     tail = head;
                     break;
                 }
                 if u32::from_ne_bytes([header[0], header[1], header[2], header[3]]) == 9 {
                     let rec = &mut self.scratch[..len];
                     read(tail, rec);
-                    if let Some(frame) = sample(e.task, e.clock, rec) {
+                    if let Some(frame) = sample(entry.task, entry.clock, rec) {
                         emit(&mut self.tls, frame);
                     }
                     left -= 1;
@@ -354,52 +351,6 @@ impl State {
             left == 0
         });
     }
-}
-
-#[cfg(target_arch = "aarch64")]
-fn strip_pac(mut ip: u64) -> u64 {
-    // XPACLRI uses the CPU's instruction address mask. It is a NOP on
-    // pre-PAC CPUs. It needs no signing key and leaves the snapshot intact.
-    unsafe { core::arch::asm!("xpaclri", inout("x30") ip, options(nostack, nomem)) };
-    ip
-}
-
-#[cfg(target_arch = "aarch64")]
-#[test]
-fn wall_sample_preserves_cancel_frames() {
-    // Debian glibc 2.41 text offsets and BL encodings. The internal
-    // wrapper has a 32-byte frame and the outer wrapper a 16-byte frame.
-    let (sp, pc) = (0x7fff_0000u64, 0x8f2ac);
-    let sign = |mut ip: u64| {
-        unsafe { core::arch::asm!("paciasp", inout("x30") ip, options(nostack, nomem)) };
-        ip
-    };
-    let stack = [sp + 32, sign(0x8297c), 0, 0, sp + 64, sign(0x40300c)].map(u64::to_ne_bytes);
-    let read = |addr, buf: &mut [u8]| {
-        match addr {
-            0x8f2a4 => buf.copy_from_slice(&0xd4000001_aa0703e5u64.to_le_bytes()),
-            0x82954 => buf.copy_from_slice(&0xd4000001_97ffffcbu64.to_le_bytes()),
-            0x82978 => buf.copy_from_slice(&0x97ffffdau32.to_le_bytes()),
-            0x828e0 => buf[84..88].copy_from_slice(&0x94003253u32.to_le_bytes()),
-            _ => return false,
-        }
-        true
-    };
-    let sample = |pc| {
-        unwind::registers(
-            unwind::wall_registers(sp, pc, stack.as_flattened(), read),
-            17,
-        )
-    };
-    let regs = sample(pc);
-    assert_eq!(&regs[29..33], &[sp, 0x82938, sp, pc]);
-    // The leaf keeps SP, then CFA=sp+32 restores FP and LR at CFA-32/-24.
-    let cfa = regs[31] + 32;
-    let load = |addr| u64::from_ne_bytes(stack[((addr - sp) / 8) as usize]);
-    assert_eq!((load(cfa - 32), strip_pac(load(cfa - 24))), (cfa, 0x8297c));
-    assert_eq!(strip_pac(load(cfa + 8)), 0x40300c);
-    // Inline svc in the same non-leaf uses its own FDE and no live LR.
-    assert_eq!(&sample(0x8295c)[29..33], &[sp, 0, sp, 0x8295c]);
 }
 
 #[cfg(all(test, feature = "native-tests"))]
