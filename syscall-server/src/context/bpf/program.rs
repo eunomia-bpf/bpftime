@@ -159,7 +159,9 @@ pub(super) fn load(arg: &mut Load, size: usize, host: impl FnOnce() -> i32) -> i
     }
     #[cfg(feature = "verifier")]
     or_return!(verify_program(arg.ty, bytes));
-    fd::create(fd::reserve(3), |fd| store_prog(fd, bytes, name, arg.ty))
+    fd::create(bpftime_reserve_fd(), |fd| {
+        store_prog(fd, bytes, name, arg.ty)
+    })
 }
 const RUN_MODE: u8 = 3 | (cfg!(feature = "cuda") as u8) << 2 | (cfg!(feature = "rocm") as u8) << 3;
 
