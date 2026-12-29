@@ -3,6 +3,7 @@ use super::*;
 use std::time::Duration;
 unsafe extern "C" {
     safe fn eventfd(init: u32, flags: i32) -> i32;
+    safe fn pthread_self() -> usize;
     fn pthread_kill(tid: usize, sig: i32) -> i32;
     fn sigpending(mask: &mut Mask) -> i32;
 }
@@ -117,7 +118,8 @@ fn invalid_timeout_and_reuse_during_wait() {
         // A negative hook timeout must survive an empty first poll.
         let polled = core::cell::Cell::new(false);
         let ready = || i32::from(polled.replace(true));
-        assert_eq!(wait_local(owner, &mut event, 1, -2, ready), 1);
+        let mut slot = [MaybeUninit::new(event)];
+        assert_eq!(wait_events(owner, &mut slot, -2, ready), 1);
 
         // Keep the standalone wait bounded even if it loses validation.
         let fd = ring();
@@ -131,7 +133,7 @@ fn invalid_timeout_and_reuse_during_wait() {
             assert_eq!(create(), ep);
             1
         };
-        assert_eq!(wait_local(owner, &mut event, 1, 0, host), -EBADF);
+        assert_eq!(wait_events(owner, &mut slot, 0, host), -EBADF);
         release(ep);
         release(fd);
     })
@@ -165,13 +167,13 @@ fn registration_lifetime() {
         }
         let (registered, other) = (ring(), ring());
         add(ep, registered, 7);
-        local_epoll::on_replace(registered, null_mut());
+        local_epoll::on_replace(registered, 0);
         assert_eq!(maps_dup(other, registered), registered);
         submit(other);
         assert_eq!(poll(&mut ev), 0);
         // Cancel the outer ADD while publishing and install a ready registration.
         let cancel = || {
-            local_epoll::on_replace(registered, null_mut());
+            local_epoll::on_replace(registered, 0);
             add(ep, other, 11);
             assert_eq!(poll(&mut ev), 1);
             10
@@ -181,7 +183,7 @@ fn registration_lifetime() {
         assert_eq!({ ev[0].data }, 11);
         let stale = local_epoll::owner(ep).unwrap();
         let close_during_add = || {
-            local_epoll::on_replace(ep, null_mut());
+            local_epoll::on_replace(ep, 0);
             42
         };
         assert_eq!(local_epoll::add(other, ep, close_during_add, true), -EBADF);

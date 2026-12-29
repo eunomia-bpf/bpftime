@@ -6,13 +6,17 @@ use super::*;
 // Preserve negative kernel error codes at the raw dispatch boundary.
 #[cfg(all(test, native_tests))]
 use bpftime_runtime::linux::ENOMEM;
-use bpftime_runtime::linux::{MappedRegion, EEXIST, ENOENT};
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering::*};
+use bpftime_runtime::linux::{EEXIST, ENOENT};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering::*};
+use core::{ffi::c_void, ptr::null_mut};
+type Ptr = *mut c_void;
 
-// Keep the kernel field order and C alignment for every syscall attribute.
+// Keep the kernel field order, C alignment, and plain-data ABI for every syscall attribute.
+pub(crate) trait PlainAttr: Copy {}
 macro_rules! syscall_attrs {
     ($($vis:vis $name:ident { $($fv:vis $f:ident: $t:ty),* $(,)? })*) => {$(
         #[repr(C)] #[derive(Clone, Copy, Default)] $vis struct $name { $($fv $f: $t),* }
+        impl crate::context::PlainAttr for $name {}
     )*};
 }
 
@@ -22,7 +26,7 @@ mod bpf;
 pub(super) mod fd;
 mod perf;
 
-use hooks::{copy_attr, opt_cstr, pthread_self, Call, PerfAttr};
+use hooks::{Call, PerfAttr};
 
 const EFAULT: i32 = 14;
 const ENOSYS: i32 = 38;
@@ -57,10 +61,10 @@ extern "C" fn disable() {
 // concurrent callers wait until initialization settles.
 fn start(state: &AtomicU32, setup: impl FnOnce() -> bool) -> bool {
     // Use the native thread identity even when no helper slot is available.
-    static STARTER: AtomicUsize = AtomicUsize::new(0);
-    let recursive = || STARTER.load(Acquire) == pthread_self();
+    static STARTER: AtomicI32 = AtomicI32::new(0);
+    let recursive = || STARTER.load(Acquire) == linux::tid();
     init_once(state, recursive, || {
-        STARTER.store(pthread_self(), Release);
+        STARTER.store(linux::tid(), Release);
         let ready = setup();
         STARTER.store(0, Release);
         ready

@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 use bpftime_runtime::*;
-use core::ffi::{c_void, CStr};
-use core::ptr::null_mut;
+use core::ffi::CStr;
 #[cfg_attr(all(test, not(feature = "context")), allow(dead_code))]
 mod local_epoll;
 #[cfg_attr(test, allow(unused_imports))]
@@ -16,7 +15,6 @@ mod log_output;
 pub use log_output::{bpftime_setup_cli_logging, message};
 pub type LogFile = log_output::Output<0>;
 
-type Ptr = *mut c_void;
 use bpftime_runtime::sys::abi::EBADF;
 const EINVAL: i32 = bpftime_runtime::sys::abi::EINVAL as i32;
 const ENOSPC: i32 = bpftime_runtime::sys::abi::ENOSPC as i32;

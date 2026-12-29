@@ -39,7 +39,7 @@ pub(super) fn with_iter_fd(make: impl FnOnce(i32) -> i32) -> i32 {
     create(bounded(fd, 3), make)
 }
 pub(super) fn dispose(fd: i32) {
-    local_epoll::on_replace(fd, null_mut());
+    local_epoll::on_replace(fd, 0);
     unpublish(fd, true, None)
 }
 // Direct hooks and notifications both finish bookkeeping locally. A fork
@@ -71,7 +71,7 @@ pub(super) fn close_handle(fd: i32, worker: bool) -> i32 {
         return_if!(word.load(Acquire) & bit != 0, -EBADF);
         if referenced(fd) {
             return_if!(word.fetch_or(bit, SeqCst) & bit != 0, -EBADF);
-            local_epoll::on_replace(fd, null_mut());
+            local_epoll::on_replace(fd, 0);
             fence(SeqCst);
             return_if!(referenced(fd) || word.fetch_and(!bit, SeqCst) & bit == 0, 0);
         }
@@ -112,7 +112,7 @@ pub(super) fn dup2(fd: i32, to: i32) -> i32 {
 fn host_dup3(fd: i32, to: i32, flags: i32, ring: Ptr) -> i32 {
     let rc = io(Io::Dup3(fd, to, flags)) as i32;
     return_if!(rc < 0, rc);
-    local_epoll::on_replace(to, ring);
+    local_epoll::on_replace(to, ring as usize);
     (!kernel() && is_map(to)).then(|| bpftime_unpublish(to));
     rc
 }
