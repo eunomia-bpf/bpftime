@@ -199,9 +199,11 @@ extern "C" fn cleanup() {
         let path = cstr(path)?;
         if let Some(dir) = OwnedFd::open(path, (DIRECTORY | NOFOLLOW) as i32) {
             dir.entries(|name| {
-                name.to_bytes()
-                    .starts_with(b"_")
-                    .then(|| io(Io::Unlink(dir.as_raw().into(), name, 0)));
+                if name.to_bytes().starts_with(b"_")
+                    && io(Io::Unlink(dir.as_raw().into(), name, 0)) != 0
+                {
+                    io(Io::Unlink(dir.as_raw().into(), name, 0x200));
+                }
             });
         }
         io(Io::Unlink(AT_FDCWD, path, 0x200));
@@ -221,10 +223,15 @@ fn kallsyms(path: &[u8]) -> bool {
 }
 
 pub(super) fn redirect(path: &CStr, writable: bool, out: &mut Path) -> Option<()> {
-    let p = path.to_bytes();
+    let p = path
+        .to_bytes()
+        .strip_suffix(b"/")
+        .unwrap_or(path.to_bytes());
+    let btf_override = || env(c"BPFTIME_BTF_PATH", |v| v.is_some());
     // Explicit paths bypass synthetic file creation, including on overflow.
     let mut override_path = |key| env(key, |v| v.map(|s| join(out, &[s]).map(drop)));
     let (mut data, mut sample_buf) = ([0; 32], [0; 1024]);
+    let (mut is_btf_dir, mut is_btf_kmod) = (false, false);
     let (bytes, source) = if kallsyms(p) {
         if let Some(r) = override_path(c"BPFTIME_KALLSYMS_PATH") {
             return r;
@@ -239,6 +246,10 @@ pub(super) fn redirect(path: &CStr, writable: bool, out: &mut Path) -> Option<()
         }
         return_if!(with_kernel(), None);
         (btf::VMLINUX, None)
+    } else if p == b"/sys/kernel/btf" || p.starts_with(b"/sys/kernel/btf/") {
+        return_if!(writable || with_kernel() || btf_override(), None);
+        (is_btf_dir, is_btf_kmod) = (p == b"/sys/kernel/btf", p != b"/sys/kernel/btf");
+        (&[][..], None)
     } else {
         let n = content(path, writable, &mut data)?;
         (data.get(..n)?, None)
@@ -258,6 +269,17 @@ pub(super) fn redirect(path: &CStr, writable: bool, out: &mut Path) -> Option<()
             *owner = pid;
         }
         let base = cstr(dir)?.to_bytes();
+        if is_btf_dir || is_btf_kmod {
+            // Isolate synthetic vmlinux from host split-BTF kernel modules.
+            join(out, &[base, b"/_sys_kernel_btf"])?;
+            let btf_dir = cstr(out)?;
+            if stat(AT_FDCWD as i32, btf_dir, 0x100).ok().map(kind) != Some(0o040000) {
+                let rc = io(Io::Mkdir(btf_dir, 0o700));
+                return_if!(rc != 0 && rc != -17, None);
+            }
+            return_if!(is_btf_dir, Some(()));
+            return join(out, &[base, b"/_sys_kernel_btf/missing"]).map(drop);
+        }
         let end = join(out, &[base, b"/", p])?;
         for b in out[base.len() + 1..end].iter_mut().filter(|b| **b == b'/') {
             *b = b'_';
