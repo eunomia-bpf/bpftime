@@ -6,29 +6,26 @@ use super::{algorithms::*, valid_buffer};
 use crate::*;
 use core::{ptr::copy, sync::atomic::Ordering::Relaxed};
 use map::{dispatch::STACK_TRACE, fill_stack_trace, Data, Key};
-use sys::{os::probe_copy, platform, ShmSlice, EFAULT, EINVAL};
+use sys::{os::probe_copy, ShmSlice, EFAULT, EINVAL};
 
 pub(crate) use sys::task::with_window;
 
-// Safe because `win` is an exclusive `&mut ProbeWindow` and `transfer` validates `dst`.
-// Keep the syscall and its iovecs off the stack on hits.
+// Keep the syscall and its iovecs off the stack on window hits.
 #[cfg(target_os = "linux")]
 #[inline(never)]
 fn refill(dst: usize, len: usize, behind: usize, fetch: usize) -> i64 {
-    sys::task::thread_state()
-        .and_then(|state| {
-            state.with_window_mut(|win| {
-                // Land the requested bytes through the kernel so a bad destination
-                // fails the fill. Complete the snapshot only after that succeeded.
-                let (base, end) = (win.storage.as_mut_ptr() as usize, behind + len);
-                let local = [[base, behind], [dst, len], [base + end, fetch - end]];
-                let got =
-                    unsafe { sys::os::transfer(local_pid(), &local, [win.base, fetch], false) };
-                return_if!(got < end || got > fetch, -EFAULT);
-                unsafe { copy(dst as Key, (base + behind) as Data, len) };
-                win.len = got;
-                0
-            })
+    let state = some_or_return!(sys::task::thread_state(), -EFAULT);
+    state
+        .with_window_mut(|win| {
+            // Land the requested bytes through the kernel so a bad destination
+            // fails the fill. Record its 4 KiB page only after the kernel wrote it.
+            let (base, end) = (win.storage.as_mut_ptr() as usize, behind + len);
+            let local = [[base, behind], [dst, len], [base + end, fetch - end]];
+            let got = unsafe { sys::os::transfer(local_pid(), &local, [win.base, fetch], false) };
+            return_if!(got < end || got > fetch, -EFAULT);
+            unsafe { copy(dst as Key, (base + behind) as Data, len) };
+            (win.len, win.dst_page) = (got, dst & !4095);
+            0
         })
         .unwrap_or(-EFAULT)
 }
@@ -71,13 +68,6 @@ pub(super) unsafe fn copy_padded(dst: Data, size: usize, src: Key, len: usize) {
     (len < size).then(|| unsafe { dst.add(len).write_bytes(0, size - len) });
 }
 
-// Outside a program or event, checked probes still have to validate an
-// arbitrary native destination. In a callback the destination is a BPF
-// stack/map buffer, as on a regular event-window hit.
-fn check_destination() -> bool {
-    CHECKED_READ && platform::tls().is_none_or(|cpu| cpu.entry.get().0 == 0) && !sys::task::active()
-}
-
 fn synthetic(src: usize) -> bool {
     sys::task::SUPPORTED && src >= 0xffff_0000_0000_0000
 }
@@ -118,7 +108,7 @@ fn probe_plan(dst: usize, len: usize, src: usize, stub: &mut [u8]) -> Result<Pla
         let out = some_or_return!(stub.get_mut(..len), Err(-EFAULT));
         let bad = dst < 4096 || synthetic(dst) || !read_stub(out, src);
         return_if!(bad, Err(-EFAULT));
-        return Ok(Plan::Copy(0, stub.as_ptr() as usize, check_destination()));
+        return Ok(Plan::Copy(0, stub.as_ptr() as usize, CHECKED_READ));
     }
     let thr = some_or_return!(sys::task::thread_state(), copy(0, src, CHECKED_READ));
     return_if!(!thr.iter.get().is_null(), copy(0, src, true));
@@ -126,16 +116,21 @@ fn probe_plan(dst: usize, len: usize, src: usize, stub: &mut [u8]) -> Result<Pla
     {
         // A replay's task and stack remain local even for a remote PID.
         let has = |base, size| helper::contains(base, size, src, len);
+        let dst_ok = |win: &mut sys::task::ProbeWindow| {
+            win.dst_page != 0 && helper::contains(win.dst_page, 4096, dst, len)
+        };
         let local = shm::session::in_task_buf(src, len)
             || has(ZERO_STACK.as_ptr() as usize, sys::task::SIZE);
-        return_if!(local, copy(0, src, check_destination()));
+        if local {
+            let skip = !CHECKED_READ || thr.with_window_mut(dst_ok).unwrap_or(false);
+            return copy(0, src, !skip);
+        }
         let sample = thr.with_sample(|ev| (ev.pid, ev.stack_data, ev.stack_rsp, ev.stack_len));
         if let Some((pid, data, rsp, size)) = sample.filter(|ev| ev.0 > 0) {
             let addr = (!data.is_null() && has(rsp, size)).then(|| data as usize + (src - rsp));
-            let hit = addr.map_or(Plan::Copy(pid, src, true), |ptr| {
+            return Ok(addr.map_or(Plan::Copy(pid, src, true), |ptr| {
                 Plan::Copy(0, ptr, CHECKED_READ)
-            });
-            return Ok(hit);
+            }));
         }
         if CHECKED_READ {
             let win_bytes = with_config(|cfg| cfg.probe_read_window_bytes as usize);
@@ -145,7 +140,7 @@ fn probe_plan(dst: usize, len: usize, src: usize, stub: &mut [u8]) -> Result<Pla
                 return_if!(bytes == 0, copy(0, src, true));
                 let rev = src < core::mem::replace(&mut win.prev, src);
                 let hit = (win.storage.as_ptr() as usize).wrapping_add(src.wrapping_sub(win.base));
-                return_if!(has(win.base, win.len), copy(0, hit, false));
+                return_if!(has(win.base, win.len), copy(0, hit, !dst_ok(win)));
                 // Widen only within this 4 KiB page. Oversized and straddling
                 // reads fall back to a single exact transfer.
                 win.len = 0;
@@ -217,7 +212,7 @@ fn scan_string(
     let thr = ordinary.then(sys::task::thread_state).flatten();
     let iter = thr.is_some_and(|st| !st.iter.get().is_null());
     let sample_pid = thr.and_then(|st| st.with_sample(|ev| ev.pid));
-    let checked = (!trace && stub && check_destination()) || (ordinary && (iter || CHECKED_READ));
+    let checked = !trace && (CHECKED_READ || (ordinary && iter));
     if ordinary && !checked && sample_pid.is_none_or(|p| p <= 0) {
         return_if!(dst == 0 || src == 0, Ok(-EINVAL));
         // Unchecked local strings may overlap. Stop at NUL without reading the last byte.
