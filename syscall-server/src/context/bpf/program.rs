@@ -145,9 +145,9 @@ pub(super) fn load(arg: &mut Load, size: usize, host: impl FnOnce() -> i32) -> i
     #[cfg(all(linux_sampler, feature = "bpftime_kernel_user_map"))]
     if arg.ty == 26 && arg.attach == 28 && arg.attach_btf_id != 0 && arg.attach_btf_obj_fd == 0 {
         let mk = |fd| bpftime_bpf_iter::load(fd, arg.attach_btf_id, arg.code, arg.count, name);
-        let rc = fd::with_iter_fd(mk);
-        return_if!(rc != -ENOSYS, rc);
+        return fd::with_iter_fd(mk);
     }
+    return_if!(arg.ty == 26 && arg.attach == 28, -ENOSYS);
     let vma = |wd: &[u8; 8]| wd[0] == 0x85 && (wd[1] >> SRC_SHIFT) & 0xf == 0 && imm(wd) == 180;
     if bytes.as_chunks::<8>().0.iter().any(vma) {
         return_if!(arg.log == 0 || arg.log_size == 0, -EINVAL);
