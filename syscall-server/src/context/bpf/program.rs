@@ -142,7 +142,7 @@ pub(super) fn load(arg: &mut Load, size: usize, host: impl FnOnce() -> i32) -> i
             or_return!(linux::with_anon(len, store))
         });
     }
-    #[cfg(all(linux_sampler, feature = "bpftime_kernel_user_map"))]
+    #[cfg(linux_sampler)]
     if arg.ty == 26 && arg.attach == 28 && arg.attach_btf_id != 0 && arg.attach_btf_obj_fd == 0 {
         let mk = |fd| bpftime_bpf_iter::load(fd, arg.attach_btf_id, arg.code, arg.count, name);
         return fd::with_iter_fd(mk);
@@ -253,7 +253,7 @@ pub(super) fn link_attach(cmd: i32, link: &mut Link, kern: bool, fwd: impl FnOnc
         return attach(attach_link(-1, link.prog, link.target, None, 0));
     }
     return_if!(kern && !is_perf_event(link.target), fwd());
-    #[cfg(all(linux_sampler, feature = "bpftime_kernel_user_map"))]
+    #[cfg(linux_sampler)]
     if !kern && link.kind == 28 {
         return_if!(link.flags != 0 || link.target != 0, -EINVAL);
         let mk = |fd| bpftime_bpf_iter::link(fd, link.prog, link.cookie, link.iter_info_len);

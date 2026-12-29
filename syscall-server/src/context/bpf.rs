@@ -276,7 +276,7 @@ pub(super) fn handle_call(call: Call, tid: u32) -> i32 {
     // Caller-owned bpf_attr storage copied from a validated `Call`.
     let (mut buf, size) = ([0u8; 256], len.min(256));
     match cmd {
-        #[cfg(all(linux_sampler, feature = "bpftime_kernel_user_map"))]
+        #[cfg(linux_sampler)]
         LOAD | LINK | 33 => {
             // A short selector must not silently become an unrestricted sweep.
             let dst = &mut buf[..size];
