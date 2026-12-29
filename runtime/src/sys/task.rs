@@ -71,6 +71,7 @@ record!(ProbeWindow {
     base: usize = 0,
     len: usize = 0,
     prev: usize = 0,
+    dst_page: usize = 0,
     storage: [u8; 512] = [0; 512],
 });
 pub struct ThreadState {
