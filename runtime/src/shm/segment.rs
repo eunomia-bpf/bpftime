@@ -33,7 +33,7 @@ fn create_async_ring(seg: &mut Mapped) -> Option<()> {
     return_if!(!ok, None);
     let arena_len = (seg.arena.len() & !7) as u64;
     seg.word(seg.arena.start)?.store(arena_len, Release);
-    let (cpus, cfg) = (seg.cpus, seg.config());
+    let (cpus, cfg) = (seg.cpus.load(Relaxed), seg.config());
     let stack = cfg.async_tail_call_stack_size;
     let raw = cfg.async_tail_call_rules.map(|ch| ch as u8);
     let spec = raw.split(|&byte| byte == 0).next().unwrap_or_default();
@@ -57,23 +57,28 @@ pub(super) fn open_mapped(mode: i32, name: &[u8], cfg: RuntimeConfig) -> Result<
     let mut buf = [0; 265];
     let path = session::path(&mut buf, name)?;
     let bytes = (cfg.shm_memory_size as usize) << 20;
-    let (mut region, created) = shm::open(path, mode, bytes, size_of::<Header>() + 8)?;
+    let (region, created) = shm::open(path, mode, bytes, size_of::<Header>() + 8)?;
     let (len, page) = (region.len, crate::sys::os::getpagesize() as usize);
     let build = || {
         // Header is zero-valid on creation; openers validate magic before trusting layout.
-        let hdr = match unsafe { region.header::<Header>(created) } {
-            Ok(hdr) => {
-                let cnt = (cfg.max_fd_count + 1) & !1;
-                let cpus = crate::bpftime_possible_cpus() as u32;
-                (hdr.count, hdr.first, hdr.size) = (cnt.into(), layout(cnt), len);
-                (hdr.config, hdr.page, hdr.cpus) = (UnsafeCell::new(cfg), page, cpus);
-                &*hdr
-            }
-            Err(hdr) => hdr,
-        };
+        let hdr = unsafe { region.header::<Header>() };
+        if created {
+            let cnt = (cfg.max_fd_count + 1) & !1;
+            hdr.count.store(cnt, Relaxed);
+            hdr.first.store(layout(cnt), Relaxed);
+            hdr.size.store(len, Relaxed);
+            hdr.page.store(page, Relaxed);
+            hdr.cpus
+                .store(crate::bpftime_possible_cpus() as u32, Relaxed);
+            // Exclusive creator initializes `config` before release-publishing `magic`.
+            unsafe { hdr.config.get().write(cfg) };
+        }
         return_if!(!created && hdr.magic.load(Acquire) != MAGIC, None);
-        let (cnt, first) = (hdr.count.load(Acquire), hdr.first);
-        let bad = hdr.size != len || hdr.page != page || hdr.cpus > 1024 || cnt > 1048576;
+        let (cnt, first) = (hdr.count.load(Acquire), hdr.first.load(Relaxed));
+        let bad = hdr.size.load(Relaxed) != len
+            || hdr.page.load(Relaxed) != page
+            || hdr.cpus.load(Relaxed) > 1024
+            || cnt > 1048576;
         let bad_tbl = cnt & 1 != 0 || first != layout(cnt) || first > len - 8;
         return_if!(bad || bad_tbl, None);
         let mut seg = unsafe { Mapped::new(region, created, cnt, first) };
@@ -198,10 +203,10 @@ pub(crate) const MAGIC: u64 = {
 };
 // The status words and Handler entries follow the fixed header.
 record! { Header {
-    magic: AtomicU64, size: usize, first: usize, lock: ShmLock, epoch: AtomicU64,
+    magic: AtomicU64, size: AtomicUsize, first: AtomicUsize, lock: ShmLock, epoch: AtomicU64,
     config: UnsafeCell<RuntimeConfig>, log: LogRing,
-    clients: Pids, servers: Pids, cpus: u32, managed: AtomicBool,
-    page: usize, vcpu: [ShmLock;1024], names: [Spill;32], count: AtomicUsize, ring: AtomicUsize,
+    clients: Pids, servers: Pids, cpus: AtomicU32, managed: AtomicBool,
+    page: AtomicUsize, vcpu: [ShmLock;1024], names: [Spill;32], count: AtomicUsize, ring: AtomicUsize,
 } }
 record! { Spill { state: AtomicU32, name: UnsafeCell<[core::ffi::c_char;2048]> } }
 pub(crate) fn layout(count: usize) -> usize {
@@ -214,7 +219,9 @@ impl Header {
         unsafe { &*self.config.get() }
     }
     pub fn vcpus(&self) -> &[ShmLock] {
-        self.vcpu.get(..self.cpus as usize).unwrap_or_default()
+        self.vcpu
+            .get(..self.cpus.load(Relaxed) as usize)
+            .unwrap_or_default()
     }
 }
 #[cfg(test)]

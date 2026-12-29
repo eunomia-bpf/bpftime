@@ -215,7 +215,8 @@ pub(crate) fn create(header: &segment::Mapped, hdr: &mut Handler, fd: i32) -> Re
     } else {
         hdr.id = 0;
     }
-    let (page, plan) = (header.page, plan(hdr.attr, header.page, fd)?);
+    let page = header.page.load(Relaxed);
+    let plan = plan(hdr.attr, page, fd)?;
     // A backend may retry a smaller allocation until one reservation succeeds.
     let locks = match plan.backend {
         HASH => hash::STRIPES,

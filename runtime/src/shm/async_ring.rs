@@ -58,7 +58,7 @@ pub(crate) fn bump_generation() {
 }
 pub(crate) fn vcpu_slot_count() -> i32 {
     let seg = some_or_return!(mapped(), 0);
-    seg.cpus as i32 + seg.queue.as_ref().map_or(0, |view| view.capacity as i32)
+    seg.cpus.load(Relaxed) as i32 + seg.queue.as_ref().map_or(0, |view| view.capacity as i32)
 }
 pub(crate) fn ring() -> Option<&'static View<'static, AsyncRing>> {
     // Both creation and attach establish the full slot and stack extents.

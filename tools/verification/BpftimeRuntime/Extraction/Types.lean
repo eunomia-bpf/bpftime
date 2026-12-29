@@ -42,7 +42,7 @@ structure map.MapAttr where
   gpu_thread_count : Std.U64
 
 /-- [bpftime_runtime::shm::handler_manager::Handler]
-    Source: 'runtime/src/lib.rs', lines 119:8-119:49; this code is generated from a macro invocation at: 'runtime/src/shm/handler_manager.rs', lines 25:0-29:3
+    Source: 'runtime/src/lib.rs', lines 119:8-119:49; this code is generated from a macro invocation at: 'runtime/src/shm/handler_manager.rs', lines 24:0-28:3
     Visibility: public -/
 structure shm.handler_manager.Handler where
   kind : Std.I32
@@ -107,7 +107,7 @@ def shm.ring.scan.closure := Std.Usize × Std.Usize
 def shm.ring.Ring := Std.Usize
 
 /-- [bpftime_runtime::shm::segment::Slab]
-    Source: 'runtime/src/lib.rs', lines 119:8-119:49; this code is generated from a macro invocation at: 'runtime/src/shm/segment.rs', lines 88:0-90:12
+    Source: 'runtime/src/lib.rs', lines 119:8-119:49; this code is generated from a macro invocation at: 'runtime/src/shm/segment.rs', lines 93:0-95:12
     Visibility: public -/
 structure shm.segment.Slab where
   refs : core.sync.atomic.Atomic Std.U32 (core.sync.atomic.private.Align4

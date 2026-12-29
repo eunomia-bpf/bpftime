@@ -230,8 +230,10 @@ theorem lockOrder : LockOrder :=
 
 def RetryOrder : Prop :=
   ops sys_abi_EBUSY 0 = some "_0 = const 16i64; return;" ∧
-  Requires shm_segment_vcpus 0 1 "core::option::unwrap_or_default" 0 "core::slice::get" ∧
-  ops shm_segment_vcpus 0 = some "_5 = &(*self).vcpu; _4 = unsize_cast<&'19 [RawLock], 1024usize>(move _5); _8 = copy (*self).cpus; _7 = cast<usize>(move _8); _6 = RangeTo { end: move _7 }; _3 = core::slice::{[T]}::get<'23, RawLock, RangeTo<usize>[{built_in impl Sized for usize}]>[{built_in impl Sized for RawLock}, {built_in impl Sized for RangeTo<usize>[{built_in impl Sized for usize}]}, impl_SliceIndex_slice_for_RangeTo_usize<RawLock>[{built_in impl Sized for RawLock}]](move _4, move _6) -> bb1 (unwind: bb3);" ∧
+  Requires shm_segment_vcpus 0 1 "core::slice::get" 0 "core::sync::atomic::load" ∧
+  Requires shm_segment_vcpus 0 2 "core::option::unwrap_or_default" 1 "core::slice::get" ∧
+  ops shm_segment_vcpus 0 = some "_5 = &(*self).vcpu; _4 = unsize_cast<&'21 [RawLock], 1024usize>(move _5); _9 = &(*self).cpus; _10 = core::sync::atomic::Ordering::Relaxed {  }; _8 = core::sync::atomic::{Atomic<u32>[{built_in impl Sized for u32}, impl_AtomicPrimitive_for_u32]}::load<'25>(move _9, move _10) -> bb1 (unwind: bb4);" ∧
+  ops shm_segment_vcpus 1 = some "_7 = cast<usize>(move _8); _6 = RangeTo { end: move _7 }; _3 = core::slice::{[T]}::get<'29, RawLock, RangeTo<usize>[{built_in impl Sized for usize}]>[{built_in impl Sized for RawLock}, {built_in impl Sized for RangeTo<usize>[{built_in impl Sized for usize}]}, impl_SliceIndex_slice_for_RangeTo_usize<RawLock>[{built_in impl Sized for RawLock}]](move _4, move _6) -> bb2 (unwind: bb4);" ∧
   Requires shm_lock_bpftime_shm_lock_try_acquire 0 2 "core::option::is_some" 0 "sys::lock::take" ∧
   Requires shm_lock_acquire 0 1 "Return" 0 "shm::lock::acquire_with_retries" ∧
   ops shm_lock_acquire 0 = some "_2 = &(*self); _0 = acquire_with_retries<'18>(move _2, read DEFAULT_TRYLOCK_ATTEMPTS) -> bb1 (unwind: bb2);" ∧
@@ -312,6 +314,8 @@ def RetryOrder : Prop :=
 theorem retryOrder : RetryOrder :=
   ⟨rfl,
    requires_of_cut [0] [] (by decide +kernel),
+   requires_of_cut [0, 1, 4] [1] (by decide +kernel),
+   rfl,
    rfl,
    requires_of_cut [0] [1] (by decide +kernel),
    requires_of_cut [0] [] (by decide +kernel),
