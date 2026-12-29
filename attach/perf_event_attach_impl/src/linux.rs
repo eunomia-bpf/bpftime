@@ -32,24 +32,22 @@ fn run_sample<T>(fd: i32, ticket: u64, mut sample: PerfSample, comm: &Comm, data
 }
 
 fn drain_async() -> usize {
-    let raw_ring = bpftime_async_ring();
-    let state = some_or_return!(thread_state(), 0);
+    let (raw_ring, state) = (bpftime_async_ring(), some_or_return!(thread_state(), 0));
     let ring = some_or_return!(unsafe { raw_ring.as_ref() }, 0);
     let mut drained = 0;
     // Until we hold the lease a producer may still be writing the payload.
-    let take = |slot_idx| {
+    let take_slot = |slot_idx| {
         let slot = unsafe { ring_slot(raw_ring, slot_idx).as_ref()? };
         let guard = slot.lock.take_if(|| slot.frame.ready.load(Acquire) != 0)?;
         Some((slot_idx, &slot.frame, guard))
     };
-    for (slot_idx, frame, _guard) in (0..ring.capacity as i32).filter_map(take) {
+    for (slot_idx, frame, _guard) in (0..ring.capacity as i32).filter_map(take_slot) {
         if frame.executing.swap(1, Relaxed) != 0 {
             ring.dead_skipped.fetch_add(1, Relaxed);
         } else {
             let ctx_len = frame.ctx_len as usize;
-            if frame.target_ticket != 0 && ctx_len > 0 && ctx_len <= frame.ctx_buf.len() {
-                let mut data = frame.ctx_buf;
-                let vcpu = ring.real_ncpu as i32 + slot_idx;
+            if frame.target_ticket != 0 && (1..=frame.ctx_buf.len()).contains(&ctx_len) {
+                let (mut data, vcpu) = (frame.ctx_buf, ring.real_ncpu as i32 + slot_idx);
                 let saved = override_vcpu(if frame.tail_call_depth > 0 { vcpu } else { -1 });
                 let stack = (frame.stack_len != 0).then(|| ring_stack(raw_ring, slot_idx));
                 let sample = PerfSample {
@@ -110,25 +108,31 @@ impl Sampler {
         Self(AtomicBool::new(false), Bss::new(state))
     }
 
+    fn acquire<T: Default>(&self, hold: bool, run: impl FnOnce(&mut State) -> T) -> T {
+        return_if!(self.0.swap(true, AcqRel), T::default());
+        // Only the thread that acquired busy may borrow the collector state.
+        let out = run(unsafe { &mut *self.1 .0.get() });
+        (!hold).then(|| self.0.swap(false, AcqRel));
+        out
+    }
+
     // A busy collector still owns its session. The owner retries on return.
     pub fn finish(&'static self) {
-        return_if!(self.0.swap(true, AcqRel));
-        release_samples();
         // No further access is possible once busy stays set.
-        unsafe { self.1 .0.get().drop_in_place() };
+        self.acquire(true, |state| {
+            release_samples();
+            (state.activity, state.entries, state.tls) = (Table::EMPTY, Table::EMPTY, Tls::EMPTY);
+        });
     }
 
     #[cfg(all(test, feature = "native-tests"))]
     fn with<T: Default>(&self, func: impl FnOnce(&mut State) -> T) -> T {
-        try_with(&self.0, || func(unsafe { &mut *self.1 .0.get() }))
+        self.acquire(false, func)
     }
 
     // Check admission inside the same guard that excludes finish.
     pub fn poll_if(&self, only_async: bool, active: impl FnOnce() -> bool) -> usize {
-        // Only the thread that acquired busy may borrow the state.
-        try_with(&self.0, || {
-            unsafe { &mut *self.1 .0.get() }.poll(only_async, active)
-        })
+        self.acquire(false, |state| state.poll(only_async, active))
     }
 }
 
@@ -139,21 +143,21 @@ pub mod os {
 // Private collector tables retain capacity between scans. Mapping failure
 // skips the new item without losing live descriptors or existing samples.
 // All-zero EMPTY keeps static Sampler in .bss NOBITS (zero .data bytes).
-struct Table<T>(Option<MappedRegion>, usize, usize, PhantomData<T>);
-// Only push extends the initialized prefix. The private mapping stays
-// exclusively owned by the table until the next growth or drop.
-impl<T> core::ops::Deref for Table<T> {
+struct Table<T: Default>(Option<MappedRegion>, usize, usize, PhantomData<T>);
+// Every allocated slot holds a resource-free default or live value,
+// eliminating raw pointer writes and manual `drop_in_place` calls.
+impl<T: Default> core::ops::Deref for Table<T> {
     type Target = [T];
     fn deref(&self) -> &[T] {
         unsafe { core::slice::from_raw_parts(self.base().as_ptr(), self.1) }
     }
 }
-impl<T> Drop for Table<T> {
+impl<T: Default> Drop for Table<T> {
     fn drop(&mut self) {
-        self.truncate(0);
+        self.items_mut().fill_with(T::default);
     }
 }
-impl<T> Table<T> {
+impl<T: Default> Table<T> {
     const EMPTY: Self = Self(None, 0, 0, PhantomData);
     fn base(&self) -> ptr::NonNull<T> {
         let raw = self.0.as_ref().map(MappedRegion::as_ptr);
@@ -167,37 +171,38 @@ impl<T> Table<T> {
         if self.1 == self.2 {
             let cap = self.1.checked_mul(2)?.max(64);
             let map = MappedRegion::writable(cap.checked_mul(size_of::<T>())?).ok()?;
-            let dst = map.as_ptr().cast::<T>();
+            let dst = map.as_ptr().cast::<core::mem::MaybeUninit<T>>();
             return_if!(!dst.is_aligned(), None);
-            // Move the initialized prefix before releasing the previous mapping.
-            unsafe { self.base().as_ptr().copy_to_nonoverlapping(dst, self.1) };
+            // Move live values into the new mapping before releasing the previous one.
+            let slots = unsafe { core::slice::from_raw_parts_mut(dst, cap) };
+            let old = self.items_mut();
+            for (idx, slot) in slots.iter_mut().enumerate() {
+                slot.write(old.get_mut(idx).map_or_else(T::default, core::mem::take));
+            }
             (self.0, self.2) = (Some(map), cap);
         }
-        // The next slot is aligned and within capacity, but still uninitialized.
-        unsafe { self.base().as_ptr().add(self.1).write(value) };
+        // All capacity slots are already initialized, so pushing is a plain assignment.
         self.1 += 1;
-        self.items_mut().last_mut()
+        let slot = self.items_mut().last_mut()?;
+        *slot = value;
+        Some(slot)
     }
     fn insert<K: Eq>(&mut self, value: T, key: impl Fn(&T) -> K) -> Option<&mut T> {
         match self.iter().position(|item| key(item) == key(&value)) {
-            Some(i) => self.items_mut().get_mut(i),
+            Some(idx) => self.items_mut().get_mut(idx),
             None => self.push(value),
         }
     }
     fn retain(&mut self, mut keep: impl FnMut(&mut T) -> bool) {
         let items = self.items_mut();
-        let n = (0..items.len()).fold(0, |n, i| {
-            return_if!(!keep(&mut items[i]), n);
-            items.swap(i, n);
-            n + 1
+        let kept = (0..items.len()).fold(0, |kept, idx| {
+            return_if!(!keep(&mut items[idx]), kept);
+            items.swap(idx, kept);
+            kept + 1
         });
-        self.truncate(n);
-    }
-    fn truncate(&mut self, len: usize) {
-        // The suffix holds exactly the removed entries, including owned fds.
-        let removed = ptr::from_mut(&mut self.items_mut()[len..]);
-        self.1 = len;
-        unsafe { removed.drop_in_place() };
+        // Reset removed entries to release owned mappings and file descriptors.
+        items[kept..].fill_with(T::default);
+        self.1 = kept;
     }
 }
 
@@ -210,10 +215,11 @@ fn open_event(tid: i32, [cfg, rate, kind, fl, reg, sz]: [u64; 6]) -> Result<Owne
 }
 
 // A ring owns its mapping and fd together. Its data follows the metadata page.
+#[derive(Default)]
 struct Entry {
     task: Task,
-    map: MappedRegion,
-    _fd: OwnedFd,
+    map: Option<MappedRegion>,
+    _fd: Option<OwnedFd>,
     size: usize,
     clock: bool,
 }
@@ -239,28 +245,11 @@ fn open_entry(task: Task, page: usize, mut pages: usize, stack: u32) -> Result<E
     return_if!(page < 1040 || map.as_ptr().is_null(), Err(0));
     Ok(Entry {
         task,
-        map,
-        _fd,
+        map: Some(map),
+        _fd: Some(_fd),
         size: pages * page,
         clock,
     })
-}
-
-fn emit(tls: &mut Tls, (task, regs, ktime_ns, stack): Frame) {
-    let mut data = registers(regs, if task.freq { 0 } else { task.rate });
-    let sample = PerfSample {
-        pid: task.pid,
-        tid: task.tid,
-        fsbase: tls.resolve(task.pid, task.tid),
-        stack_rsp: regs[SP] as usize,
-        stack_data: stack.first().map_or(ptr::null(), ptr::from_ref),
-        stack_len: stack.len(),
-        ktime_ns,
-        task_flags: task.meta.0,
-        nr_threads: task.meta.1,
-        ..PerfSample::default()
-    };
-    run_sample(task.event.0, 0, sample, &task.meta.2, &mut data);
 }
 
 impl State {
@@ -274,7 +263,7 @@ impl State {
         self.times[0] = now;
         // The poller holds the runtime session for the entire handler scan.
         let link = |fd| {
-            let (event, prog) = handler_fields(fd, 2, |h| (h.id, h.ty))?;
+            let (event, prog) = handler_fields(fd, 2, |hdr| (hdr.id, hdr.ty))?;
             enabled_event_target(event)?;
             let sw = unsafe { bpftime_perf_data(event).as_ref() }?;
             let freq = sw.is_freq.load(Acquire);
@@ -294,27 +283,24 @@ impl State {
         if empty || self.times[1] == 0 || now.wrapping_sub(self.times[1]) >= SECOND / 2 {
             let mut specs = Table::EMPTY;
             links.for_each(|spec| _ = specs.insert(spec, |item| (item.event, item.target)));
-            if with_pid_slots(false, |slots| self.reconcile(&specs, slots, now)).is_none() {
-                self.reconcile(&specs, &[], now);
-            }
+            let mut reconcile = |slots: &[AtomicI32]| self.reconcile(&specs, slots, now);
+            with_pid_slots(false, &mut reconcile).unwrap_or_else(|| reconcile(&[]));
         }
-        return_if!(empty, count);
-        self.drain();
+        (!empty).then(|| self.drain());
         count
     }
 
     fn drain(&mut self) {
-        let total = self.entries.len();
+        let (total, page) = (self.entries.len(), sys::getpagesize().max(1) as usize);
         return_if!(total == 0);
         let start = self.cursor % total;
         self.cursor = (start + 1) % total;
-        let page = sys::getpagesize().max(1) as usize;
         let (mut left, budget) = (256usize, (256 / total).max(4));
         let mut iter = self.entries.iter().cycle().skip(start).take(total);
         iter.any(|entry| {
             // The collector owns the mapping. Only copy published bytes before releasing tail.
             // perf_event_mmap_page publishes data_head and data_tail at 1024.
-            let base = entry.map.as_ptr();
+            let base = some_or_return!(entry.map.as_ref(), false).as_ptr();
             let [published, consumed]: &[AtomicU64; 2] = unsafe { &*base.add(1024).cast() };
             let (head, mut tail) = (published.load(Acquire), consumed.load(Relaxed));
             return_if!(tail >= head, false);
@@ -328,20 +314,35 @@ impl State {
                     unsafe { ptr::copy_nonoverlapping(src, dst.as_mut_ptr(), dst.len()) };
                 }
             };
-            let remaining = left.saturating_sub(budget);
+            let (mut header, remaining) = ([0; 8], left.saturating_sub(budget));
             while tail < head && left > remaining {
-                let mut header = [0; 8];
                 read(tail, &mut header);
-                let len = u16::from_ne_bytes([header[6], header[7]]) as usize;
+                let raw = u64::from_ne_bytes(header);
+                let len = (raw >> 48) as usize;
                 if len < 8 || len > entry.size || len as u64 > head - tail {
                     tail = head;
                     break;
                 }
-                if u32::from_ne_bytes([header[0], header[1], header[2], header[3]]) == 9 {
+                if raw as u32 == 9 && len <= self.scratch.len() {
                     let rec = &mut self.scratch[..len];
                     read(tail, rec);
-                    if let Some(frame) = sample(entry.task, entry.clock, rec) {
-                        emit(&mut self.tls, frame);
+                    if let Some((task, regs, ktime_ns, stack)) =
+                        sample(entry.task, entry.clock, rec)
+                    {
+                        let mut data = registers(regs, if task.freq { 0 } else { task.rate });
+                        let sample = PerfSample {
+                            pid: task.pid,
+                            tid: task.tid,
+                            fsbase: self.tls.resolve(task.pid, task.tid),
+                            stack_rsp: regs[SP] as usize,
+                            stack_data: stack.first().map_or(ptr::null(), ptr::from_ref),
+                            stack_len: stack.len(),
+                            ktime_ns,
+                            task_flags: task.meta.0,
+                            nr_threads: task.meta.1,
+                            ..PerfSample::default()
+                        };
+                        run_sample(task.event.0, 0, sample, &task.meta.2, &mut data);
                     }
                     left -= 1;
                 }
