@@ -42,14 +42,15 @@ theorem charge {pc init : Nat} (region : List Nat)
   simp only [cert.2] at h; simpa using h
 
 def potential (i : Nat) : Nat :=
-  [7,6,5,4,0,13,12,11,10,0,28,27,26,25,0,26,25,24,23,22,21,20,19,4,3,2,
-   1,2,1,0,0,18,17,16,15,14,13,10,9,8,7,4,3,2,1,0,6,13,12,0,23,0,0,0,0][i]?.getD 0
+  [4,3,2,1,0,5,3,2,1,0,9,8,7,6,5,4,3,1,5,5,4,3,2,1,0,17,16,15,5,4,3,2,3,2,1,1,
+   14,13,12,11,10,2,9,8,7,6,5,4,3,2,1,1,2,1,2,1,1,1,1,1][i]?.getD 0
 
 theorem progress {t k} (p : Walk shm_lock_retry 0 t k) :
-    t.length ≤ 7 + 55 * (t.count 4 + t.count 9 + t.count 49) := by
+    t.length ≤ potential 0 + 55 * (t.count 4 + t.count 9 + t.count 24) := by
   apply account (cost := fun _ => 1) (rank := potential)
-    (credit := fun i => 55 * (visit 4 i + visit 9 i + visit 49 i))
-    (total := List.length) (budget := fun s => 55 * (s.count 4 + s.count 9 + s.count 49))
+    (credit := fun i => 55 * (visit 4 i + visit 9 i + visit 24 i))
+    (total := List.length)
+    (budget := fun s => 55 * (s.count 4 + s.count 9 + s.count 24))
     _ rfl (fun _ _ => rfl) _ p
   · decide +kernel
   · intro i s
@@ -81,66 +82,99 @@ theorem range_bound {init item limit fuel t} (h : Iterates init item limit fuel 
     simp [List.count_cons, neq, Nat.mul_add]
     omega
 
-structure RangeSemantics (stripe : Bool) (n : Nat) (t : List Nat) : Prop where
-  batches : Iterates 0 4 DEFAULT_TRYLOCK_ATTEMPTS 0 t
-  attempts : Iterates 5 9 (if stripe then DEFAULT_TRYLOCK_ATTEMPTS else max n 1) 0 t
-  delay : Iterates 17 49 (if stripe then 45 else 1) 0 t
-  -- With no stripe both reads of generation are None. Block 46 is the unequal edge.
-  stable : stripe = false → 46 ∉ t
+structure RangeSemantics (batch : Nat) (t : List Nat) : Prop where
+  batches : Iterates 2 4 (min (MAX_TRYLOCK_ATTEMPTS / batch) DEFAULT_TRYLOCK_ATTEMPTS) 0 t
+  attempts : Iterates 7 9 batch 0 t
+  delay : Iterates 22 24 45 0 t
 
-theorem batch_bound {t k} (p : Walk shm_lock_retry 0 t k) :
-    t.count 0 ≤ 1 ∧ t.count 4 ≤ 1 + t.count 46 := by
-  constructor
-  · exact account (total := List.count 0) (budget := fun _ => 0)
-      (cost := visit 0) (credit := fun _ => 0) (rank := visit 0)
-      (by decide +kernel) rfl (fun _ _ => List.count_cons) (fun _ _ => rfl) p
-  · exact account (total := List.count 4) (budget := List.count 46)
-      (cost := visit 4) (credit := visit 46) (rank := fun i => if i ≤ 4 then 1 else 0)
-      (by decide +kernel) rfl (fun _ _ => List.count_cons) (fun _ _ => List.count_cons) p
+theorem zero_entry_bound {t k} (p : Walk shm_lock_retry 0 t k) : t.count 0 ≤ 1 := by
+  exact account (total := List.count 0) (budget := fun _ => 0)
+    (cost := visit 0) (credit := fun _ => 0) (rank := visit 0)
+    (by decide +kernel) rfl (fun _ _ => List.count_cons) (fun _ _ => rfl) p
 
-theorem bounded_retry {t k} (stripe : Bool) (n : Nat) (byte : n < 256)
-    (p : Walk shm_lock_retry 0 t k) (ranges : RangeSemantics stripe n t) :
-    1 ≤ max n 1 ∧ max n 1 ≤ 255 ∧ DEFAULT_TRYLOCK_ATTEMPTS = 16 ∧
-    t.count 21 ≤ (if stripe then 256 else max n 1) ∧ t.length ≤ 648567 := by
-  have b := charge (pc := 5) (init := 4) [5] (by decide +kernel) p
-  have d := charge (pc := 17) (init := 9) [10,11,12,13,15,16,17] (by decide +kernel) p
-  have a := charge (pc := 21) (init := 9) [10,11,12,13,15,16,17,18,19,20,21,49,50]
-    (by decide +kernel) p
-  have l := progress p
-  obtain ⟨entry,loop⟩ := batch_bound p
+theorem entry_bound {t k} (p : Walk shm_lock_retry 0 t k) :
+    t.count 0 ≤ 1 ∧ t.count 2 ≤ 1 := by
+  refine ⟨zero_entry_bound p, ?_⟩
+  have charge := charge (pc := 2) (init := 0) [1,2] (by decide +kernel) p
+  have first := zero_entry_bound p
+  omega
+
+theorem bounded_retry {t k} (batch : Nat) (_positive : 0 < batch) (_atMost : batch ≤ 65536)
+    (p : Walk shm_lock_retry 0 t k) (ranges : RangeSemantics batch t) :
+    batch * min (MAX_TRYLOCK_ATTEMPTS / batch) DEFAULT_TRYLOCK_ATTEMPTS ≤ 65536 ∧
+    t.count 9 ≤ batch * min (MAX_TRYLOCK_ATTEMPTS / batch) DEFAULT_TRYLOCK_ATTEMPTS ∧
+    t.length ≤ 165806964 := by
   have outer := range_bound ranges.batches
   have inner := range_bound ranges.attempts
   have spin := range_bound ranges.delay
-  have stable := fun h => List.count_eq_zero.mpr (ranges.stable h)
-  clear ranges
-  refine ⟨by omega, by omega, rfl, ?_⟩
-  cases stripe <;> simp [DEFAULT_TRYLOCK_ATTEMPTS] at *
-  · have one := Nat.mul_le_mul_left (max n 1) (show t.count 5 ≤ 1 by omega)
-    rw [Nat.mul_one] at one
+  have setup := charge (pc := 7) (init := 4) [5,6,7] (by decide +kernel) p
+  have delays := charge (pc := 22) (init := 9) (List.range' 10 13)
+    (by decide +kernel) p
+  have entries := entry_bound p
+  have outerCount :
+      t.count 4 ≤ min (MAX_TRYLOCK_ATTEMPTS / batch) DEFAULT_TRYLOCK_ATTEMPTS := by
+    simp only [Nat.zero_add] at outer
+    have product := Nat.mul_le_mul_left
+      (min (MAX_TRYLOCK_ATTEMPTS / batch) DEFAULT_TRYLOCK_ATTEMPTS) entries.2
+    simp only [Nat.mul_one] at product
     omega
-  · omega
+  have setupCount : t.count 7 ≤ t.count 4 := setup
+  have attemptCount :
+      t.count 9 ≤ batch * min (MAX_TRYLOCK_ATTEMPTS / batch) DEFAULT_TRYLOCK_ATTEMPTS := by
+    simp only [Nat.zero_add] at inner
+    have batches := Nat.le_trans setupCount outerCount
+    have product := Nat.mul_le_mul_left batch batches
+    exact Nat.le_trans inner product
+  have delayCount : t.count 22 ≤ t.count 9 := delays
+  have spinCount : t.count 24 ≤ 45 * t.count 9 := by
+    simp only [Nat.zero_add] at spin
+    omega
+  have product := Nat.mul_div_le MAX_TRYLOCK_ATTEMPTS batch
+  have productBound :
+      batch * min (MAX_TRYLOCK_ATTEMPTS / batch) DEFAULT_TRYLOCK_ATTEMPTS ≤ 65536 := by
+    exact Nat.le_trans (Nat.mul_le_mul_left batch (Nat.min_le_left _ _)) product
+  have length := progress p
+  change t.length ≤ 4 + 55 * (t.count 4 + t.count 9 + t.count 24) at length
+  have outerAtMostDefault := Nat.le_trans outerCount (Nat.min_le_right _ _)
+  have outerSixteen : t.count 4 ≤ 16 := by
+    unfold DEFAULT_TRYLOCK_ATTEMPTS at outerAtMostDefault
+    exact outerAtMostDefault
+  have attemptSixtyFourK := Nat.le_trans attemptCount productBound
+  have spinSixtyFourK := Nat.le_trans spinCount (Nat.mul_le_mul_left 45 attemptSixtyFourK)
+  have total : t.count 4 + t.count 9 + t.count 24 ≤ 16 + 65536 + 45 * 65536 := by
+    omega
+  constructor
+  · exact productBound
+  · constructor
+    · exact attemptCount
+    · omega
 
-theorem stripe_delay_safe (i : Nat) (h : i < DEFAULT_TRYLOCK_ATTEMPTS) :
-    i * 3 ≤ 45 ∧ i * 3 < 256 := by
-  unfold DEFAULT_TRYLOCK_ATTEMPTS at h
+theorem stripe_delay_safe (attempt : Nat) (early : attempt < DEFAULT_TRYLOCK_ATTEMPTS) :
+    attempt * 3 ≤ 45 ∧ attempt * 3 < 256 := by
+  unfold DEFAULT_TRYLOCK_ATTEMPTS at early
   omega
 
-theorem retry_exit {t} (p : Walk shm_lock_retry 0 t 45) :
-    23 ∈ t ∨ 42 ∈ t := by
-  have h := cut_sound (stop := [23,42]) (region := List.range 24 ++ List.range' 31 12 ++
-    List.range' 46 9) (by decide +kernel) p
+theorem stripe_late_delay_safe (attempt : Nat) (_late : DEFAULT_TRYLOCK_ATTEMPTS ≤ attempt) :
+    Nat.min attempt 1 ≤ 1 := by
+  exact Nat.min_le_right attempt 1
+
+theorem retry_exit {t} (p : Walk shm_lock_retry 0 t 50) :
+    28 ∈ t ∨ 47 ∈ t := by
+  have h := cut_sound (stop := [28,47])
+    (region := List.range 29 ++ List.range' 36 12 ++ List.range' 51 9)
+    (f := shm_lock_retry) (start := 0) (target := 50) (by decide +kernel) p
   obtain ⟨i, mem, h⟩ := h
   simp at h
   rcases h with rfl | rfl
   · exact Or.inl mem
   · exact Or.inr mem
 
-theorem exhausted_busy {t} (p : Walk shm_lock_retry 0 t 45) (noGuard : 23 ∉ t) :
-    42 ∈ t ∧ 44 ∈ t := by
+theorem exhausted_busy {t} (p : Walk shm_lock_retry 0 t 50) (noGuard : 28 ∉ t) :
+    47 ∈ t ∧ 49 ∈ t := by
   have skipped := (retry_exit p).resolve_left noGuard
-  obtain ⟨i,mem,h⟩ := cut_sound (stop := [23,44])
-    (region := List.range 24 ++ List.range' 31 14 ++ List.range' 46 9)
-    (by decide +kernel) p
+  obtain ⟨i,mem,h⟩ := cut_sound (stop := [28,49])
+    (region := List.range 29 ++ List.range' 36 14 ++ List.range' 51 9)
+    (f := shm_lock_retry) (start := 0) (target := 50) (by decide +kernel) p
   simp at h
   rcases h with rfl | rfl
   · exact False.elim (noGuard mem)

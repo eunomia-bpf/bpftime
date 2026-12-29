@@ -118,19 +118,24 @@ def prog.instruction_bytes
 def shm.hash.STRIPES : Std.Usize := 64
 
 /-- [bpftime_runtime::shm::lock::DEFAULT_TRYLOCK_ATTEMPTS]
-    Source: 'runtime/src/shm/lock.rs', lines 6:0-6:44
+    Source: 'runtime/src/shm/lock.rs', lines 6:0-6:45
     Visibility: public -/
-def shm.lock.DEFAULT_TRYLOCK_ATTEMPTS : Std.U8 := 16
+def shm.lock.DEFAULT_TRYLOCK_ATTEMPTS : Std.U32 := 16
+
+/-- [bpftime_runtime::shm::lock::MAX_TRYLOCK_ATTEMPTS]
+    Source: 'runtime/src/shm/lock.rs', lines 7:0-7:45
+    Visibility: public -/
+def shm.lock.MAX_TRYLOCK_ATTEMPTS : Std.U32 := 65536
 
 /-- [bpftime_runtime::shm::lock::{impl core::ops::function::FnOnce<(&'_0 bpftime_runtime::sys::lock::RawLock,), bool> for bool}::call_once]:
-    Source: 'runtime/src/shm/lock.rs', lines 11:0-13:1
+    Source: 'runtime/src/shm/lock.rs', lines 15:0-17:1
     Visibility: public -/
 def Bool.Insts.CoreOpsFunctionFnOnceTupleShared0RawLockBool.call_once
   (b : Bool) (rl : sys.lock.RawLock) : RustM Bool := do
   shm.lock.bpftime_shm_lock_try_acquire rl
 
 /-- Trait implementation: [bpftime_runtime::shm::lock::{impl core::ops::function::FnOnce<(&'_0 bpftime_runtime::sys::lock::RawLock,), bool> for bool}]
-    Source: 'runtime/src/shm/lock.rs', lines 11:0-13:1 -/
+    Source: 'runtime/src/shm/lock.rs', lines 15:0-17:1 -/
 @[reducible]
 def Bool.Insts.CoreOpsFunctionFnOnceTupleShared0RawLockBool :
   core.ops.function.FnOnce Bool sys.lock.RawLock Bool := {
@@ -139,7 +144,7 @@ def Bool.Insts.CoreOpsFunctionFnOnceTupleShared0RawLockBool :
 }
 
 /-- [bpftime_runtime::shm::lock::try_lease_slot::{impl core::ops::function::FnOnce<(usize,), i32> for bpftime_runtime::shm::lock::try_lease_slot::{closure#1}<'_0>}::call_once]:
-    Source: 'runtime/src/shm/lock.rs', lines 73:20-73:32 -/
+    Source: 'runtime/src/shm/lock.rs', lines 85:20-85:32 -/
 def
   shm.lock.try_lease_slot.closure_1.Insts.CoreOpsFunctionFnOnceTupleUsizeI32.call_once
   (c : shm.lock.try_lease_slot.closure_1) (tupled_args : Std.Usize) :
@@ -148,7 +153,7 @@ def
   ok (UScalar.hcast .I32 tupled_args)
 
 /-- Trait implementation: [bpftime_runtime::shm::lock::try_lease_slot::{impl core::ops::function::FnOnce<(usize,), i32> for bpftime_runtime::shm::lock::try_lease_slot::{closure#1}<'_0>}]
-    Source: 'runtime/src/shm/lock.rs', lines 73:20-73:32 -/
+    Source: 'runtime/src/shm/lock.rs', lines 85:20-85:32 -/
 @[reducible]
 def shm.lock.try_lease_slot.closure_1.Insts.CoreOpsFunctionFnOnceTupleUsizeI32
   : core.ops.function.FnOnce shm.lock.try_lease_slot.closure_1 Std.Usize
@@ -158,7 +163,7 @@ def shm.lock.try_lease_slot.closure_1.Insts.CoreOpsFunctionFnOnceTupleUsizeI32
 }
 
 /-- [bpftime_runtime::shm::lock::try_lease_slot::{impl core::ops::function::FnMut<(&'_2 usize,), bool> for bpftime_runtime::shm::lock::try_lease_slot::{closure}<'_0, '_1>}::call_mut]:
-    Source: 'runtime/src/shm/lock.rs', lines 69:25-69:84 -/
+    Source: 'runtime/src/shm/lock.rs', lines 81:25-81:84 -/
 def
   shm.lock.try_lease_slot.closure.Insts.CoreOpsFunctionFnMutTupleShared2UsizeBool.call_mut
   (c : shm.lock.try_lease_slot.closure) (tupled_args : Std.Usize) :
@@ -173,7 +178,7 @@ def
   ok (b, c)
 
 /-- [bpftime_runtime::shm::lock::try_lease_slot::{impl core::ops::function::FnOnce<(&'_2 usize,), bool> for bpftime_runtime::shm::lock::try_lease_slot::{closure}<'_0, '_1>}::call_once]:
-    Source: 'runtime/src/shm/lock.rs', lines 69:25-69:84 -/
+    Source: 'runtime/src/shm/lock.rs', lines 81:25-81:84 -/
 def
   shm.lock.try_lease_slot.closure.Insts.CoreOpsFunctionFnOnceTupleShared2UsizeBool.call_once
   (c : shm.lock.try_lease_slot.closure) (i : Std.Usize) : RustM Bool := do
@@ -183,7 +188,7 @@ def
   ok b
 
 /-- Trait implementation: [bpftime_runtime::shm::lock::try_lease_slot::{impl core::ops::function::FnOnce<(&'_2 usize,), bool> for bpftime_runtime::shm::lock::try_lease_slot::{closure}<'_0, '_1>}]
-    Source: 'runtime/src/shm/lock.rs', lines 69:25-69:84 -/
+    Source: 'runtime/src/shm/lock.rs', lines 81:25-81:84 -/
 @[reducible]
 def
   shm.lock.try_lease_slot.closure.Insts.CoreOpsFunctionFnOnceTupleShared2UsizeBool
@@ -194,7 +199,7 @@ def
 }
 
 /-- Trait implementation: [bpftime_runtime::shm::lock::try_lease_slot::{impl core::ops::function::FnMut<(&'_2 usize,), bool> for bpftime_runtime::shm::lock::try_lease_slot::{closure}<'_0, '_1>}]
-    Source: 'runtime/src/shm/lock.rs', lines 69:25-69:84 -/
+    Source: 'runtime/src/shm/lock.rs', lines 81:25-81:84 -/
 @[reducible]
 def
   shm.lock.try_lease_slot.closure.Insts.CoreOpsFunctionFnMutTupleShared2UsizeBool
@@ -206,7 +211,7 @@ def
 }
 
 /-- [bpftime_runtime::shm::lock::try_lease_slot]:
-    Source: 'runtime/src/shm/lock.rs', lines 66:0-74:1
+    Source: 'runtime/src/shm/lock.rs', lines 78:0-86:1
     Visibility: public -/
 def shm.lock.try_lease_slot
   (slots : Slice sys.lock.RawLock) (preferred : Std.I32) : RustM Std.I32 := do
@@ -241,11 +246,11 @@ def shm.lock.try_lease_slot
       slot (-1) ()
 
 /-- [bpftime_runtime::shm::ring::DISCARD]
-    Source: 'runtime/src/shm/ring.rs', lines 22:0-22:40 -/
+    Source: 'runtime/src/shm/ring.rs', lines 18:0-18:40 -/
 def shm.ring.DISCARD : RustM Std.U32 := 1 <<? 30
 
 /-- [bpftime_runtime::shm::ring::HEADER]
-    Source: 'runtime/src/shm/ring.rs', lines 23:0-23:35 -/
+    Source: 'runtime/src/shm/ring.rs', lines 19:0-19:35 -/
 def shm.ring.HEADER : Std.Usize := 8
 
 /-- [bpftime_runtime::sys::abi::E2BIG]
@@ -261,7 +266,7 @@ def sys.align_up
   core.num.Usize.checked_next_multiple_of n align
 
 /-- [bpftime_runtime::shm::ring::{bpftime_runtime::shm::ring::Ring}::record_size]:
-    Source: 'runtime/src/shm/ring.rs', lines 94:4-96:5
+    Source: 'runtime/src/shm/ring.rs', lines 86:4-88:5
     Visibility: public -/
 def shm.ring.Ring.record_size
   (header : Std.Usize) (payload : Std.Usize) : RustM (Option Std.Usize) := do
@@ -274,7 +279,7 @@ def shm.ring.Ring.record_size
       Std.Usize residual
 
 /-- [bpftime_runtime::shm::ring::record_size]:
-    Source: 'runtime/src/shm/ring.rs', lines 24:0-27:1 -/
+    Source: 'runtime/src/shm/ring.rs', lines 20:0-23:1 -/
 def shm.ring.record_size
   (size : Std.Usize) : RustM (core.result.Result Std.Usize Std.I64) := do
   let i ← shm.ring.DISCARD
@@ -288,7 +293,7 @@ def shm.ring.record_size
     core.option.Option.ok_or o i2
 
 /-- [bpftime_runtime::shm::ring::scan::{impl core::ops::function::FnMut<(usize,), (usize, bool)> for bpftime_runtime::shm::ring::scan::{closure}}::call_mut]:
-    Source: 'runtime/src/shm/ring.rs', lines 30:21-30:65 -/
+    Source: 'runtime/src/shm/ring.rs', lines 26:21-26:65 -/
 def
   shm.ring.scan.closure.Insts.CoreOpsFunctionFnMutTupleUsizePairUsizeBool.call_mut
   (c : shm.ring.scan.closure) (tupled_args : Std.Usize) :
@@ -301,7 +306,7 @@ def
   ok ((i4, tupled_args >= i1), c)
 
 /-- [bpftime_runtime::shm::ring::scan::{impl core::ops::function::FnOnce<(usize,), (usize, bool)> for bpftime_runtime::shm::ring::scan::{closure}}::call_once]:
-    Source: 'runtime/src/shm/ring.rs', lines 30:21-30:65 -/
+    Source: 'runtime/src/shm/ring.rs', lines 26:21-26:65 -/
 def
   shm.ring.scan.closure.Insts.CoreOpsFunctionFnOnceTupleUsizePairUsizeBool.call_once
   (c : shm.ring.scan.closure) (i : Std.Usize) : RustM (Std.Usize × Bool) := do
@@ -311,7 +316,7 @@ def
   ok p
 
 /-- Trait implementation: [bpftime_runtime::shm::ring::scan::{impl core::ops::function::FnOnce<(usize,), (usize, bool)> for bpftime_runtime::shm::ring::scan::{closure}}]
-    Source: 'runtime/src/shm/ring.rs', lines 30:21-30:65 -/
+    Source: 'runtime/src/shm/ring.rs', lines 26:21-26:65 -/
 @[reducible]
 def shm.ring.scan.closure.Insts.CoreOpsFunctionFnOnceTupleUsizePairUsizeBool :
   core.ops.function.FnOnce shm.ring.scan.closure Std.Usize (Std.Usize × Bool)
@@ -321,7 +326,7 @@ def shm.ring.scan.closure.Insts.CoreOpsFunctionFnOnceTupleUsizePairUsizeBool :
 }
 
 /-- Trait implementation: [bpftime_runtime::shm::ring::scan::{impl core::ops::function::FnMut<(usize,), (usize, bool)> for bpftime_runtime::shm::ring::scan::{closure}}]
-    Source: 'runtime/src/shm/ring.rs', lines 30:21-30:65 -/
+    Source: 'runtime/src/shm/ring.rs', lines 26:21-26:65 -/
 @[reducible]
 def shm.ring.scan.closure.Insts.CoreOpsFunctionFnMutTupleUsizePairUsizeBool :
   core.ops.function.FnMut shm.ring.scan.closure Std.Usize (Std.Usize × Bool)
@@ -333,7 +338,7 @@ def shm.ring.scan.closure.Insts.CoreOpsFunctionFnMutTupleUsizePairUsizeBool :
 }
 
 /-- [bpftime_runtime::shm::ring::scan]:
-    Source: 'runtime/src/shm/ring.rs', lines 29:0-31:1 -/
+    Source: 'runtime/src/shm/ring.rs', lines 25:0-27:1 -/
 def shm.ring.scan
   (start : Std.Usize) (cap : Std.Usize) :
   RustM (core.iter.adapters.map.Map (core.ops.range.Range Std.Usize)
@@ -346,14 +351,14 @@ def shm.ring.scan
     { start := 0, «end» := i } (start, cap)
 
 /-- [bpftime_runtime::shm::ring::{bpftime_runtime::shm::ring::Ring}::new]:
-    Source: 'runtime/src/shm/ring.rs', lines 91:4-93:5
+    Source: 'runtime/src/shm/ring.rs', lines 83:4-85:5
     Visibility: public -/
 def shm.ring.Ring.new (cap : Std.Usize) : RustM (Option shm.ring.Ring) := do
   let b ← core.num.Usize.is_power_of_two cap
   core.bool.Bool.then_some b cap
 
 /-- [bpftime_runtime::shm::ring::{bpftime_runtime::shm::ring::Ring}::span]:
-    Source: 'runtime/src/shm/ring.rs', lines 97:4-100:5
+    Source: 'runtime/src/shm/ring.rs', lines 89:4-92:5
     Visibility: public -/
 def shm.ring.Ring.span
   (self : shm.ring.Ring) (pos : Std.U64) : RustM (Std.Usize × Std.Usize) := do
@@ -374,7 +379,7 @@ def sys.abi.ENOSPC : Std.I64 := 28
 def sys.abi.EINVAL : Std.I64 := 22
 
 /-- [bpftime_runtime::shm::ring::{bpftime_runtime::shm::ring::Ring}::end]:
-    Source: 'runtime/src/shm/ring.rs', lines 102:4-107:5
+    Source: 'runtime/src/shm/ring.rs', lines 94:4-99:5
     Visibility: public -/
 def shm.ring.Ring.end
   (self : shm.ring.Ring) (head : Std.U64) (tail : Std.U64) (bytes : Std.Usize)
@@ -403,7 +408,7 @@ def shm.ring.Ring.end
       Std.U64 (core.convert.FromSame Std.I64) residual
 
 /-- [bpftime_runtime::shm::ring::query]:
-    Source: 'runtime/src/shm/ring.rs', lines 118:0-127:1
+    Source: 'runtime/src/shm/ring.rs', lines 110:0-119:1
     Visibility: public -/
 def shm.ring.query
   (tail : core.sync.atomic.Atomic Std.U64 (core.sync.atomic.private.Align8

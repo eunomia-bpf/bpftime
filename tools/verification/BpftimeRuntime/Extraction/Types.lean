@@ -88,21 +88,21 @@ structure sys.lock.RawLock where
     Std.U32)
 
 /-- [bpftime_runtime::shm::lock::try_lease_slot::{closure#1}]
-    Source: 'runtime/src/shm/lock.rs', lines 73:20-73:32 -/
+    Source: 'runtime/src/shm/lock.rs', lines 85:20-85:32 -/
 @[reducible]
 def shm.lock.try_lease_slot.closure_1 := Unit
 
 /-- [bpftime_runtime::shm::lock::try_lease_slot::{closure}]
-    Source: 'runtime/src/shm/lock.rs', lines 69:25-69:84 -/
+    Source: 'runtime/src/shm/lock.rs', lines 81:25-81:84 -/
 @[reducible]
 def shm.lock.try_lease_slot.closure := Slice sys.lock.RawLock
 
 /-- [bpftime_runtime::shm::ring::scan::{closure}]
-    Source: 'runtime/src/shm/ring.rs', lines 30:21-30:65 -/
+    Source: 'runtime/src/shm/ring.rs', lines 26:21-26:65 -/
 def shm.ring.scan.closure := Std.Usize × Std.Usize
 
 /-- [bpftime_runtime::shm::ring::Ring]
-    Source: 'runtime/src/shm/ring.rs', lines 89:0-89:30 -/
+    Source: 'runtime/src/shm/ring.rs', lines 81:0-81:30 -/
 @[reducible]
 def shm.ring.Ring := Std.Usize
 
