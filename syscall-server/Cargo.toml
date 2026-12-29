@@ -9,7 +9,7 @@ crate-type = ["cdylib"]
 
 [features]
 default = ["preload", "bpftime_kernel_user_map"]
-bpftime_kernel_user_map = ["dep:bpftime_kernel_user_map", "dep:bpftime_bpf_iter"]
+bpftime_kernel_user_map = ["dep:bpftime_kernel_user_map"]
 preload = ["notifier"]
 notifier = ["context"]
 context = []
@@ -27,7 +27,7 @@ bpftime_vm = { path = "../vm/vm-core" }
 bpftime_runtime = { path = "../runtime", features = ["std"] }
 
 [target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
-bpftime_bpf_iter = { path = "../attach/bpf_iter_attach_impl", optional = true }
+bpftime_bpf_iter = { path = "../attach/bpf_iter_attach_impl" }
 
 [dev-dependencies]
 bpftime_syscall_trace = { path = "../attach/syscall_trace_attach_impl" }

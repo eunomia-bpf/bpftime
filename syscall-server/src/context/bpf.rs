@@ -276,12 +276,11 @@ pub(super) fn handle_call(call: Call, tid: u32) -> i32 {
     // Caller-owned bpf_attr storage copied from a validated `Call`.
     let (mut buf, size) = ([0u8; 256], len.min(256));
     match cmd {
-        #[cfg(all(linux_sampler, feature = "bpftime_kernel_user_map"))]
+        #[cfg(linux_sampler)]
         LOAD | LINK | 33 => {
             // A short selector must not silently become an unrestricted sweep.
-            let dst = &mut buf[..size];
-            let copied = size == 0 || bpftime_perf_event::os::copy(getpid(), addr, dst);
-            return_if!(!copied, -EFAULT);
+            let ok = size == 0 || bpftime_perf_event::os::copy(getpid(), addr, &mut buf[..size]);
+            return_if!(!ok, -EFAULT);
             if cmd == 33 {
                 // BPF_ITER_CREATE
                 let word = |sl: &[u8]| u32::from_ne_bytes([sl[0], sl[1], sl[2], sl[3]]);
