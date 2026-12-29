@@ -4724,7 +4724,7 @@ def «shm_session_remove_global_shm» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:417
+-- runtime/src/shm/handler_manager.rs:388
 def «shm_handler_manager_publish_program» : Body := ⟨[
   ⟨"core::slice::is_empty", [1, 15], "_7 = &(*code) with_metadata(read code.metadata); _6 = core::slice::{[T]}::is_empty<'94, u8>[{built_in impl Sized for u8}](move _7) -> bb1 (unwind: bb15);"⟩,
   ⟨"Switch", [2, 3], "if move _6 -> bb2 else -> bb3;"⟩,
@@ -4743,7 +4743,7 @@ def «shm_handler_manager_publish_program» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:325
+-- runtime/src/shm/handler_manager.rs:324
 def «shm_handler_manager_create_link» : Body := ⟨[
   ⟨"Switch", [1, 5], "_8 = copy ty; _7 = move _8 == const 41u32; if move _7 -> bb1 else -> bb5;"⟩,
   ⟨"shm::handler_manager::is_perf_event", [2, 15], "_10 = copy target; _9 = is_perf_event(move _10) -> bb2 (unwind: bb15);"⟩,
@@ -4762,7 +4762,7 @@ def «shm_handler_manager_create_link» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:439
+-- runtime/src/shm/handler_manager.rs:410
 def «shm_handler_manager_attach_link» : Body := ⟨[
   ⟨"shm::handler_manager::is_program", [1, 10], "_7 = copy prog; _6 = is_program(move _7) -> bb1 (unwind: bb10);"⟩,
   ⟨"Switch", [2, 7], "if move _6 -> bb2 else -> bb7;"⟩,
@@ -4776,7 +4776,7 @@ def «shm_handler_manager_attach_link» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:469
+-- runtime/src/shm/handler_manager.rs:440
 def «shm_handler_manager_probe_event» : Body := ⟨[
   ⟨"shm::handler_manager::event", [1, 11], "_8 = copy fd; _9 = copy ty; _10 = &(*name) with_metadata(read name.metadata); _13 = copy pid; _14 = copy value; _15 = copy aux; _12 = (move _13, move _14, move _15); _11 = Option::Some { _0: move _12 }; rc = event<'20>(move _8, move _9, move _10, move _11) -> bb1 (unwind: bb11);"⟩,
   ⟨"Switch", [2, 3], "_17 = copy rc; _16 = move _17 < const 0i32; if move _16 -> bb2 else -> bb3;"⟩,
@@ -4791,7 +4791,7 @@ def «shm_handler_manager_probe_event» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:447
+-- runtime/src/shm/handler_manager.rs:418
 def «shm_handler_manager_event» : Body := ⟨[
   ⟨"core::option::is_none", [1, 51], "_6 = &probe; custom = is_none<'94, (i32, u64, usize)>[{built_in impl Sized for (i32, u64, usize)}](move _6) -> bb1 (unwind: bb51);"⟩,
   ⟨"core::option::unwrap_or_default", [2, 51], "_11 = copy probe; _10 = core::option::{Option<T>[TraitClause0]}::unwrap_or_default<(i32, u64, usize)>[{built_in impl Sized for (i32, u64, usize)}, {impl Default for (V, U, T)}<i32, u64, usize>[{built_in impl Sized for i32}, {built_in impl Sized for u64}, {built_in impl Sized for usize}, impl_Default_for_i32, impl_Default_for_u64, impl_Default_for_usize]](move _11) -> bb2 (unwind: bb51);"⟩,
@@ -4846,14 +4846,14 @@ def «shm_handler_manager_event» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:482
+-- runtime/src/map/dispatch.rs:483
 def «map_dispatch_map_lookup» : Body := ⟨[
   ⟨"map::dispatch::with_slab", [1, 3], "_6 = copy fd; _8 = &cpu; _9 = &fd; _10 = &key; _7 = bpftime_runtime::map::dispatch::map_lookup::{closure} { _0: move _8, _1: move err, _2: move _9, _3: move _10 }; _5 = with_slab<*mut u8, bpftime_runtime::map::dispatch::map_lookup::{closure}<'78, '79, '80, '81, '82>>[{built_in impl Sized for *mut u8}, {built_in impl Sized for bpftime_runtime::map::dispatch::map_lookup::{closure}<'78, '79, '80, '81, '82>}, for<'_0_1 where Slab: '_0_1> {impl FnOnce<(View<'_5, Slab>[{built_in impl Sized for Slab}],)> for bpftime_runtime::map::dispatch::map_lookup::{closure}<'_0, '_1, '_2, '_3, '_4>}<'78, '79, '80, '81, '82, '103>](move _6, move _7) -> bb1 (unwind: bb3);"⟩,
   ⟨"core::option::unwrap_or_default", [2, 3], "_0 = core::option::{Option<T>[TraitClause0]}::unwrap_or_default<*mut u8>[{built_in impl Sized for *mut u8}, {impl Default for *mut T}<u8>[{built_in impl MetaSized for u8}, impl_Thin_for_T<u8>[{built_in impl Pointee for u8 where Metadata  = ()}]]](move _5) -> bb2 (unwind: bb3);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:502
+-- runtime/src/map/dispatch.rs:503
 def «map_dispatch_map_apply» : Body := ⟨[
   ⟨"map::dispatch::with_slab", [1, 4], "_8 = copy id; _10 = &op; _11 = &sys; _12 = &val; _13 = &id; _14 = &key; _15 = &fl; _9 = bpftime_runtime::map::dispatch::map_apply::{closure} { _0: move _10, _1: move _11, _2: move _12, _3: move _13, _4: move _14, _5: move _15 }; _7 = with_slab<i64, bpftime_runtime::map::dispatch::map_apply::{closure}<'97, '98, '99, '100, '101, '102>>[{built_in impl Sized for i64}, {built_in impl Sized for bpftime_runtime::map::dispatch::map_apply::{closure}<'97, '98, '99, '100, '101, '102>}, for<'_0_1 where Slab: '_0_1> {impl FnOnce<(View<'_6, Slab>[{built_in impl Sized for Slab}],)> for bpftime_runtime::map::dispatch::map_apply::{closure}<'_0, '_1, '_2, '_3, '_4, '_5>}<'97, '98, '99, '100, '101, '102, '127>](move _8, move _9) -> bb1 (unwind: bb4);"⟩,
   ⟨"Assert", [2, 4], "_17 = read bpftime_runtime::sys::abi::ENOENT == const -9223372036854775808i64; assert assert(move _17 == false) (overflow_neg) -> bb2 (unwind: bb4);"⟩,
@@ -4861,7 +4861,7 @@ def «map_dispatch_map_apply» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:375
+-- runtime/src/shm/handler_manager.rs:346
 def «shm_handler_manager_unpublish» : Body := ⟨[
   ⟨"shm::segment::mapped", [1, 21], "_5 = mapped() -> bb1 (unwind: bb21);"⟩,
   ⟨"Switch", [2, 19], "_6 = @discriminant(_5); switch move _6 -> 1isize: bb2, otherwise: bb19;"⟩,
@@ -4892,7 +4892,7 @@ def «shm_ring_poll_ringbuf» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:411
+-- runtime/src/shm/handler_manager.rs:382
 def «shm_handler_manager_create_map» : Body := ⟨[
   ⟨"core::slice::len", [1, 8], "_6 = &(*name) with_metadata(read name.metadata); _5 = core::slice::{[T]}::len<'7, u8>[{built_in impl Sized for u8}](move _6) -> bb1 (unwind: bb8);"⟩,
   ⟨"Switch", [2, 4], "_4 = move _5 >= const 40usize; if move _4 -> bb2 else -> bb4;"⟩,
@@ -4904,7 +4904,7 @@ def «shm_handler_manager_create_map» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:312
+-- runtime/src/map/dispatch.rs:313
 def «map_dispatch_with_slab» : Body := ⟨[
   ⟨"shm::segment::mapped", [1, 12], "_7 = mapped() -> bb1 (unwind: bb12);"⟩,
   ⟨"core::option::branch", [2, 12], "_6 = impl_Try_for_Option::branch<&'121 Region<Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}]>[{built_in impl Sized for &'121 Region<Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}]}](move _7) -> bb2 (unwind: bb12);"⟩,
@@ -7049,153 +7049,154 @@ def «map_dispatch_map_backend» : Body := ⟨[
 -- runtime/src/map/dispatch.rs:203
 def «map_dispatch_create» : Body := ⟨[
   ⟨"Switch", [1, 22], "set '80: '79; _5 = copy (*hdr).id; _4 = move _5 >= const 0i32; if move _4 -> bb1 else -> bb22;"⟩,
-  ⟨"shm::segment::entry", [2, 145], "_12 = &(*header); _13 = copy (*hdr).id; _11 = entry<'1129>(move _12, move _13) -> bb2 (unwind: bb145);"⟩,
-  ⟨"Assert", [3, 145], "_15 = read EBADF == const -2147483648i32; assert assert(move _15 == false) (overflow_neg) -> bb3 (unwind: bb145);"⟩,
-  ⟨"core::option::ok_or", [4, 145], "_14 = wrap.-(read EBADF); _10 = ok_or<(&'1194 Handler, View<'1195, Slab>[{built_in impl Sized for Slab}]), i32>[{built_in impl Sized for (&'1194 Handler, View<'1195, Slab>[{built_in impl Sized for Slab}])}, {built_in impl Sized for i32}, {built_in impl Destruct for i32}](move _11, move _14) -> bb4 (unwind: bb145);"⟩,
-  ⟨"core::result::branch", [5, 145], "_9 = impl_Try_for_Result::branch<(&'1337 Handler, View<'1338, Slab>[{built_in impl Sized for Slab}]), i32>[{built_in impl Sized for (&'1337 Handler, View<'1338, Slab>[{built_in impl Sized for Slab}])}, {built_in impl Sized for i32}](move _10) -> bb5 (unwind: bb145);"⟩,
+  ⟨"shm::segment::entry", [2, 146], "_12 = &(*header); _13 = copy (*hdr).id; _11 = entry<'1129>(move _12, move _13) -> bb2 (unwind: bb146);"⟩,
+  ⟨"Assert", [3, 146], "_15 = read EBADF == const -2147483648i32; assert assert(move _15 == false) (overflow_neg) -> bb3 (unwind: bb146);"⟩,
+  ⟨"core::option::ok_or", [4, 146], "_14 = wrap.-(read EBADF); _10 = ok_or<(&'1194 Handler, View<'1195, Slab>[{built_in impl Sized for Slab}]), i32>[{built_in impl Sized for (&'1194 Handler, View<'1195, Slab>[{built_in impl Sized for Slab}])}, {built_in impl Sized for i32}, {built_in impl Destruct for i32}](move _11, move _14) -> bb4 (unwind: bb146);"⟩,
+  ⟨"core::result::branch", [5, 146], "_9 = impl_Try_for_Result::branch<(&'1338 Handler, View<'1339, Slab>[{built_in impl Sized for Slab}]), i32>[{built_in impl Sized for (&'1338 Handler, View<'1339, Slab>[{built_in impl Sized for Slab}])}, {built_in impl Sized for i32}](move _10) -> bb5 (unwind: bb146);"⟩,
   ⟨"Switch", [6, 18, 21], "_16 = @discriminant(_9); switch move _16 -> 0isize: bb6, 1isize: bb18, otherwise: bb21;"⟩,
-  ⟨"sys::shm::deref", [7, 145], "val_19 = move (_9 as variant ControlFlow::Continue)._0; _8 = move val_19; old = copy _8._0; slab_7 = move _8._1; _24 = copy (*old).attr; _25 = copy (*old).name; _26 = copy (*old).ty; _23 = (move _24, move _25, move _26); _20 = copy _23._0; _21 = copy _23._1; _22 = copy _23._2; _27 = copy _20; (*hdr).attr = move _27; _28 = copy _21; (*hdr).name = move _28; _29 = copy _22; (*hdr).ty = move _29; // A descriptor move must retain the original GPU allocation and IPC // handle. Only external descriptor-backed maps need a new binding. _32 = &slab_7; _31 = impl_Deref_for_View::deref<'1449, '1453, Slab>[{built_in impl Sized for Slab}](move _32) -> bb7 (unwind: bb145);"⟩,
+  ⟨"sys::shm::deref", [7, 146], "val_19 = move (_9 as variant ControlFlow::Continue)._0; _8 = move val_19; old = copy _8._0; slab_7 = move _8._1; _24 = copy (*old).attr; _25 = copy (*old).name; _26 = copy (*old).ty; _23 = (move _24, move _25, move _26); _20 = copy _23._0; _21 = copy _23._1; _22 = copy _23._2; _27 = copy _20; (*hdr).attr = move _27; _28 = copy _21; (*hdr).name = move _28; _29 = copy _22; (*hdr).ty = move _29; // A descriptor move must retain the original GPU allocation and IPC // handle. Only external descriptor-backed maps need a new binding. _32 = &slab_7; _31 = impl_Deref_for_View::deref<'1450, '1454, Slab>[{built_in impl Sized for Slab}](move _32) -> bb7 (unwind: bb146);"⟩,
   ⟨"Switch", [8, 9], "_ = (*_31).plan.backend; switch copy (*_31).plan.backend -> 2048i32: bb8, 1002i32: bb8, otherwise: bb9;"⟩,
   ⟨"Goto", [10], "ext = const true; goto bb10;"⟩,
   ⟨"Goto", [10], "ext = const false; goto bb10;"⟩,
   ⟨"Switch", [17, 11], "_33 = copy ext; if move _33 -> bb17 else -> bb11;"⟩,
-  ⟨"sys::shm::deref", [12, 145], "_37 = &slab_7; _36 = impl_Deref_for_View::deref<'1474, '1478, Slab>[{built_in impl Sized for Slab}](move _37) -> bb12 (unwind: bb145);"⟩,
+  ⟨"sys::shm::deref", [12, 146], "_37 = &slab_7; _36 = impl_Deref_for_View::deref<'1475, '1479, Slab>[{built_in impl Sized for Slab}](move _37) -> bb12 (unwind: bb146);"⟩,
   ⟨"Switch", [13, 16], "_35 = copy (*_36).plan.ty; _34 = move _35 != read GPU_KERNEL_SHARED_ARRAY_MAP; if move _34 -> bb13 else -> bb16;"⟩,
-  ⟨"sys::shm::deref", [14, 145], "_41 = &slab_7; _40 = impl_Deref_for_View::deref<'1479, '1483, Slab>[{built_in impl Sized for Slab}](move _41) -> bb14 (unwind: bb145);"⟩,
-  ⟨"core::sync::atomic::fetch_add", [15, 145], "_39 = &(*_40).refs; _42 = core::sync::atomic::Ordering::AcqRel {  }; _38 = core::sync::atomic::{Atomic<u32>[{built_in impl Sized for u32}, impl_AtomicPrimitive_for_u32]}::fetch_add<'1487>(move _39, const 1u32, move _42) -> bb15 (unwind: bb145);"⟩,
+  ⟨"sys::shm::deref", [14, 146], "_41 = &slab_7; _40 = impl_Deref_for_View::deref<'1480, '1484, Slab>[{built_in impl Sized for Slab}](move _41) -> bb14 (unwind: bb146);"⟩,
+  ⟨"core::sync::atomic::fetch_add", [15, 146], "_39 = &(*_40).refs; _42 = core::sync::atomic::Ordering::AcqRel {  }; _38 = core::sync::atomic::{Atomic<u32>[{built_in impl Sized for u32}, impl_AtomicPrimitive_for_u32]}::fetch_add<'1488>(move _39, const 1u32, move _42) -> bb15 (unwind: bb146);"⟩,
   ⟨"Goto", [20], "_46 = copy (*old).offset; _47 = copy (*old).len; _45 = (move _46, move _47); _43 = copy _45._0; _44 = copy _45._1; _48 = copy _43; (*hdr).offset = move _48; _49 = copy _44; (*hdr).len = move _49; _50 = (); _0 = Result::Ok { _0: move _50 }; goto bb20;"⟩,
   ⟨"Goto", [17], "goto bb17;"⟩,
   ⟨"Goto", [23], "goto bb23;"⟩,
-  ⟨"core::result::from_residual", [19, 145], "residual_17 = copy (_9 as variant ControlFlow::Break)._0; _18 = copy residual_17; _0 = impl_FromResidual_Result_for_Result::from_residual<(), i32, i32>[{built_in impl Sized for ()}, {built_in impl Sized for i32}, {built_in impl Sized for i32}, impl_From_for_T<i32>[{built_in impl Sized for i32}]](move _18) -> bb19 (unwind: bb145);"⟩,
+  ⟨"core::result::from_residual", [19, 146], "residual_17 = copy (_9 as variant ControlFlow::Break)._0; _18 = copy residual_17; _0 = impl_FromResidual_Result_for_Result::from_residual<(), i32, i32>[{built_in impl Sized for ()}, {built_in impl Sized for i32}, {built_in impl Sized for i32}, impl_From_for_T<i32>[{built_in impl Sized for i32}]](move _18) -> bb19 (unwind: bb146);"⟩,
   ⟨"Goto", [20], "goto bb20;"⟩,
-  ⟨"Goto", [143], "goto bb143;"⟩,
+  ⟨"Goto", [144], "goto bb144;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
   ⟨"Goto", [23], "(*hdr).id = const 0i32; goto bb23;"⟩,
-  ⟨"sys::shm::deref", [24, 145], "_56 = &(*header); _55 = impl_Deref_for_Region::deref<'1133, Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}](move _56) -> bb24 (unwind: bb145);"⟩,
-  ⟨"sys::shm::deref", [25, 145], "_54 = copy (*_55).page; _60 = copy (*hdr).attr; _63 = &(*header); _62 = impl_Deref_for_Region::deref<'1276, Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}](move _63) -> bb25 (unwind: bb145);"⟩,
-  ⟨"map::dispatch::plan", [26, 145], "_61 = copy (*_62).page; _64 = copy fd; _59 = plan(move _60, move _61, move _64) -> bb26 (unwind: bb145);"⟩,
-  ⟨"core::result::branch", [27, 145], "_58 = impl_Try_for_Result::branch<MapPlan, i32>[{built_in impl Sized for MapPlan}, {built_in impl Sized for i32}](move _59) -> bb27 (unwind: bb145);"⟩,
-  ⟨"Switch", [28, 141, 144], "_65 = @discriminant(_58); switch move _65 -> 0isize: bb28, 1isize: bb141, otherwise: bb144;"⟩,
-  ⟨"Switch", [29, 30, 31], "val_68 = copy (_58 as variant ControlFlow::Continue)._0; _57 = copy val_68; _53 = (move _54, move _57); page = copy _53._0; plan = copy _53._1; // A backend may retry a smaller allocation until one reservation succeeds. _ = plan.backend; switch copy plan.backend -> 1i32: bb29, 11i32: bb30, 22i32: bb30, 1501i32: bb30, otherwise: bb31;"⟩,
+  ⟨"sys::shm::deref", [24, 146], "_54 = &(*header); _53 = impl_Deref_for_Region::deref<'1133, Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}](move _54) -> bb24 (unwind: bb146);"⟩,
+  ⟨"core::sync::atomic::load", [25, 146], "_52 = &(*_53).page; _55 = core::sync::atomic::Ordering::Relaxed {  }; page = core::sync::atomic::{Atomic<usize>[{built_in impl Sized for usize}, impl_AtomicPrimitive_for_usize]}::load<'1277>(move _52, move _55) -> bb25 (unwind: bb146);"⟩,
+  ⟨"map::dispatch::plan", [26, 146], "_59 = copy (*hdr).attr; _60 = copy page; _61 = copy fd; _58 = plan(move _59, move _60, move _61) -> bb26 (unwind: bb146);"⟩,
+  ⟨"core::result::branch", [27, 146], "_57 = impl_Try_for_Result::branch<MapPlan, i32>[{built_in impl Sized for MapPlan}, {built_in impl Sized for i32}](move _58) -> bb27 (unwind: bb146);"⟩,
+  ⟨"Switch", [28, 141, 145], "_62 = @discriminant(_57); switch move _62 -> 0isize: bb28, 1isize: bb141, otherwise: bb145;"⟩,
+  ⟨"Switch", [29, 30, 31], "val_65 = copy (_57 as variant ControlFlow::Continue)._0; plan = copy val_65; // A backend may retry a smaller allocation until one reservation succeeds. _ = plan.backend; switch copy plan.backend -> 1i32: bb29, 11i32: bb30, 22i32: bb30, 1501i32: bb30, otherwise: bb31;"⟩,
   ⟨"Goto", [32], "locks = read STRIPES; goto bb32;"⟩,
   ⟨"Goto", [32], "locks = const 1usize; goto bb32;"⟩,
   ⟨"Goto", [32], "locks = const 0usize; goto bb32;"⟩,
-  ⟨"Switch", [33, 34], "_72 = copy plan.backend; _71 = move _72 == read RINGBUF; if move _71 -> bb33 else -> bb34;"⟩,
+  ⟨"Switch", [33, 34], "_69 = copy plan.backend; _68 = move _69 == read RINGBUF; if move _68 -> bb33 else -> bb34;"⟩,
   ⟨"Goto", [35], "align = copy page; goto bb35;"⟩,
   ⟨"Goto", [35], "align = const 8usize; goto bb35;"⟩,
-  ⟨"core::mem::size_of", [36, 145], "_74 = size_of<Slab>[{built_in impl Sized for Slab}]() -> bb36 (unwind: bb145);"⟩,
-  ⟨"core::mem::size_of", [37, 145], "_76 = copy locks; _77 = size_of<RawLock>[{built_in impl Sized for RawLock}]() -> bb37 (unwind: bb145);"⟩,
-  ⟨"core::intrinsics::mul_with_overflow", [38, 140], "_78 = mul_with_overflow<usize>[{built_in impl Sized for usize}, impl_Copy_for_usize](copy _76, copy _77) -> bb38 (unwind: bb140);"⟩,
-  ⟨"Assert", [39, 145], "assert assert(move _78._1 == false) (overflow) -> bb39 (unwind: bb145);"⟩,
-  ⟨"core::intrinsics::add_with_overflow", [40, 139], "_75 = move _78._0; _79 = add_with_overflow<usize>[{built_in impl Sized for usize}, impl_Copy_for_usize](copy _74, copy _75) -> bb40 (unwind: bb139);"⟩,
-  ⟨"Assert", [41, 145], "assert assert(move _79._1 == false) (overflow) -> bb41 (unwind: bb145);"⟩,
-  ⟨"sys::align_up", [42, 145], "base_73 = move _79._0; _84 = copy base_73; _85 = copy align; _83 = align_up(move _84, move _85) -> bb42 (unwind: bb145);"⟩,
-  ⟨"core::option::ok_or", [43, 145], "_82 = ok_or<usize, i32>[{built_in impl Sized for usize}, {built_in impl Sized for i32}, {built_in impl Destruct for i32}](move _83, read INVALID) -> bb43 (unwind: bb145);"⟩,
-  ⟨"core::result::branch", [44, 145], "_81 = impl_Try_for_Result::branch<usize, i32>[{built_in impl Sized for usize}, {built_in impl Sized for i32}](move _82) -> bb44 (unwind: bb145);"⟩,
-  ⟨"Switch", [45, 135, 138], "_86 = @discriminant(_81); switch move _86 -> 0isize: bb45, 1isize: bb135, otherwise: bb138;"⟩,
-  ⟨"Assert", [46, 145], "val_89 = copy (_81 as variant ControlFlow::Continue)._0; offset = copy val_89; _94 = Option::None {  }; _97 = read bpftime_runtime::sys::abi::ENOMEM == const -9223372036854775808i64; assert assert(move _97 == false) (overflow_neg) -> bb46 (unwind: bb145);"⟩,
-  ⟨"Assert", [47, 145], "_96 = wrap.-(read bpftime_runtime::sys::abi::ENOMEM); _95 = cast<i32>(move _96); _100 = read bpftime_runtime::sys::abi::EOPNOTSUPP == const -9223372036854775808i64; assert assert(move _100 == false) (overflow_neg) -> bb47 (unwind: bb145);"⟩,
-  ⟨"Switch", [48, 76, 78, 87, 100], "_99 = wrap.-(read bpftime_runtime::sys::abi::EOPNOTSUPP); _98 = cast<i32>(move _99); _93 = (move _94, move _95, move _98); slab_90 = move _93._0; oom = copy _93._1; unsup = copy _93._2; _102 = &mut slab_90; _103 = &oom; _104 = &offset; _105 = &(*header); _106 = &page; _107 = &locks; _108 = &plan.ty; _109 = &plan.id; _110 = &plan.key; _111 = &plan.size; _112 = &plan.entries; _113 = &plan.flags; _114 = &plan.backend; _115 = &plan.ncpu; _116 = &plan.slots; _117 = &plan.lru; _118 = &plan.hashes; _119 = &uniq (*hdr).offset; _120 = &uniq (*hdr).len; _121 = &(*hdr).attr.flags; reserve = bpftime_runtime::map::dispatch::create::{closure} { _0: move _102, _1: move _103, _2: move _104, _3: move _105, _4: move _106, _5: move _107, _6: move _108, _7: move _109, _8: move _110, _9: move _111, _10: move _112, _11: move _113, _12: move _114, _13: move _115, _14: move _116, _15: move _117, _16: move _118, _17: move _119, _18: move _120, _19: move _121 }; // End the exclusive header borrow before projecting the trailing locks. // Size and initialize each private reservation together, before publication. _ = plan.backend; switch copy plan.backend -> 1i32: bb48, 11i32: bb76, 1501i32: bb78, 1002i32: bb78, 2048i32: bb87, otherwise: bb100;"⟩,
-  ⟨"shm::hash::layout", [49, 145], "_130 = &plan; _129 = &(*_130); _128 = bpftime_runtime::shm::hash::layout<'1727>(move _129) -> bb49 (unwind: bb145);"⟩,
-  ⟨"core::result::branch", [50, 145], "_127 = impl_Try_for_Result::branch<([u32; 5usize], [usize; 5usize]), i32>[{built_in impl Sized for ([u32; 5usize], [usize; 5usize])}, {built_in impl Sized for i32}](move _128) -> bb50 (unwind: bb145);"⟩,
-  ⟨"Switch", [51, 73, 75], "_131 = @discriminant(_127); switch move _131 -> 0isize: bb51, 1isize: bb73, otherwise: bb75;"⟩,
-  ⟨"Assert", [52, 145], "val_134 = copy (_127 as variant ControlFlow::Continue)._0; _126 = copy val_134; dims = copy _126._0; offs = copy _126._1; _142 = &mut reserve; _145 = const 4usize; _146 = copy _145 < const 5usize; assert assert(move _146 == true) (bounds_check) -> bb52 (unwind: bb145);"⟩,
-  ⟨"map::dispatch::create::call_mut", [53, 145], "_144 = copy offs[copy _145]; _143 = (move _144,); _141 = {impl FnMut<(usize,)> for bpftime_runtime::map::dispatch::create::{closure}<'_0, '_1, '_2, '_3, '_4, '_5, '_6, '_7, '_8, '_9, '_10, '_11, '_12, '_13, '_14, '_15, '_16, '_17, '_18, '_19, '_20, '_21, '_22>}::call_mut<'2484, '2485, '2486, '2487, '2488, '2489, '2490, '2491, '2492, '2493, '2494, '2495, '2496, '2497, '2498, '2499, '2500, '2501, '2502, '2503, '2504, '2505, '2506, '2600>(move _142, move _143) -> bb53 (unwind: bb145);"⟩,
-  ⟨"core::result::branch", [54, 145], "_140 = impl_Try_for_Result::branch<*mut u8, i32>[{built_in impl Sized for *mut u8}, {built_in impl Sized for i32}](move _141) -> bb54 (unwind: bb145);"⟩,
-  ⟨"Switch", [55, 69, 72], "_147 = @discriminant(_140); switch move _147 -> 0isize: bb55, 1isize: bb69, otherwise: bb72;"⟩,
-  ⟨"core::ptr::non_null::new", [56, 145], "val_150 = copy (_140 as variant ControlFlow::Continue)._0; _139 = copy val_150; _138 = core::ptr::non_null::{NonNull<T>}::new<u8>(move _139) -> bb56 (unwind: bb145);"⟩,
-  ⟨"core::option::ok_or", [57, 145], "_137 = ok_or<NonNull<u8>, i32>[{built_in impl Sized for NonNull<u8>}, {built_in impl Sized for i32}, {built_in impl Destruct for i32}](move _138, read INVALID) -> bb57 (unwind: bb145);"⟩,
-  ⟨"core::result::branch", [58, 145], "_136 = impl_Try_for_Result::branch<NonNull<u8>, i32>[{built_in impl Sized for NonNull<u8>}, {built_in impl Sized for i32}](move _137) -> bb58 (unwind: bb145);"⟩,
-  ⟨"Switch", [59, 66, 68], "_151 = @discriminant(_136); switch move _151 -> 0isize: bb59, 1isize: bb66, otherwise: bb68;"⟩,
-  ⟨"core::ptr::non_null::cast", [60, 145], "val_154 = copy (_136 as variant ControlFlow::Continue)._0; base_135 = copy val_154; _161 = copy base_135; _160 = core::ptr::non_null::{NonNull<T>}::cast<u8, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}](move _161) -> bb60 (unwind: bb145);"⟩,
-  ⟨"core::ptr::non_null::as_mut", [61, 145], "_159 = &two-phase-mut _160; _158 = core::ptr::non_null::{NonNull<T>}::as_mut<'3697, '3701, bpftime_runtime::shm::hash::Map>(move _159) -> bb61 (unwind: bb145);"⟩,
-  ⟨"shm::hash::init", [62, 145], "_157 = &mut (*_158); _156 = &two-phase-mut (*_157); _162 = copy dims; _163 = copy offs; _155 = bpftime_runtime::shm::hash::init<'3728>(move _156, move _162, move _163) -> bb62 (unwind: bb145);"⟩,
-  ⟨"core::option::as_ref", [63, 145], "_166 = &slab_90; _165 = core::option::{Option<T>[TraitClause0]}::as_ref<'3752, View<'3738, Slab>[{built_in impl Sized for Slab}]>[{built_in impl Sized for View<'3738, Slab>[{built_in impl Sized for Slab}]}](move _166) -> bb63 (unwind: bb145);"⟩,
-  ⟨"core::option::and_then", [64, 145], "_164 = core::option::{Option<T>[TraitClause0]}::and_then<&'3808 View<'3809, Slab>[{built_in impl Sized for Slab}], View<'3810, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}], for<'_0_1> hash_map<'3811, '_0_1>>[{built_in impl Sized for &'3808 View<'3809, Slab>[{built_in impl Sized for Slab}]}, {built_in impl Sized for View<'3810, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}, {built_in impl Sized for for<'_0_2> hash_map<'3823, '_0_2>}, {impl FnOnce<(&'_1 View<'a, Slab>[{built_in impl Sized for Slab}],)> for for<'_0_1> hash_map<'a, '_0_1>}<'3809, '3808>, {built_in impl Destruct for for<'_0_2> hash_map<'3829, '_0_2>}](move _165, const hash_map<'1, '3891>) -> bb64 (unwind: bb145);"⟩,
-  ⟨"shm::hash::init_tables", [65, 145], "rc = init_tables<'3895>(move _164) -> bb65 (unwind: bb145);"⟩,
+  ⟨"core::mem::size_of", [36, 146], "_71 = size_of<Slab>[{built_in impl Sized for Slab}]() -> bb36 (unwind: bb146);"⟩,
+  ⟨"core::mem::size_of", [37, 146], "_73 = copy locks; _74 = size_of<RawLock>[{built_in impl Sized for RawLock}]() -> bb37 (unwind: bb146);"⟩,
+  ⟨"core::intrinsics::mul_with_overflow", [38, 140], "_75 = mul_with_overflow<usize>[{built_in impl Sized for usize}, impl_Copy_for_usize](copy _73, copy _74) -> bb38 (unwind: bb140);"⟩,
+  ⟨"Assert", [39, 146], "assert assert(move _75._1 == false) (overflow) -> bb39 (unwind: bb146);"⟩,
+  ⟨"core::intrinsics::add_with_overflow", [40, 139], "_72 = move _75._0; _76 = add_with_overflow<usize>[{built_in impl Sized for usize}, impl_Copy_for_usize](copy _71, copy _72) -> bb40 (unwind: bb139);"⟩,
+  ⟨"Assert", [41, 146], "assert assert(move _76._1 == false) (overflow) -> bb41 (unwind: bb146);"⟩,
+  ⟨"sys::align_up", [42, 146], "base_70 = move _76._0; _81 = copy base_70; _82 = copy align; _80 = align_up(move _81, move _82) -> bb42 (unwind: bb146);"⟩,
+  ⟨"core::option::ok_or", [43, 146], "_79 = ok_or<usize, i32>[{built_in impl Sized for usize}, {built_in impl Sized for i32}, {built_in impl Destruct for i32}](move _80, read INVALID) -> bb43 (unwind: bb146);"⟩,
+  ⟨"core::result::branch", [44, 146], "_78 = impl_Try_for_Result::branch<usize, i32>[{built_in impl Sized for usize}, {built_in impl Sized for i32}](move _79) -> bb44 (unwind: bb146);"⟩,
+  ⟨"Switch", [45, 135, 138], "_83 = @discriminant(_78); switch move _83 -> 0isize: bb45, 1isize: bb135, otherwise: bb138;"⟩,
+  ⟨"Assert", [46, 146], "val_86 = copy (_78 as variant ControlFlow::Continue)._0; offset = copy val_86; _91 = Option::None {  }; _94 = read bpftime_runtime::sys::abi::ENOMEM == const -9223372036854775808i64; assert assert(move _94 == false) (overflow_neg) -> bb46 (unwind: bb146);"⟩,
+  ⟨"Assert", [47, 146], "_93 = wrap.-(read bpftime_runtime::sys::abi::ENOMEM); _92 = cast<i32>(move _93); _97 = read bpftime_runtime::sys::abi::EOPNOTSUPP == const -9223372036854775808i64; assert assert(move _97 == false) (overflow_neg) -> bb47 (unwind: bb146);"⟩,
+  ⟨"Switch", [48, 76, 78, 87, 100], "_96 = wrap.-(read bpftime_runtime::sys::abi::EOPNOTSUPP); _95 = cast<i32>(move _96); _90 = (move _91, move _92, move _95); slab_87 = move _90._0; oom = copy _90._1; unsup = copy _90._2; _99 = &mut slab_87; _100 = &oom; _101 = &offset; _102 = &(*header); _103 = &page; _104 = &locks; _105 = &plan.ty; _106 = &plan.id; _107 = &plan.key; _108 = &plan.size; _109 = &plan.entries; _110 = &plan.flags; _111 = &plan.backend; _112 = &plan.ncpu; _113 = &plan.slots; _114 = &plan.lru; _115 = &plan.hashes; _116 = &uniq (*hdr).offset; _117 = &uniq (*hdr).len; _118 = &(*hdr).attr.flags; reserve = bpftime_runtime::map::dispatch::create::{closure} { _0: move _99, _1: move _100, _2: move _101, _3: move _102, _4: move _103, _5: move _104, _6: move _105, _7: move _106, _8: move _107, _9: move _108, _10: move _109, _11: move _110, _12: move _111, _13: move _112, _14: move _113, _15: move _114, _16: move _115, _17: move _116, _18: move _117, _19: move _118 }; // End the exclusive header borrow before projecting the trailing locks. // Size and initialize each private reservation together, before publication. _ = plan.backend; switch copy plan.backend -> 1i32: bb48, 11i32: bb76, 1501i32: bb78, 1002i32: bb78, 2048i32: bb87, otherwise: bb100;"⟩,
+  ⟨"shm::hash::layout", [49, 146], "_127 = &plan; _126 = &(*_127); _125 = bpftime_runtime::shm::hash::layout<'1728>(move _126) -> bb49 (unwind: bb146);"⟩,
+  ⟨"core::result::branch", [50, 146], "_124 = impl_Try_for_Result::branch<([u32; 5usize], [usize; 5usize]), i32>[{built_in impl Sized for ([u32; 5usize], [usize; 5usize])}, {built_in impl Sized for i32}](move _125) -> bb50 (unwind: bb146);"⟩,
+  ⟨"Switch", [51, 73, 75], "_128 = @discriminant(_124); switch move _128 -> 0isize: bb51, 1isize: bb73, otherwise: bb75;"⟩,
+  ⟨"Assert", [52, 146], "val_131 = copy (_124 as variant ControlFlow::Continue)._0; _123 = copy val_131; dims = copy _123._0; offs = copy _123._1; _139 = &mut reserve; _142 = const 4usize; _143 = copy _142 < const 5usize; assert assert(move _143 == true) (bounds_check) -> bb52 (unwind: bb146);"⟩,
+  ⟨"map::dispatch::create::call_mut", [53, 146], "_141 = copy offs[copy _142]; _140 = (move _141,); _138 = {impl FnMut<(usize,)> for bpftime_runtime::map::dispatch::create::{closure}<'_0, '_1, '_2, '_3, '_4, '_5, '_6, '_7, '_8, '_9, '_10, '_11, '_12, '_13, '_14, '_15, '_16, '_17, '_18, '_19, '_20, '_21, '_22>}::call_mut<'2485, '2486, '2487, '2488, '2489, '2490, '2491, '2492, '2493, '2494, '2495, '2496, '2497, '2498, '2499, '2500, '2501, '2502, '2503, '2504, '2505, '2506, '2507, '2601>(move _139, move _140) -> bb53 (unwind: bb146);"⟩,
+  ⟨"core::result::branch", [54, 146], "_137 = impl_Try_for_Result::branch<*mut u8, i32>[{built_in impl Sized for *mut u8}, {built_in impl Sized for i32}](move _138) -> bb54 (unwind: bb146);"⟩,
+  ⟨"Switch", [55, 69, 72], "_144 = @discriminant(_137); switch move _144 -> 0isize: bb55, 1isize: bb69, otherwise: bb72;"⟩,
+  ⟨"core::ptr::non_null::new", [56, 146], "val_147 = copy (_137 as variant ControlFlow::Continue)._0; _136 = copy val_147; _135 = core::ptr::non_null::{NonNull<T>}::new<u8>(move _136) -> bb56 (unwind: bb146);"⟩,
+  ⟨"core::option::ok_or", [57, 146], "_134 = ok_or<NonNull<u8>, i32>[{built_in impl Sized for NonNull<u8>}, {built_in impl Sized for i32}, {built_in impl Destruct for i32}](move _135, read INVALID) -> bb57 (unwind: bb146);"⟩,
+  ⟨"core::result::branch", [58, 146], "_133 = impl_Try_for_Result::branch<NonNull<u8>, i32>[{built_in impl Sized for NonNull<u8>}, {built_in impl Sized for i32}](move _134) -> bb58 (unwind: bb146);"⟩,
+  ⟨"Switch", [59, 66, 68], "_148 = @discriminant(_133); switch move _148 -> 0isize: bb59, 1isize: bb66, otherwise: bb68;"⟩,
+  ⟨"core::ptr::non_null::cast", [60, 146], "val_151 = copy (_133 as variant ControlFlow::Continue)._0; base_132 = copy val_151; _158 = copy base_132; _157 = core::ptr::non_null::{NonNull<T>}::cast<u8, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}](move _158) -> bb60 (unwind: bb146);"⟩,
+  ⟨"core::ptr::non_null::as_mut", [61, 146], "_156 = &two-phase-mut _157; _155 = core::ptr::non_null::{NonNull<T>}::as_mut<'3698, '3702, bpftime_runtime::shm::hash::Map>(move _156) -> bb61 (unwind: bb146);"⟩,
+  ⟨"shm::hash::init", [62, 146], "_154 = &mut (*_155); _153 = &two-phase-mut (*_154); _159 = copy dims; _160 = copy offs; _152 = bpftime_runtime::shm::hash::init<'3729>(move _153, move _159, move _160) -> bb62 (unwind: bb146);"⟩,
+  ⟨"core::option::as_ref", [63, 146], "_163 = &slab_87; _162 = core::option::{Option<T>[TraitClause0]}::as_ref<'3753, View<'3739, Slab>[{built_in impl Sized for Slab}]>[{built_in impl Sized for View<'3739, Slab>[{built_in impl Sized for Slab}]}](move _163) -> bb63 (unwind: bb146);"⟩,
+  ⟨"core::option::and_then", [64, 146], "_161 = core::option::{Option<T>[TraitClause0]}::and_then<&'3809 View<'3810, Slab>[{built_in impl Sized for Slab}], View<'3811, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}], for<'_0_1> hash_map<'3812, '_0_1>>[{built_in impl Sized for &'3809 View<'3810, Slab>[{built_in impl Sized for Slab}]}, {built_in impl Sized for View<'3811, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}, {built_in impl Sized for for<'_0_2> hash_map<'3824, '_0_2>}, {impl FnOnce<(&'_1 View<'a, Slab>[{built_in impl Sized for Slab}],)> for for<'_0_1> hash_map<'a, '_0_1>}<'3810, '3809>, {built_in impl Destruct for for<'_0_2> hash_map<'3830, '_0_2>}](move _162, const hash_map<'1, '3892>) -> bb64 (unwind: bb146);"⟩,
+  ⟨"shm::hash::init_tables", [65, 146], "rc = init_tables<'3896>(move _161) -> bb65 (unwind: bb146);"⟩,
   ⟨"Goto", [114], "goto bb114;"⟩,
-  ⟨"core::result::from_residual", [67, 145], "residual_152 = copy (_136 as variant ControlFlow::Break)._0; _153 = copy residual_152; _0 = impl_FromResidual_Result_for_Result::from_residual<(), i32, i32>[{built_in impl Sized for ()}, {built_in impl Sized for i32}, {built_in impl Sized for i32}, impl_From_for_T<i32>[{built_in impl Sized for i32}]](move _153) -> bb67 (unwind: bb145);"⟩,
+  ⟨"core::result::from_residual", [67, 146], "residual_149 = copy (_133 as variant ControlFlow::Break)._0; _150 = copy residual_149; _0 = impl_FromResidual_Result_for_Result::from_residual<(), i32, i32>[{built_in impl Sized for ()}, {built_in impl Sized for i32}, {built_in impl Sized for i32}, impl_From_for_T<i32>[{built_in impl Sized for i32}]](move _150) -> bb67 (unwind: bb146);"⟩,
   ⟨"Goto", [71], "goto bb71;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
-  ⟨"core::result::from_residual", [70, 145], "residual_148 = copy (_140 as variant ControlFlow::Break)._0; _149 = copy residual_148; _0 = impl_FromResidual_Result_for_Result::from_residual<(), i32, i32>[{built_in impl Sized for ()}, {built_in impl Sized for i32}, {built_in impl Sized for i32}, impl_From_for_T<i32>[{built_in impl Sized for i32}]](move _149) -> bb70 (unwind: bb145);"⟩,
+  ⟨"core::result::from_residual", [70, 146], "residual_145 = copy (_137 as variant ControlFlow::Break)._0; _146 = copy residual_145; _0 = impl_FromResidual_Result_for_Result::from_residual<(), i32, i32>[{built_in impl Sized for ()}, {built_in impl Sized for i32}, {built_in impl Sized for i32}, impl_From_for_T<i32>[{built_in impl Sized for i32}]](move _146) -> bb70 (unwind: bb146);"⟩,
   ⟨"Goto", [71], "goto bb71;"⟩,
   ⟨"Goto", [133], "goto bb133;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
-  ⟨"core::result::from_residual", [74, 145], "residual_132 = copy (_127 as variant ControlFlow::Break)._0; _133 = copy residual_132; _0 = impl_FromResidual_Result_for_Result::from_residual<(), i32, i32>[{built_in impl Sized for ()}, {built_in impl Sized for i32}, {built_in impl Sized for i32}, impl_From_for_T<i32>[{built_in impl Sized for i32}]](move _133) -> bb74 (unwind: bb145);"⟩,
+  ⟨"core::result::from_residual", [74, 146], "residual_129 = copy (_124 as variant ControlFlow::Break)._0; _130 = copy residual_129; _0 = impl_FromResidual_Result_for_Result::from_residual<(), i32, i32>[{built_in impl Sized for ()}, {built_in impl Sized for i32}, {built_in impl Sized for i32}, impl_From_for_T<i32>[{built_in impl Sized for i32}]](move _130) -> bb74 (unwind: bb146);"⟩,
   ⟨"Goto", [133], "goto bb133;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
-  ⟨"shm::lpm_trie::create", [77, 145], "_168 = &plan; _167 = &(*_168); _169 = move reserve; _0 = bpftime_runtime::shm::lpm_trie::{Trie}::create<'2376, bpftime_runtime::map::dispatch::create::{closure}<'46, '47, '79, '80, '81, '82, '83, '84, '85, '86, '87, '88, '89, '90, '91, '92, '93, '94, '95, '96, '97, '98, '99>>[{built_in impl Sized for bpftime_runtime::map::dispatch::create::{closure}<'46, '47, '79, '80, '81, '82, '83, '84, '85, '86, '87, '88, '89, '90, '91, '92, '93, '94, '95, '96, '97, '98, '99>}, {impl FnOnce<(usize,)> for bpftime_runtime::map::dispatch::create::{closure}<'_0, '_1, '_2, '_3, '_4, '_5, '_6, '_7, '_8, '_9, '_10, '_11, '_12, '_13, '_14, '_15, '_16, '_17, '_18, '_19, '_20, '_21, '_22>}<'46, '47, '79, '80, '81, '82, '83, '84, '85, '86, '87, '88, '89, '90, '91, '92, '93, '94, '95, '96, '97, '98, '99>](move _167, move _169) -> bb77 (unwind: bb145);"⟩,
+  ⟨"shm::lpm_trie::create", [77, 146], "_165 = &plan; _164 = &(*_165); _166 = move reserve; _0 = bpftime_runtime::shm::lpm_trie::{Trie}::create<'2377, bpftime_runtime::map::dispatch::create::{closure}<'46, '47, '79, '80, '81, '82, '83, '84, '85, '86, '87, '88, '89, '90, '91, '92, '93, '94, '95, '96, '97, '98, '99>>[{built_in impl Sized for bpftime_runtime::map::dispatch::create::{closure}<'46, '47, '79, '80, '81, '82, '83, '84, '85, '86, '87, '88, '89, '90, '91, '92, '93, '94, '95, '96, '97, '98, '99>}, {impl FnOnce<(usize,)> for bpftime_runtime::map::dispatch::create::{closure}<'_0, '_1, '_2, '_3, '_4, '_5, '_6, '_7, '_8, '_9, '_10, '_11, '_12, '_13, '_14, '_15, '_16, '_17, '_18, '_19, '_20, '_21, '_22>}<'46, '47, '79, '80, '81, '82, '83, '84, '85, '86, '87, '88, '89, '90, '91, '92, '93, '94, '95, '96, '97, '98, '99>](move _164, move _166) -> bb77 (unwind: bb146);"⟩,
   ⟨"Goto", [133], "goto bb133;"⟩,
-  ⟨"map::dispatch::map_backend", [79, 145], "_175 = &plan; _174 = &(*_175); _173 = map_backend<'2380>(move _174) -> bb79 (unwind: bb145);"⟩,
-  ⟨"core::option::ok_or", [80, 145], "_176 = copy unsup; _172 = ok_or<&'2404 (dyn MapBackend + '2405), i32>[{built_in impl Sized for &'2404 (dyn MapBackend + '2411)}, {built_in impl Sized for i32}, {built_in impl Destruct for i32}](move _173, move _176) -> bb80 (unwind: bb145);"⟩,
-  ⟨"core::result::branch", [81, 145], "_171 = impl_Try_for_Result::branch<&'2456 (dyn MapBackend + '2457), i32>[{built_in impl Sized for &'2456 (dyn MapBackend + '2463)}, {built_in impl Sized for i32}](move _172) -> bb81 (unwind: bb145);"⟩,
-  ⟨"Switch", [82, 84, 86], "_177 = @discriminant(_171); switch move _177 -> 0isize: bb82, 1isize: bb84, otherwise: bb86;"⟩,
-  ⟨"Indirect", [83, 145], "val_180 = copy (_171 as variant ControlFlow::Continue)._0; imp = copy val_180; _182 = &mut reserve; alloc = bpftime_runtime::map::dispatch::create::{closure#1} { _0: move _182 }; // Exclusive private reservation before publication. _183 = &(*imp) with_metadata(read imp.metadata); _184 = copy fd; _186 = &(*hdr).attr; _185 = &(*_186); _189 = &mut alloc; _188 = &mut (*_189); _187 = unsize_cast<&'2676 mut (dyn FnMut<(usize,), ImpliedClause1::Output = Option<&'2678 mut [u8]>[{built_in impl Sized for &'2681 mut [u8]}]> + '2677), &{impl FnMut<(usize,)> for bpftime_runtime::map::dispatch::create::{closure#1}<'_0, '_1, '_2, '_3, '_4, '_5, '_6, '_7, '_8, '_9, '_10, '_11, '_12, '_13, '_14, '_15, '_16, '_17, '_18, '_19, '_20, '_21, '_22, '_23, '_24>}::{vtable}<'2819, '2820, '2821, '2822, '2823, '2824, '2825, '2826, '2827, '2828, '2829, '2830, '2831, '2832, '2833, '2834, '2835, '2836, '2837, '2838, '2839, '2840, '2841, '2842, '2843>>(move _188); _257 = vtable_lookup<method_create>(read _183.metadata); rc = (read _257)<'2853, '2854, '2855, '2856>(move _183, move _184, move _185, move _187) -> bb83 (unwind: bb145);"⟩,
+  ⟨"map::dispatch::map_backend", [79, 146], "_172 = &plan; _171 = &(*_172); _170 = map_backend<'2381>(move _171) -> bb79 (unwind: bb146);"⟩,
+  ⟨"core::option::ok_or", [80, 146], "_173 = copy unsup; _169 = ok_or<&'2405 (dyn MapBackend + '2406), i32>[{built_in impl Sized for &'2405 (dyn MapBackend + '2412)}, {built_in impl Sized for i32}, {built_in impl Destruct for i32}](move _170, move _173) -> bb80 (unwind: bb146);"⟩,
+  ⟨"core::result::branch", [81, 146], "_168 = impl_Try_for_Result::branch<&'2457 (dyn MapBackend + '2458), i32>[{built_in impl Sized for &'2457 (dyn MapBackend + '2464)}, {built_in impl Sized for i32}](move _169) -> bb81 (unwind: bb146);"⟩,
+  ⟨"Switch", [82, 84, 86], "_174 = @discriminant(_168); switch move _174 -> 0isize: bb82, 1isize: bb84, otherwise: bb86;"⟩,
+  ⟨"Indirect", [83, 146], "val_177 = copy (_168 as variant ControlFlow::Continue)._0; imp = copy val_177; _179 = &mut reserve; alloc = bpftime_runtime::map::dispatch::create::{closure#1} { _0: move _179 }; // Exclusive private reservation before publication. _180 = &(*imp) with_metadata(read imp.metadata); _181 = copy fd; _183 = &(*hdr).attr; _182 = &(*_183); _186 = &mut alloc; _185 = &mut (*_186); _184 = unsize_cast<&'2677 mut (dyn FnMut<(usize,), ImpliedClause1::Output = Option<&'2679 mut [u8]>[{built_in impl Sized for &'2682 mut [u8]}]> + '2678), &{impl FnMut<(usize,)> for bpftime_runtime::map::dispatch::create::{closure#1}<'_0, '_1, '_2, '_3, '_4, '_5, '_6, '_7, '_8, '_9, '_10, '_11, '_12, '_13, '_14, '_15, '_16, '_17, '_18, '_19, '_20, '_21, '_22, '_23, '_24>}::{vtable}<'2820, '2821, '2822, '2823, '2824, '2825, '2826, '2827, '2828, '2829, '2830, '2831, '2832, '2833, '2834, '2835, '2836, '2837, '2838, '2839, '2840, '2841, '2842, '2843, '2844>>(move _185); _254 = vtable_lookup<method_create>(read _180.metadata); rc = (read _254)<'2854, '2855, '2856, '2857>(move _180, move _181, move _182, move _184) -> bb83 (unwind: bb146);"⟩,
   ⟨"Goto", [114], "goto bb114;"⟩,
-  ⟨"core::result::from_residual", [85, 145], "residual_178 = copy (_171 as variant ControlFlow::Break)._0; _179 = copy residual_178; _0 = impl_FromResidual_Result_for_Result::from_residual<(), i32, i32>[{built_in impl Sized for ()}, {built_in impl Sized for i32}, {built_in impl Sized for i32}, impl_From_for_T<i32>[{built_in impl Sized for i32}]](move _179) -> bb85 (unwind: bb145);"⟩,
+  ⟨"core::result::from_residual", [85, 146], "residual_175 = copy (_168 as variant ControlFlow::Break)._0; _176 = copy residual_175; _0 = impl_FromResidual_Result_for_Result::from_residual<(), i32, i32>[{built_in impl Sized for ()}, {built_in impl Sized for i32}, {built_in impl Sized for i32}, impl_From_for_T<i32>[{built_in impl Sized for i32}]](move _176) -> bb85 (unwind: bb146);"⟩,
   ⟨"Goto", [133], "goto bb133;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
-  ⟨"sys::shm::deref", [88, 145], "_123 = &shallow plan.backend; _194 = &(*header); _193 = impl_Deref_for_Region::deref<'2383, Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}](move _194) -> bb88 (unwind: bb145);"⟩,
-  ⟨"shm::segment::config", [89, 145], "_192 = &(*_193); _191 = config<'2435>(move _192) -> bb89 (unwind: bb145);"⟩,
-  ⟨"Switch", [90, 99], "_190 = copy (*_191).allow_non_buildin_map_types; if move _190 -> bb90 else -> bb99;"⟩,
-  ⟨"map::dispatch::create::call_mut", [91, 145], "_199 = &mut reserve; _200 = (const 0usize,); _198 = {impl FnMut<(usize,)> for bpftime_runtime::map::dispatch::create::{closure}<'_0, '_1, '_2, '_3, '_4, '_5, '_6, '_7, '_8, '_9, '_10, '_11, '_12, '_13, '_14, '_15, '_16, '_17, '_18, '_19, '_20, '_21, '_22>}::call_mut<'3181, '3182, '3183, '3184, '3185, '3186, '3187, '3188, '3189, '3190, '3191, '3192, '3193, '3194, '3195, '3196, '3197, '3198, '3199, '3200, '3201, '3202, '3203, '3297>(move _199, move _200) -> bb91 (unwind: bb145);"⟩,
-  ⟨"core::result::branch", [92, 145], "_197 = impl_Try_for_Result::branch<*mut u8, i32>[{built_in impl Sized for *mut u8}, {built_in impl Sized for i32}](move _198) -> bb92 (unwind: bb145);"⟩,
-  ⟨"Switch", [93, 96, 98], "_201 = @discriminant(_197); switch move _201 -> 0isize: bb93, 1isize: bb96, otherwise: bb98;"⟩,
-  ⟨"map::dispatch::map_backend", [94, 145], "val_204 = copy (_197 as variant ControlFlow::Continue)._0; _196 = copy val_204; _207 = &plan; _206 = &(*_207); _205 = map_backend<'3393>(move _206) -> bb94 (unwind: bb145);"⟩,
-  ⟨"core::option::map_or", [95, 145], "_209 = &fd; _210 = &(*hdr).attr; _208 = bpftime_runtime::map::dispatch::create::{closure#2} { _0: move _209, _1: move _210 }; rc = map_or<&'3525 (dyn MapBackend + '3526), i32, bpftime_runtime::map::dispatch::create::{closure#2}<'3527, '3528, '3525, '3530, '3531, '3532>>[{built_in impl Sized for &'3525 (dyn MapBackend + '3538)}, {built_in impl Sized for i32}, {built_in impl Sized for bpftime_runtime::map::dispatch::create::{closure#2}<'3527, '3528, '3525, '3530, '3531, '3532>}, {impl FnOnce<(&'_2 (dyn MapBackend + '_3),)> for bpftime_runtime::map::dispatch::create::{closure#2}<'_0, '_1, '_2, '_3, '_4, '_5>}<'3527, '3528, '3525, '3530, '3531, '3532>, {built_in impl Destruct for bpftime_runtime::map::dispatch::create::{closure#2}<'3527, '3528, '3525, '3530, '3531, '3532>}, {built_in impl Destruct for i32}](move _205, const 0i32, move _208) -> bb95 (unwind: bb145);"⟩,
+  ⟨"sys::shm::deref", [88, 146], "_120 = &shallow plan.backend; _191 = &(*header); _190 = impl_Deref_for_Region::deref<'2384, Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}](move _191) -> bb88 (unwind: bb146);"⟩,
+  ⟨"shm::segment::config", [89, 146], "_189 = &(*_190); _188 = config<'2436>(move _189) -> bb89 (unwind: bb146);"⟩,
+  ⟨"Switch", [90, 99], "_187 = copy (*_188).allow_non_buildin_map_types; if move _187 -> bb90 else -> bb99;"⟩,
+  ⟨"map::dispatch::create::call_mut", [91, 146], "_196 = &mut reserve; _197 = (const 0usize,); _195 = {impl FnMut<(usize,)> for bpftime_runtime::map::dispatch::create::{closure}<'_0, '_1, '_2, '_3, '_4, '_5, '_6, '_7, '_8, '_9, '_10, '_11, '_12, '_13, '_14, '_15, '_16, '_17, '_18, '_19, '_20, '_21, '_22>}::call_mut<'3182, '3183, '3184, '3185, '3186, '3187, '3188, '3189, '3190, '3191, '3192, '3193, '3194, '3195, '3196, '3197, '3198, '3199, '3200, '3201, '3202, '3203, '3204, '3298>(move _196, move _197) -> bb91 (unwind: bb146);"⟩,
+  ⟨"core::result::branch", [92, 146], "_194 = impl_Try_for_Result::branch<*mut u8, i32>[{built_in impl Sized for *mut u8}, {built_in impl Sized for i32}](move _195) -> bb92 (unwind: bb146);"⟩,
+  ⟨"Switch", [93, 96, 98], "_198 = @discriminant(_194); switch move _198 -> 0isize: bb93, 1isize: bb96, otherwise: bb98;"⟩,
+  ⟨"map::dispatch::map_backend", [94, 146], "val_201 = copy (_194 as variant ControlFlow::Continue)._0; _193 = copy val_201; _204 = &plan; _203 = &(*_204); _202 = map_backend<'3394>(move _203) -> bb94 (unwind: bb146);"⟩,
+  ⟨"core::option::map_or", [95, 146], "_206 = &fd; _207 = &(*hdr).attr; _205 = bpftime_runtime::map::dispatch::create::{closure#2} { _0: move _206, _1: move _207 }; rc = map_or<&'3526 (dyn MapBackend + '3527), i32, bpftime_runtime::map::dispatch::create::{closure#2}<'3528, '3529, '3526, '3531, '3532, '3533>>[{built_in impl Sized for &'3526 (dyn MapBackend + '3539)}, {built_in impl Sized for i32}, {built_in impl Sized for bpftime_runtime::map::dispatch::create::{closure#2}<'3528, '3529, '3526, '3531, '3532, '3533>}, {impl FnOnce<(&'_2 (dyn MapBackend + '_3),)> for bpftime_runtime::map::dispatch::create::{closure#2}<'_0, '_1, '_2, '_3, '_4, '_5>}<'3528, '3529, '3526, '3531, '3532, '3533>, {built_in impl Destruct for bpftime_runtime::map::dispatch::create::{closure#2}<'3528, '3529, '3526, '3531, '3532, '3533>}, {built_in impl Destruct for i32}](move _202, const 0i32, move _205) -> bb95 (unwind: bb146);"⟩,
   ⟨"Goto", [114], "goto bb114;"⟩,
-  ⟨"core::result::from_residual", [97, 145], "residual_202 = copy (_197 as variant ControlFlow::Break)._0; _203 = copy residual_202; _0 = impl_FromResidual_Result_for_Result::from_residual<(), i32, i32>[{built_in impl Sized for ()}, {built_in impl Sized for i32}, {built_in impl Sized for i32}, impl_From_for_T<i32>[{built_in impl Sized for i32}]](move _203) -> bb97 (unwind: bb145);"⟩,
+  ⟨"core::result::from_residual", [97, 146], "residual_199 = copy (_194 as variant ControlFlow::Break)._0; _200 = copy residual_199; _0 = impl_FromResidual_Result_for_Result::from_residual<(), i32, i32>[{built_in impl Sized for ()}, {built_in impl Sized for i32}, {built_in impl Sized for i32}, impl_From_for_T<i32>[{built_in impl Sized for i32}]](move _200) -> bb97 (unwind: bb146);"⟩,
   ⟨"Goto", [133], "goto bb133;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
-  ⟨"Goto", [133], "_195 = copy unsup; _0 = Result::Err { _0: move _195 }; goto bb133;"⟩,
-  ⟨"map::dispatch::create::call_mut", [101, 145], "_214 = &mut reserve; _216 = copy plan.bytes; _215 = (move _216,); _213 = {impl FnMut<(usize,)> for bpftime_runtime::map::dispatch::create::{closure}<'_0, '_1, '_2, '_3, '_4, '_5, '_6, '_7, '_8, '_9, '_10, '_11, '_12, '_13, '_14, '_15, '_16, '_17, '_18, '_19, '_20, '_21, '_22>}::call_mut<'1607, '1608, '1609, '1610, '1611, '1612, '1613, '1614, '1615, '1616, '1617, '1618, '1619, '1620, '1621, '1622, '1623, '1624, '1625, '1626, '1627, '1628, '1629, '1723>(move _214, move _215) -> bb101 (unwind: bb145);"⟩,
-  ⟨"core::result::branch", [102, 145], "_212 = impl_Try_for_Result::branch<*mut u8, i32>[{built_in impl Sized for *mut u8}, {built_in impl Sized for i32}](move _213) -> bb102 (unwind: bb145);"⟩,
-  ⟨"Switch", [103, 131, 134], "_217 = @discriminant(_212); switch move _217 -> 0isize: bb103, 1isize: bb131, otherwise: bb134;"⟩,
-  ⟨"Switch", [104, 105], "val_220 = copy (_212 as variant ControlFlow::Continue)._0; _211 = copy val_220; _ = plan.ty; switch copy plan.ty -> 4i32: bb104, 3i32: bb104, otherwise: bb105;"⟩,
+  ⟨"Goto", [133], "_192 = copy unsup; _0 = Result::Err { _0: move _192 }; goto bb133;"⟩,
+  ⟨"map::dispatch::create::call_mut", [101, 146], "_211 = &mut reserve; _213 = copy plan.bytes; _212 = (move _213,); _210 = {impl FnMut<(usize,)> for bpftime_runtime::map::dispatch::create::{closure}<'_0, '_1, '_2, '_3, '_4, '_5, '_6, '_7, '_8, '_9, '_10, '_11, '_12, '_13, '_14, '_15, '_16, '_17, '_18, '_19, '_20, '_21, '_22>}::call_mut<'1608, '1609, '1610, '1611, '1612, '1613, '1614, '1615, '1616, '1617, '1618, '1619, '1620, '1621, '1622, '1623, '1624, '1625, '1626, '1627, '1628, '1629, '1630, '1724>(move _211, move _212) -> bb101 (unwind: bb146);"⟩,
+  ⟨"core::result::branch", [102, 146], "_209 = impl_Try_for_Result::branch<*mut u8, i32>[{built_in impl Sized for *mut u8}, {built_in impl Sized for i32}](move _210) -> bb102 (unwind: bb146);"⟩,
+  ⟨"Switch", [103, 131, 134], "_214 = @discriminant(_209); switch move _214 -> 0isize: bb103, 1isize: bb131, otherwise: bb134;"⟩,
+  ⟨"Switch", [104, 105], "val_217 = copy (_209 as variant ControlFlow::Continue)._0; _208 = copy val_217; _ = plan.ty; switch copy plan.ty -> 4i32: bb104, 3i32: bb104, otherwise: bb105;"⟩,
   ⟨"Goto", [106], "init = const true; goto bb106;"⟩,
   ⟨"Goto", [106], "init = const false; goto bb106;"⟩,
-  ⟨"core::bool::then", [107, 145], "_224 = copy init; _226 = &slab_90; _227 = &plan.ty; _225 = bpftime_runtime::map::dispatch::create::{closure#3} { _0: move _226, _1: move _227 }; _223 = then<Option<&'2989 [Atomic<i32>[{built_in impl Sized for i32}, impl_AtomicPrimitive_for_i32]]>[{built_in impl Sized for &'2989 [Atomic<i32>[{built_in impl Sized for i32}, impl_AtomicPrimitive_for_i32]]}], bpftime_runtime::map::dispatch::create::{closure#3}<'2993, '2994, '2995, '2996, '2997, '2998>>[{built_in impl Sized for Option<&'2989 [Atomic<i32>[{built_in impl Sized for i32}, impl_AtomicPrimitive_for_i32]]>[{built_in impl Sized for &'2989 [Atomic<i32>[{built_in impl Sized for i32}, impl_AtomicPrimitive_for_i32]]}]}, {built_in impl Sized for bpftime_runtime::map::dispatch::create::{closure#3}<'2993, '2994, '2995, '2996, '2997, '2998>}, {impl FnOnce<()> for bpftime_runtime::map::dispatch::create::{closure#3}<'_0, '_1, '_2, '_3, '_4, '_5>}<'2993, '2994, '2995, '2996, '2997, '2998>, {built_in impl Destruct for bpftime_runtime::map::dispatch::create::{closure#3}<'2993, '2994, '2995, '2996, '2997, '2998>}](move _224, move _225) -> bb107 (unwind: bb145);"⟩,
-  ⟨"core::option::flatten", [108, 145], "fds = core::option::{Option<Option<T>[TraitClause0]>[{built_in impl Sized for Option<T>[TraitClause0]}]}::flatten<&'3306 [Atomic<i32>[{built_in impl Sized for i32}, impl_AtomicPrimitive_for_i32]]>[{built_in impl Sized for &'3306 [Atomic<i32>[{built_in impl Sized for i32}, impl_AtomicPrimitive_for_i32]]}](move _223) -> bb108 (unwind: bb145);"⟩,
-  ⟨"core::option::unwrap_or_default", [109, 145], "_230 = copy fds; _229 = core::option::{Option<T>[TraitClause0]}::unwrap_or_default<&'3351 [Atomic<i32>[{built_in impl Sized for i32}, impl_AtomicPrimitive_for_i32]]>[{built_in impl Sized for &'3351 [Atomic<i32>[{built_in impl Sized for i32}, impl_AtomicPrimitive_for_i32]]}, impl_Default_for_ref<'3351, Atomic<i32>[{built_in impl Sized for i32}, impl_AtomicPrimitive_for_i32]>[{built_in impl Sized for Atomic<i32>[{built_in impl Sized for i32}, impl_AtomicPrimitive_for_i32]}]](move _230) -> bb109 (unwind: bb145);"⟩,
-  ⟨"core::slice::iter::into_iter", [110, 145], "_228 = {impl IntoIterator for &'a [T]}::into_iter<'3369, Atomic<i32>[{built_in impl Sized for i32}, impl_AtomicPrimitive_for_i32]>[{built_in impl Sized for Atomic<i32>[{built_in impl Sized for i32}, impl_AtomicPrimitive_for_i32]}](move _229) -> bb110 (unwind: bb145);"⟩,
-  ⟨"Goto", [111], "iter = move _228; goto bb111;"⟩,
-  ⟨"core::slice::iter::next", [112, 145], "_234 = &mut iter; _233 = &two-phase-mut (*_234); _232 = impl_Iterator_for_Iter::next<'3685, '3689, Atomic<i32>[{built_in impl Sized for i32}, impl_AtomicPrimitive_for_i32]>[{built_in impl Sized for Atomic<i32>[{built_in impl Sized for i32}, impl_AtomicPrimitive_for_i32]}](move _233) -> bb112 (unwind: bb145);"⟩,
-  ⟨"Switch", [113, 128, 130], "_235 = @discriminant(_232); switch move _235 -> 0isize: bb113, 1isize: bb128, otherwise: bb130;"⟩,
+  ⟨"core::bool::then", [107, 146], "_221 = copy init; _223 = &slab_87; _224 = &plan.ty; _222 = bpftime_runtime::map::dispatch::create::{closure#3} { _0: move _223, _1: move _224 }; _220 = then<Option<&'2990 [Atomic<i32>[{built_in impl Sized for i32}, impl_AtomicPrimitive_for_i32]]>[{built_in impl Sized for &'2990 [Atomic<i32>[{built_in impl Sized for i32}, impl_AtomicPrimitive_for_i32]]}], bpftime_runtime::map::dispatch::create::{closure#3}<'2994, '2995, '2996, '2997, '2998, '2999>>[{built_in impl Sized for Option<&'2990 [Atomic<i32>[{built_in impl Sized for i32}, impl_AtomicPrimitive_for_i32]]>[{built_in impl Sized for &'2990 [Atomic<i32>[{built_in impl Sized for i32}, impl_AtomicPrimitive_for_i32]]}]}, {built_in impl Sized for bpftime_runtime::map::dispatch::create::{closure#3}<'2994, '2995, '2996, '2997, '2998, '2999>}, {impl FnOnce<()> for bpftime_runtime::map::dispatch::create::{closure#3}<'_0, '_1, '_2, '_3, '_4, '_5>}<'2994, '2995, '2996, '2997, '2998, '2999>, {built_in impl Destruct for bpftime_runtime::map::dispatch::create::{closure#3}<'2994, '2995, '2996, '2997, '2998, '2999>}](move _221, move _222) -> bb107 (unwind: bb146);"⟩,
+  ⟨"core::option::flatten", [108, 146], "fds = core::option::{Option<Option<T>[TraitClause0]>[{built_in impl Sized for Option<T>[TraitClause0]}]}::flatten<&'3307 [Atomic<i32>[{built_in impl Sized for i32}, impl_AtomicPrimitive_for_i32]]>[{built_in impl Sized for &'3307 [Atomic<i32>[{built_in impl Sized for i32}, impl_AtomicPrimitive_for_i32]]}](move _220) -> bb108 (unwind: bb146);"⟩,
+  ⟨"core::option::unwrap_or_default", [109, 146], "_227 = copy fds; _226 = core::option::{Option<T>[TraitClause0]}::unwrap_or_default<&'3352 [Atomic<i32>[{built_in impl Sized for i32}, impl_AtomicPrimitive_for_i32]]>[{built_in impl Sized for &'3352 [Atomic<i32>[{built_in impl Sized for i32}, impl_AtomicPrimitive_for_i32]]}, impl_Default_for_ref<'3352, Atomic<i32>[{built_in impl Sized for i32}, impl_AtomicPrimitive_for_i32]>[{built_in impl Sized for Atomic<i32>[{built_in impl Sized for i32}, impl_AtomicPrimitive_for_i32]}]](move _227) -> bb109 (unwind: bb146);"⟩,
+  ⟨"core::slice::iter::into_iter", [110, 146], "_225 = {impl IntoIterator for &'a [T]}::into_iter<'3370, Atomic<i32>[{built_in impl Sized for i32}, impl_AtomicPrimitive_for_i32]>[{built_in impl Sized for Atomic<i32>[{built_in impl Sized for i32}, impl_AtomicPrimitive_for_i32]}](move _226) -> bb110 (unwind: bb146);"⟩,
+  ⟨"Goto", [111], "iter = move _225; goto bb111;"⟩,
+  ⟨"core::slice::iter::next", [112, 146], "_231 = &mut iter; _230 = &two-phase-mut (*_231); _229 = impl_Iterator_for_Iter::next<'3686, '3690, Atomic<i32>[{built_in impl Sized for i32}, impl_AtomicPrimitive_for_i32]>[{built_in impl Sized for Atomic<i32>[{built_in impl Sized for i32}, impl_AtomicPrimitive_for_i32]}](move _230) -> bb112 (unwind: bb146);"⟩,
+  ⟨"Switch", [113, 128, 130], "_232 = @discriminant(_229); switch move _232 -> 0isize: bb113, 1isize: bb128, otherwise: bb130;"⟩,
   ⟨"Goto", [114], "rc = const 0i32; goto bb114;"⟩,
-  ⟨"Switch", [115, 116], "_243 = move slab_90; _246 = copy rc; _245 = move _246 < const 0i32; if move _245 -> bb115 else -> bb116;"⟩,
-  ⟨"Goto", [117], "_244 = copy rc; goto bb117;"⟩,
-  ⟨"Goto", [117], "_244 = copy oom; goto bb117;"⟩,
-  ⟨"core::option::ok_or", [118, 145], "_242 = ok_or<View<'3379, Slab>[{built_in impl Sized for Slab}], i32>[{built_in impl Sized for View<'3379, Slab>[{built_in impl Sized for Slab}]}, {built_in impl Sized for i32}, {built_in impl Destruct for i32}](move _243, move _244) -> bb118 (unwind: bb145);"⟩,
-  ⟨"core::result::branch", [119, 145], "_241 = impl_Try_for_Result::branch<View<'3402, Slab>[{built_in impl Sized for Slab}], i32>[{built_in impl Sized for View<'3402, Slab>[{built_in impl Sized for Slab}]}, {built_in impl Sized for i32}](move _242) -> bb119 (unwind: bb145);"⟩,
-  ⟨"Switch", [120, 124, 127], "_247 = @discriminant(_241); switch move _247 -> 0isize: bb120, 1isize: bb124, otherwise: bb127;"⟩,
-  ⟨"Switch", [121, 122], "val_250 = move (_241 as variant ControlFlow::Continue)._0; view = move val_250; _252 = copy rc; _251 = move _252 >= const 0i32; if move _251 -> bb121 else -> bb122;"⟩,
-  ⟨"Goto", [126], "_253 = (); _0 = Result::Ok { _0: move _253 }; goto bb126;"⟩,
-  ⟨"map::dispatch::discard", [123, 145], "_255 = &view; _254 = bpftime_runtime::map::dispatch::{View<'a, Slab>[{built_in impl Sized for Slab}]}::discard<'3704, '3708>(move _255) -> bb123 (unwind: bb145);"⟩,
-  ⟨"Goto", [143], "_256 = copy rc; _0 = Result::Err { _0: move _256 }; goto bb143;"⟩,
-  ⟨"core::result::from_residual", [125, 145], "residual_248 = copy (_241 as variant ControlFlow::Break)._0; _249 = copy residual_248; _0 = impl_FromResidual_Result_for_Result::from_residual<(), i32, i32>[{built_in impl Sized for ()}, {built_in impl Sized for i32}, {built_in impl Sized for i32}, impl_From_for_T<i32>[{built_in impl Sized for i32}]](move _249) -> bb125 (unwind: bb145);"⟩,
+  ⟨"Switch", [115, 116], "_240 = move slab_87; _243 = copy rc; _242 = move _243 < const 0i32; if move _242 -> bb115 else -> bb116;"⟩,
+  ⟨"Goto", [117], "_241 = copy rc; goto bb117;"⟩,
+  ⟨"Goto", [117], "_241 = copy oom; goto bb117;"⟩,
+  ⟨"core::option::ok_or", [118, 146], "_239 = ok_or<View<'3380, Slab>[{built_in impl Sized for Slab}], i32>[{built_in impl Sized for View<'3380, Slab>[{built_in impl Sized for Slab}]}, {built_in impl Sized for i32}, {built_in impl Destruct for i32}](move _240, move _241) -> bb118 (unwind: bb146);"⟩,
+  ⟨"core::result::branch", [119, 146], "_238 = impl_Try_for_Result::branch<View<'3403, Slab>[{built_in impl Sized for Slab}], i32>[{built_in impl Sized for View<'3403, Slab>[{built_in impl Sized for Slab}]}, {built_in impl Sized for i32}](move _239) -> bb119 (unwind: bb146);"⟩,
+  ⟨"Switch", [120, 124, 127], "_244 = @discriminant(_238); switch move _244 -> 0isize: bb120, 1isize: bb124, otherwise: bb127;"⟩,
+  ⟨"Switch", [121, 122], "val_247 = move (_238 as variant ControlFlow::Continue)._0; view = move val_247; _249 = copy rc; _248 = move _249 >= const 0i32; if move _248 -> bb121 else -> bb122;"⟩,
+  ⟨"Goto", [126], "_250 = (); _0 = Result::Ok { _0: move _250 }; goto bb126;"⟩,
+  ⟨"map::dispatch::discard", [123, 146], "_252 = &view; _251 = bpftime_runtime::map::dispatch::{View<'a, Slab>[{built_in impl Sized for Slab}]}::discard<'3705, '3709>(move _252) -> bb123 (unwind: bb146);"⟩,
+  ⟨"Goto", [144], "_253 = copy rc; _0 = Result::Err { _0: move _253 }; goto bb144;"⟩,
+  ⟨"core::result::from_residual", [125, 146], "residual_245 = copy (_238 as variant ControlFlow::Break)._0; _246 = copy residual_245; _0 = impl_FromResidual_Result_for_Result::from_residual<(), i32, i32>[{built_in impl Sized for ()}, {built_in impl Sized for i32}, {built_in impl Sized for i32}, impl_From_for_T<i32>[{built_in impl Sized for i32}]](move _246) -> bb125 (unwind: bb146);"⟩,
   ⟨"Goto", [126], "goto bb126;"⟩,
   ⟨"Goto", [133], "goto bb133;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
-  ⟨"core::sync::atomic::store", [129, 145], "slot = copy (_232 as variant Option::Some)._0; _238 = &(*slot); _239 = core::sync::atomic::Ordering::Relaxed {  }; _237 = core::sync::atomic::{Atomic<i32>[{built_in impl Sized for i32}, impl_AtomicPrimitive_for_i32]}::store<'3724>(move _238, const -1i32, move _239) -> bb129 (unwind: bb145);"⟩,
+  ⟨"core::sync::atomic::store", [129, 146], "slot = copy (_229 as variant Option::Some)._0; _235 = &(*slot); _236 = core::sync::atomic::Ordering::Relaxed {  }; _234 = core::sync::atomic::{Atomic<i32>[{built_in impl Sized for i32}, impl_AtomicPrimitive_for_i32]}::store<'3725>(move _235, const -1i32, move _236) -> bb129 (unwind: bb146);"⟩,
   ⟨"Goto", [111], "goto bb111;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
-  ⟨"core::result::from_residual", [132, 145], "residual_218 = copy (_212 as variant ControlFlow::Break)._0; _219 = copy residual_218; _0 = impl_FromResidual_Result_for_Result::from_residual<(), i32, i32>[{built_in impl Sized for ()}, {built_in impl Sized for i32}, {built_in impl Sized for i32}, impl_From_for_T<i32>[{built_in impl Sized for i32}]](move _219) -> bb132 (unwind: bb145);"⟩,
+  ⟨"core::result::from_residual", [132, 146], "residual_215 = copy (_209 as variant ControlFlow::Break)._0; _216 = copy residual_215; _0 = impl_FromResidual_Result_for_Result::from_residual<(), i32, i32>[{built_in impl Sized for ()}, {built_in impl Sized for i32}, {built_in impl Sized for i32}, impl_From_for_T<i32>[{built_in impl Sized for i32}]](move _216) -> bb132 (unwind: bb146);"⟩,
   ⟨"Goto", [133], "goto bb133;"⟩,
   ⟨"Goto", [137], "goto bb137;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
-  ⟨"core::result::from_residual", [136, 145], "residual_87 = copy (_81 as variant ControlFlow::Break)._0; _88 = copy residual_87; _0 = impl_FromResidual_Result_for_Result::from_residual<(), i32, i32>[{built_in impl Sized for ()}, {built_in impl Sized for i32}, {built_in impl Sized for i32}, impl_From_for_T<i32>[{built_in impl Sized for i32}]](move _88) -> bb136 (unwind: bb145);"⟩,
+  ⟨"core::result::from_residual", [136, 146], "residual_84 = copy (_78 as variant ControlFlow::Break)._0; _85 = copy residual_84; _0 = impl_FromResidual_Result_for_Result::from_residual<(), i32, i32>[{built_in impl Sized for ()}, {built_in impl Sized for i32}, {built_in impl Sized for i32}, impl_From_for_T<i32>[{built_in impl Sized for i32}]](move _85) -> bb136 (unwind: bb146);"⟩,
   ⟨"Goto", [137], "goto bb137;"⟩,
   ⟨"Goto", [143], "goto bb143;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
-  ⟨"core::result::from_residual", [142, 145], "residual_66 = copy (_58 as variant ControlFlow::Break)._0; _67 = copy residual_66; _0 = impl_FromResidual_Result_for_Result::from_residual<(), i32, i32>[{built_in impl Sized for ()}, {built_in impl Sized for i32}, {built_in impl Sized for i32}, impl_From_for_T<i32>[{built_in impl Sized for i32}]](move _67) -> bb142 (unwind: bb145);"⟩,
+  ⟨"core::result::from_residual", [142, 146], "residual_63 = copy (_57 as variant ControlFlow::Break)._0; _64 = copy residual_63; _0 = impl_FromResidual_Result_for_Result::from_residual<(), i32, i32>[{built_in impl Sized for ()}, {built_in impl Sized for i32}, {built_in impl Sized for i32}, impl_From_for_T<i32>[{built_in impl Sized for i32}]](move _64) -> bb142 (unwind: bb146);"⟩,
   ⟨"Goto", [143], "goto bb143;"⟩,
+  ⟨"Goto", [144], "goto bb144;"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:286
+-- runtime/src/map/dispatch.rs:287
 def «map_dispatch_release_ref» : Body := ⟨[
   ⟨"core::sync::atomic::fetch_sub", [1, 6], "_6 = &(*refs); _7 = core::sync::atomic::Ordering::AcqRel {  }; _5 = core::sync::atomic::{Atomic<u32>[{built_in impl Sized for u32}, impl_AtomicPrimitive_for_u32]}::fetch_sub<'6>(move _6, const 1u32, move _7) -> bb1 (unwind: bb6);"⟩,
   ⟨"core::bool::then", [2, 4], "_4 = move _5 == const 1u32; _8 = move destroy; _3 = then<(), T0>[{built_in impl Sized for ()}, TraitClause0, TraitClause1, {built_in impl Destruct for T0}](move _4, move _8) -> bb2 (unwind: bb4);"⟩,
@@ -7207,14 +7208,14 @@ def «map_dispatch_release_ref» : Body := ⟨[
   ⟨"UnwindResume", [], "unwind_continue;"⟩,
   ⟨"UnwindTerminate", [], "unwind_terminate(in_cleanup);"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:289
+-- runtime/src/map/dispatch.rs:290
 def «map_dispatch_release_map» : Body := ⟨[
   ⟨"sys::shm::deref", [1, 3], "// The final reference exclusively owns the backend allocation and its locks. _6 = &slab; _5 = impl_Deref_for_View::deref<'21, '25, Slab>[{built_in impl Sized for Slab}](move _6) -> bb1 (unwind: bb3);"⟩,
   ⟨"map::dispatch::release_ref", [2, 3], "_4 = &(*_5).refs; _3 = &(*_4); _8 = &slab; _7 = bpftime_runtime::map::dispatch::release_map::{closure} { _0: move _8 }; _2 = release_ref<'116, bpftime_runtime::map::dispatch::release_map::{closure}<'63, '64, '65>>[{built_in impl Sized for bpftime_runtime::map::dispatch::release_map::{closure}<'63, '64, '65>}, {impl FnOnce<()> for bpftime_runtime::map::dispatch::release_map::{closure}<'_0, '_1, '_2>}<'63, '64, '65>](move _3, move _7) -> bb2 (unwind: bb3);"⟩,
   ⟨"Return", [], "// Descriptors and links share the same view until the last release. _0 = (); return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:300
+-- runtime/src/map/dispatch.rs:301
 def «map_dispatch_descriptor» : Body := ⟨[
   ⟨"sys::task::scratch_cell", [1, 11], "_4 = scratch_cell() -> bb1 (unwind: bb11);"⟩,
   ⟨"Switch", [2, 5, 10], "_5 = @discriminant(_4); switch move _5 -> 0isize: bb2, 1isize: bb5, otherwise: bb10;"⟩,
@@ -7229,14 +7230,14 @@ def «map_dispatch_descriptor» : Body := ⟨[
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:516
+-- runtime/src/map/dispatch.rs:517
 def «map_dispatch_bpftime_map_storage» : Body := ⟨[
   ⟨"map::dispatch::with_map_storage", [1, 3], "_3 = copy fd; _4 = bpftime_runtime::map::dispatch::bpftime_map_storage::{closure} {  }; _2 = with_map_storage<*mut u8, bpftime_runtime::map::dispatch::bpftime_map_storage::{closure}>[{built_in impl Sized for *mut u8}, {built_in impl Sized for bpftime_runtime::map::dispatch::bpftime_map_storage::{closure}}, for<'_0_1> {impl FnOnce<(MapRef<'_0>,)> for bpftime_runtime::map::dispatch::bpftime_map_storage::{closure}}<'1>](move _3, move _4) -> bb1 (unwind: bb3);"⟩,
   ⟨"core::option::unwrap_or_default", [2, 3], "_0 = core::option::{Option<T>[TraitClause0]}::unwrap_or_default<*mut u8>[{built_in impl Sized for *mut u8}, {impl Default for *mut T}<u8>[{built_in impl MetaSized for u8}, impl_Thin_for_T<u8>[{built_in impl Pointee for u8 where Metadata  = ()}]]](move _2) -> bb2 (unwind: bb3);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:519
+-- runtime/src/map/dispatch.rs:520
 def «map_dispatch_with_map_storage» : Body := ⟨[
   ⟨"map::dispatch::with_slab", [1, 15], "live = bpftime_runtime::map::dispatch::with_map_storage::{closure} {  }; _6 = copy fd; _8 = &live; _9 = &fd; _7 = bpftime_runtime::map::dispatch::with_map_storage::{closure#1} { _0: move _8, _1: move read, _2: move _9 }; _5 = with_slab<Option<T>[TraitClause0], bpftime_runtime::map::dispatch::with_map_storage::{closure#1}<'52, '53, T, T1>[TraitClause0, TraitClause1, for<'_0_1> TraitClause2<'54>]>[{built_in impl Sized for Option<T>[TraitClause0]}, {built_in impl Sized for bpftime_runtime::map::dispatch::with_map_storage::{closure#1}<'52, '53, T, T1>[TraitClause0, TraitClause1, for<'_0_2> TraitClause2<'63>]}, for<'_0_1 where Slab: '_0_1> {impl FnOnce<(View<'_2, Slab>[{built_in impl Sized for Slab}],)> for bpftime_runtime::map::dispatch::with_map_storage::{closure#1}<'_0, '_1, T, T1>[TraitClause0, TraitClause1, for<'_0_1> TraitClause2<'_0_1>]}<'52, '53, '66, T, T1>[TraitClause0, TraitClause1, for<'_0_2> TraitClause2<'67>]](move _6, move _7) -> bb1 (unwind: bb15);"⟩,
   ⟨"core::option::branch", [2, 13], "_4 = impl_Try_for_Option::branch<Option<T>[TraitClause0]>[{built_in impl Sized for Option<T>[TraitClause0]}](move _5) -> bb2 (unwind: bb13);"⟩,
@@ -7259,7 +7260,7 @@ def «map_dispatch_with_map_storage» : Body := ⟨[
   ⟨"UnwindTerminate", [], "unwind_terminate(in_cleanup);"⟩,
   ⟨"UnwindTerminate", [], "unwind_terminate(in_cleanup);"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:523
+-- runtime/src/map/dispatch.rs:524
 def «map_dispatch_with_map_lock» : Body := ⟨[
   ⟨"map::dispatch::with_slab", [1, 15], "_6 = copy fd; _8 = &index; _7 = bpftime_runtime::map::dispatch::with_map_lock::{closure} { _0: move _8, _1: move use_lock }; _5 = with_slab<Option<T>[TraitClause0], bpftime_runtime::map::dispatch::with_map_lock::{closure}<'31, T, T1>[TraitClause0, TraitClause1, for<'_0_1> TraitClause2<'32>]>[{built_in impl Sized for Option<T>[TraitClause0]}, {built_in impl Sized for bpftime_runtime::map::dispatch::with_map_lock::{closure}<'31, T, T1>[TraitClause0, TraitClause1, for<'_0_2> TraitClause2<'38>]}, for<'_0_1 where Slab: '_0_1> {impl FnOnce<(View<'_1, Slab>[{built_in impl Sized for Slab}],)> for bpftime_runtime::map::dispatch::with_map_lock::{closure}<'_0, T, T1>[TraitClause0, TraitClause1, for<'_0_1> TraitClause2<'_0_1>]}<'31, '40, T, T1>[TraitClause0, TraitClause1, for<'_0_2> TraitClause2<'41>]](move _6, move _7) -> bb1 (unwind: bb15);"⟩,
   ⟨"core::option::branch", [2, 13], "_4 = impl_Try_for_Option::branch<Option<T>[TraitClause0]>[{built_in impl Sized for Option<T>[TraitClause0]}](move _5) -> bb2 (unwind: bb13);"⟩,
@@ -7282,14 +7283,14 @@ def «map_dispatch_with_map_lock» : Body := ⟨[
   ⟨"UnwindTerminate", [], "unwind_terminate(in_cleanup);"⟩,
   ⟨"UnwindTerminate", [], "unwind_terminate(in_cleanup);"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:527
+-- runtime/src/map/dispatch.rs:528
 def «map_dispatch_ring_view» : Body := ⟨[
   ⟨"map::dispatch::with_slab", [1, 3], "_3 = copy fd; _4 = bpftime_runtime::map::dispatch::ring_view::{closure} {  }; _2 = with_slab<RingView, bpftime_runtime::map::dispatch::ring_view::{closure}>[{built_in impl Sized for RingView}, {built_in impl Sized for bpftime_runtime::map::dispatch::ring_view::{closure}}, for<'_0_1 where Slab: '_0_1> {impl FnOnce<(View<'_0, Slab>[{built_in impl Sized for Slab}],)> for bpftime_runtime::map::dispatch::ring_view::{closure}}<'1>](move _3, move _4) -> bb1 (unwind: bb3);"⟩,
   ⟨"core::option::unwrap_or_default", [2, 3], "_0 = core::option::{Option<T>[TraitClause0]}::unwrap_or_default<RingView>[{built_in impl Sized for RingView}, impl_Default_for_RingView](move _2) -> bb2 (unwind: bb3);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:542
+-- runtime/src/map/dispatch.rs:543
 def «map_dispatch_map_value_size» : Body := ⟨[
   ⟨"shm::segment::mapped", [1, 27], "_12 = mapped() -> bb1 (unwind: bb27);"⟩,
   ⟨"core::option::ok_or", [2, 27], "_11 = ok_or<&'339 Region<Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}], i32>[{built_in impl Sized for &'339 Region<Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}]}, {built_in impl Sized for i32}, {built_in impl Destruct for i32}](move _12, read MISSING) -> bb2 (unwind: bb27);"⟩,
@@ -7320,14 +7321,14 @@ def «map_dispatch_map_value_size» : Body := ⟨[
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:551
+-- runtime/src/map/dispatch.rs:552
 def «map_dispatch_bpftime_map_refs» : Body := ⟨[
   ⟨"map::dispatch::with_slab", [1, 3], "_3 = copy fd; _4 = bpftime_runtime::map::dispatch::bpftime_map_refs::{closure} {  }; _2 = with_slab<u32, bpftime_runtime::map::dispatch::bpftime_map_refs::{closure}>[{built_in impl Sized for u32}, {built_in impl Sized for bpftime_runtime::map::dispatch::bpftime_map_refs::{closure}}, for<'_0_1 where Slab: '_0_1> {impl FnOnce<(View<'_0, Slab>[{built_in impl Sized for Slab}],)> for bpftime_runtime::map::dispatch::bpftime_map_refs::{closure}}<'1>](move _3, move _4) -> bb1 (unwind: bb3);"⟩,
   ⟨"core::option::unwrap_or", [2, 3], "_0 = core::option::{Option<T>[TraitClause0]}::unwrap_or<u32>[{built_in impl Sized for u32}, {built_in impl Destruct for u32}](move _2, const 0u32) -> bb2 (unwind: bb3);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:554
+-- runtime/src/map/dispatch.rs:555
 def «map_dispatch_shared_perf_event_output» : Body := ⟨[
   ⟨"map::dispatch::with_slab", [1, 4], "_4 = &(*data) with_metadata(read data.metadata); emit = bpftime_runtime::map::dispatch::shared_perf_event_output::{closure} { _0: move _4 }; _7 = copy fd; _8 = copy emit; _6 = with_slab<Option<i32>[{built_in impl Sized for i32}], bpftime_runtime::map::dispatch::shared_perf_event_output::{closure}<'62, '63>>[{built_in impl Sized for Option<i32>[{built_in impl Sized for i32}]}, {built_in impl Sized for bpftime_runtime::map::dispatch::shared_perf_event_output::{closure}<'62, '63>}, for<'_0_1 where Slab: '_0_1> {impl FnOnce<(View<'_2, Slab>[{built_in impl Sized for Slab}],)> for bpftime_runtime::map::dispatch::shared_perf_event_output::{closure}<'_0, '_1>}<'62, '63, '72>](move _7, move _8) -> bb1 (unwind: bb4);"⟩,
   ⟨"core::option::flatten", [2, 4], "_5 = core::option::{Option<Option<T>[TraitClause0]>[{built_in impl Sized for Option<T>[TraitClause0]}]}::flatten<i32>[{built_in impl Sized for i32}](move _6) -> bb2 (unwind: bb4);"⟩,
@@ -7335,7 +7336,7 @@ def «map_dispatch_shared_perf_event_output» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:564
+-- runtime/src/map/dispatch.rs:565
 def «map_dispatch_map_lookup_copy» : Body := ⟨[
   ⟨"map::dispatch::map_lookup", [1, 8], "err = const 0i32; _7 = copy fd; _8 = copy key; _10 = &mut err; _9 = &two-phase-mut (*_10); raw = map_lookup<'67>(move _7, move _8, const -1i32, move _9) -> bb1 (unwind: bb8);"⟩,
   ⟨"core::ptr::mut_ptr::is_null", [2, 8], "_14 = copy raw; _13 = core::ptr::mut_ptr::{*mut T}::is_null<u8>(move _14) -> bb2 (unwind: bb8);"⟩,
@@ -7347,7 +7348,7 @@ def «map_dispatch_map_lookup_copy» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:572
+-- runtime/src/map/dispatch.rs:573
 def «map_dispatch_hash_frames» : Body := ⟨[
   ⟨"core::slice::len", [1, 5], "mix = bpftime_runtime::map::dispatch::hash_frames::{closure} {  }; _4 = &mix; _8 = &(*frames) with_metadata(read frames.metadata); _7 = core::slice::{[T]}::len<'24, u64>[{built_in impl Sized for u64}](move _8) -> bb1 (unwind: bb5);"⟩,
   ⟨"map::dispatch::hash_frames::call", [2, 5], "_6 = cast<u64>(move _7); _5 = (const 0u64, move _6); init = {impl Fn<(u64, u64)> for bpftime_runtime::map::dispatch::hash_frames::{closure}<'_0>}::call<'28, '34>(move _4, move _5) -> bb2 (unwind: bb5);"⟩,
@@ -7356,7 +7357,7 @@ def «map_dispatch_hash_frames» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:580
+-- runtime/src/map/dispatch.rs:581
 def «map_dispatch_fill_stack_trace» : Body := ⟨[
   ⟨"sys::shm::deref", [1, 7], "_7 = &(*slab); _6 = impl_Deref_for_View::deref<'18, '22, Slab>[{built_in impl Sized for Slab}](move _7) -> bb1 (unwind: bb7);"⟩,
   ⟨"core::convert::num::from", [2, 7], "_5 = copy (*_6).plan.entries; cap = impl_From_u32_for_u64::from(move _5) -> bb2 (unwind: bb7);"⟩,
@@ -8881,15 +8882,16 @@ def «shm_async_ring_bump_generation» : Body := ⟨[
 
 -- runtime/src/shm/async_ring.rs:59
 def «shm_async_ring_vcpu_slot_count» : Body := ⟨[
-  ⟨"shm::segment::mapped", [1, 12], "_2 = mapped() -> bb1 (unwind: bb12);"⟩,
-  ⟨"Switch", [2, 3, 11], "_3 = @discriminant(_2); switch move _3 -> 0isize: bb2, 1isize: bb3, otherwise: bb11;"⟩,
-  ⟨"Goto", [9], "_0 = const 0i32; goto bb9;"⟩,
-  ⟨"sys::shm::deref", [4, 12], "v = copy (_2 as variant Option::Some)._0; seg = copy v; _8 = &(*seg); _7 = impl_Deref_for_Region::deref<'80, Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}](move _8) -> bb4 (unwind: bb12);"⟩,
-  ⟨"core::option::as_ref", [5, 12], "_6 = copy (*_7).cpus; _5 = cast<i32>(move _6); _11 = &(*seg).queue; _10 = core::option::{Option<T>[TraitClause0]}::as_ref<'108, View<'94, AsyncRing>[{built_in impl Sized for AsyncRing}]>[{built_in impl Sized for View<'94, AsyncRing>[{built_in impl Sized for AsyncRing}]}](move _11) -> bb5 (unwind: bb12);"⟩,
-  ⟨"core::option::map_or", [6, 12], "_12 = bpftime_runtime::shm::async_ring::vcpu_slot_count::{closure} {  }; _9 = map_or<&'164 View<'165, AsyncRing>[{built_in impl Sized for AsyncRing}], i32, bpftime_runtime::shm::async_ring::vcpu_slot_count::{closure}<'164, '165>>[{built_in impl Sized for &'164 View<'165, AsyncRing>[{built_in impl Sized for AsyncRing}]}, {built_in impl Sized for i32}, {built_in impl Sized for bpftime_runtime::shm::async_ring::vcpu_slot_count::{closure}<'164, '165>}, {impl FnOnce<(&'_0 View<'_1, AsyncRing>[{built_in impl Sized for AsyncRing}],)> for bpftime_runtime::shm::async_ring::vcpu_slot_count::{closure}<'_0, '_1>}<'164, '165>, {built_in impl Destruct for bpftime_runtime::shm::async_ring::vcpu_slot_count::{closure}<'164, '165>}, {built_in impl Destruct for i32}](move _10, const 0i32, move _12) -> bb6 (unwind: bb12);"⟩,
-  ⟨"core::intrinsics::add_with_overflow", [7, 10], "_13 = add_with_overflow<i32>[{built_in impl Sized for i32}, impl_Copy_for_i32](copy _5, copy _9) -> bb7 (unwind: bb10);"⟩,
-  ⟨"Assert", [8, 12], "assert assert(move _13._1 == false) (overflow) -> bb8 (unwind: bb12);"⟩,
-  ⟨"Goto", [9], "_0 = move _13._0; goto bb9;"⟩,
+  ⟨"shm::segment::mapped", [1, 13], "_2 = mapped() -> bb1 (unwind: bb13);"⟩,
+  ⟨"Switch", [2, 3, 12], "_3 = @discriminant(_2); switch move _3 -> 0isize: bb2, 1isize: bb3, otherwise: bb12;"⟩,
+  ⟨"Goto", [10], "_0 = const 0i32; goto bb10;"⟩,
+  ⟨"sys::shm::deref", [4, 13], "v = copy (_2 as variant Option::Some)._0; seg = copy v; _9 = &(*seg); _8 = impl_Deref_for_Region::deref<'82, Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}](move _9) -> bb4 (unwind: bb13);"⟩,
+  ⟨"core::sync::atomic::load", [5, 13], "_7 = &(*_8).cpus; _10 = core::sync::atomic::Ordering::Relaxed {  }; _6 = core::sync::atomic::{Atomic<u32>[{built_in impl Sized for u32}, impl_AtomicPrimitive_for_u32]}::load<'86>(move _7, move _10) -> bb5 (unwind: bb13);"⟩,
+  ⟨"core::option::as_ref", [6, 13], "_5 = cast<i32>(move _6); _13 = &(*seg).queue; _12 = core::option::{Option<T>[TraitClause0]}::as_ref<'114, View<'100, AsyncRing>[{built_in impl Sized for AsyncRing}]>[{built_in impl Sized for View<'100, AsyncRing>[{built_in impl Sized for AsyncRing}]}](move _13) -> bb6 (unwind: bb13);"⟩,
+  ⟨"core::option::map_or", [7, 13], "_14 = bpftime_runtime::shm::async_ring::vcpu_slot_count::{closure} {  }; _11 = map_or<&'170 View<'171, AsyncRing>[{built_in impl Sized for AsyncRing}], i32, bpftime_runtime::shm::async_ring::vcpu_slot_count::{closure}<'170, '171>>[{built_in impl Sized for &'170 View<'171, AsyncRing>[{built_in impl Sized for AsyncRing}]}, {built_in impl Sized for i32}, {built_in impl Sized for bpftime_runtime::shm::async_ring::vcpu_slot_count::{closure}<'170, '171>}, {impl FnOnce<(&'_0 View<'_1, AsyncRing>[{built_in impl Sized for AsyncRing}],)> for bpftime_runtime::shm::async_ring::vcpu_slot_count::{closure}<'_0, '_1>}<'170, '171>, {built_in impl Destruct for bpftime_runtime::shm::async_ring::vcpu_slot_count::{closure}<'170, '171>}, {built_in impl Destruct for i32}](move _12, const 0i32, move _14) -> bb7 (unwind: bb13);"⟩,
+  ⟨"core::intrinsics::add_with_overflow", [8, 11], "_15 = add_with_overflow<i32>[{built_in impl Sized for i32}, impl_Copy_for_i32](copy _5, copy _11) -> bb8 (unwind: bb11);"⟩,
+  ⟨"Assert", [9, 13], "assert assert(move _15._1 == false) (overflow) -> bb9 (unwind: bb13);"⟩,
+  ⟨"Goto", [10], "_0 = move _15._0; goto bb10;"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
@@ -8957,39 +8959,39 @@ def «shm_async_ring_bpftime_vcpu_slot_count» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:33
+-- runtime/src/shm/handler_manager.rs:32
 def «shm_handler_manager_release_fd» : Body := ⟨[
   ⟨"core::cell::get", [1, 3], "_6 = &HOOKS; _5 = &(*_6)._0; _4 = core::cell::{UnsafeCell<T>[TraitClause0]}::get<'12, (Option<fn(i32) -> i32>[{built_in impl Sized for fn(i32) -> i32}], Option<fn(i32)>[{built_in impl Sized for fn(i32)}], Option<extern \"C\" fn(i32) -> i32>[{built_in impl Sized for extern \"C\" fn(i32) -> i32}])>[{built_in impl MetaSized for (Option<fn(i32) -> i32>[{built_in impl Sized for fn(i32) -> i32}], Option<fn(i32)>[{built_in impl Sized for fn(i32)}], Option<extern \"C\" fn(i32) -> i32>[{built_in impl Sized for extern \"C\" fn(i32) -> i32}])}](move _5) -> bb1 (unwind: bb3);"⟩,
   ⟨"core::option::map", [2, 3], "_3 = copy (*_4)._1; _8 = &fd; _7 = bpftime_runtime::shm::handler_manager::release_fd::{closure} { _0: move _8 }; _2 = core::option::{Option<T>[TraitClause0]}::map<fn(i32), (), bpftime_runtime::shm::handler_manager::release_fd::{closure}<'27>>[{built_in impl Sized for fn(i32)}, {built_in impl Sized for ()}, {built_in impl Sized for bpftime_runtime::shm::handler_manager::release_fd::{closure}<'27>}, {impl FnOnce<(fn(i32),)> for bpftime_runtime::shm::handler_manager::release_fd::{closure}<'_0>}<'27>, {built_in impl Destruct for bpftime_runtime::shm::handler_manager::release_fd::{closure}<'27>}](move _3, move _7) -> bb2 (unwind: bb3);"⟩,
   ⟨"Return", [], "_0 = (); return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:37
+-- runtime/src/shm/handler_manager.rs:36
 def «shm_handler_manager_bpftime_fd_hooks» : Body := ⟨[
   ⟨"core::cell::get", [1, 2], "_4 = copy reserve; _5 = copy free; _6 = copy ep; _9 = &HOOKS; _8 = &(*_9)._0; _7 = core::cell::{UnsafeCell<T>[TraitClause0]}::get<'8, (Option<fn(i32) -> i32>[{built_in impl Sized for fn(i32) -> i32}], Option<fn(i32)>[{built_in impl Sized for fn(i32)}], Option<extern \"C\" fn(i32) -> i32>[{built_in impl Sized for extern \"C\" fn(i32) -> i32}])>[{built_in impl MetaSized for (Option<fn(i32) -> i32>[{built_in impl Sized for fn(i32) -> i32}], Option<fn(i32)>[{built_in impl Sized for fn(i32)}], Option<extern \"C\" fn(i32) -> i32>[{built_in impl Sized for extern \"C\" fn(i32) -> i32}])}](move _8) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "(*_7) = (move _4, move _5, move _6); _0 = (); return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:41
+-- runtime/src/shm/handler_manager.rs:40
 def «shm_handler_manager_bpftime_epoll_hook» : Body := ⟨[
   ⟨"core::cell::get", [1, 2], "_2 = copy func; _5 = &HOOKS; _4 = &(*_5)._0; _3 = core::cell::{UnsafeCell<T>[TraitClause0]}::get<'8, (Option<fn(i32) -> i32>[{built_in impl Sized for fn(i32) -> i32}], Option<fn(i32)>[{built_in impl Sized for fn(i32)}], Option<extern \"C\" fn(i32) -> i32>[{built_in impl Sized for extern \"C\" fn(i32) -> i32}])>[{built_in impl MetaSized for (Option<fn(i32) -> i32>[{built_in impl Sized for fn(i32) -> i32}], Option<fn(i32)>[{built_in impl Sized for fn(i32)}], Option<extern \"C\" fn(i32) -> i32>[{built_in impl Sized for extern \"C\" fn(i32) -> i32}])}](move _4) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "(*_3)._2 = move _2; _0 = (); return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:45
+-- runtime/src/shm/handler_manager.rs:44
 def «shm_handler_manager_bpftime_release_fd» : Body := ⟨[
   ⟨"shm::handler_manager::release_fd", [1, 2], "_3 = copy fd; _2 = release_fd(move _3) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "_0 = (); return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:58
+-- runtime/src/shm/handler_manager.rs:57
 def «shm_handler_manager_busy» : Body := ⟨[
   ⟨"sys::os::local_pid", [1, 3], "_5 = local_pid() -> bb1 (unwind: bb3);"⟩,
   ⟨"Assert", [2, 3], "_4 = cast<u64>(move _5); _6 = cast<u32>(const 32i32); _7 = move _6 < const 64u32; assert assert(move _7 == true) (overflow) -> bb2 (unwind: bb3);"⟩,
   ⟨"Return", [], "_3 = move _4 wrap.<< const 32i32; _9 = copy word; _8 = move _9 & read bpftime_runtime::shm::handler_manager::GENERATION; _2 = move _3 | move _8; _0 = move _2 | read bpftime_runtime::shm::handler_manager::BUSY; return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:61
+-- runtime/src/shm/handler_manager.rs:60
 def «shm_handler_manager_next» : Body := ⟨[
   ⟨"core::intrinsics::add_with_overflow", [1, 5], "_3 = copy word; _5 = add_with_overflow<u64>[{built_in impl Sized for u64}, impl_Copy_for_u64](read STATE, const 1u64) -> bb1 (unwind: bb5);"⟩,
   ⟨"Assert", [2, 4], "assert assert(move _5._1 == false) (overflow) -> bb2 (unwind: bb4);"⟩,
@@ -8998,13 +9000,13 @@ def «shm_handler_manager_next» : Body := ⟨[
   ⟨"UnwindResume", [], "unwind_continue;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:108
+-- runtime/src/shm/handler_manager.rs:107
 def «shm_handler_manager_is_free» : Body := ⟨[
   ⟨"core::sync::atomic::load", [1, 2], "_4 = &(*slot); _5 = core::sync::atomic::Ordering::Acquire {  }; _3 = core::sync::atomic::{Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]}::load<'6>(move _4, move _5) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "_2 = move _3 & read STATE; _0 = move _2 == read FREE; return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:111
+-- runtime/src/shm/handler_manager.rs:110
 def «shm_handler_manager_live» : Body := ⟨[
   ⟨"core::slice::get", [1, 10], "_7 = &(*table) with_metadata(read table.metadata); _9 = copy fd; _8 = cast<usize>(move _9); _6 = core::slice::{[T]}::get<'21, Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64], usize>[{built_in impl Sized for Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]}, {built_in impl Sized for usize}, impl_SliceIndex_slice_for_usize<Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]>[{built_in impl Sized for Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]}]](move _7, move _8) -> bb1 (unwind: bb10);"⟩,
   ⟨"Switch", [2, 3, 9], "_10 = @discriminant(_6); switch move _10 -> 0isize: bb2, 1isize: bb3, otherwise: bb9;"⟩,
@@ -9018,7 +9020,7 @@ def «shm_handler_manager_live» : Body := ⟨[
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:118
+-- runtime/src/shm/handler_manager.rs:117
 def «shm_handler_manager_next_live» : Body := ⟨[
   ⟨"core::slice::len", [1, 4], "_6 = copy start; _8 = &(*table) with_metadata(read table.metadata); _7 = core::slice::{[T]}::len<'15, Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]>[{built_in impl Sized for Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]}](move _8) -> bb1 (unwind: bb4);"⟩,
   ⟨"core::iter::traits::iterator::Iterator::find", [2, 4], "_5 = Range { start: move _6, end: move _7 }; _4 = &two-phase-mut _5; _10 = &(*table) with_metadata(read table.metadata); _9 = bpftime_runtime::shm::handler_manager::next_live::{closure} { _0: move _10 }; hit = core::iter::traits::iterator::Iterator::find<'80, Range<usize>[{built_in impl Sized for usize}], bpftime_runtime::shm::handler_manager::next_live::{closure}<'42, '43>>[impl_Iterator_for_Range<usize>[{built_in impl Sized for usize}, impl_Step_for_usize], {built_in impl Sized for bpftime_runtime::shm::handler_manager::next_live::{closure}<'42, '43>}, {built_in impl Sized for Range<usize>[{built_in impl Sized for usize}]}, for<'_0_1> {impl FnMut<(&'_2 usize,)> for bpftime_runtime::shm::handler_manager::next_live::{closure}<'_0, '_1>}<'42, '43, '52>](move _4, move _9) -> bb2 (unwind: bb4);"⟩,
@@ -9026,7 +9028,7 @@ def «shm_handler_manager_next_live» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:123
+-- runtime/src/shm/handler_manager.rs:122
 def «shm_handler_manager_transition» : Body := ⟨[
   ⟨"core::sync::atomic::load", [1, 19], "_5 = &(*slot); _6 = core::sync::atomic::Ordering::Acquire {  }; old = core::sync::atomic::{Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]}::load<'13>(move _5, move _6) -> bb1 (unwind: bb19);"⟩,
   ⟨"core::bool::then", [2, 17], "_12 = copy old; _11 = move _12 & read STATE; _13 = copy from; _10 = move _11 == move _13; _15 = &old; _14 = bpftime_runtime::shm::handler_manager::transition::{closure} { _0: move to, _1: move _15 }; _9 = then<u64, bpftime_runtime::shm::handler_manager::transition::{closure}<'45, '46, T0>[TraitClause0, TraitClause1]>[{built_in impl Sized for u64}, {built_in impl Sized for bpftime_runtime::shm::handler_manager::transition::{closure}<'45, '46, T0>[TraitClause0, TraitClause1]}, {impl FnOnce<()> for bpftime_runtime::shm::handler_manager::transition::{closure}<'_0, '_1, T0>[TraitClause0, TraitClause1]}<'45, '46, T0>[TraitClause0, TraitClause1], {impl Destruct for bpftime_runtime::shm::handler_manager::transition::{closure}<'_0, '_1, T0>[TraitClause0, TraitClause1]}<'45, '46, T0>[TraitClause0, TraitClause1]](move _10, move _14) -> bb2 (unwind: bb17);"⟩,
@@ -9051,14 +9053,14 @@ def «shm_handler_manager_transition» : Body := ⟨[
   ⟨"UnwindResume", [], "unwind_continue;"⟩,
   ⟨"UnwindTerminate", [], "unwind_terminate(in_cleanup);"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:129
+-- runtime/src/shm/handler_manager.rs:128
 def «shm_handler_manager_claim_live» : Body := ⟨[
   ⟨"shm::handler_manager::transition", [1, 3], "_4 = &(*slot); _3 = transition<'8, bpftime_runtime::shm::handler_manager::busy>[{built_in impl Sized for bpftime_runtime::shm::handler_manager::busy}, {impl FnOnce<(u64,)> for bpftime_runtime::shm::handler_manager::busy}](move _4, read LIVE, const bpftime_runtime::shm::handler_manager::busy) -> bb1 (unwind: bb3);"⟩,
   ⟨"core::option::is_some", [2, 3], "_2 = &_3; _0 = is_some<'12, u64>[{built_in impl Sized for u64}](move _2) -> bb2 (unwind: bb3);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:135
+-- runtime/src/shm/handler_manager.rs:134
 def «shm_handler_manager_replace» : Body := ⟨[
   ⟨"core::slice::get", [1, 30], "_6 = &(*table) with_metadata(read table.metadata); _8 = copy fd; _7 = cast<usize>(move _8); _5 = core::slice::{[T]}::get<'25, Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64], usize>[{built_in impl Sized for Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]}, {built_in impl Sized for usize}, impl_SliceIndex_slice_for_usize<Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]>[{built_in impl Sized for Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]}]](move _6, move _7) -> bb1 (unwind: bb30);"⟩,
   ⟨"Switch", [2, 4, 29], "_9 = @discriminant(_5); switch move _9 -> 0isize: bb2, 1isize: bb4, otherwise: bb29;"⟩,
@@ -9094,7 +9096,7 @@ def «shm_handler_manager_replace» : Body := ⟨[
   ⟨"UnwindResume", [], "unwind_continue;"⟩,
   ⟨"UnwindTerminate", [], "unwind_terminate(in_cleanup);"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:146
+-- runtime/src/shm/handler_manager.rs:145
 def «shm_handler_manager_prepare» : Body := ⟨[
   ⟨"Switch", [1, 2], "_4 = copy replacing; if move _4 -> bb1 else -> bb2;"⟩,
   ⟨"Goto", [3], "from = read bpftime_runtime::shm::handler_manager::BUSY; goto bb3;"⟩,
@@ -9104,7 +9106,7 @@ def «shm_handler_manager_prepare» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:153
+-- runtime/src/shm/handler_manager.rs:152
 def «shm_handler_manager_finish» : Body := ⟨[
   ⟨"Switch", [1, 3], "_5 = copy install; if move _5 -> bb1 else -> bb3;"⟩,
   ⟨"shm::handler_manager::busy", [2, 11], "_6 = copy ticket; next = bpftime_runtime::shm::handler_manager::busy(move _6) -> bb2 (unwind: bb11);"⟩,
@@ -9119,55 +9121,55 @@ def «shm_handler_manager_finish» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:157
+-- runtime/src/shm/handler_manager.rs:156
 def «shm_handler_manager_installed» : Body := ⟨[
   ⟨"shm::handler_manager::transition", [1, 3], "_4 = &(*slot); _5 = bpftime_runtime::shm::handler_manager::installed::{closure} {  }; _3 = transition<'39, bpftime_runtime::shm::handler_manager::installed::{closure}<'20>>[{built_in impl Sized for bpftime_runtime::shm::handler_manager::installed::{closure}<'20>}, {impl FnOnce<(u64,)> for bpftime_runtime::shm::handler_manager::installed::{closure}<'_0>}<'20>](move _4, read bpftime_runtime::shm::handler_manager::BUSY, move _5) -> bb1 (unwind: bb3);"⟩,
   ⟨"core::option::is_some", [2, 3], "_2 = &_3; _0 = is_some<'43, u64>[{built_in impl Sized for u64}](move _2) -> bb2 (unwind: bb3);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:163
+-- runtime/src/shm/handler_manager.rs:162
 def «shm_handler_manager_claim_reset» : Body := ⟨[
   ⟨"core::sync::atomic::try_update", [1, 3], "_3 = &(*slot); _4 = core::sync::atomic::Ordering::AcqRel {  }; _5 = core::sync::atomic::Ordering::Acquire {  }; _6 = bpftime_runtime::shm::handler_manager::claim_reset::{closure} {  }; _2 = try_update<'39, bpftime_runtime::shm::handler_manager::claim_reset::{closure}<'20>>[{built_in impl Sized for bpftime_runtime::shm::handler_manager::claim_reset::{closure}<'20>}, {impl FnMut<(u64,)> for bpftime_runtime::shm::handler_manager::claim_reset::{closure}<'_0>}<'20>](move _3, move _4, move _5, move _6) -> bb1 (unwind: bb3);"⟩,
   ⟨"core::result::is_ok_and", [2, 3], "// Payload may be partially written or already disposed. Never drop it twice. _7 = bpftime_runtime::shm::handler_manager::claim_reset::{closure#1} {  }; _0 = is_ok_and<u64, u64, bpftime_runtime::shm::handler_manager::claim_reset::{closure#1}<'54>>[{built_in impl Sized for u64}, {built_in impl Sized for u64}, {built_in impl Sized for bpftime_runtime::shm::handler_manager::claim_reset::{closure#1}<'54>}, {impl FnOnce<(u64,)> for bpftime_runtime::shm::handler_manager::claim_reset::{closure#1}<'_0>}<'54>, {built_in impl Destruct for bpftime_runtime::shm::handler_manager::claim_reset::{closure#1}<'54>}, {built_in impl Destruct for u64}, {built_in impl Destruct for u64}](move _2, move _7) -> bb2 (unwind: bb3);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:174
+-- runtime/src/shm/handler_manager.rs:173
 def «shm_handler_manager_clear» : Body := ⟨[
   ⟨"shm::handler_manager::transition", [1, 2], "_3 = &(*slot); _2 = transition<'6, bpftime_runtime::shm::handler_manager::next>[{built_in impl Sized for bpftime_runtime::shm::handler_manager::next}, {impl FnOnce<(u64,)> for bpftime_runtime::shm::handler_manager::next}](move _3, read bpftime_runtime::shm::handler_manager::BUSY, const bpftime_runtime::shm::handler_manager::next) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "_0 = (); return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:177
+-- runtime/src/shm/handler_manager.rs:176
 def «shm_handler_manager_publish» : Body := ⟨[
   ⟨"core::sync::atomic::compare_exchange", [1, 3], "_4 = copy ticket; _5 = ~(read STATE); base = move _4 & move _5; _8 = &(*slot); _10 = copy base; _9 = move _10 | read RESERVED; _12 = copy base; _11 = move _12 | read LIVE; _13 = core::sync::atomic::Ordering::Release {  }; _14 = core::sync::atomic::Ordering::Acquire {  }; _7 = core::sync::atomic::{Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]}::compare_exchange<'8>(move _8, move _9, move _11, move _13, move _14) -> bb1 (unwind: bb3);"⟩,
   ⟨"core::result::is_ok", [2, 3], "_6 = &_7; _0 = is_ok<'12, u64, u64>[{built_in impl Sized for u64}, {built_in impl Sized for u64}](move _6) -> bb2 (unwind: bb3);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:276
+-- runtime/src/shm/handler_manager.rs:275
 def «shm_handler_manager_bpftime_next_live» : Body := ⟨[
   ⟨"shm::segment::table", [1, 3], "_3 = bpftime_runtime::shm::segment::table() -> bb1 (unwind: bb3);"⟩,
   ⟨"shm::handler_manager::next_live", [2, 3], "_2 = &(*_3) with_metadata(read _3.metadata); _5 = copy start; _4 = cast<usize>(move _5); _0 = next_live<'6>(move _2, move _4) -> bb2 (unwind: bb3);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:281
+-- runtime/src/shm/handler_manager.rs:280
 def «shm_handler_manager_live_fds» : Body := ⟨[
   ⟨"shm::handler_manager::live_fds::call", [1, 3], "step = bpftime_runtime::shm::handler_manager::live_fds::{closure} {  }; _3 = &step; _8 = read bpftime_runtime::shm::handler_manager::live_fds::{promoted_const}; _6 = &(*_8); _5 = &(*_6); _4 = (move _5,); _2 = {impl Fn<(&'_0 i32,)> for bpftime_runtime::shm::handler_manager::live_fds::{closure}}::call<'14, '21>(move _3, move _4) -> bb1 (unwind: bb3);"⟩,
   ⟨"core::iter::sources::successors::successors", [2, 3], "_7 = copy step; _0 = successors<i32, bpftime_runtime::shm::handler_manager::live_fds::{closure}>[{built_in impl Sized for i32}, {built_in impl Sized for bpftime_runtime::shm::handler_manager::live_fds::{closure}}, for<'_0_1> {impl FnMut<(&'_0 i32,)> for bpftime_runtime::shm::handler_manager::live_fds::{closure}}<'23>](move _2, move _7) -> bb2 (unwind: bb3);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:286
+-- runtime/src/shm/handler_manager.rs:285
 def «shm_handler_manager_fd_ticket» : Body := ⟨[
   ⟨"shm::segment::table", [1, 3], "_3 = bpftime_runtime::shm::segment::table() -> bb1 (unwind: bb3);"⟩,
   ⟨"shm::handler_manager::live", [2, 3], "_2 = &(*_3) with_metadata(read _3.metadata); _4 = copy fd; _0 = bpftime_runtime::shm::handler_manager::live<'6>(move _2, move _4) -> bb2 (unwind: bb3);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:290
+-- runtime/src/shm/handler_manager.rs:289
 def «shm_handler_manager_get» : Body := ⟨[
   ⟨"shm::segment::mapped", [1, 9], "_6 = mapped() -> bb1 (unwind: bb9);"⟩,
   ⟨"core::option::branch", [2, 9], "_5 = impl_Try_for_Option::branch<&'46 Region<Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}]>[{built_in impl Sized for &'46 Region<Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}]}](move _6) -> bb2 (unwind: bb9);"⟩,
@@ -9180,7 +9182,7 @@ def «shm_handler_manager_get» : Body := ⟨[
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:295
+-- runtime/src/shm/handler_manager.rs:294
 def «shm_handler_manager_handler_fields» : Body := ⟨[
   ⟨"shm::handler_manager::get", [1, 6], "_5 = copy fd; _6 = copy kind; _4 = bpftime_runtime::shm::handler_manager::get(move _5, move _6) -> bb1 (unwind: bb6);"⟩,
   ⟨"core::option::map", [2, 4], "_7 = move read; _0 = core::option::{Option<T>[TraitClause0]}::map<&'25 Handler, T, T1>[{built_in impl Sized for &'25 Handler}, TraitClause0, TraitClause1, TraitClause2<'25>, {built_in impl Destruct for T1}](move _4, move _7) -> bb2 (unwind: bb4);"⟩,
@@ -9192,7 +9194,7 @@ def «shm_handler_manager_handler_fields» : Body := ⟨[
   ⟨"UnwindResume", [], "unwind_continue;"⟩,
   ⟨"UnwindTerminate", [], "unwind_terminate(in_cleanup);"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:301
+-- runtime/src/shm/handler_manager.rs:300
 def «shm_handler_manager_bpftime_reserve_fd» : Body := ⟨[
   ⟨"core::cell::get", [1, 27], "// Registration excludes dispatch. The hooks take only descriptor numbers. _6 = &HOOKS; _5 = &(*_6)._0; _4 = core::cell::{UnsafeCell<T>[TraitClause0]}::get<'46, (Option<fn(i32) -> i32>[{built_in impl Sized for fn(i32) -> i32}], Option<fn(i32)>[{built_in impl Sized for fn(i32)}], Option<extern \"C\" fn(i32) -> i32>[{built_in impl Sized for extern \"C\" fn(i32) -> i32}])>[{built_in impl MetaSized for (Option<fn(i32) -> i32>[{built_in impl Sized for fn(i32) -> i32}], Option<fn(i32)>[{built_in impl Sized for fn(i32)}], Option<extern \"C\" fn(i32) -> i32>[{built_in impl Sized for extern \"C\" fn(i32) -> i32}])}](move _5) -> bb1 (unwind: bb27);"⟩,
   ⟨"shm::segment::table", [2, 27], "_3 = copy (*_4); reserve_1 = copy _3._0; epoll = copy _3._2; _10 = bpftime_runtime::shm::segment::table() -> bb2 (unwind: bb27);"⟩,
@@ -9223,7 +9225,7 @@ def «shm_handler_manager_bpftime_reserve_fd» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:319
+-- runtime/src/shm/handler_manager.rs:318
 def «shm_handler_manager_release_name» : Body := ⟨[
   ⟨"shm::segment::mapped", [1, 4], "_4 = mapped() -> bb1 (unwind: bb4);"⟩,
   ⟨"core::option::and_then", [2, 4], "_6 = &idx; _5 = bpftime_runtime::shm::handler_manager::release_name::{closure} { _0: move _6 }; _3 = core::option::{Option<T>[TraitClause0]}::and_then<&'95 Region<Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}], &'96 Spill, bpftime_runtime::shm::handler_manager::release_name::{closure}<'95, '98, '99>>[{built_in impl Sized for &'95 Region<Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}]}, {built_in impl Sized for &'96 Spill}, {built_in impl Sized for bpftime_runtime::shm::handler_manager::release_name::{closure}<'95, '98, '99>}, {impl FnOnce<(&'_0 Region<Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}],)> for bpftime_runtime::shm::handler_manager::release_name::{closure}<'_0, '_1, '_2>}<'95, '98, '99>, {built_in impl Destruct for bpftime_runtime::shm::handler_manager::release_name::{closure}<'95, '98, '99>}](move _4, move _5) -> bb2 (unwind: bb4);"⟩,
@@ -9231,7 +9233,7 @@ def «shm_handler_manager_release_name» : Body := ⟨[
   ⟨"Return", [], "_0 = (); return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:332
+-- runtime/src/shm/handler_manager.rs:331
 def «shm_handler_manager_object_slice» : Body := ⟨[
   ⟨"shm::segment::mapped", [1, 17], "_3 = copy (*handler).aot_len; len = cast<usize>(move _3); _10 = mapped() -> bb1 (unwind: bb17);"⟩,
   ⟨"core::option::branch", [2, 17], "_9 = impl_Try_for_Option::branch<&'50 Region<Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}]>[{built_in impl Sized for &'50 Region<Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}]}](move _10) -> bb2 (unwind: bb17);"⟩,
@@ -9252,27 +9254,7 @@ def «shm_handler_manager_object_slice» : Body := ⟨[
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:337
-def «shm_handler_manager_object» : Body := ⟨[
-  ⟨"shm::segment::mapped", [1, 16], "_3 = copy (*ent).aot_len; len = cast<usize>(move _3); _12 = mapped() -> bb1 (unwind: bb16);"⟩,
-  ⟨"core::option::branch", [2, 16], "_11 = impl_Try_for_Option::branch<&'36 Region<Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}]>[{built_in impl Sized for &'36 Region<Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}]}](move _12) -> bb2 (unwind: bb16);"⟩,
-  ⟨"Switch", [3, 11, 15], "_13 = @discriminant(_11); switch move _13 -> 0isize: bb3, 1isize: bb11, otherwise: bb15;"⟩,
-  ⟨"sys::shm::payload", [4, 16], "val_16 = copy (_11 as variant ControlFlow::Continue)._0; _10 = copy val_16; _9 = &(*_10); _18 = copy (*ent).value; _17 = cast<usize>(move _18); _19 = copy len; _8 = bpftime_runtime::sys::shm::{Region<H, S, Q>[TraitClause0, TraitClause1, TraitClause2]}::payload<'62, Header, Handler, AsyncRing, u8>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}, {built_in impl Sized for u8}](move _9, move _17, move _19) -> bb4 (unwind: bb16);"⟩,
-  ⟨"core::option::branch", [5, 16], "_7 = impl_Try_for_Option::branch<NonNull<u8>>[{built_in impl Sized for NonNull<u8>}](move _8) -> bb5 (unwind: bb16);"⟩,
-  ⟨"Switch", [6, 8, 10], "_20 = @discriminant(_7); switch move _20 -> 0isize: bb6, 1isize: bb8, otherwise: bb10;"⟩,
-  ⟨"core::ptr::non_null::as_ptr", [7, 16], "val_23 = copy (_7 as variant ControlFlow::Continue)._0; _6 = copy val_23; _5 = core::ptr::non_null::{NonNull<T>}::as_ptr<u8>(move _6) -> bb7 (unwind: bb16);"⟩,
-  ⟨"Goto", [14], "_24 = copy len; _4 = (move _5, move _24); _0 = Option::Some { _0: move _4 }; goto bb14;"⟩,
-  ⟨"core::option::from_residual", [9, 16], "residual_21 = copy (_7 as variant ControlFlow::Break)._0; _22 = copy residual_21; _0 = impl_FromResidual_Option_for_Option::from_residual<(*mut u8, usize)>[{built_in impl Sized for (*mut u8, usize)}](move _22) -> bb9 (unwind: bb16);"⟩,
-  ⟨"Goto", [13], "goto bb13;"⟩,
-  ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
-  ⟨"core::option::from_residual", [12, 16], "residual_14 = copy (_11 as variant ControlFlow::Break)._0; _15 = copy residual_14; _0 = impl_FromResidual_Option_for_Option::from_residual<(*mut u8, usize)>[{built_in impl Sized for (*mut u8, usize)}](move _15) -> bb12 (unwind: bb16);"⟩,
-  ⟨"Goto", [13], "goto bb13;"⟩,
-  ⟨"Goto", [14], "goto bb14;"⟩,
-  ⟨"Return", [], "return;"⟩,
-  ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
-  ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
-
--- runtime/src/shm/handler_manager.rs:341
+-- runtime/src/shm/handler_manager.rs:336
 def «shm_handler_manager_store» : Body := ⟨[
   ⟨"core::slice::len", [1, 22], "_7 = &(*view); _9 = &(*src) with_metadata(read src.metadata); _8 = core::slice::{[T]}::len<'49, u8>[{built_in impl Sized for u8}](move _9) -> bb1 (unwind: bb22);"⟩,
   ⟨"shm::segment::allocate", [2, 22], "_6 = allocate<'53>(move _7, move _8, const 8usize) -> bb2 (unwind: bb22);"⟩,
@@ -9298,58 +9280,13 @@ def «shm_handler_manager_store» : Body := ⟨[
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:349
-def «shm_handler_manager_aot» : Body := ⟨[
-  ⟨"shm::segment::mapped", [1, 41], "_5 = mapped() -> bb1 (unwind: bb41);"⟩,
-  ⟨"Switch", [2, 4, 40], "_6 = @discriminant(_5); switch move _6 -> 0isize: bb2, 1isize: bb4, otherwise: bb40;"⟩,
-  ⟨"core::ptr::mut_ptr::default", [3, 41], "_0 = {impl Default for *mut T}::default<u8>[{built_in impl MetaSized for u8}, impl_Thin_for_T<u8>[{built_in impl Pointee for u8 where Metadata  = ()}]]() -> bb3 (unwind: bb41);"⟩,
-  ⟨"Goto", [37], "goto bb37;"⟩,
-  ⟨"shm::handler_manager::handler", [5, 41], "v_7 = copy (_5 as variant Option::Some)._0; view = copy v_7; _10 = &(*view); _11 = copy fd; _9 = bpftime_runtime::shm::handler_manager::{Region<Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}]}::handler<'69>(move _10, move _11, const 3i32) -> bb5 (unwind: bb41);"⟩,
-  ⟨"Switch", [6, 8, 39], "_12 = @discriminant(_9); switch move _12 -> 0isize: bb6, 1isize: bb8, otherwise: bb39;"⟩,
-  ⟨"core::ptr::mut_ptr::default", [7, 41], "_0 = {impl Default for *mut T}::default<u8>[{built_in impl MetaSized for u8}, impl_Thin_for_T<u8>[{built_in impl Pointee for u8 where Metadata  = ()}]]() -> bb7 (unwind: bb41);"⟩,
-  ⟨"Goto", [36], "goto bb36;"⟩,
-  ⟨"core::ptr::const_ptr::is_null", [9, 41], "v_13 = copy (_9 as variant Option::Some)._0; hit = copy v_13; _15 = copy src; _14 = core::ptr::const_ptr::{*const T}::is_null<u8>(move _15) -> bb9 (unwind: bb41);"⟩,
-  ⟨"Switch", [10, 13], "if move _14 -> bb10 else -> bb13;"⟩,
-  ⟨"shm::handler_manager::object", [11, 41], "_18 = &(*hit); _17 = object<'84>(move _18) -> bb11 (unwind: bb41);"⟩,
-  ⟨"core::option::unwrap_or_default", [12, 41], "_16 = core::option::{Option<T>[TraitClause0]}::unwrap_or_default<(*mut u8, usize)>[{built_in impl Sized for (*mut u8, usize)}, {impl Default for (U, T)}<*mut u8, usize>[{built_in impl Sized for *mut u8}, {built_in impl Sized for usize}, {impl Default for *mut T}<u8>[{built_in impl MetaSized for u8}, impl_Thin_for_T<u8>[{built_in impl Pointee for u8 where Metadata  = ()}]], impl_Default_for_usize]](move _17) -> bb12 (unwind: bb41);"⟩,
-  ⟨"Goto", [36], "_0 = copy _16._0; goto bb36;"⟩,
-  ⟨"helper::valid_buffer", [14, 41], "_21 = copy src; _20 = cast_expose<u64>(move _21); _23 = copy len; _22 = cast<u64>(move _23); _19 = valid_buffer(move _20, move _22) -> bb14 (unwind: bb41);"⟩,
-  ⟨"Switch", [15, 34], "if move _19 -> bb15 else -> bb34;"⟩,
-  ⟨"core::slice::raw::from_raw_parts", [16, 41], "_25 = copy src; _26 = copy len; bytes = from_raw_parts<'86, u8>[{built_in impl Sized for u8}](move _25, move _26) -> bb16 (unwind: bb41);"⟩,
-  ⟨"shm::handler_manager::store", [17, 41], "_30 = &(*view); _31 = &(*bytes) with_metadata(read bytes.metadata); _29 = bpftime_runtime::shm::handler_manager::store<'94, '95>(move _30, move _31) -> bb17 (unwind: bb41);"⟩,
-  ⟨"core::result::ok", [18, 41], "_28 = core::result::{Result<T, E>[TraitClause0, TraitClause1]}::ok<usize, i32>[{built_in impl Sized for usize}, {built_in impl Sized for i32}, {built_in impl Destruct for usize}, {built_in impl Destruct for i32}](move _29) -> bb18 (unwind: bb41);"⟩,
-  ⟨"Switch", [19, 21, 33], "_32 = @discriminant(_28); switch move _32 -> 0isize: bb19, 1isize: bb21, otherwise: bb33;"⟩,
-  ⟨"core::ptr::mut_ptr::default", [20, 41], "_0 = {impl Default for *mut T}::default<u8>[{built_in impl MetaSized for u8}, impl_Thin_for_T<u8>[{built_in impl Pointee for u8 where Metadata  = ()}]]() -> bb20 (unwind: bb41);"⟩,
-  ⟨"Goto", [31], "goto bb31;"⟩,
-  ⟨"core::ptr::mut_ptr::default", [22, 41], "v_33 = copy (_28 as variant Option::Some)._0; off = copy v_33; prev = {impl Default for *mut T}::default<u8>[{built_in impl MetaSized for u8}, impl_Thin_for_T<u8>[{built_in impl Pointee for u8 where Metadata  = ()}]]() -> bb22 (unwind: bb41);"⟩,
-  ⟨"shm::handler_manager::replace", [23, 41], "// Claim BUSY via replace() so slot updates never alias concurrent LIVE readers. _36 = &(*(*view).table) with_metadata(read (*view).table.metadata); _37 = copy fd; _39 = &(*view); _40 = &fd; _41 = &mut prev; _42 = &off; _43 = &len; _38 = bpftime_runtime::shm::handler_manager::aot::{closure} { _0: move _39, _1: move _40, _2: move _41, _3: move _42, _4: move _43 }; rc = bpftime_runtime::shm::handler_manager::replace<'245, bpftime_runtime::shm::handler_manager::aot::{closure}<'158, '159, '160, '161, '162>>[{built_in impl Sized for bpftime_runtime::shm::handler_manager::aot::{closure}<'158, '159, '160, '161, '162>}, {impl FnOnce<(bool,)> for bpftime_runtime::shm::handler_manager::aot::{closure}<'_0, '_1, '_2, '_3, '_4>}<'158, '159, '160, '161, '162>](move _36, move _37, move _38) -> bb23 (unwind: bb41);"⟩,
-  ⟨"sys::shm::offset", [24, 41], "_45 = &(*view); _46 = copy off; fresh = bpftime_runtime::sys::shm::{Region<H, S, Q>[TraitClause0, TraitClause1, TraitClause2]}::offset<'249, Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}](move _45, move _46) -> bb24 (unwind: bb41);"⟩,
-  ⟨"Switch", [25, 26], "_50 = copy rc; _49 = move _50 < const 0i32; if move _49 -> bb25 else -> bb26;"⟩,
-  ⟨"Goto", [27], "_48 = copy fresh; goto bb27;"⟩,
-  ⟨"Goto", [27], "_48 = copy prev; goto bb27;"⟩,
-  ⟨"shm::segment::deallocate", [28, 41], "_47 = deallocate(move _48) -> bb28 (unwind: bb41);"⟩,
-  ⟨"Switch", [29, 32], "_52 = copy rc; _51 = move _52 < const 0i32; if move _51 -> bb29 else -> bb32;"⟩,
-  ⟨"core::ptr::mut_ptr::default", [30, 41], "_0 = {impl Default for *mut T}::default<u8>[{built_in impl MetaSized for u8}, impl_Thin_for_T<u8>[{built_in impl Pointee for u8 where Metadata  = ()}]]() -> bb30 (unwind: bb41);"⟩,
-  ⟨"Goto", [31], "goto bb31;"⟩,
-  ⟨"Goto", [36], "goto bb36;"⟩,
-  ⟨"Goto", [38], "_0 = copy fresh; goto bb38;"⟩,
-  ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
-  ⟨"core::ptr::mut_ptr::default", [35, 41], "_0 = {impl Default for *mut T}::default<u8>[{built_in impl MetaSized for u8}, impl_Thin_for_T<u8>[{built_in impl Pointee for u8 where Metadata  = ()}]]() -> bb35 (unwind: bb41);"⟩,
-  ⟨"Goto", [36], "goto bb36;"⟩,
-  ⟨"Goto", [37], "goto bb37;"⟩,
-  ⟨"Goto", [38], "goto bb38;"⟩,
-  ⟨"Return", [], "return;"⟩,
-  ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
-  ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
-  ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
-
--- runtime/src/shm/handler_manager.rs:372
+-- runtime/src/shm/handler_manager.rs:343
 def «shm_handler_manager_bpftime_unpublish» : Body := ⟨[
   ⟨"shm::handler_manager::unpublish", [1, 2], "_3 = copy fd; _4 = Option::None {  }; _2 = unpublish(move _3, const false, move _4) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "_0 = (); return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:388
+-- runtime/src/shm/handler_manager.rs:359
 def «shm_handler_manager_bpftime_map_dup3» : Body := ⟨[
   ⟨"shm::segment::mapped", [1, 8], "_6 = mapped() -> bb1 (unwind: bb8);"⟩,
   ⟨"Switch", [2, 4, 7], "_7 = @discriminant(_6); switch move _7 -> 0isize: bb2, 1isize: bb4, otherwise: bb7;"⟩,
@@ -9361,7 +9298,7 @@ def «shm_handler_manager_bpftime_map_dup3» : Body := ⟨[
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:432
+-- runtime/src/shm/handler_manager.rs:403
 def «shm_handler_manager_maps_dup» : Body := ⟨[
   ⟨"Switch", [1, 4], "_4 = copy old; _5 = copy new_fd; _3 = move _4 == move _5; if move _3 -> bb1 else -> bb4;"⟩,
   ⟨"Switch", [2, 3], "_7 = copy new_fd; _6 = move _7 >= const 0i32; if move _6 -> bb2 else -> bb3;"⟩,
@@ -9378,21 +9315,21 @@ def «shm_handler_manager_maps_dup» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:443
+-- runtime/src/shm/handler_manager.rs:414
 def «shm_handler_manager_custom_event» : Body := ⟨[
   ⟨"core::ffi::c_str::to_bytes", [1, 3], "_4 = copy fd; _5 = copy ty; _8 = &(*name) with_metadata(read name.metadata); _7 = to_bytes<'9>(move _8) -> bb1 (unwind: bb3);"⟩,
   ⟨"shm::handler_manager::event", [2, 3], "_6 = &(*_7) with_metadata(read _7.metadata); _9 = Option::None {  }; _0 = event<'13>(move _4, move _5, move _6, move _9) -> bb2 (unwind: bb3);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:476
+-- runtime/src/shm/handler_manager.rs:447
 def «shm_handler_manager_has_handler» : Body := ⟨[
   ⟨"shm::handler_manager::get", [1, 3], "_5 = copy fd; _6 = copy kind; _4 = bpftime_runtime::shm::handler_manager::get(move _5, move _6) -> bb1 (unwind: bb3);"⟩,
   ⟨"core::option::is_some", [2, 3], "_3 = &_4; _0 = is_some<'45, &'31 Handler>[{built_in impl Sized for &'31 Handler}](move _3) -> bb2 (unwind: bb3);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:479
+-- runtime/src/shm/handler_manager.rs:450
 def «shm_handler_manager_enabled_event_target» : Body := ⟨[
   ⟨"shm::handler_manager::get", [1, 10], "_5 = copy fd; _4 = bpftime_runtime::shm::handler_manager::get(move _5, const 4i32) -> bb1 (unwind: bb10);"⟩,
   ⟨"core::option::branch", [2, 10], "_3 = impl_Try_for_Option::branch<&'35 Handler>[{built_in impl Sized for &'35 Handler}](move _4) -> bb2 (unwind: bb10);"⟩,
@@ -9406,32 +9343,32 @@ def «shm_handler_manager_enabled_event_target» : Body := ⟨[
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:483
+-- runtime/src/shm/handler_manager.rs:454
 def «shm_handler_manager_is_map» : Body := ⟨[
   ⟨"shm::handler_manager::has_handler", [1, 2], "_2 = copy fd; _0 = has_handler(move _2, const 1i32) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:486
+-- runtime/src/shm/handler_manager.rs:457
 def «shm_handler_manager_is_program» : Body := ⟨[
   ⟨"shm::handler_manager::has_handler", [1, 2], "_2 = copy fd; _0 = has_handler(move _2, const 3i32) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:489
+-- runtime/src/shm/handler_manager.rs:460
 def «shm_handler_manager_is_perf_event» : Body := ⟨[
   ⟨"shm::handler_manager::has_handler", [1, 2], "_2 = copy fd; _0 = has_handler(move _2, const 4i32) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:492
+-- runtime/src/shm/handler_manager.rs:463
 def «shm_handler_manager_map_type» : Body := ⟨[
   ⟨"shm::handler_manager::handler_fields", [1, 3], "_3 = copy fd; _4 = bpftime_runtime::shm::handler_manager::map_type::{closure} {  }; _2 = handler_fields<i32, bpftime_runtime::shm::handler_manager::map_type::{closure}>[{built_in impl Sized for i32}, {built_in impl Sized for bpftime_runtime::shm::handler_manager::map_type::{closure}}, for<'_0_1> {impl FnOnce<(&'_0 Handler,)> for bpftime_runtime::shm::handler_manager::map_type::{closure}}<'1>](move _3, const 1i32, move _4) -> bb1 (unwind: bb3);"⟩,
   ⟨"core::option::unwrap_or", [2, 3], "_0 = core::option::{Option<T>[TraitClause0]}::unwrap_or<i32>[{built_in impl Sized for i32}, {built_in impl Destruct for i32}](move _2, const -1i32) -> bb2 (unwind: bb3);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:495
+-- runtime/src/shm/handler_manager.rs:466
 def «shm_handler_manager_set_event_enabled» : Body := ⟨[
   ⟨"shm::handler_manager::get", [1, 4], "_5 = copy fd; _4 = bpftime_runtime::shm::handler_manager::get(move _5, const 4i32) -> bb1 (unwind: bb4);"⟩,
   ⟨"core::option::map", [2, 4], "_6 = bpftime_runtime::shm::handler_manager::set_event_enabled::{closure} {  }; _3 = core::option::{Option<T>[TraitClause0]}::map<&'75 Handler, &'76 Atomic<bool>[{built_in impl Sized for bool}, impl_AtomicPrimitive_for_bool], bpftime_runtime::shm::handler_manager::set_event_enabled::{closure}<'75, '78>>[{built_in impl Sized for &'75 Handler}, {built_in impl Sized for &'76 Atomic<bool>[{built_in impl Sized for bool}, impl_AtomicPrimitive_for_bool]}, {built_in impl Sized for bpftime_runtime::shm::handler_manager::set_event_enabled::{closure}<'75, '78>}, {impl FnOnce<(&'_0 Handler,)> for bpftime_runtime::shm::handler_manager::set_event_enabled::{closure}<'_0, '_1>}<'75, '78>, {built_in impl Destruct for bpftime_runtime::shm::handler_manager::set_event_enabled::{closure}<'75, '78>}](move _4, move _6) -> bb2 (unwind: bb4);"⟩,
@@ -10096,69 +10033,70 @@ def «shm_segment_table» : Body := ⟨[
 
 -- runtime/src/shm/segment.rs:31
 def «shm_segment_create_async_ring» : Body := ⟨[
-  ⟨"sys::shm::deref", [1, 64], "_6 = &(*seg); _5 = impl_Deref_for_Region::deref<'9061, Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}](move _6) -> bb1 (unwind: bb64);"⟩,
-  ⟨"sys::lock::init", [2, 64], "_4 = &(*_5).lock; _3 = bpftime_runtime::sys::lock::{RawLock}::init<'9065>(move _4) -> bb2 (unwind: bb64);"⟩,
+  ⟨"sys::shm::deref", [1, 65], "_6 = &(*seg); _5 = impl_Deref_for_Region::deref<'9063, Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}](move _6) -> bb1 (unwind: bb65);"⟩,
+  ⟨"sys::lock::init", [2, 65], "_4 = &(*_5).lock; _3 = bpftime_runtime::sys::lock::{RawLock}::init<'9067>(move _4) -> bb2 (unwind: bb65);"⟩,
   ⟨"Switch", [3, 8], "if move _3 -> bb3 else -> bb8;"⟩,
-  ⟨"sys::shm::deref", [4, 64], "_13 = &(*seg); _12 = impl_Deref_for_Region::deref<'9068, Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}](move _13) -> bb4 (unwind: bb64);"⟩,
-  ⟨"shm::segment::vcpus", [5, 64], "_11 = &(*_12); _10 = vcpus<'9072>(move _11) -> bb5 (unwind: bb64);"⟩,
-  ⟨"core::slice::iter", [6, 64], "_9 = &(*_10) with_metadata(read _10.metadata); _8 = iter<'9076, RawLock>[{built_in impl Sized for RawLock}](move _9) -> bb6 (unwind: bb64);"⟩,
-  ⟨"core::slice::iter::all", [7, 64], "_7 = &two-phase-mut _8; _14 = bpftime_runtime::shm::segment::create_async_ring::{closure} {  }; ok = impl_Iterator_for_Iter::all<'9116, '9167, RawLock, bpftime_runtime::shm::segment::create_async_ring::{closure}<'9117, '9116>>[{built_in impl Sized for RawLock}, {built_in impl Sized for bpftime_runtime::shm::segment::create_async_ring::{closure}<'9117, '9116>}, {built_in impl Sized for Iter<'9116, RawLock>[{built_in impl Sized for RawLock}]}, {impl FnMut<(&'_1 RawLock,)> for bpftime_runtime::shm::segment::create_async_ring::{closure}<'_0, '_1>}<'9117, '9116>](move _7, move _14) -> bb7 (unwind: bb64);"⟩,
+  ⟨"sys::shm::deref", [4, 65], "_13 = &(*seg); _12 = impl_Deref_for_Region::deref<'9070, Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}](move _13) -> bb4 (unwind: bb65);"⟩,
+  ⟨"shm::segment::vcpus", [5, 65], "_11 = &(*_12); _10 = vcpus<'9074>(move _11) -> bb5 (unwind: bb65);"⟩,
+  ⟨"core::slice::iter", [6, 65], "_9 = &(*_10) with_metadata(read _10.metadata); _8 = iter<'9078, RawLock>[{built_in impl Sized for RawLock}](move _9) -> bb6 (unwind: bb65);"⟩,
+  ⟨"core::slice::iter::all", [7, 65], "_7 = &two-phase-mut _8; _14 = bpftime_runtime::shm::segment::create_async_ring::{closure} {  }; ok = impl_Iterator_for_Iter::all<'9118, '9169, RawLock, bpftime_runtime::shm::segment::create_async_ring::{closure}<'9119, '9118>>[{built_in impl Sized for RawLock}, {built_in impl Sized for bpftime_runtime::shm::segment::create_async_ring::{closure}<'9119, '9118>}, {built_in impl Sized for Iter<'9118, RawLock>[{built_in impl Sized for RawLock}]}, {impl FnMut<(&'_1 RawLock,)> for bpftime_runtime::shm::segment::create_async_ring::{closure}<'_0, '_1>}<'9119, '9118>](move _7, move _14) -> bb7 (unwind: bb65);"⟩,
   ⟨"Goto", [9], "goto bb9;"⟩,
   ⟨"Goto", [9], "ok = const false; goto bb9;"⟩,
-  ⟨"Switch", [10, 61], "_15 = copy ok; if move _15 -> bb10 else -> bb61;"⟩,
-  ⟨"core::iter::traits::exact_size::ExactSizeIterator::len", [11, 64], "_19 = &(*seg).arena; _18 = core::iter::traits::exact_size::ExactSizeIterator::len<'9080, Range<usize>[{built_in impl Sized for usize}]>[impl_ExactSizeIterator_for_Range_usize](move _19) -> bb11 (unwind: bb64);"⟩,
-  ⟨"sys::shm::word", [12, 64], "_20 = ~(const 7usize); _17 = move _18 & move _20; arena_len = cast<u64>(move _17); _26 = &(*seg); _27 = copy (*seg).arena.start; _25 = bpftime_runtime::sys::shm::{Region<H, S, Q>[TraitClause0, TraitClause1, TraitClause2]}::word<'9171, Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}](move _26, move _27) -> bb12 (unwind: bb64);"⟩,
-  ⟨"core::option::branch", [13, 64], "_24 = impl_Try_for_Option::branch<&'9180 Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]>[{built_in impl Sized for &'9180 Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]}](move _25) -> bb13 (unwind: bb64);"⟩,
-  ⟨"Switch", [14, 57, 60], "_28 = @discriminant(_24); switch move _28 -> 0isize: bb14, 1isize: bb57, otherwise: bb60;"⟩,
-  ⟨"core::sync::atomic::store", [15, 64], "val_31 = copy (_24 as variant ControlFlow::Continue)._0; _23 = copy val_31; _22 = &(*_23); _32 = copy arena_len; _33 = core::sync::atomic::Ordering::Release {  }; _21 = core::sync::atomic::{Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]}::store<'9206>(move _22, move _32, move _33) -> bb15 (unwind: bb64);"⟩,
-  ⟨"sys::shm::deref", [16, 64], "_39 = &(*seg); _38 = impl_Deref_for_Region::deref<'9209, Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}](move _39) -> bb16 (unwind: bb64);"⟩,
-  ⟨"sys::shm::deref", [17, 64], "_37 = copy (*_38).cpus; _43 = &(*seg); _42 = impl_Deref_for_Region::deref<'9216, Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}](move _43) -> bb17 (unwind: bb64);"⟩,
-  ⟨"shm::segment::config", [18, 64], "_41 = &(*_42); _40 = config<'9220>(move _41) -> bb18 (unwind: bb64);"⟩,
-  ⟨"core::array::map", [19, 64], "_36 = (move _37, move _40); cpus = copy _36._0; cfg = copy _36._1; stack = copy (*cfg).async_tail_call_stack_size; _46 = copy (*cfg).async_tail_call_rules; _47 = bpftime_runtime::shm::segment::create_async_ring::{closure#1} {  }; raw = core::array::{[T; N]}::map<i8, bpftime_runtime::shm::segment::create_async_ring::{closure#1}<'9240>, u8, 256usize>[{built_in impl Sized for i8}, {built_in impl Sized for bpftime_runtime::shm::segment::create_async_ring::{closure#1}<'9240>}, {built_in impl Sized for u8}, {impl FnMut<(i8,)> for bpftime_runtime::shm::segment::create_async_ring::{closure#1}<'_0>}<'9240>, {built_in impl Destruct for bpftime_runtime::shm::segment::create_async_ring::{closure#1}<'9240>}, {built_in impl Destruct for u8}, {built_in impl Destruct for i8}](move _46, move _47) -> bb19 (unwind: bb64);"⟩,
-  ⟨"core::slice::split", [20, 64], "_53 = &raw; _52 = unsize_cast<&'9260 [u8], 256usize>(move _53); _54 = bpftime_runtime::shm::segment::create_async_ring::{closure#2} {  }; _51 = core::slice::{[T]}::split<'9296, u8, bpftime_runtime::shm::segment::create_async_ring::{closure#2}<'9275>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::segment::create_async_ring::{closure#2}<'9275>}, for<'_0_1> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::segment::create_async_ring::{closure#2}<'_0>}<'9275, '9280>](move _52, move _54) -> bb20 (unwind: bb64);"⟩,
-  ⟨"core::slice::iter::next", [21, 64], "_50 = &two-phase-mut _51; _49 = impl_Iterator_for_Split::next<'9311, '9334, u8, bpftime_runtime::shm::segment::create_async_ring::{closure#2}<'9312>>[{built_in impl Sized for bpftime_runtime::shm::segment::create_async_ring::{closure#2}<'9312>}, for<'_0_1> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::segment::create_async_ring::{closure#2}<'_0>}<'9312, '9317>, {built_in impl Sized for u8}](move _50) -> bb21 (unwind: bb64);"⟩,
-  ⟨"core::option::unwrap_or_default", [22, 64], "spec = core::option::{Option<T>[TraitClause0]}::unwrap_or_default<&'9346 [u8]>[{built_in impl Sized for &'9346 [u8]}, impl_Default_for_ref<'9346, u8>[{built_in impl Sized for u8}]](move _49) -> bb22 (unwind: bb64);"⟩,
-  ⟨"shm::session::rules", [23, 64], "_57 = &(*spec) with_metadata(read spec.metadata); _56 = rules<'9366>(move _57) -> bb23 (unwind: bb64);"⟩,
-  ⟨"core::iter::traits::iterator::Iterator::peekable", [24, 56], "rules = peekable<Take<FilterMap<Split<'13814, u8, bpftime_runtime::shm::session::rules::{closure}<'13815>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'13815>}, for<'_0_1> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'13815, '13860>], bpftime_runtime::shm::session::rules::{closure#1}<'13822, '13823>>[{built_in impl Sized for Split<'13814, u8, bpftime_runtime::shm::session::rules::{closure}<'13815>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'13815>}, for<'_0_2> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'13815, '13886>]}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure#1}<'13822, '13823>}]>[{built_in impl Sized for FilterMap<Split<'13814, u8, bpftime_runtime::shm::session::rules::{closure}<'13815>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'13815>}, for<'_0_2> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'13815, '13860>], bpftime_runtime::shm::session::rules::{closure#1}<'13822, '13823>>[{built_in impl Sized for Split<'13814, u8, bpftime_runtime::shm::session::rules::{closure}<'13815>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'13815>}, for<'_0_3> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'13815, '13886>]}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure#1}<'13822, '13823>}]}]>[impl_Iterator_for_Take<FilterMap<Split<'13814, u8, bpftime_runtime::shm::session::rules::{closure}<'13815>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'13815>}, for<'_0_2> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'13815, '13860>], bpftime_runtime::shm::session::rules::{closure#1}<'13822, '13823>>[{built_in impl Sized for Split<'13814, u8, bpftime_runtime::shm::session::rules::{closure}<'13815>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'13815>}, for<'_0_3> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'13815, '13886>]}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure#1}<'13822, '13823>}]>[{built_in impl Sized for FilterMap<Split<'13814, u8, bpftime_runtime::shm::session::rules::{closure}<'13815>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'13815>}, for<'_0_3> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'13815, '13860>], bpftime_runtime::shm::session::rules::{closure#1}<'13822, '13823>>[{built_in impl Sized for Split<'13814, u8, bpftime_runtime::shm::session::rules::{closure}<'13815>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'13815>}, for<'_0_4> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'13815, '13886>]}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure#1}<'13822, '13823>}]}, impl_Iterator_for_FilterMap<AsyncRule, Split<'13814, u8, bpftime_runtime::shm::session::rules::{closure}<'13815>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'13815>}, for<'_0_3> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'13815, '14020>], bpftime_runtime::shm::session::rules::{closure#1}<'13822, '13823>>[{built_in impl Sized for Split<'13814, u8, bpftime_runtime::shm::session::rules::{closure}<'13815>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'13815>}, for<'_0_4> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'13815, '14046>]}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure#1}<'13822, '13823>}, impl_Iterator_for_Split<'13814, u8, bpftime_runtime::shm::session::rules::{closure}<'13815>>[{built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'13815>}, for<'_0_4> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'13815, '14060>, {built_in impl Sized for u8}], {impl FnMut<(&'_1 [u8],)> for bpftime_runtime::shm::session::rules::{closure#1}<'_0, '_1>}<'13822, '13823>, {built_in impl Sized for AsyncRule}]], {built_in impl Sized for Take<FilterMap<Split<'13814, u8, bpftime_runtime::shm::session::rules::{closure}<'13815>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'13815>}, for<'_0_2> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'13815, '13860>], bpftime_runtime::shm::session::rules::{closure#1}<'13822, '13823>>[{built_in impl Sized for Split<'13814, u8, bpftime_runtime::shm::session::rules::{closure}<'13815>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'13815>}, for<'_0_3> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'13815, '13886>]}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure#1}<'13822, '13823>}]>[{built_in impl Sized for FilterMap<Split<'13814, u8, bpftime_runtime::shm::session::rules::{closure}<'13815>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'13815>}, for<'_0_3> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'13815, '13860>], bpftime_runtime::shm::session::rules::{closure#1}<'13822, '13823>>[{built_in impl Sized for Split<'13814, u8, bpftime_runtime::shm::session::rules::{closure}<'13815>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'13815>}, for<'_0_4> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'13815, '13886>]}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure#1}<'13822, '13823>}]}]}](move _56) -> bb24 (unwind: bb56);"⟩,
-  ⟨"core::iter::adapters::peekable::peek", [25, 55], "_61 = &two-phase-mut rules; _60 = peek<'29521, Take<FilterMap<Split<'24251, u8, bpftime_runtime::shm::session::rules::{closure}<'24252>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'24252>}, for<'_0_1> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'24252, '24137>], bpftime_runtime::shm::session::rules::{closure#1}<'24259, '24260>>[{built_in impl Sized for Split<'24251, u8, bpftime_runtime::shm::session::rules::{closure}<'24252>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'24252>}, for<'_0_2> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'24252, '24163>]}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure#1}<'24259, '24260>}]>[{built_in impl Sized for FilterMap<Split<'24251, u8, bpftime_runtime::shm::session::rules::{closure}<'24252>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'24252>}, for<'_0_2> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'24252, '24257>], bpftime_runtime::shm::session::rules::{closure#1}<'24259, '24260>>[{built_in impl Sized for Split<'24251, u8, bpftime_runtime::shm::session::rules::{closure}<'24252>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'24252>}, for<'_0_3> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'24252, '24283>]}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure#1}<'24259, '24260>}]}]>[{built_in impl Sized for Take<FilterMap<Split<'24251, u8, bpftime_runtime::shm::session::rules::{closure}<'24252>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'24252>}, for<'_0_2> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'24252, '24617>], bpftime_runtime::shm::session::rules::{closure#1}<'24259, '24260>>[{built_in impl Sized for Split<'24251, u8, bpftime_runtime::shm::session::rules::{closure}<'24252>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'24252>}, for<'_0_3> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'24252, '24643>]}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure#1}<'24259, '24260>}]>[{built_in impl Sized for FilterMap<Split<'24251, u8, bpftime_runtime::shm::session::rules::{closure}<'24252>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'24252>}, for<'_0_3> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'24252, '24737>], bpftime_runtime::shm::session::rules::{closure#1}<'24259, '24260>>[{built_in impl Sized for Split<'24251, u8, bpftime_runtime::shm::session::rules::{closure}<'24252>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'24252>}, for<'_0_4> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'24252, '24763>]}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure#1}<'24259, '24260>}]}]}, impl_Iterator_for_Take<FilterMap<Split<'24251, u8, bpftime_runtime::shm::session::rules::{closure}<'24252>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'24252>}, for<'_0_2> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'24252, '24777>], bpftime_runtime::shm::session::rules::{closure#1}<'24259, '24260>>[{built_in impl Sized for Split<'24251, u8, bpftime_runtime::shm::session::rules::{closure}<'24252>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'24252>}, for<'_0_3> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'24252, '24803>]}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure#1}<'24259, '24260>}]>[{built_in impl Sized for FilterMap<Split<'24251, u8, bpftime_runtime::shm::session::rules::{closure}<'24252>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'24252>}, for<'_0_3> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'24252, '24897>], bpftime_runtime::shm::session::rules::{closure#1}<'24259, '24260>>[{built_in impl Sized for Split<'24251, u8, bpftime_runtime::shm::session::rules::{closure}<'24252>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'24252>}, for<'_0_4> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'24252, '24923>]}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure#1}<'24259, '24260>}]}, impl_Iterator_for_FilterMap<AsyncRule, Split<'24251, u8, bpftime_runtime::shm::session::rules::{closure}<'24252>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'24252>}, for<'_0_3> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'24252, '24937>], bpftime_runtime::shm::session::rules::{closure#1}<'24259, '24260>>[{built_in impl Sized for Split<'24251, u8, bpftime_runtime::shm::session::rules::{closure}<'24252>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'24252>}, for<'_0_4> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'24252, '24963>]}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure#1}<'24259, '24260>}, impl_Iterator_for_Split<'24251, u8, bpftime_runtime::shm::session::rules::{closure}<'24252>>[{built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'24252>}, for<'_0_4> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'24252, '24977>, {built_in impl Sized for u8}], {impl FnMut<(&'_1 [u8],)> for bpftime_runtime::shm::session::rules::{closure#1}<'_0, '_1>}<'24259, '24260>, {built_in impl Sized for AsyncRule}]]](move _61) -> bb25 (unwind: bb55);"⟩,
-  ⟨"core::option::is_none", [26, 55], "_59 = &_60; _58 = is_none<'34934, &'34920 AsyncRule>[{built_in impl Sized for &'34920 AsyncRule}](move _59) -> bb26 (unwind: bb55);"⟩,
-  ⟨"Switch", [27, 28], "if move _58 -> bb27 else -> bb28;"⟩,
-  ⟨"Goto", [53], "_62 = (); _0 = Option::Some { _0: move _62 }; goto bb53;"⟩,
-  ⟨"core::cmp::impls::clamp", [29, 55], "_66 = copy (*cfg).async_tail_call_queue_size; _65 = impl_Ord_for_u32::clamp(move _66, const 16u32, const 512u32) -> bb29 (unwind: bb55);"⟩,
-  ⟨"core::num::ilog2", [30, 55], "_64 = ilog2(move _65) -> bb30 (unwind: bb55);"⟩,
-  ⟨"Assert", [31, 55], "_67 = copy _64 < const 64u32; assert assert(move _67 == true) (overflow) -> bb31 (unwind: bb55);"⟩,
-  ⟨"shm::async_ring::size", [32, 55], "cnt = const 1usize wrap.<< move _64; _71 = &(*seg); _73 = copy cnt; _75 = copy stack; _74 = cast<usize>(move _75); _72 = bpftime_runtime::shm::async_ring::{AsyncRing}::size(move _73, move _74) -> bb32 (unwind: bb55);"⟩,
-  ⟨"shm::segment::allocate", [33, 55], "_70 = allocate<'40327>(move _71, move _72, const 8usize) -> bb33 (unwind: bb55);"⟩,
-  ⟨"core::option::branch", [34, 55], "_69 = impl_Try_for_Option::branch<usize>[{built_in impl Sized for usize}](move _70) -> bb34 (unwind: bb55);"⟩,
-  ⟨"Switch", [35, 50, 54], "_76 = @discriminant(_69); switch move _76 -> 0isize: bb35, 1isize: bb50, otherwise: bb54;"⟩,
-  ⟨"sys::shm::init_queue", [36, 55], "val_79 = copy (_69 as variant ControlFlow::Continue)._0; off = copy val_79; _85 = &two-phase-mut (*seg); _86 = copy off; _87 = copy cnt; _84 = init_queue<'40331, Header, Handler, AsyncRing, AsyncSlot>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}, {built_in impl Sized for AsyncSlot}](move _85, move _86, move _87) -> bb36 (unwind: bb55);"⟩,
-  ⟨"core::option::branch", [37, 55], "_83 = impl_Try_for_Option::branch<(&'40392 mut AsyncRing, &'40393 [AsyncSlot])>[{built_in impl Sized for (&'40392 mut AsyncRing, &'40393 [AsyncSlot])}](move _84) -> bb37 (unwind: bb55);"⟩,
-  ⟨"Switch", [38, 47, 49], "_88 = @discriminant(_83); switch move _88 -> 0isize: bb38, 1isize: bb47, otherwise: bb49;"⟩,
-  ⟨"shm::async_ring::init", [39, 46], "val_91 = move (_83 as variant ControlFlow::Continue)._0; _82 = move val_91; hdr = move _82._0; slots = copy _82._1; _93 = &two-phase-mut (*hdr); _95 = copy cpus; _97 = copy cnt; _96 = cast<u32>(move _97); _98 = copy stack; _94 = (move _95, move _96, move _98); _99 = move rules; _92 = bpftime_runtime::shm::async_ring::{AsyncRing}::init<'108285, Peekable<Take<FilterMap<Split<'71810, u8, bpftime_runtime::shm::session::rules::{closure}<'71811>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71811>}, for<'_0_1> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71811, '71216>], bpftime_runtime::shm::session::rules::{closure#1}<'71818, '71819>>[{built_in impl Sized for Split<'71810, u8, bpftime_runtime::shm::session::rules::{closure}<'71811>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71811>}, for<'_0_2> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71811, '71242>]}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure#1}<'71818, '71819>}]>[{built_in impl Sized for FilterMap<Split<'71810, u8, bpftime_runtime::shm::session::rules::{closure}<'71811>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71811>}, for<'_0_2> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71811, '71336>], bpftime_runtime::shm::session::rules::{closure#1}<'71818, '71819>>[{built_in impl Sized for Split<'71810, u8, bpftime_runtime::shm::session::rules::{closure}<'71811>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71811>}, for<'_0_3> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71811, '71362>]}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure#1}<'71818, '71819>}]}]>[{built_in impl Sized for Take<FilterMap<Split<'71810, u8, bpftime_runtime::shm::session::rules::{closure}<'71811>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71811>}, for<'_0_2> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71811, '71696>], bpftime_runtime::shm::session::rules::{closure#1}<'71818, '71819>>[{built_in impl Sized for Split<'71810, u8, bpftime_runtime::shm::session::rules::{closure}<'71811>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71811>}, for<'_0_3> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71811, '71722>]}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure#1}<'71818, '71819>}]>[{built_in impl Sized for FilterMap<Split<'71810, u8, bpftime_runtime::shm::session::rules::{closure}<'71811>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71811>}, for<'_0_3> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71811, '71816>], bpftime_runtime::shm::session::rules::{closure#1}<'71818, '71819>>[{built_in impl Sized for Split<'71810, u8, bpftime_runtime::shm::session::rules::{closure}<'71811>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71811>}, for<'_0_4> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71811, '71842>]}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure#1}<'71818, '71819>}]}]}, impl_Iterator_for_Take<FilterMap<Split<'71810, u8, bpftime_runtime::shm::session::rules::{closure}<'71811>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71811>}, for<'_0_2> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71811, '71856>], bpftime_runtime::shm::session::rules::{closure#1}<'71818, '71819>>[{built_in impl Sized for Split<'71810, u8, bpftime_runtime::shm::session::rules::{closure}<'71811>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71811>}, for<'_0_3> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71811, '71882>]}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure#1}<'71818, '71819>}]>[{built_in impl Sized for FilterMap<Split<'71810, u8, bpftime_runtime::shm::session::rules::{closure}<'71811>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71811>}, for<'_0_3> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71811, '71976>], bpftime_runtime::shm::session::rules::{closure#1}<'71818, '71819>>[{built_in impl Sized for Split<'71810, u8, bpftime_runtime::shm::session::rules::{closure}<'71811>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71811>}, for<'_0_4> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71811, '72002>]}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure#1}<'71818, '71819>}]}, impl_Iterator_for_FilterMap<AsyncRule, Split<'71810, u8, bpftime_runtime::shm::session::rules::{closure}<'71811>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71811>}, for<'_0_3> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71811, '72016>], bpftime_runtime::shm::session::rules::{closure#1}<'71818, '71819>>[{built_in impl Sized for Split<'71810, u8, bpftime_runtime::shm::session::rules::{closure}<'71811>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71811>}, for<'_0_4> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71811, '72042>]}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure#1}<'71818, '71819>}, impl_Iterator_for_Split<'71810, u8, bpftime_runtime::shm::session::rules::{closure}<'71811>>[{built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71811>}, for<'_0_4> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71811, '72056>, {built_in impl Sized for u8}], {impl FnMut<(&'_1 [u8],)> for bpftime_runtime::shm::session::rules::{closure#1}<'_0, '_1>}<'71818, '71819>, {built_in impl Sized for AsyncRule}]]]>[{built_in impl Sized for Peekable<Take<FilterMap<Split<'71810, u8, bpftime_runtime::shm::session::rules::{closure}<'71811>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71811>}, for<'_0_2> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71811, '74399>], bpftime_runtime::shm::session::rules::{closure#1}<'71818, '71819>>[{built_in impl Sized for Split<'71810, u8, bpftime_runtime::shm::session::rules::{closure}<'71811>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71811>}, for<'_0_3> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71811, '74425>]}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure#1}<'71818, '71819>}]>[{built_in impl Sized for FilterMap<Split<'71810, u8, bpftime_runtime::shm::session::rules::{closure}<'71811>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71811>}, for<'_0_3> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71811, '74519>], bpftime_runtime::shm::session::rules::{closure#1}<'71818, '71819>>[{built_in impl Sized for Split<'71810, u8, bpftime_runtime::shm::session::rules::{closure}<'71811>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71811>}, for<'_0_4> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71811, '74545>]}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure#1}<'71818, '71819>}]}]>[{built_in impl Sized for Take<FilterMap<Split<'71810, u8, bpftime_runtime::shm::session::rules::{closure}<'71811>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71811>}, for<'_0_3> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71811, '74879>], bpftime_runtime::shm::session::rules::{closure#1}<'71818, '71819>>[{built_in impl Sized for Split<'71810, u8, bpftime_runtime::shm::session::rules::{closure}<'71811>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71811>}, for<'_0_4> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71811, '74905>]}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure#1}<'71818, '71819>}]>[{built_in impl Sized for FilterMap<Split<'71810, u8, bpftime_runtime::shm::session::rules::{closure}<'71811>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71811>}, for<'_0_4> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71811, '74999>], bpftime_runtime::shm::session::rules::{closure#1}<'71818, '71819>>[{built_in impl Sized for Split<'71810, u8, bpftime_runtime::shm::session::rules::{closure}<'71811>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71811>}, for<'_0_5> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71811, '75025>]}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure#1}<'71818, '71819>}]}]}, impl_Iterator_for_Take<FilterMap<Split<'71810, u8, bpftime_runtime::shm::session::rules::{closure}<'71811>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71811>}, for<'_0_3> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71811, '75039>], bpftime_runtime::shm::session::rules::{closure#1}<'71818, '71819>>[{built_in impl Sized for Split<'71810, u8, bpftime_runtime::shm::session::rules::{closure}<'71811>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71811>}, for<'_0_4> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71811, '75065>]}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure#1}<'71818, '71819>}]>[{built_in impl Sized for FilterMap<Split<'71810, u8, bpftime_runtime::shm::session::rules::{closure}<'71811>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71811>}, for<'_0_4> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71811, '75159>], bpftime_runtime::shm::session::rules::{closure#1}<'71818, '71819>>[{built_in impl Sized for Split<'71810, u8, bpftime_runtime::shm::session::rules::{closure}<'71811>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71811>}, for<'_0_5> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71811, '75185>]}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure#1}<'71818, '71819>}]}, impl_Iterator_for_FilterMap<AsyncRule, Split<'71810, u8, bpftime_runtime::shm::session::rules::{closure}<'71811>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71811>}, for<'_0_4> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71811, '75199>], bpftime_runtime::shm::session::rules::{closure#1}<'71818, '71819>>[{built_in impl Sized for Split<'71810, u8, bpftime_runtime::shm::session::rules::{closure}<'71811>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71811>}, for<'_0_5> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71811, '75225>]}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure#1}<'71818, '71819>}, impl_Iterator_for_Split<'71810, u8, bpftime_runtime::shm::session::rules::{closure}<'71811>>[{built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71811>}, for<'_0_5> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71811, '75239>, {built_in impl Sized for u8}], {impl FnMut<(&'_1 [u8],)> for bpftime_runtime::shm::session::rules::{closure#1}<'_0, '_1>}<'71818, '71819>, {built_in impl Sized for AsyncRule}]]]}, impl_Iterator_for_Peekable<Take<FilterMap<Split<'71810, u8, bpftime_runtime::shm::session::rules::{closure}<'71811>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71811>}, for<'_0_2> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71811, '75460>], bpftime_runtime::shm::session::rules::{closure#1}<'71818, '71819>>[{built_in impl Sized for Split<'71810, u8, bpftime_runtime::shm::session::rules::{closure}<'71811>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71811>}, for<'_0_3> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71811, '75486>]}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure#1}<'71818, '71819>}]>[{built_in impl Sized for FilterMap<Split<'71810, u8, bpftime_runtime::shm::session::rules::{closure}<'71811>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71811>}, for<'_0_3> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71811, '75580>], bpftime_runtime::shm::session::rules::{closure#1}<'71818, '71819>>[{built_in impl Sized for Split<'71810, u8, bpftime_runtime::shm::session::rules::{closure}<'71811>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71811>}, for<'_0_4> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71811, '75606>]}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure#1}<'71818, '71819>}]}]>[{built_in impl Sized for Take<FilterMap<Split<'71810, u8, bpftime_runtime::shm::session::rules::{closure}<'71811>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71811>}, for<'_0_3> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71811, '75940>], bpftime_runtime::shm::session::rules::{closure#1}<'71818, '71819>>[{built_in impl Sized for Split<'71810, u8, bpftime_runtime::shm::session::rules::{closure}<'71811>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71811>}, for<'_0_4> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71811, '75966>]}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure#1}<'71818, '71819>}]>[{built_in impl Sized for FilterMap<Split<'71810, u8, bpftime_runtime::shm::session::rules::{closure}<'71811>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71811>}, for<'_0_4> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71811, '76060>], bpftime_runtime::shm::session::rules::{closure#1}<'71818, '71819>>[{built_in impl Sized for Split<'71810, u8, bpftime_runtime::shm::session::rules::{closure}<'71811>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71811>}, for<'_0_5> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71811, '76086>]}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure#1}<'71818, '71819>}]}]}, impl_Iterator_for_Take<FilterMap<Split<'71810, u8, bpftime_runtime::shm::session::rules::{closure}<'71811>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71811>}, for<'_0_3> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71811, '76100>], bpftime_runtime::shm::session::rules::{closure#1}<'71818, '71819>>[{built_in impl Sized for Split<'71810, u8, bpftime_runtime::shm::session::rules::{closure}<'71811>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71811>}, for<'_0_4> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71811, '76126>]}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure#1}<'71818, '71819>}]>[{built_in impl Sized for FilterMap<Split<'71810, u8, bpftime_runtime::shm::session::rules::{closure}<'71811>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71811>}, for<'_0_4> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71811, '76220>], bpftime_runtime::shm::session::rules::{closure#1}<'71818, '71819>>[{built_in impl Sized for Split<'71810, u8, bpftime_runtime::shm::session::rules::{closure}<'71811>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71811>}, for<'_0_5> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71811, '76246>]}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure#1}<'71818, '71819>}]}, impl_Iterator_for_FilterMap<AsyncRule, Split<'71810, u8, bpftime_runtime::shm::session::rules::{closure}<'71811>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71811>}, for<'_0_4> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71811, '76260>], bpftime_runtime::shm::session::rules::{closure#1}<'71818, '71819>>[{built_in impl Sized for Split<'71810, u8, bpftime_runtime::shm::session::rules::{closure}<'71811>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71811>}, for<'_0_5> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71811, '76286>]}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure#1}<'71818, '71819>}, impl_Iterator_for_Split<'71810, u8, bpftime_runtime::shm::session::rules::{closure}<'71811>>[{built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71811>}, for<'_0_5> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71811, '76300>, {built_in impl Sized for u8}], {impl FnMut<(&'_1 [u8],)> for bpftime_runtime::shm::session::rules::{closure#1}<'_0, '_1>}<'71818, '71819>, {built_in impl Sized for AsyncRule}]]]](move _93, move _94, move _99) -> bb39 (unwind: bb46);"⟩,
-  ⟨"core::slice::iter", [40, 55], "_103 = &(*slots) with_metadata(read slots.metadata); _102 = iter<'113678, AsyncSlot>[{built_in impl Sized for AsyncSlot}](move _103) -> bb40 (unwind: bb55);"⟩,
-  ⟨"core::slice::iter::all", [41, 55], "_101 = &two-phase-mut _102; _104 = bpftime_runtime::shm::segment::create_async_ring::{closure#3} {  }; _100 = impl_Iterator_for_Iter::all<'113734, '113785, AsyncSlot, bpftime_runtime::shm::segment::create_async_ring::{closure#3}<'113735, '113734>>[{built_in impl Sized for AsyncSlot}, {built_in impl Sized for bpftime_runtime::shm::segment::create_async_ring::{closure#3}<'113735, '113734>}, {built_in impl Sized for Iter<'113734, AsyncSlot>[{built_in impl Sized for AsyncSlot}]}, {impl FnMut<(&'_1 AsyncSlot,)> for bpftime_runtime::shm::segment::create_async_ring::{closure#3}<'_0, '_1>}<'113735, '113734>](move _101, move _104) -> bb41 (unwind: bb55);"⟩,
-  ⟨"Switch", [42, 45], "if move _100 -> bb42 else -> bb45;"⟩,
-  ⟨"sys::shm::deref", [43, 55], "_108 = &(*seg); _107 = impl_Deref_for_Region::deref<'113788, Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}](move _108) -> bb43 (unwind: bb55);"⟩,
-  ⟨"core::sync::atomic::store", [44, 55], "_106 = &(*_107).ring; _109 = copy off; _110 = core::sync::atomic::Ordering::Relaxed {  }; _105 = core::sync::atomic::{Atomic<usize>[{built_in impl Sized for usize}, impl_AtomicPrimitive_for_usize]}::store<'113792>(move _106, move _109, move _110) -> bb44 (unwind: bb55);"⟩,
-  ⟨"Goto", [63], "_111 = (); _0 = Option::Some { _0: move _111 }; goto bb63;"⟩,
-  ⟨"Goto", [52], "_0 = Option::None {  }; goto bb52;"⟩,
-  ⟨"Goto", [64], "goto bb64;"⟩,
-  ⟨"core::option::from_residual", [48, 55], "residual_89 = copy (_83 as variant ControlFlow::Break)._0; _90 = copy residual_89; _0 = impl_FromResidual_Option_for_Option::from_residual<()>[{built_in impl Sized for ()}](move _90) -> bb48 (unwind: bb55);"⟩,
-  ⟨"Goto", [52], "goto bb52;"⟩,
-  ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
-  ⟨"core::option::from_residual", [51, 55], "residual_77 = copy (_69 as variant ControlFlow::Break)._0; _78 = copy residual_77; _0 = impl_FromResidual_Option_for_Option::from_residual<()>[{built_in impl Sized for ()}](move _78) -> bb51 (unwind: bb55);"⟩,
-  ⟨"Goto", [52], "goto bb52;"⟩,
+  ⟨"Switch", [10, 62], "_15 = copy ok; if move _15 -> bb10 else -> bb62;"⟩,
+  ⟨"core::iter::traits::exact_size::ExactSizeIterator::len", [11, 65], "_19 = &(*seg).arena; _18 = core::iter::traits::exact_size::ExactSizeIterator::len<'9082, Range<usize>[{built_in impl Sized for usize}]>[impl_ExactSizeIterator_for_Range_usize](move _19) -> bb11 (unwind: bb65);"⟩,
+  ⟨"sys::shm::word", [12, 65], "_20 = ~(const 7usize); _17 = move _18 & move _20; arena_len = cast<u64>(move _17); _26 = &(*seg); _27 = copy (*seg).arena.start; _25 = bpftime_runtime::sys::shm::{Region<H, S, Q>[TraitClause0, TraitClause1, TraitClause2]}::word<'9173, Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}](move _26, move _27) -> bb12 (unwind: bb65);"⟩,
+  ⟨"core::option::branch", [13, 65], "_24 = impl_Try_for_Option::branch<&'9182 Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]>[{built_in impl Sized for &'9182 Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]}](move _25) -> bb13 (unwind: bb65);"⟩,
+  ⟨"Switch", [14, 58, 61], "_28 = @discriminant(_24); switch move _28 -> 0isize: bb14, 1isize: bb58, otherwise: bb61;"⟩,
+  ⟨"core::sync::atomic::store", [15, 65], "val_31 = copy (_24 as variant ControlFlow::Continue)._0; _23 = copy val_31; _22 = &(*_23); _32 = copy arena_len; _33 = core::sync::atomic::Ordering::Release {  }; _21 = core::sync::atomic::{Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]}::store<'9208>(move _22, move _32, move _33) -> bb15 (unwind: bb65);"⟩,
+  ⟨"sys::shm::deref", [16, 65], "_40 = &(*seg); _39 = impl_Deref_for_Region::deref<'9211, Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}](move _40) -> bb16 (unwind: bb65);"⟩,
+  ⟨"core::sync::atomic::load", [17, 65], "_38 = &(*_39).cpus; _41 = core::sync::atomic::Ordering::Relaxed {  }; _37 = core::sync::atomic::{Atomic<u32>[{built_in impl Sized for u32}, impl_AtomicPrimitive_for_u32]}::load<'9219>(move _38, move _41) -> bb17 (unwind: bb65);"⟩,
+  ⟨"sys::shm::deref", [18, 65], "_45 = &(*seg); _44 = impl_Deref_for_Region::deref<'9222, Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}](move _45) -> bb18 (unwind: bb65);"⟩,
+  ⟨"shm::segment::config", [19, 65], "_43 = &(*_44); _42 = config<'9226>(move _43) -> bb19 (unwind: bb65);"⟩,
+  ⟨"core::array::map", [20, 65], "_36 = (move _37, move _42); cpus = copy _36._0; cfg = copy _36._1; stack = copy (*cfg).async_tail_call_stack_size; _48 = copy (*cfg).async_tail_call_rules; _49 = bpftime_runtime::shm::segment::create_async_ring::{closure#1} {  }; raw = core::array::{[T; N]}::map<i8, bpftime_runtime::shm::segment::create_async_ring::{closure#1}<'9246>, u8, 256usize>[{built_in impl Sized for i8}, {built_in impl Sized for bpftime_runtime::shm::segment::create_async_ring::{closure#1}<'9246>}, {built_in impl Sized for u8}, {impl FnMut<(i8,)> for bpftime_runtime::shm::segment::create_async_ring::{closure#1}<'_0>}<'9246>, {built_in impl Destruct for bpftime_runtime::shm::segment::create_async_ring::{closure#1}<'9246>}, {built_in impl Destruct for u8}, {built_in impl Destruct for i8}](move _48, move _49) -> bb20 (unwind: bb65);"⟩,
+  ⟨"core::slice::split", [21, 65], "_55 = &raw; _54 = unsize_cast<&'9266 [u8], 256usize>(move _55); _56 = bpftime_runtime::shm::segment::create_async_ring::{closure#2} {  }; _53 = core::slice::{[T]}::split<'9302, u8, bpftime_runtime::shm::segment::create_async_ring::{closure#2}<'9281>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::segment::create_async_ring::{closure#2}<'9281>}, for<'_0_1> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::segment::create_async_ring::{closure#2}<'_0>}<'9281, '9286>](move _54, move _56) -> bb21 (unwind: bb65);"⟩,
+  ⟨"core::slice::iter::next", [22, 65], "_52 = &two-phase-mut _53; _51 = impl_Iterator_for_Split::next<'9317, '9340, u8, bpftime_runtime::shm::segment::create_async_ring::{closure#2}<'9318>>[{built_in impl Sized for bpftime_runtime::shm::segment::create_async_ring::{closure#2}<'9318>}, for<'_0_1> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::segment::create_async_ring::{closure#2}<'_0>}<'9318, '9323>, {built_in impl Sized for u8}](move _52) -> bb22 (unwind: bb65);"⟩,
+  ⟨"core::option::unwrap_or_default", [23, 65], "spec = core::option::{Option<T>[TraitClause0]}::unwrap_or_default<&'9352 [u8]>[{built_in impl Sized for &'9352 [u8]}, impl_Default_for_ref<'9352, u8>[{built_in impl Sized for u8}]](move _51) -> bb23 (unwind: bb65);"⟩,
+  ⟨"shm::session::rules", [24, 65], "_59 = &(*spec) with_metadata(read spec.metadata); _58 = rules<'9372>(move _59) -> bb24 (unwind: bb65);"⟩,
+  ⟨"core::iter::traits::iterator::Iterator::peekable", [25, 57], "rules = peekable<Take<FilterMap<Split<'13820, u8, bpftime_runtime::shm::session::rules::{closure}<'13821>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'13821>}, for<'_0_1> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'13821, '13866>], bpftime_runtime::shm::session::rules::{closure#1}<'13828, '13829>>[{built_in impl Sized for Split<'13820, u8, bpftime_runtime::shm::session::rules::{closure}<'13821>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'13821>}, for<'_0_2> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'13821, '13892>]}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure#1}<'13828, '13829>}]>[{built_in impl Sized for FilterMap<Split<'13820, u8, bpftime_runtime::shm::session::rules::{closure}<'13821>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'13821>}, for<'_0_2> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'13821, '13866>], bpftime_runtime::shm::session::rules::{closure#1}<'13828, '13829>>[{built_in impl Sized for Split<'13820, u8, bpftime_runtime::shm::session::rules::{closure}<'13821>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'13821>}, for<'_0_3> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'13821, '13892>]}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure#1}<'13828, '13829>}]}]>[impl_Iterator_for_Take<FilterMap<Split<'13820, u8, bpftime_runtime::shm::session::rules::{closure}<'13821>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'13821>}, for<'_0_2> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'13821, '13866>], bpftime_runtime::shm::session::rules::{closure#1}<'13828, '13829>>[{built_in impl Sized for Split<'13820, u8, bpftime_runtime::shm::session::rules::{closure}<'13821>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'13821>}, for<'_0_3> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'13821, '13892>]}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure#1}<'13828, '13829>}]>[{built_in impl Sized for FilterMap<Split<'13820, u8, bpftime_runtime::shm::session::rules::{closure}<'13821>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'13821>}, for<'_0_3> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'13821, '13866>], bpftime_runtime::shm::session::rules::{closure#1}<'13828, '13829>>[{built_in impl Sized for Split<'13820, u8, bpftime_runtime::shm::session::rules::{closure}<'13821>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'13821>}, for<'_0_4> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'13821, '13892>]}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure#1}<'13828, '13829>}]}, impl_Iterator_for_FilterMap<AsyncRule, Split<'13820, u8, bpftime_runtime::shm::session::rules::{closure}<'13821>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'13821>}, for<'_0_3> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'13821, '14026>], bpftime_runtime::shm::session::rules::{closure#1}<'13828, '13829>>[{built_in impl Sized for Split<'13820, u8, bpftime_runtime::shm::session::rules::{closure}<'13821>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'13821>}, for<'_0_4> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'13821, '14052>]}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure#1}<'13828, '13829>}, impl_Iterator_for_Split<'13820, u8, bpftime_runtime::shm::session::rules::{closure}<'13821>>[{built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'13821>}, for<'_0_4> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'13821, '14066>, {built_in impl Sized for u8}], {impl FnMut<(&'_1 [u8],)> for bpftime_runtime::shm::session::rules::{closure#1}<'_0, '_1>}<'13828, '13829>, {built_in impl Sized for AsyncRule}]], {built_in impl Sized for Take<FilterMap<Split<'13820, u8, bpftime_runtime::shm::session::rules::{closure}<'13821>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'13821>}, for<'_0_2> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'13821, '13866>], bpftime_runtime::shm::session::rules::{closure#1}<'13828, '13829>>[{built_in impl Sized for Split<'13820, u8, bpftime_runtime::shm::session::rules::{closure}<'13821>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'13821>}, for<'_0_3> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'13821, '13892>]}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure#1}<'13828, '13829>}]>[{built_in impl Sized for FilterMap<Split<'13820, u8, bpftime_runtime::shm::session::rules::{closure}<'13821>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'13821>}, for<'_0_3> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'13821, '13866>], bpftime_runtime::shm::session::rules::{closure#1}<'13828, '13829>>[{built_in impl Sized for Split<'13820, u8, bpftime_runtime::shm::session::rules::{closure}<'13821>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'13821>}, for<'_0_4> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'13821, '13892>]}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure#1}<'13828, '13829>}]}]}](move _58) -> bb25 (unwind: bb57);"⟩,
+  ⟨"core::iter::adapters::peekable::peek", [26, 56], "_63 = &two-phase-mut rules; _62 = peek<'29527, Take<FilterMap<Split<'24257, u8, bpftime_runtime::shm::session::rules::{closure}<'24258>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'24258>}, for<'_0_1> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'24258, '24143>], bpftime_runtime::shm::session::rules::{closure#1}<'24265, '24266>>[{built_in impl Sized for Split<'24257, u8, bpftime_runtime::shm::session::rules::{closure}<'24258>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'24258>}, for<'_0_2> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'24258, '24169>]}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure#1}<'24265, '24266>}]>[{built_in impl Sized for FilterMap<Split<'24257, u8, bpftime_runtime::shm::session::rules::{closure}<'24258>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'24258>}, for<'_0_2> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'24258, '24263>], bpftime_runtime::shm::session::rules::{closure#1}<'24265, '24266>>[{built_in impl Sized for Split<'24257, u8, bpftime_runtime::shm::session::rules::{closure}<'24258>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'24258>}, for<'_0_3> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'24258, '24289>]}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure#1}<'24265, '24266>}]}]>[{built_in impl Sized for Take<FilterMap<Split<'24257, u8, bpftime_runtime::shm::session::rules::{closure}<'24258>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'24258>}, for<'_0_2> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'24258, '24623>], bpftime_runtime::shm::session::rules::{closure#1}<'24265, '24266>>[{built_in impl Sized for Split<'24257, u8, bpftime_runtime::shm::session::rules::{closure}<'24258>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'24258>}, for<'_0_3> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'24258, '24649>]}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure#1}<'24265, '24266>}]>[{built_in impl Sized for FilterMap<Split<'24257, u8, bpftime_runtime::shm::session::rules::{closure}<'24258>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'24258>}, for<'_0_3> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'24258, '24743>], bpftime_runtime::shm::session::rules::{closure#1}<'24265, '24266>>[{built_in impl Sized for Split<'24257, u8, bpftime_runtime::shm::session::rules::{closure}<'24258>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'24258>}, for<'_0_4> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'24258, '24769>]}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure#1}<'24265, '24266>}]}]}, impl_Iterator_for_Take<FilterMap<Split<'24257, u8, bpftime_runtime::shm::session::rules::{closure}<'24258>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'24258>}, for<'_0_2> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'24258, '24783>], bpftime_runtime::shm::session::rules::{closure#1}<'24265, '24266>>[{built_in impl Sized for Split<'24257, u8, bpftime_runtime::shm::session::rules::{closure}<'24258>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'24258>}, for<'_0_3> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'24258, '24809>]}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure#1}<'24265, '24266>}]>[{built_in impl Sized for FilterMap<Split<'24257, u8, bpftime_runtime::shm::session::rules::{closure}<'24258>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'24258>}, for<'_0_3> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'24258, '24903>], bpftime_runtime::shm::session::rules::{closure#1}<'24265, '24266>>[{built_in impl Sized for Split<'24257, u8, bpftime_runtime::shm::session::rules::{closure}<'24258>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'24258>}, for<'_0_4> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'24258, '24929>]}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure#1}<'24265, '24266>}]}, impl_Iterator_for_FilterMap<AsyncRule, Split<'24257, u8, bpftime_runtime::shm::session::rules::{closure}<'24258>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'24258>}, for<'_0_3> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'24258, '24943>], bpftime_runtime::shm::session::rules::{closure#1}<'24265, '24266>>[{built_in impl Sized for Split<'24257, u8, bpftime_runtime::shm::session::rules::{closure}<'24258>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'24258>}, for<'_0_4> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'24258, '24969>]}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure#1}<'24265, '24266>}, impl_Iterator_for_Split<'24257, u8, bpftime_runtime::shm::session::rules::{closure}<'24258>>[{built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'24258>}, for<'_0_4> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'24258, '24983>, {built_in impl Sized for u8}], {impl FnMut<(&'_1 [u8],)> for bpftime_runtime::shm::session::rules::{closure#1}<'_0, '_1>}<'24265, '24266>, {built_in impl Sized for AsyncRule}]]](move _63) -> bb26 (unwind: bb56);"⟩,
+  ⟨"core::option::is_none", [27, 56], "_61 = &_62; _60 = is_none<'34940, &'34926 AsyncRule>[{built_in impl Sized for &'34926 AsyncRule}](move _61) -> bb27 (unwind: bb56);"⟩,
+  ⟨"Switch", [28, 29], "if move _60 -> bb28 else -> bb29;"⟩,
+  ⟨"Goto", [54], "_64 = (); _0 = Option::Some { _0: move _64 }; goto bb54;"⟩,
+  ⟨"core::cmp::impls::clamp", [30, 56], "_68 = copy (*cfg).async_tail_call_queue_size; _67 = impl_Ord_for_u32::clamp(move _68, const 16u32, const 512u32) -> bb30 (unwind: bb56);"⟩,
+  ⟨"core::num::ilog2", [31, 56], "_66 = ilog2(move _67) -> bb31 (unwind: bb56);"⟩,
+  ⟨"Assert", [32, 56], "_69 = copy _66 < const 64u32; assert assert(move _69 == true) (overflow) -> bb32 (unwind: bb56);"⟩,
+  ⟨"shm::async_ring::size", [33, 56], "cnt = const 1usize wrap.<< move _66; _73 = &(*seg); _75 = copy cnt; _77 = copy stack; _76 = cast<usize>(move _77); _74 = bpftime_runtime::shm::async_ring::{AsyncRing}::size(move _75, move _76) -> bb33 (unwind: bb56);"⟩,
+  ⟨"shm::segment::allocate", [34, 56], "_72 = allocate<'40333>(move _73, move _74, const 8usize) -> bb34 (unwind: bb56);"⟩,
+  ⟨"core::option::branch", [35, 56], "_71 = impl_Try_for_Option::branch<usize>[{built_in impl Sized for usize}](move _72) -> bb35 (unwind: bb56);"⟩,
+  ⟨"Switch", [36, 51, 55], "_78 = @discriminant(_71); switch move _78 -> 0isize: bb36, 1isize: bb51, otherwise: bb55;"⟩,
+  ⟨"sys::shm::init_queue", [37, 56], "val_81 = copy (_71 as variant ControlFlow::Continue)._0; off = copy val_81; _87 = &two-phase-mut (*seg); _88 = copy off; _89 = copy cnt; _86 = init_queue<'40337, Header, Handler, AsyncRing, AsyncSlot>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}, {built_in impl Sized for AsyncSlot}](move _87, move _88, move _89) -> bb37 (unwind: bb56);"⟩,
+  ⟨"core::option::branch", [38, 56], "_85 = impl_Try_for_Option::branch<(&'40398 mut AsyncRing, &'40399 [AsyncSlot])>[{built_in impl Sized for (&'40398 mut AsyncRing, &'40399 [AsyncSlot])}](move _86) -> bb38 (unwind: bb56);"⟩,
+  ⟨"Switch", [39, 48, 50], "_90 = @discriminant(_85); switch move _90 -> 0isize: bb39, 1isize: bb48, otherwise: bb50;"⟩,
+  ⟨"shm::async_ring::init", [40, 47], "val_93 = move (_85 as variant ControlFlow::Continue)._0; _84 = move val_93; hdr = move _84._0; slots = copy _84._1; _95 = &two-phase-mut (*hdr); _97 = copy cpus; _99 = copy cnt; _98 = cast<u32>(move _99); _100 = copy stack; _96 = (move _97, move _98, move _100); _101 = move rules; _94 = bpftime_runtime::shm::async_ring::{AsyncRing}::init<'108291, Peekable<Take<FilterMap<Split<'71816, u8, bpftime_runtime::shm::session::rules::{closure}<'71817>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71817>}, for<'_0_1> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71817, '71222>], bpftime_runtime::shm::session::rules::{closure#1}<'71824, '71825>>[{built_in impl Sized for Split<'71816, u8, bpftime_runtime::shm::session::rules::{closure}<'71817>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71817>}, for<'_0_2> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71817, '71248>]}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure#1}<'71824, '71825>}]>[{built_in impl Sized for FilterMap<Split<'71816, u8, bpftime_runtime::shm::session::rules::{closure}<'71817>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71817>}, for<'_0_2> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71817, '71342>], bpftime_runtime::shm::session::rules::{closure#1}<'71824, '71825>>[{built_in impl Sized for Split<'71816, u8, bpftime_runtime::shm::session::rules::{closure}<'71817>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71817>}, for<'_0_3> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71817, '71368>]}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure#1}<'71824, '71825>}]}]>[{built_in impl Sized for Take<FilterMap<Split<'71816, u8, bpftime_runtime::shm::session::rules::{closure}<'71817>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71817>}, for<'_0_2> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71817, '71702>], bpftime_runtime::shm::session::rules::{closure#1}<'71824, '71825>>[{built_in impl Sized for Split<'71816, u8, bpftime_runtime::shm::session::rules::{closure}<'71817>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71817>}, for<'_0_3> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71817, '71728>]}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure#1}<'71824, '71825>}]>[{built_in impl Sized for FilterMap<Split<'71816, u8, bpftime_runtime::shm::session::rules::{closure}<'71817>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71817>}, for<'_0_3> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71817, '71822>], bpftime_runtime::shm::session::rules::{closure#1}<'71824, '71825>>[{built_in impl Sized for Split<'71816, u8, bpftime_runtime::shm::session::rules::{closure}<'71817>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71817>}, for<'_0_4> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71817, '71848>]}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure#1}<'71824, '71825>}]}]}, impl_Iterator_for_Take<FilterMap<Split<'71816, u8, bpftime_runtime::shm::session::rules::{closure}<'71817>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71817>}, for<'_0_2> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71817, '71862>], bpftime_runtime::shm::session::rules::{closure#1}<'71824, '71825>>[{built_in impl Sized for Split<'71816, u8, bpftime_runtime::shm::session::rules::{closure}<'71817>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71817>}, for<'_0_3> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71817, '71888>]}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure#1}<'71824, '71825>}]>[{built_in impl Sized for FilterMap<Split<'71816, u8, bpftime_runtime::shm::session::rules::{closure}<'71817>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71817>}, for<'_0_3> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71817, '71982>], bpftime_runtime::shm::session::rules::{closure#1}<'71824, '71825>>[{built_in impl Sized for Split<'71816, u8, bpftime_runtime::shm::session::rules::{closure}<'71817>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71817>}, for<'_0_4> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71817, '72008>]}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure#1}<'71824, '71825>}]}, impl_Iterator_for_FilterMap<AsyncRule, Split<'71816, u8, bpftime_runtime::shm::session::rules::{closure}<'71817>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71817>}, for<'_0_3> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71817, '72022>], bpftime_runtime::shm::session::rules::{closure#1}<'71824, '71825>>[{built_in impl Sized for Split<'71816, u8, bpftime_runtime::shm::session::rules::{closure}<'71817>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71817>}, for<'_0_4> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71817, '72048>]}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure#1}<'71824, '71825>}, impl_Iterator_for_Split<'71816, u8, bpftime_runtime::shm::session::rules::{closure}<'71817>>[{built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71817>}, for<'_0_4> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71817, '72062>, {built_in impl Sized for u8}], {impl FnMut<(&'_1 [u8],)> for bpftime_runtime::shm::session::rules::{closure#1}<'_0, '_1>}<'71824, '71825>, {built_in impl Sized for AsyncRule}]]]>[{built_in impl Sized for Peekable<Take<FilterMap<Split<'71816, u8, bpftime_runtime::shm::session::rules::{closure}<'71817>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71817>}, for<'_0_2> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71817, '74405>], bpftime_runtime::shm::session::rules::{closure#1}<'71824, '71825>>[{built_in impl Sized for Split<'71816, u8, bpftime_runtime::shm::session::rules::{closure}<'71817>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71817>}, for<'_0_3> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71817, '74431>]}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure#1}<'71824, '71825>}]>[{built_in impl Sized for FilterMap<Split<'71816, u8, bpftime_runtime::shm::session::rules::{closure}<'71817>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71817>}, for<'_0_3> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71817, '74525>], bpftime_runtime::shm::session::rules::{closure#1}<'71824, '71825>>[{built_in impl Sized for Split<'71816, u8, bpftime_runtime::shm::session::rules::{closure}<'71817>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71817>}, for<'_0_4> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71817, '74551>]}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure#1}<'71824, '71825>}]}]>[{built_in impl Sized for Take<FilterMap<Split<'71816, u8, bpftime_runtime::shm::session::rules::{closure}<'71817>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71817>}, for<'_0_3> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71817, '74885>], bpftime_runtime::shm::session::rules::{closure#1}<'71824, '71825>>[{built_in impl Sized for Split<'71816, u8, bpftime_runtime::shm::session::rules::{closure}<'71817>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71817>}, for<'_0_4> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71817, '74911>]}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure#1}<'71824, '71825>}]>[{built_in impl Sized for FilterMap<Split<'71816, u8, bpftime_runtime::shm::session::rules::{closure}<'71817>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71817>}, for<'_0_4> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71817, '75005>], bpftime_runtime::shm::session::rules::{closure#1}<'71824, '71825>>[{built_in impl Sized for Split<'71816, u8, bpftime_runtime::shm::session::rules::{closure}<'71817>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71817>}, for<'_0_5> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71817, '75031>]}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure#1}<'71824, '71825>}]}]}, impl_Iterator_for_Take<FilterMap<Split<'71816, u8, bpftime_runtime::shm::session::rules::{closure}<'71817>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71817>}, for<'_0_3> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71817, '75045>], bpftime_runtime::shm::session::rules::{closure#1}<'71824, '71825>>[{built_in impl Sized for Split<'71816, u8, bpftime_runtime::shm::session::rules::{closure}<'71817>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71817>}, for<'_0_4> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71817, '75071>]}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure#1}<'71824, '71825>}]>[{built_in impl Sized for FilterMap<Split<'71816, u8, bpftime_runtime::shm::session::rules::{closure}<'71817>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71817>}, for<'_0_4> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71817, '75165>], bpftime_runtime::shm::session::rules::{closure#1}<'71824, '71825>>[{built_in impl Sized for Split<'71816, u8, bpftime_runtime::shm::session::rules::{closure}<'71817>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71817>}, for<'_0_5> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71817, '75191>]}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure#1}<'71824, '71825>}]}, impl_Iterator_for_FilterMap<AsyncRule, Split<'71816, u8, bpftime_runtime::shm::session::rules::{closure}<'71817>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71817>}, for<'_0_4> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71817, '75205>], bpftime_runtime::shm::session::rules::{closure#1}<'71824, '71825>>[{built_in impl Sized for Split<'71816, u8, bpftime_runtime::shm::session::rules::{closure}<'71817>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71817>}, for<'_0_5> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71817, '75231>]}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure#1}<'71824, '71825>}, impl_Iterator_for_Split<'71816, u8, bpftime_runtime::shm::session::rules::{closure}<'71817>>[{built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71817>}, for<'_0_5> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71817, '75245>, {built_in impl Sized for u8}], {impl FnMut<(&'_1 [u8],)> for bpftime_runtime::shm::session::rules::{closure#1}<'_0, '_1>}<'71824, '71825>, {built_in impl Sized for AsyncRule}]]]}, impl_Iterator_for_Peekable<Take<FilterMap<Split<'71816, u8, bpftime_runtime::shm::session::rules::{closure}<'71817>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71817>}, for<'_0_2> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71817, '75466>], bpftime_runtime::shm::session::rules::{closure#1}<'71824, '71825>>[{built_in impl Sized for Split<'71816, u8, bpftime_runtime::shm::session::rules::{closure}<'71817>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71817>}, for<'_0_3> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71817, '75492>]}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure#1}<'71824, '71825>}]>[{built_in impl Sized for FilterMap<Split<'71816, u8, bpftime_runtime::shm::session::rules::{closure}<'71817>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71817>}, for<'_0_3> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71817, '75586>], bpftime_runtime::shm::session::rules::{closure#1}<'71824, '71825>>[{built_in impl Sized for Split<'71816, u8, bpftime_runtime::shm::session::rules::{closure}<'71817>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71817>}, for<'_0_4> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71817, '75612>]}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure#1}<'71824, '71825>}]}]>[{built_in impl Sized for Take<FilterMap<Split<'71816, u8, bpftime_runtime::shm::session::rules::{closure}<'71817>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71817>}, for<'_0_3> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71817, '75946>], bpftime_runtime::shm::session::rules::{closure#1}<'71824, '71825>>[{built_in impl Sized for Split<'71816, u8, bpftime_runtime::shm::session::rules::{closure}<'71817>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71817>}, for<'_0_4> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71817, '75972>]}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure#1}<'71824, '71825>}]>[{built_in impl Sized for FilterMap<Split<'71816, u8, bpftime_runtime::shm::session::rules::{closure}<'71817>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71817>}, for<'_0_4> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71817, '76066>], bpftime_runtime::shm::session::rules::{closure#1}<'71824, '71825>>[{built_in impl Sized for Split<'71816, u8, bpftime_runtime::shm::session::rules::{closure}<'71817>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71817>}, for<'_0_5> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71817, '76092>]}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure#1}<'71824, '71825>}]}]}, impl_Iterator_for_Take<FilterMap<Split<'71816, u8, bpftime_runtime::shm::session::rules::{closure}<'71817>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71817>}, for<'_0_3> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71817, '76106>], bpftime_runtime::shm::session::rules::{closure#1}<'71824, '71825>>[{built_in impl Sized for Split<'71816, u8, bpftime_runtime::shm::session::rules::{closure}<'71817>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71817>}, for<'_0_4> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71817, '76132>]}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure#1}<'71824, '71825>}]>[{built_in impl Sized for FilterMap<Split<'71816, u8, bpftime_runtime::shm::session::rules::{closure}<'71817>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71817>}, for<'_0_4> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71817, '76226>], bpftime_runtime::shm::session::rules::{closure#1}<'71824, '71825>>[{built_in impl Sized for Split<'71816, u8, bpftime_runtime::shm::session::rules::{closure}<'71817>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71817>}, for<'_0_5> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71817, '76252>]}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure#1}<'71824, '71825>}]}, impl_Iterator_for_FilterMap<AsyncRule, Split<'71816, u8, bpftime_runtime::shm::session::rules::{closure}<'71817>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71817>}, for<'_0_4> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71817, '76266>], bpftime_runtime::shm::session::rules::{closure#1}<'71824, '71825>>[{built_in impl Sized for Split<'71816, u8, bpftime_runtime::shm::session::rules::{closure}<'71817>>[{built_in impl Sized for u8}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71817>}, for<'_0_5> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71817, '76292>]}, {built_in impl Sized for bpftime_runtime::shm::session::rules::{closure#1}<'71824, '71825>}, impl_Iterator_for_Split<'71816, u8, bpftime_runtime::shm::session::rules::{closure}<'71817>>[{built_in impl Sized for bpftime_runtime::shm::session::rules::{closure}<'71817>}, for<'_0_5> {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::session::rules::{closure}<'_0>}<'71817, '76306>, {built_in impl Sized for u8}], {impl FnMut<(&'_1 [u8],)> for bpftime_runtime::shm::session::rules::{closure#1}<'_0, '_1>}<'71824, '71825>, {built_in impl Sized for AsyncRule}]]]](move _95, move _96, move _101) -> bb40 (unwind: bb47);"⟩,
+  ⟨"core::slice::iter", [41, 56], "_105 = &(*slots) with_metadata(read slots.metadata); _104 = iter<'113684, AsyncSlot>[{built_in impl Sized for AsyncSlot}](move _105) -> bb41 (unwind: bb56);"⟩,
+  ⟨"core::slice::iter::all", [42, 56], "_103 = &two-phase-mut _104; _106 = bpftime_runtime::shm::segment::create_async_ring::{closure#3} {  }; _102 = impl_Iterator_for_Iter::all<'113740, '113791, AsyncSlot, bpftime_runtime::shm::segment::create_async_ring::{closure#3}<'113741, '113740>>[{built_in impl Sized for AsyncSlot}, {built_in impl Sized for bpftime_runtime::shm::segment::create_async_ring::{closure#3}<'113741, '113740>}, {built_in impl Sized for Iter<'113740, AsyncSlot>[{built_in impl Sized for AsyncSlot}]}, {impl FnMut<(&'_1 AsyncSlot,)> for bpftime_runtime::shm::segment::create_async_ring::{closure#3}<'_0, '_1>}<'113741, '113740>](move _103, move _106) -> bb42 (unwind: bb56);"⟩,
+  ⟨"Switch", [43, 46], "if move _102 -> bb43 else -> bb46;"⟩,
+  ⟨"sys::shm::deref", [44, 56], "_110 = &(*seg); _109 = impl_Deref_for_Region::deref<'113794, Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}](move _110) -> bb44 (unwind: bb56);"⟩,
+  ⟨"core::sync::atomic::store", [45, 56], "_108 = &(*_109).ring; _111 = copy off; _112 = core::sync::atomic::Ordering::Relaxed {  }; _107 = core::sync::atomic::{Atomic<usize>[{built_in impl Sized for usize}, impl_AtomicPrimitive_for_usize]}::store<'113798>(move _108, move _111, move _112) -> bb45 (unwind: bb56);"⟩,
+  ⟨"Goto", [64], "_113 = (); _0 = Option::Some { _0: move _113 }; goto bb64;"⟩,
+  ⟨"Goto", [53], "_0 = Option::None {  }; goto bb53;"⟩,
+  ⟨"Goto", [65], "goto bb65;"⟩,
+  ⟨"core::option::from_residual", [49, 56], "residual_91 = copy (_85 as variant ControlFlow::Break)._0; _92 = copy residual_91; _0 = impl_FromResidual_Option_for_Option::from_residual<()>[{built_in impl Sized for ()}](move _92) -> bb49 (unwind: bb56);"⟩,
   ⟨"Goto", [53], "goto bb53;"⟩,
-  ⟨"Goto", [59], "goto bb59;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
-  ⟨"Goto", [64], "goto bb64;"⟩,
-  ⟨"Goto", [64], "goto bb64;"⟩,
-  ⟨"core::option::from_residual", [58, 64], "residual_29 = copy (_24 as variant ControlFlow::Break)._0; _30 = copy residual_29; _0 = impl_FromResidual_Option_for_Option::from_residual<()>[{built_in impl Sized for ()}](move _30) -> bb58 (unwind: bb64);"⟩,
-  ⟨"Goto", [59], "goto bb59;"⟩,
-  ⟨"Goto", [62], "goto bb62;"⟩,
+  ⟨"core::option::from_residual", [52, 56], "residual_79 = copy (_71 as variant ControlFlow::Break)._0; _80 = copy residual_79; _0 = impl_FromResidual_Option_for_Option::from_residual<()>[{built_in impl Sized for ()}](move _80) -> bb52 (unwind: bb56);"⟩,
+  ⟨"Goto", [53], "goto bb53;"⟩,
+  ⟨"Goto", [54], "goto bb54;"⟩,
+  ⟨"Goto", [60], "goto bb60;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
-  ⟨"Goto", [62], "_0 = Option::None {  }; goto bb62;"⟩,
+  ⟨"Goto", [65], "goto bb65;"⟩,
+  ⟨"Goto", [65], "goto bb65;"⟩,
+  ⟨"core::option::from_residual", [59, 65], "residual_29 = copy (_24 as variant ControlFlow::Break)._0; _30 = copy residual_29; _0 = impl_FromResidual_Option_for_Option::from_residual<()>[{built_in impl Sized for ()}](move _30) -> bb59 (unwind: bb65);"⟩,
+  ⟨"Goto", [60], "goto bb60;"⟩,
   ⟨"Goto", [63], "goto bb63;"⟩,
+  ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
+  ⟨"Goto", [63], "_0 = Option::None {  }; goto bb63;"⟩,
+  ⟨"Goto", [64], "goto bb64;"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
@@ -10200,7 +10138,7 @@ def «shm_segment_open_mapped» : Body := ⟨[
   ⟨"Drop", [12, 25], "region = move _22._0; created = copy _22._1; conditional_drop[{impl Destruct for (A, B)}::drop_glue<'104, Mapping, bool>[{built_in impl Sized for Mapping}]] _22 -> bb12 (unwind: bb25);"⟩,
   ⟨"Drop", [13, 26], "conditional_drop[impl_Destruct_for_ControlFlow::drop_glue<'106, Result<!, i32>[{built_in impl Sized for !}, {built_in impl Sized for i32}], (Mapping, bool)>[{built_in impl Sized for Result<!, i32>[{built_in impl Sized for !}, {built_in impl Sized for i32}]}, {built_in impl Sized for (Mapping, bool)}]] _23 -> bb13 (unwind: bb26);"⟩,
   ⟨"sys::os::getpagesize", [14, 26], "_38 = copy region.len; _40 = getpagesize() -> bb14 (unwind: bb26);"⟩,
-  ⟨"shm::segment::open_mapped::call_once", [15, 21], "_39 = cast<usize>(move _40); _37 = (move _38, move _39); len = copy _37._0; page = copy _37._1; _42 = &created; _43 = &cfg; _44 = &len; _45 = &page; build = bpftime_runtime::shm::segment::open_mapped::{closure} { _0: move region, _1: move _42, _2: move _43, _3: move _44, _4: move _45 }; // Header is zero-valid on creation; openers validate magic before trusting layout. _46 = &(*path) with_metadata(read path.metadata); _47 = copy created; _49 = move build; _50 = (); _48 = {impl FnOnce<()> for bpftime_runtime::shm::segment::open_mapped::{closure}<'_0, '_1, '_2, '_3, '_4>}::call_once<'130, '131, '132, '133, '134>(move _49, move _50) -> bb15 (unwind: bb21);"⟩,
+  ⟨"shm::segment::open_mapped::call_once", [15, 21], "_39 = cast<usize>(move _40); _37 = (move _38, move _39); len = copy _37._0; page = copy _37._1; _42 = &created; _43 = &cfg; _44 = &len; _45 = &page; build = bpftime_runtime::shm::segment::open_mapped::{closure} { _0: move region, _1: move _42, _2: move _43, _3: move _44, _4: move _45 }; // Header is zero-valid on creation; openers validate magic before trusting layout. // Exclusive creator initializes `config` before release-publishing `magic`. _46 = &(*path) with_metadata(read path.metadata); _47 = copy created; _49 = move build; _50 = (); _48 = {impl FnOnce<()> for bpftime_runtime::shm::segment::open_mapped::{closure}<'_0, '_1, '_2, '_3, '_4>}::call_once<'130, '131, '132, '133, '134>(move _49, move _50) -> bb15 (unwind: bb21);"⟩,
   ⟨"sys::shm::or_unlink", [16, 19], "_0 = or_unlink<'174, Region<Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}]>[{built_in impl Sized for Region<Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}]}](move _46, move _47, move _48) -> bb16 (unwind: bb19);"⟩,
   ⟨"Drop", [17, 26], "conditional_drop[{impl Destruct for bpftime_runtime::shm::segment::open_mapped::{closure}<'_0, '_1, '_2, '_3, '_4>}::drop_glue<'202, '203, '204, '205, '206, '207>] build -> bb17 (unwind: bb26);"⟩,
   ⟨"Drop", [18, 43], "conditional_drop[impl_Destruct_for_Mapping::drop_glue<'208>] region -> bb18 (unwind: bb43);"⟩,
@@ -10231,7 +10169,7 @@ def «shm_segment_open_mapped» : Body := ⟨[
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/segment.rs:207
+-- runtime/src/shm/segment.rs:212
 def «shm_segment_layout» : Body := ⟨[
   ⟨"core::mem::size_of", [1, 13], "_2 = size_of<Header>[{built_in impl Sized for Header}]() -> bb1 (unwind: bb13);"⟩,
   ⟨"core::mem::size_of", [2, 13], "_4 = copy count; _6 = size_of<Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]>[{built_in impl Sized for Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]}]() -> bb2 (unwind: bb13);"⟩,
@@ -10248,7 +10186,7 @@ def «shm_segment_layout» : Body := ⟨[
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/segment.rs:225
+-- runtime/src/shm/segment.rs:232
 def «shm_segment_deallocate» : Body := ⟨[
   ⟨"shm::segment::mapped", [1, 50], "_3 = mapped() -> bb1 (unwind: bb50);"⟩,
   ⟨"Switch", [2, 48], "_4 = @discriminant(_3); switch move _4 -> 1isize: bb2, otherwise: bb48;"⟩,
@@ -11945,7 +11883,7 @@ def «sys_shm_open» : Body := ⟨[
   ⟨"UnwindTerminate", [], "unwind_terminate(in_cleanup);"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/sys/shm.rs:245
+-- runtime/src/sys/shm.rs:242
 def «sys_shm_map» : Body := ⟨[
   ⟨"Switch", [1, 3], "fd = copy file._0; _6 = copy fd; _5 = move _6 < const 0i32; if move _5 -> bb1 else -> bb3;"⟩,
   ⟨"Assert", [2, 45], "_8 = read EBADF == const -2147483648i32; assert assert(move _8 == false) (overflow_neg) -> bb2 (unwind: bb45);"⟩,
@@ -11996,7 +11934,7 @@ def «sys_shm_map» : Body := ⟨[
   ⟨"UnwindResume", [], "unwind_continue;"⟩,
   ⟨"UnwindTerminate", [], "unwind_terminate(in_cleanup);"⟩], by decide +kernel⟩
 
--- runtime/src/sys/shm.rs:268
+-- runtime/src/sys/shm.rs:265
 def «sys_shm_open_flags» : Body := ⟨[
   ⟨"Switch", [1, 2], "_3 = copy create; if move _3 -> bb1 else -> bb2;"⟩,
   ⟨"Goto", [5], "_4 = read O_CREAT | read O_EXCL; _0 = move _4 | read O_RDWR; goto bb5;"⟩,
@@ -12006,7 +11944,7 @@ def «sys_shm_open_flags» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/sys/shm.rs:274
+-- runtime/src/sys/shm.rs:271
 def «sys_shm_segment» : Body := ⟨[
   ⟨"sys::shm::open_flags", [1, 10], "_7 = copy create; _8 = copy ro; _6 = open_flags(move _7, move _8) -> bb1 (unwind: bb10);"⟩,
   ⟨"core::ffi::c_str::as_ptr", [2, 10], "_5 = move _6 | read O_CLOEXEC; flags = move _5 | read O_NOFOLLOW; _11 = cast<usize>(read AT_FDCWD); _14 = &(*path) with_metadata(read path.metadata); _13 = core::ffi::c_str::{CStr}::as_ptr<'6>(move _14) -> bb2 (unwind: bb10);"⟩,
@@ -12020,7 +11958,7 @@ def «sys_shm_segment» : Body := ⟨[
   ⟨"Return", [], "_0 = cast<i32>(move _9); return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/sys/shm.rs:280
+-- runtime/src/sys/shm.rs:277
 def «sys_shm_dead» : Body := ⟨[
   ⟨"sys::linux::kill", [1, 3], "_3 = copy pid; _2 = kill(move _3, const 0i32) -> bb1 (unwind: bb3);"⟩,
   ⟨"Assert", [2, 3], "_5 = cast<isize>(read ESRCH); _6 = copy _5 == const -9223372036854775808isize; assert assert(move _6 == false) (overflow_neg) -> bb2 (unwind: bb3);"⟩,
@@ -12545,7 +12483,7 @@ def «sys_linux_leak» : Body := ⟨[
   ⟨"UnwindTerminate", [], "unwind_terminate(in_cleanup);"⟩,
   ⟨"UnwindTerminate", [], "unwind_terminate(in_cleanup);"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:197
+-- runtime/src/shm/handler_manager.rs:196
 def «shm_handler_manager_label_cstr» : Body := ⟨[
   ⟨"shm::segment::mapped", [1, 6], "_3 = mapped() -> bb1 (unwind: bb6);"⟩,
   ⟨"core::option::and_then", [2, 6], "_5 = &(*self); _4 = bpftime_runtime::shm::handler_manager::{Handler}::label_cstr::{closure} { _0: move _5 }; spill = core::option::{Option<T>[TraitClause0]}::and_then<&'126 Region<Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}], &'127 Spill, bpftime_runtime::shm::handler_manager::{Handler}::label_cstr::{closure}<'128, '126, '130, '131>>[{built_in impl Sized for &'126 Region<Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}]}, {built_in impl Sized for &'127 Spill}, {built_in impl Sized for bpftime_runtime::shm::handler_manager::{Handler}::label_cstr::{closure}<'128, '126, '130, '131>}, {impl FnOnce<(&'_1 Region<Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}],)> for bpftime_runtime::shm::handler_manager::{Handler}::label_cstr::{closure}<'_0, '_1, '_2, '_3>}<'128, '126, '130, '131>, {built_in impl Destruct for bpftime_runtime::shm::handler_manager::{Handler}::label_cstr::{closure}<'128, '126, '130, '131>}](move _3, move _4) -> bb2 (unwind: bb6);"⟩,
@@ -12585,14 +12523,14 @@ def «prog_vm_is_device» : Body := ⟨[
   ⟨"Goto", [3], "_0 = copy (*self).rocm; goto bb3;"⟩,
   ⟨"Return", [], "return;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:184
+-- runtime/src/shm/handler_manager.rs:183
 def «shm_handler_manager_snapshot» : Body := ⟨[
   ⟨"core::sync::atomic::load", [1, 3], "_4 = &(*self).enabled; _5 = core::sync::atomic::Ordering::Acquire {  }; _3 = core::sync::atomic::{Atomic<bool>[{built_in impl Sized for bool}, impl_AtomicPrimitive_for_bool]}::load<'7>(move _4, move _5) -> bb1 (unwind: bb3);"⟩,
   ⟨"core::convert::into", [2, 3], "enabled = into<bool, Atomic<bool>[{built_in impl Sized for bool}, impl_AtomicPrimitive_for_bool]>[{built_in impl Sized for bool}, {built_in impl Sized for Atomic<bool>[{built_in impl Sized for bool}, impl_AtomicPrimitive_for_bool]}, impl_From_bool_for_Atomic_bool](move _3) -> bb2 (unwind: bb3);"⟩,
   ⟨"Return", [], "_6 = move enabled; _0 = Handler { kind: copy (*self).kind, ty: copy (*self).ty, id: copy (*self).id, owner: copy (*self).owner, value: copy (*self).value, aux: copy (*self).aux, offset: copy (*self).offset, len: copy (*self).len, spill: copy (*self).spill, enabled: move _6, custom: copy (*self).custom, has_cookie: copy (*self).has_cookie, name: copy (*self).name, aot_len: copy (*self).aot_len, attr: copy (*self).attr }; return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:201
+-- runtime/src/shm/handler_manager.rs:200
 def «shm_handler_manager_insns» : Body := ⟨[
   ⟨"shm::handler_manager::data", [1, 15], "_3 = &(*self); ptr = bpftime_runtime::shm::handler_manager::{Handler}::data<'32>(move _3) -> bb1 (unwind: bb15);"⟩,
   ⟨"Switch", [2, 7], "_6 = copy (*self).kind; _5 = move _6 == const 3i32; if move _5 -> bb2 else -> bb7;"⟩,
@@ -13472,7 +13410,7 @@ def «sys_shm_publish» : Body := ⟨[
 def «ffi_bpftime_progs_create_PromotedConst» : Body := ⟨[
   ⟨"Return", [], "_1 = []; _0 = &_1; return;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:231
+-- runtime/src/shm/handler_manager.rs:230
 def «shm_handler_manager_install_fd» : Body := ⟨[
   ⟨"shm::segment::mapped", [1, 26], "_4 = mapped() -> bb1 (unwind: bb26);"⟩,
   ⟨"Switch", [2, 3, 25], "_5 = @discriminant(_4); switch move _5 -> 0isize: bb2, 1isize: bb3, otherwise: bb25;"⟩,
@@ -13504,7 +13442,7 @@ def «shm_handler_manager_install_fd» : Body := ⟨[
   ⟨"UnwindResume", [], "unwind_continue;"⟩,
   ⟨"UnwindTerminate", [], "unwind_terminate(in_cleanup);"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:222
+-- runtime/src/shm/handler_manager.rs:221
 def «shm_handler_manager_link» : Body := ⟨[
   ⟨"shm::handler_manager::new", [1, 5], "_31 = read bpftime_runtime::shm::handler_manager::{Handler}::link::{promoted_const}; _9 = &(*_31); _8 = &(*_9); _7 = unsize_cast<&'9 [u8], 0usize>(move _8); ent = bpftime_runtime::shm::handler_manager::{Handler}::new<'13>(const 2i32, move _7) -> bb1 (unwind: bb5);"⟩,
   ⟨"core::option::is_some", [2, 5], "_14 = copy prog; _15 = copy target; _16 = copy owner; _13 = (move _14, move _15, move _16); _10 = copy _13._0; _11 = copy _13._1; _12 = copy _13._2; _17 = copy _10; ent.ty = move _17; _18 = copy _11; ent.id = move _18; _19 = copy _12; ent.owner = move _19; _24 = &cookie; _23 = is_some<'17, u64>[{built_in impl Sized for u64}](move _24) -> bb2 (unwind: bb5);"⟩,
@@ -13513,14 +13451,14 @@ def «shm_handler_manager_link» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:216
+-- runtime/src/shm/handler_manager.rs:215
 def «shm_handler_manager_new» : Body := ⟨[
   ⟨"core::mem::zeroed", [1, 3], "ent = core::mem::zeroed<Handler>[{built_in impl Sized for Handler}]() -> bb1 (unwind: bb3);"⟩,
   ⟨"config::copy", [2, 3], "_7 = copy kind; _6 = (move _7, const -1i32); _4 = copy _6._0; _5 = copy _6._1; _8 = copy _4; ent.kind = move _8; _9 = copy _5; ent.spill = move _9; _13 = &mut ent.name; _12 = &mut (*_13); _11 = unsize_cast<&'8 mut [i8], 72usize>(move _12); _14 = &(*name) with_metadata(read name.metadata); _10 = bpftime_runtime::config::copy<'15, '16>(move _11, move _14) -> bb2 (unwind: bb3);"⟩,
   ⟨"Return", [], "_0 = move ent; return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:228
+-- runtime/src/shm/handler_manager.rs:227
 def «shm_handler_manager_install» : Body := ⟨[
   ⟨"shm::handler_manager::install_fd", [1, 2], "_3 = copy fd; _4 = bpftime_runtime::shm::handler_manager::{Handler}::install::{closure} { _0: move self }; _0 = install_fd<bpftime_runtime::shm::handler_manager::{Handler}::install::{closure}>[{built_in impl Sized for bpftime_runtime::shm::handler_manager::{Handler}::install::{closure}}, for<'_0_1> {impl FnOnce<(&'_0 Region<Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}],)> for bpftime_runtime::shm::handler_manager::{Handler}::install::{closure}}<'1>](move _3, move _4) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
@@ -13547,7 +13485,7 @@ def «ffi_bpftime_get_array_map_raw_data_call_once» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/segment.rs:103
+-- runtime/src/shm/segment.rs:108
 def «shm_segment_entry» : Body := ⟨[
   ⟨"shm::handler_manager::handler", [1, 3], "_4 = &(*self); _5 = copy fd; _3 = bpftime_runtime::shm::handler_manager::{Region<Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}]}::handler<'108>(move _4, move _5, const 1i32) -> bb1 (unwind: bb3);"⟩,
   ⟨"core::option::and_then", [2, 3], "_7 = &(*self); _6 = bpftime_runtime::shm::segment::{Region<Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}]}::entry::{closure} { _0: move _7 }; _0 = core::option::{Option<T>[TraitClause0]}::and_then<&'249 Handler, (&'250 Handler, View<'251, Slab>[{built_in impl Sized for Slab}]), bpftime_runtime::shm::segment::{Region<Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}]}::entry::{closure}<'255, '249, '257, '258, '259>>[{built_in impl Sized for &'249 Handler}, {built_in impl Sized for (&'250 Handler, View<'251, Slab>[{built_in impl Sized for Slab}])}, {built_in impl Sized for bpftime_runtime::shm::segment::{Region<Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}]}::entry::{closure}<'255, '249, '257, '258, '259>}, {impl FnOnce<(&'_1 Handler,)> for bpftime_runtime::shm::segment::{Region<Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}]}::entry::{closure}<'_0, '_1, '_2, '_3, '_4>}<'255, '249, '257, '258, '259>, {built_in impl Destruct for bpftime_runtime::shm::segment::{Region<Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}]}::entry::{closure}<'255, '249, '257, '258, '259>}](move _3, move _6) -> bb2 (unwind: bb3);"⟩,
@@ -14510,7 +14448,7 @@ def «map_dispatch_install» : Body := ⟨[
 def «map_dispatch_BACKENDS» : Body := ⟨[
   ⟨"Return", [], "_0 = const [bpftime_runtime::map::dispatch::Slot { _0: Atomic { 0: UnsafeCell { 0: Align4 { 0: 0u32 } } }, _1: Bss { _0: UnsafeCell { 0: Option::None {  } } } }; 2usize]; return;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:338
+-- runtime/src/map/dispatch.rs:339
 def «map_dispatch_hash_map» : Body := ⟨[
   ⟨"shm::segment::payload", [1, 3], "_3 = &(*self); _2 = bpftime_runtime::shm::segment::{View<'a, Slab>[{built_in impl Sized for Slab}]}::payload<'1, '45, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}](move _3) -> bb1 (unwind: bb3);"⟩,
   ⟨"core::option::filter", [2, 3], "_5 = &(*self); _4 = bpftime_runtime::map::dispatch::{View<'a, Slab>[{built_in impl Sized for Slab}]}::hash_map::{closure} { _0: move _5 }; _0 = core::option::{Option<T>[TraitClause0]}::filter<View<'132, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}], bpftime_runtime::map::dispatch::{View<'a, Slab>[{built_in impl Sized for Slab}]}::hash_map::{closure}<'133, '134, '132, '136, '137>>[{built_in impl Sized for View<'132, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}, {built_in impl Sized for bpftime_runtime::map::dispatch::{View<'a, Slab>[{built_in impl Sized for Slab}]}::hash_map::{closure}<'133, '134, '132, '136, '137>}, for<'_0_1> {impl FnOnce<(&'_5 View<'_2, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}],)> for bpftime_runtime::map::dispatch::{View<'a, Slab>[{built_in impl Sized for Slab}]}::hash_map::{closure}<'a, '_1, '_2, '_3, '_4>}<'133, '134, '132, '136, '137, '161>, {built_in impl Destruct for bpftime_runtime::map::dispatch::{View<'a, Slab>[{built_in impl Sized for Slab}]}::hash_map::{closure}<'133, '134, '132, '136, '137>}, {built_in impl Destruct for View<'132, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}](move _2, move _4) -> bb2 (unwind: bb3);"⟩,
@@ -14543,13 +14481,13 @@ def «shm_lpm_trie_create» : Body := ⟨[
   ⟨"UnwindResume", [], "unwind_continue;"⟩,
   ⟨"UnwindTerminate", [], "unwind_terminate(in_cleanup);"⟩], by decide +kernel⟩
 
--- runtime/src/shm/segment.rs:212
+-- runtime/src/shm/segment.rs:217
 def «shm_segment_config» : Body := ⟨[
   ⟨"core::cell::get", [1, 2], "// Only the creator writes config, before release-publishing magic. _4 = &(*self).config; _3 = core::cell::{UnsafeCell<T>[TraitClause0]}::get<'10, RuntimeConfig>[{built_in impl MetaSized for RuntimeConfig}](move _4) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "_2 = &(*_3); _0 = &(*_2); return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:323
+-- runtime/src/map/dispatch.rs:324
 def «map_dispatch_discard» : Body := ⟨[
   ⟨"shm::segment::locks", [1, 11], "// destroy skips uninitialized locks on partial allocation failure. _4 = &(*self); _3 = locks<'37, '41>(move _4) -> bb1 (unwind: bb11);"⟩,
   ⟨"core::slice::iter::into_iter", [2, 11], "_2 = {impl IntoIterator for &'a [T]}::into_iter<'43, RawLock>[{built_in impl Sized for RawLock}](move _3) -> bb2 (unwind: bb11);"⟩,
@@ -14564,14 +14502,14 @@ def «map_dispatch_discard» : Body := ⟨[
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:316
+-- runtime/src/map/dispatch.rs:317
 def «map_dispatch_map_ref» : Body := ⟨[
   ⟨"sys::shm::deref", [1, 3], "_3 = copy fd; _6 = &(*self); _5 = impl_Deref_for_View::deref<'20, '24, Slab>[{built_in impl Sized for Slab}](move _6) -> bb1 (unwind: bb3);"⟩,
   ⟨"shm::segment::bytes", [2, 3], "_4 = copy (*_5).plan.ty; _9 = &(*self); _8 = bpftime_runtime::shm::segment::{View<'a, Slab>[{built_in impl Sized for Slab}]}::bytes<'28, '32>(move _9) -> bb2 (unwind: bb3);"⟩,
   ⟨"Return", [], "_7 = &(*_8._0) with_metadata(read _8._0.metadata); _0 = MapRef { fd: move _3, ty: move _4, storage: move _7 }; return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:330
+-- runtime/src/map/dispatch.rs:331
 def «map_dispatch_descriptors» : Body := ⟨[
   ⟨"sys::shm::deref", [1, 20], "_6 = &(*self); _5 = impl_Deref_for_View::deref<'35, '39, Slab>[{built_in impl Sized for Slab}](move _6) -> bb1 (unwind: bb20);"⟩,
   ⟨"Switch", [2, 3], "_4 = copy (*_5).plan.entries; count = cast<usize>(move _4); switch copy ty -> 3i32: bb2, 4i32: bb2, 12i32: bb2, otherwise: bb3;"⟩,
@@ -14595,7 +14533,7 @@ def «map_dispatch_descriptors» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:342
+-- runtime/src/map/dispatch.rs:343
 def «map_dispatch_io_lens» : Body := ⟨[
   ⟨"sys::shm::deref", [1, 16], "_6 = &(*self); _5 = impl_Deref_for_View::deref<'15, '19, Slab>[{built_in impl Sized for Slab}](move _6) -> bb1 (unwind: bb16);"⟩,
   ⟨"Switch", [2, 3], "plan = &(*_5).plan; _10 = copy (*plan).key; _9 = cast<usize>(move _10); _8 = [move _9, const 4usize]; _ = (*plan).backend; switch copy (*plan).backend -> 2i32: bb2, 7i32: bb2, otherwise: bb3;"⟩,
@@ -14615,7 +14553,7 @@ def «map_dispatch_io_lens» : Body := ⟨[
   ⟨"Return", [], "_0 = (move _18, move _19); return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:348
+-- runtime/src/map/dispatch.rs:349
 def «map_dispatch_backend_2» : Body := ⟨[
   ⟨"sys::shm::deref", [1, 28], "_14 = &(*self); _13 = impl_Deref_for_View::deref<'179, '183, Slab>[{built_in impl Sized for Slab}](move _14) -> bb1 (unwind: bb28);"⟩,
   ⟨"map::dispatch::map_backend", [2, 28], "_12 = &(*_13).plan; _11 = &(*_12); _10 = map_backend<'187>(move _11) -> bb2 (unwind: bb28);"⟩,
@@ -14647,7 +14585,7 @@ def «map_dispatch_backend_2» : Body := ⟨[
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:363
+-- runtime/src/map/dispatch.rs:364
 def «map_dispatch_apply_safe» : Body := ⟨[
   ⟨"sys::shm::deref", [1, 158], "fam = copy _2._0; op = copy _2._1; fl = copy _2._2; sys = copy _2._3; _12 = &(*self); _11 = impl_Deref_for_View::deref<'564, '568, Slab>[{built_in impl Sized for Slab}](move _12) -> bb1 (unwind: bb158);"⟩,
   ⟨"Switch", [2, 19, 28, 92, 139, 143, 154], "plan = &(*_11).plan; id = bpftime_runtime::map::dispatch::{View<'a, Slab>[{built_in impl Sized for Slab}]}::apply_safe::{closure} {  }; switch copy fam -> 2i32: bb2, 7i32: bb19, 1i32: bb28, 11i32: bb92, 22i32: bb139, 30i32: bb143, otherwise: bb154;"⟩,
@@ -14809,7 +14747,7 @@ def «map_dispatch_apply_safe» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:427
+-- runtime/src/map/dispatch.rs:428
 def «map_dispatch_lookup_in» : Body := ⟨[
   ⟨"sys::shm::deref", [1, 102], "_11 = &(*self); _10 = impl_Deref_for_View::deref<'222, '226, Slab>[{built_in impl Sized for Slab}](move _11) -> bb1 (unwind: bb102);"⟩,
   ⟨"Switch", [2, 8, 50, 75, 90, 93, 97], "_9 = &(*_10).plan; _13 = copy cpu; _12 = move _13 == const -1i32; _8 = (move _9, move _12); plan = copy _8._0; sys = copy _8._1; _15 = &key_in; read_id = bpftime_runtime::map::dispatch::{View<'a, Slab>[{built_in impl Sized for Slab}]}::lookup_in::{closure} { _0: move _15 }; switch copy fam -> 2i32: bb2, 1i32: bb8, 13i32: bb50, 11i32: bb75, 22i32: bb90, 7i32: bb93, otherwise: bb97;"⟩,
@@ -14915,7 +14853,7 @@ def «map_dispatch_lookup_in» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:467
+-- runtime/src/map/dispatch.rs:468
 def «map_dispatch_copy_lookup» : Body := ⟨[
   ⟨"Switch", [1, 5, 29], "_6 = @discriminant(src_2); switch move _6 -> 0isize: bb1, 1isize: bb5, otherwise: bb29;"⟩,
   ⟨"Switch", [2, 3], "_9 = copy err; _8 = move _9 < const 0i32; if move _8 -> bb2 else -> bb3;"⟩,
@@ -15690,7 +15628,7 @@ def «shm_async_ring_leave» : Body := ⟨[
   ⟨"Return", [], "_0 = (); return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:207
+-- runtime/src/shm/handler_manager.rs:206
 def «shm_handler_manager_insn_words» : Body := ⟨[
   ⟨"shm::handler_manager::data", [1, 13], "_3 = &(*self); data = bpftime_runtime::shm::handler_manager::{Handler}::data<'6>(move _3) -> bb1 (unwind: bb13);"⟩,
   ⟨"prog::instruction_bytes", [2, 13], "_8 = copy data; _7 = cast_expose<usize>(move _8); _9 = copy (*self).aux; _6 = instruction_bytes(move _7, move _9) -> bb2 (unwind: bb13);"⟩,
@@ -15825,41 +15763,41 @@ def «sys_platform_reserve» : Body := ⟨[
   ⟨"Return", [], "_0 = (); return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:31
+-- runtime/src/shm/handler_manager.rs:30
 def «shm_handler_manager_HOOKS» : Body := ⟨[
   ⟨"sys::lock::new", [1, 2], "_2 = Option::None {  }; _3 = Option::None {  }; _4 = Option::None {  }; _1 = (move _2, move _3, move _4); _0 = bpftime_runtime::sys::lock::{Bss<T>[TraitClause0]}::new<(Option<fn(i32) -> i32>[{built_in impl Sized for fn(i32) -> i32}], Option<fn(i32)>[{built_in impl Sized for fn(i32)}], Option<extern \"C\" fn(i32) -> i32>[{built_in impl Sized for extern \"C\" fn(i32) -> i32}])>[{built_in impl Sized for (Option<fn(i32) -> i32>[{built_in impl Sized for fn(i32) -> i32}], Option<fn(i32)>[{built_in impl Sized for fn(i32)}], Option<extern \"C\" fn(i32) -> i32>[{built_in impl Sized for extern \"C\" fn(i32) -> i32}])}](move _1) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:48
+-- runtime/src/shm/handler_manager.rs:47
 def «shm_handler_manager_FREE» : Body := ⟨[
   ⟨"Return", [], "_0 = const 0u64; return;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:49
+-- runtime/src/shm/handler_manager.rs:48
 def «shm_handler_manager_RESERVED» : Body := ⟨[
   ⟨"Return", [], "_0 = const 1u64; return;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:50
+-- runtime/src/shm/handler_manager.rs:49
 def «shm_handler_manager_LIVE» : Body := ⟨[
   ⟨"Return", [], "_0 = const 2u64; return;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:51
+-- runtime/src/shm/handler_manager.rs:50
 def «shm_handler_manager_BUSY» : Body := ⟨[
   ⟨"Return", [], "_0 = const 3u64; return;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:52
+-- runtime/src/shm/handler_manager.rs:51
 def «shm_handler_manager_PREPARING» : Body := ⟨[
   ⟨"Return", [], "_0 = const 7u64; return;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:53
+-- runtime/src/shm/handler_manager.rs:52
 def «shm_handler_manager_STATE» : Body := ⟨[
   ⟨"Return", [], "_0 = const 7u64; return;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:54
+-- runtime/src/shm/handler_manager.rs:53
 def «shm_handler_manager_GENERATION» : Body := ⟨[
   ⟨"Return", [], "_1 = cast<u64>(read core::num::{u32}::MAX); _2 = ~(read STATE); _0 = move _1 & move _2; return;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:67
+-- runtime/src/shm/handler_manager.rs:66
 def «shm_handler_manager_handler» : Body := ⟨[
   ⟨"shm::handler_manager::live", [1, 16], "_6 = &(*(*self).table) with_metadata(read (*self).table.metadata); _7 = copy fd; _5 = bpftime_runtime::shm::handler_manager::live<'49>(move _6, move _7) -> bb1 (unwind: bb16);"⟩,
   ⟨"Switch", [2, 3], "_4 = move _5 == const 0u64; if move _4 -> bb2 else -> bb3;"⟩,
@@ -15879,24 +15817,24 @@ def «shm_handler_manager_handler» : Body := ⟨[
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:74
+-- runtime/src/shm/handler_manager.rs:73
 def «shm_handler_manager_dispose» : Body := ⟨[
   ⟨"Switch", [1, 4, 9, 21], "_ = (*ent).kind; switch copy (*ent).kind -> 1i32: bb1, 3i32: bb4, 4i32: bb9, otherwise: bb21;"⟩,
-  ⟨"shm::segment::slab", [2, 20], "_4 = &(*self); _5 = &(*ent); _3 = slab<'48, '49>(move _4, move _5) -> bb2 (unwind: bb20);"⟩,
-  ⟨"core::option::map_or", [3, 20], "_6 = (); _0 = map_or<View<'76, Slab>[{built_in impl Sized for Slab}], (), for<'_0_1> release_map<'_0_1>>[{built_in impl Sized for View<'76, Slab>[{built_in impl Sized for Slab}]}, {built_in impl Sized for ()}, {built_in impl Sized for for<'_0_2> release_map<'_0_2>}, {impl FnOnce<(View<'_0, Slab>[{built_in impl Sized for Slab}],)> for for<'_0_1> release_map<'_0_1>}<'76>, {built_in impl Destruct for for<'_0_2> release_map<'_0_2>}, {built_in impl Destruct for ()}](move _3, move _6, const release_map<'102>) -> bb3 (unwind: bb20);"⟩,
+  ⟨"shm::segment::slab", [2, 20], "_4 = &(*self); _5 = &(*ent); _3 = slab<'62, '63>(move _4, move _5) -> bb2 (unwind: bb20);"⟩,
+  ⟨"core::option::map_or", [3, 20], "_6 = (); _0 = map_or<View<'90, Slab>[{built_in impl Sized for Slab}], (), for<'_0_1> release_map<'_0_1>>[{built_in impl Sized for View<'90, Slab>[{built_in impl Sized for Slab}]}, {built_in impl Sized for ()}, {built_in impl Sized for for<'_0_2> release_map<'_0_2>}, {impl FnOnce<(View<'_0, Slab>[{built_in impl Sized for Slab}],)> for for<'_0_1> release_map<'_0_1>}<'90>, {built_in impl Destruct for for<'_0_2> release_map<'_0_2>}, {built_in impl Destruct for ()}](move _3, move _6, const release_map<'116>) -> bb3 (unwind: bb20);"⟩,
   ⟨"Goto", [22], "goto bb22;"⟩,
-  ⟨"shm::handler_manager::data", [5, 20], "_9 = &(*ent); _8 = bpftime_runtime::shm::handler_manager::{Handler}::data<'53>(move _9) -> bb5 (unwind: bb20);"⟩,
+  ⟨"shm::handler_manager::data", [5, 20], "_9 = &(*ent); _8 = bpftime_runtime::shm::handler_manager::{Handler}::data<'67>(move _9) -> bb5 (unwind: bb20);"⟩,
   ⟨"shm::segment::deallocate", [6, 20], "_7 = deallocate(move _8) -> bb6 (unwind: bb20);"⟩,
-  ⟨"shm::handler_manager::object", [7, 20], "_12 = &(*ent); _11 = object<'106>(move _12) -> bb7 (unwind: bb20);"⟩,
-  ⟨"core::option::map", [8, 20], "_13 = bpftime_runtime::shm::handler_manager::{Region<Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}]}::dispose::{closure} {  }; _10 = core::option::{Option<T>[TraitClause0]}::map<(*mut u8, usize), (), bpftime_runtime::shm::handler_manager::{Region<Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}]}::dispose::{closure}<'135, '136>>[{built_in impl Sized for (*mut u8, usize)}, {built_in impl Sized for ()}, {built_in impl Sized for bpftime_runtime::shm::handler_manager::{Region<Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}]}::dispose::{closure}<'135, '136>}, {impl FnOnce<((*mut u8, usize),)> for bpftime_runtime::shm::handler_manager::{Region<Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}]}::dispose::{closure}<'_0, '_1>}<'135, '136>, {built_in impl Destruct for bpftime_runtime::shm::handler_manager::{Region<Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}]}::dispose::{closure}<'135, '136>}](move _11, move _13) -> bb8 (unwind: bb20);"⟩,
+  ⟨"shm::handler_manager::object_slice", [7, 20], "_12 = &(*ent); _11 = object_slice<'120>(move _12) -> bb7 (unwind: bb20);"⟩,
+  ⟨"core::option::map", [8, 20], "_13 = bpftime_runtime::shm::handler_manager::{Region<Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}]}::dispose::{closure} {  }; _10 = core::option::{Option<T>[TraitClause0]}::map<ShmSlice<'174>, (), bpftime_runtime::shm::handler_manager::{Region<Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}]}::dispose::{closure}<'175, '176, '174>>[{built_in impl Sized for ShmSlice<'174>}, {built_in impl Sized for ()}, {built_in impl Sized for bpftime_runtime::shm::handler_manager::{Region<Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}]}::dispose::{closure}<'175, '176, '174>}, {impl FnOnce<(ShmSlice<'_2>,)> for bpftime_runtime::shm::handler_manager::{Region<Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}]}::dispose::{closure}<'_0, '_1, '_2>}<'175, '176, '174>, {built_in impl Destruct for bpftime_runtime::shm::handler_manager::{Region<Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}]}::dispose::{closure}<'175, '176, '174>}](move _11, move _13) -> bb8 (unwind: bb20);"⟩,
   ⟨"Goto", [22], "_0 = (); goto bb22;"⟩,
-  ⟨"shm::handler_manager::perf", [10, 20], "_15 = &(*ent); _14 = perf<'57>(move _15) -> bb10 (unwind: bb20);"⟩,
+  ⟨"shm::handler_manager::perf", [10, 20], "_15 = &(*ent); _14 = perf<'71>(move _15) -> bb10 (unwind: bb20);"⟩,
   ⟨"Switch", [11, 18], "_16 = @discriminant(_14); switch move _16 -> 1isize: bb11, otherwise: bb18;"⟩,
-  ⟨"shm::perf::buffer", [12, 20], "ev = copy (_14 as variant Option::Some)._0; _22 = &(*ev); _21 = buffer<'186>(move _22) -> bb12 (unwind: bb20);"⟩,
+  ⟨"shm::perf::buffer", [12, 20], "ev = copy (_14 as variant Option::Some)._0; _22 = &(*ev); _21 = buffer<'261>(move _22) -> bb12 (unwind: bb20);"⟩,
   ⟨"core::option::unwrap_or_default", [13, 20], "_20 = core::option::{Option<T>[TraitClause0]}::unwrap_or_default<(*mut u8, usize)>[{built_in impl Sized for (*mut u8, usize)}, {impl Default for (U, T)}<*mut u8, usize>[{built_in impl Sized for *mut u8}, {built_in impl Sized for usize}, {impl Default for *mut T}<u8>[{built_in impl MetaSized for u8}, impl_Thin_for_T<u8>[{built_in impl Pointee for u8 where Metadata  = ()}]], impl_Default_for_usize]](move _21) -> bb13 (unwind: bb20);"⟩,
   ⟨"shm::segment::deallocate", [14, 20], "_19 = copy _20._0; _18 = deallocate(move _19) -> bb14 (unwind: bb20);"⟩,
-  ⟨"sys::lock::destroy", [15, 20], "_24 = &(*ev).write_lock; _23 = bpftime_runtime::sys::lock::{RawLock}::destroy<'190>(move _24) -> bb15 (unwind: bb20);"⟩,
-  ⟨"shm::handler_manager::data", [16, 20], "_27 = &(*ent); _26 = bpftime_runtime::shm::handler_manager::{Handler}::data<'193>(move _27) -> bb16 (unwind: bb20);"⟩,
+  ⟨"sys::lock::destroy", [15, 20], "_24 = &(*ev).write_lock; _23 = bpftime_runtime::sys::lock::{RawLock}::destroy<'265>(move _24) -> bb15 (unwind: bb20);"⟩,
+  ⟨"shm::handler_manager::data", [16, 20], "_27 = &(*ent); _26 = bpftime_runtime::shm::handler_manager::{Handler}::data<'268>(move _27) -> bb16 (unwind: bb20);"⟩,
   ⟨"shm::segment::deallocate", [17, 20], "_25 = deallocate(move _26) -> bb17 (unwind: bb20);"⟩,
   ⟨"Goto", [18], "goto bb18;"⟩,
   ⟨"shm::handler_manager::release_name", [19, 20], "_29 = copy (*ent).spill; _28 = release_name(move _29) -> bb19 (unwind: bb20);"⟩,
@@ -15905,7 +15843,7 @@ def «shm_handler_manager_dispose» : Body := ⟨[
   ⟨"Goto", [22], "_0 = (); goto bb22;"⟩,
   ⟨"Return", [], "return;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:94
+-- runtime/src/shm/handler_manager.rs:93
 def «shm_handler_manager_clear_2» : Body := ⟨[
   ⟨"sys::shm::slot", [1, 27], "_9 = &(*self); _10 = copy fd; _8 = bpftime_runtime::sys::shm::{Region<H, S, Q>[TraitClause0, TraitClause1, TraitClause2]}::slot<'60, Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}](move _9, move _10) -> bb1 (unwind: bb27);"⟩,
   ⟨"Switch", [2, 3, 26], "_11 = @discriminant(_8); switch move _11 -> 0isize: bb2, 1isize: bb3, otherwise: bb26;"⟩,
@@ -15936,7 +15874,7 @@ def «shm_handler_manager_clear_2» : Body := ⟨[
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:188
+-- runtime/src/shm/handler_manager.rs:187
 def «shm_handler_manager_data» : Body := ⟨[
   ⟨"shm::segment::mapped", [1, 5], "_3 = mapped() -> bb1 (unwind: bb5);"⟩,
   ⟨"core::option::and_then", [2, 5], "_5 = &(*self); _4 = bpftime_runtime::shm::handler_manager::{Handler}::data::{closure} { _0: move _5 }; ptr = core::option::{Option<T>[TraitClause0]}::and_then<&'74 Region<Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}], NonNull<u8>, bpftime_runtime::shm::handler_manager::{Handler}::data::{closure}<'75, '74, '77>>[{built_in impl Sized for &'74 Region<Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}]}, {built_in impl Sized for NonNull<u8>}, {built_in impl Sized for bpftime_runtime::shm::handler_manager::{Handler}::data::{closure}<'75, '74, '77>}, {impl FnOnce<(&'_1 Region<Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}],)> for bpftime_runtime::shm::handler_manager::{Handler}::data::{closure}<'_0, '_1, '_2>}<'75, '74, '77>, {built_in impl Destruct for bpftime_runtime::shm::handler_manager::{Handler}::data::{closure}<'75, '74, '77>}](move _3, move _4) -> bb2 (unwind: bb5);"⟩,
@@ -15945,7 +15883,7 @@ def «shm_handler_manager_data» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:192
+-- runtime/src/shm/handler_manager.rs:191
 def «shm_handler_manager_perf» : Body := ⟨[
   ⟨"Switch", [1, 2], "_3 = copy (*self).kind; _2 = move _3 != const 4i32; if move _2 -> bb1 else -> bb2;"⟩,
   ⟨"Goto", [5], "goto bb5;"⟩,
@@ -15971,40 +15909,41 @@ def «shm_handler_manager_perf» : Body := ⟨[
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:241
+-- runtime/src/shm/handler_manager.rs:240
 def «shm_handler_manager_prepare_2» : Body := ⟨[
   ⟨"Switch", [1, 3], "_5 = copy (*self).kind; _4 = move _5 == const 1i32; if move _4 -> bb1 else -> bb3;"⟩,
-  ⟨"map::dispatch::create", [2, 29], "_6 = &(*view); _7 = &two-phase-mut (*self); _8 = copy fd; _0 = bpftime_runtime::map::dispatch::create<'22, '23>(move _6, move _7, move _8) -> bb2 (unwind: bb29);"⟩,
-  ⟨"Goto", [27], "goto bb27;"⟩,
+  ⟨"map::dispatch::create", [2, 30], "_6 = &(*view); _7 = &two-phase-mut (*self); _8 = copy fd; _0 = bpftime_runtime::map::dispatch::create<'24, '25>(move _6, move _7, move _8) -> bb2 (unwind: bb30);"⟩,
+  ⟨"Goto", [28], "goto bb28;"⟩,
   ⟨"Switch", [4, 5], "_10 = copy (*self).kind; _9 = move _10 != const 4i32; if move _9 -> bb4 else -> bb5;"⟩,
   ⟨"Goto", [8], "goto bb8;"⟩,
   ⟨"Switch", [6, 7], "_12 = copy (*self).ty; _11 = move _12 != const 1i32; if move _11 -> bb6 else -> bb7;"⟩,
   ⟨"Goto", [8], "goto bb8;"⟩,
   ⟨"Switch", [8, 9], "_13 = copy (*self).custom; if move _13 -> bb8 else -> bb9;"⟩,
-  ⟨"Goto", [27], "_14 = (); _0 = Result::Ok { _0: move _14 }; goto bb27;"⟩,
-  ⟨"core::mem::size_of", [10, 29], "_15 = size_of<PerfData>[{built_in impl Sized for PerfData}]() -> bb10 (unwind: bb29);"⟩,
-  ⟨"shm::segment::allocate", [11, 29], "(*self).len = move _15; _20 = &(*view); _21 = copy (*self).len; _19 = allocate<'27>(move _20, move _21, const 8usize) -> bb11 (unwind: bb29);"⟩,
-  ⟨"Assert", [12, 29], "_24 = read bpftime_runtime::sys::abi::ENOMEM == const -9223372036854775808i64; assert assert(move _24 == false) (overflow_neg) -> bb12 (unwind: bb29);"⟩,
-  ⟨"core::option::ok_or", [13, 29], "_23 = wrap.-(read bpftime_runtime::sys::abi::ENOMEM); _22 = cast<i32>(move _23); _18 = ok_or<usize, i32>[{built_in impl Sized for usize}, {built_in impl Sized for i32}, {built_in impl Destruct for i32}](move _19, move _22) -> bb13 (unwind: bb29);"⟩,
-  ⟨"core::result::branch", [14, 29], "_17 = impl_Try_for_Result::branch<usize, i32>[{built_in impl Sized for usize}, {built_in impl Sized for i32}](move _18) -> bb14 (unwind: bb29);"⟩,
-  ⟨"Switch", [15, 25, 28], "_25 = @discriminant(_17); switch move _25 -> 0isize: bb15, 1isize: bb25, otherwise: bb28;"⟩,
-  ⟨"sys::shm::offset", [16, 29], "val = copy (_17 as variant ControlFlow::Continue)._0; _16 = copy val; (*self).offset = move _16; _30 = &(*view); _31 = copy (*self).offset; mem = bpftime_runtime::sys::shm::{Region<H, S, Q>[TraitClause0, TraitClause1, TraitClause2]}::offset<'31, Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}](move _30, move _31) -> bb16 (unwind: bb29);"⟩,
-  ⟨"core::ptr::mut_ptr::cast", [17, 29], "// Fresh, aligned and private until the slot is published. _35 = copy mem; _34 = core::ptr::mut_ptr::{*mut T}::cast<u8, PerfData>[{built_in impl Sized for PerfData}](move _35) -> bb17 (unwind: bb29);"⟩,
-  ⟨"core::convert::into", [18, 29], "_33 = &mut (*_34); perf = &mut (*_33); _40 = copy (*self).id; _42 = copy (*self).value; _41 = cast<i64>(move _42); _44 = copy (*self).aux; _43 = cast<i32>(move _44); _39 = (move _40, move _41, move _43); _36 = copy _39._0; _37 = copy _39._1; _38 = copy _39._2; _45 = copy _36; (*perf).cpu = move _45; _46 = copy _37; (*perf).config = move _46; _47 = copy _38; (*perf).sample_type = move _47; _51 = into<i32, Atomic<i32>[{built_in impl Sized for i32}, impl_AtomicPrimitive_for_i32]>[{built_in impl Sized for i32}, {built_in impl Sized for Atomic<i32>[{built_in impl Sized for i32}, impl_AtomicPrimitive_for_i32]}, impl_From_i32_for_Atomic_i32](const -1i32) -> bb18 (unwind: bb29);"⟩,
-  ⟨"sys::shm::deref", [19, 29], "_54 = &(*view); _53 = impl_Deref_for_Region::deref<'35, Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}](move _54) -> bb19 (unwind: bb29);"⟩,
-  ⟨"sys::lock::init", [20, 29], "_52 = copy (*_53).page; _50 = (move _51, move _52); _48 = move _50._0; _49 = copy _50._1; _55 = move _48; (*perf).target_pid = move _55; _56 = copy _49; (*perf).pagesize = move _56; _58 = &(*perf).write_lock; _57 = bpftime_runtime::sys::lock::{RawLock}::init<'39>(move _58) -> bb20 (unwind: bb29);"⟩,
-  ⟨"Switch", [21, 22], "if move _57 -> bb21 else -> bb22;"⟩,
-  ⟨"Goto", [27], "_59 = (); _0 = Result::Ok { _0: move _59 }; goto bb27;"⟩,
-  ⟨"shm::segment::deallocate", [23, 29], "_61 = copy mem; _60 = deallocate(move _61) -> bb23 (unwind: bb29);"⟩,
-  ⟨"Assert", [24, 29], "_64 = read bpftime_runtime::sys::abi::ENOMEM == const -9223372036854775808i64; assert assert(move _64 == false) (overflow_neg) -> bb24 (unwind: bb29);"⟩,
-  ⟨"Goto", [27], "_63 = wrap.-(read bpftime_runtime::sys::abi::ENOMEM); _62 = cast<i32>(move _63); _0 = Result::Err { _0: move _62 }; goto bb27;"⟩,
-  ⟨"core::result::from_residual", [26, 29], "residual = copy (_17 as variant ControlFlow::Break)._0; _27 = copy residual; _0 = impl_FromResidual_Result_for_Result::from_residual<(), i32, i32>[{built_in impl Sized for ()}, {built_in impl Sized for i32}, {built_in impl Sized for i32}, impl_From_for_T<i32>[{built_in impl Sized for i32}]](move _27) -> bb26 (unwind: bb29);"⟩,
-  ⟨"Goto", [27], "goto bb27;"⟩,
+  ⟨"Goto", [28], "_14 = (); _0 = Result::Ok { _0: move _14 }; goto bb28;"⟩,
+  ⟨"core::mem::size_of", [10, 30], "_15 = size_of<PerfData>[{built_in impl Sized for PerfData}]() -> bb10 (unwind: bb30);"⟩,
+  ⟨"shm::segment::allocate", [11, 30], "(*self).len = move _15; _20 = &(*view); _21 = copy (*self).len; _19 = allocate<'29>(move _20, move _21, const 8usize) -> bb11 (unwind: bb30);"⟩,
+  ⟨"Assert", [12, 30], "_24 = read bpftime_runtime::sys::abi::ENOMEM == const -9223372036854775808i64; assert assert(move _24 == false) (overflow_neg) -> bb12 (unwind: bb30);"⟩,
+  ⟨"core::option::ok_or", [13, 30], "_23 = wrap.-(read bpftime_runtime::sys::abi::ENOMEM); _22 = cast<i32>(move _23); _18 = ok_or<usize, i32>[{built_in impl Sized for usize}, {built_in impl Sized for i32}, {built_in impl Destruct for i32}](move _19, move _22) -> bb13 (unwind: bb30);"⟩,
+  ⟨"core::result::branch", [14, 30], "_17 = impl_Try_for_Result::branch<usize, i32>[{built_in impl Sized for usize}, {built_in impl Sized for i32}](move _18) -> bb14 (unwind: bb30);"⟩,
+  ⟨"Switch", [15, 26, 29], "_25 = @discriminant(_17); switch move _25 -> 0isize: bb15, 1isize: bb26, otherwise: bb29;"⟩,
+  ⟨"sys::shm::offset", [16, 30], "val = copy (_17 as variant ControlFlow::Continue)._0; _16 = copy val; (*self).offset = move _16; _30 = &(*view); _31 = copy (*self).offset; mem = bpftime_runtime::sys::shm::{Region<H, S, Q>[TraitClause0, TraitClause1, TraitClause2]}::offset<'33, Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}](move _30, move _31) -> bb16 (unwind: bb30);"⟩,
+  ⟨"core::ptr::mut_ptr::cast", [17, 30], "// Fresh, aligned and private until the slot is published. _35 = copy mem; _34 = core::ptr::mut_ptr::{*mut T}::cast<u8, PerfData>[{built_in impl Sized for PerfData}](move _35) -> bb17 (unwind: bb30);"⟩,
+  ⟨"core::convert::into", [18, 30], "_33 = &mut (*_34); perf = &mut (*_33); _40 = copy (*self).id; _42 = copy (*self).value; _41 = cast<i64>(move _42); _44 = copy (*self).aux; _43 = cast<i32>(move _44); _39 = (move _40, move _41, move _43); _36 = copy _39._0; _37 = copy _39._1; _38 = copy _39._2; _45 = copy _36; (*perf).cpu = move _45; _46 = copy _37; (*perf).config = move _46; _47 = copy _38; (*perf).sample_type = move _47; _51 = into<i32, Atomic<i32>[{built_in impl Sized for i32}, impl_AtomicPrimitive_for_i32]>[{built_in impl Sized for i32}, {built_in impl Sized for Atomic<i32>[{built_in impl Sized for i32}, impl_AtomicPrimitive_for_i32]}, impl_From_i32_for_Atomic_i32](const -1i32) -> bb18 (unwind: bb30);"⟩,
+  ⟨"sys::shm::deref", [19, 30], "_55 = &(*view); _54 = impl_Deref_for_Region::deref<'37, Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}](move _55) -> bb19 (unwind: bb30);"⟩,
+  ⟨"core::sync::atomic::load", [20, 30], "_53 = &(*_54).page; _56 = core::sync::atomic::Ordering::Relaxed {  }; _52 = core::sync::atomic::{Atomic<usize>[{built_in impl Sized for usize}, impl_AtomicPrimitive_for_usize]}::load<'41>(move _53, move _56) -> bb20 (unwind: bb30);"⟩,
+  ⟨"sys::lock::init", [21, 30], "_50 = (move _51, move _52); _48 = move _50._0; _49 = copy _50._1; _57 = move _48; (*perf).target_pid = move _57; _58 = copy _49; (*perf).pagesize = move _58; _60 = &(*perf).write_lock; _59 = bpftime_runtime::sys::lock::{RawLock}::init<'45>(move _60) -> bb21 (unwind: bb30);"⟩,
+  ⟨"Switch", [22, 23], "if move _59 -> bb22 else -> bb23;"⟩,
+  ⟨"Goto", [28], "_61 = (); _0 = Result::Ok { _0: move _61 }; goto bb28;"⟩,
+  ⟨"shm::segment::deallocate", [24, 30], "_63 = copy mem; _62 = deallocate(move _63) -> bb24 (unwind: bb30);"⟩,
+  ⟨"Assert", [25, 30], "_66 = read bpftime_runtime::sys::abi::ENOMEM == const -9223372036854775808i64; assert assert(move _66 == false) (overflow_neg) -> bb25 (unwind: bb30);"⟩,
+  ⟨"Goto", [28], "_65 = wrap.-(read bpftime_runtime::sys::abi::ENOMEM); _64 = cast<i32>(move _65); _0 = Result::Err { _0: move _64 }; goto bb28;"⟩,
+  ⟨"core::result::from_residual", [27, 30], "residual = copy (_17 as variant ControlFlow::Break)._0; _27 = copy residual; _0 = impl_FromResidual_Result_for_Result::from_residual<(), i32, i32>[{built_in impl Sized for ()}, {built_in impl Sized for i32}, {built_in impl Sized for i32}, impl_From_for_T<i32>[{built_in impl Sized for i32}]](move _27) -> bb27 (unwind: bb30);"⟩,
+  ⟨"Goto", [28], "goto bb28;"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:255
+-- runtime/src/shm/handler_manager.rs:254
 def «shm_handler_manager_publish_2» : Body := ⟨[
   ⟨"Switch", [1, 5], "_7 = copy explicit; if move _7 -> bb1 else -> bb5;"⟩,
   ⟨"Switch", [2, 4], "_9 = copy self.kind; _8 = move _9 == const 1i32; if move _8 -> bb2 else -> bb4;"⟩,
@@ -16069,7 +16008,7 @@ def «sys_shm_payload» : Body := ⟨[
   ⟨"UnwindResume", [], "unwind_continue;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/segment.rs:118
+-- runtime/src/shm/segment.rs:123
 def «shm_segment_allocate» : Body := ⟨[
   ⟨"core::num::is_power_of_two", [1, 123], "size = copy (*self).arena.end; _6 = copy align; _5 = core::num::{usize}::is_power_of_two(move _6) -> bb1 (unwind: bb123);"⟩,
   ⟨"Switch", [2, 119], "if move _5 -> bb2 else -> bb119;"⟩,
@@ -16210,13 +16149,6 @@ def «sys_shm_arena_slice» : Body := ⟨[
   ⟨"Goto", [10], "goto bb10;"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
-  ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
-
--- runtime/src/sys/shm.rs:115
-def «sys_shm_offset_2» : Body := ⟨[
-  ⟨"core::ptr::non_null::as_ptr", [1, 3], "_4 = copy (*self).region.ptr; _3 = core::ptr::non_null::{NonNull<T>}::as_ptr<u8>(move _4) -> bb1 (unwind: bb3);"⟩,
-  ⟨"core::ptr::mut_ptr::wrapping_add", [2, 3], "_5 = copy off; _0 = core::ptr::mut_ptr::{*mut T}::wrapping_add<u8>[{built_in impl Sized for u8}](move _3, move _5) -> bb2 (unwind: bb3);"⟩,
-  ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
 -- runtime/src/shm/hash.rs:8
@@ -18822,10 +18754,11 @@ def «sys_lock_init» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/segment.rs:216
+-- runtime/src/shm/segment.rs:221
 def «shm_segment_vcpus» : Body := ⟨[
-  ⟨"core::slice::get", [1, 3], "_5 = &(*self).vcpu; _4 = unsize_cast<&'19 [RawLock], 1024usize>(move _5); _8 = copy (*self).cpus; _7 = cast<usize>(move _8); _6 = RangeTo { end: move _7 }; _3 = core::slice::{[T]}::get<'23, RawLock, RangeTo<usize>[{built_in impl Sized for usize}]>[{built_in impl Sized for RawLock}, {built_in impl Sized for RangeTo<usize>[{built_in impl Sized for usize}]}, impl_SliceIndex_slice_for_RangeTo_usize<RawLock>[{built_in impl Sized for RawLock}]](move _4, move _6) -> bb1 (unwind: bb3);"⟩,
-  ⟨"core::option::unwrap_or_default", [2, 3], "_2 = core::option::{Option<T>[TraitClause0]}::unwrap_or_default<&'35 [RawLock]>[{built_in impl Sized for &'35 [RawLock]}, impl_Default_for_ref<'35, RawLock>[{built_in impl Sized for RawLock}]](move _3) -> bb2 (unwind: bb3);"⟩,
+  ⟨"core::sync::atomic::load", [1, 4], "_5 = &(*self).vcpu; _4 = unsize_cast<&'21 [RawLock], 1024usize>(move _5); _9 = &(*self).cpus; _10 = core::sync::atomic::Ordering::Relaxed {  }; _8 = core::sync::atomic::{Atomic<u32>[{built_in impl Sized for u32}, impl_AtomicPrimitive_for_u32]}::load<'25>(move _9, move _10) -> bb1 (unwind: bb4);"⟩,
+  ⟨"core::slice::get", [2, 4], "_7 = cast<usize>(move _8); _6 = RangeTo { end: move _7 }; _3 = core::slice::{[T]}::get<'29, RawLock, RangeTo<usize>[{built_in impl Sized for usize}]>[{built_in impl Sized for RawLock}, {built_in impl Sized for RangeTo<usize>[{built_in impl Sized for usize}]}, impl_SliceIndex_slice_for_RangeTo_usize<RawLock>[{built_in impl Sized for RawLock}]](move _4, move _6) -> bb2 (unwind: bb4);"⟩,
+  ⟨"core::option::unwrap_or_default", [3, 4], "_2 = core::option::{Option<T>[TraitClause0]}::unwrap_or_default<&'41 [RawLock]>[{built_in impl Sized for &'41 [RawLock]}, impl_Default_for_ref<'41, RawLock>[{built_in impl Sized for RawLock}]](move _3) -> bb3 (unwind: bb4);"⟩,
   ⟨"Return", [], "_0 = &(*_2) with_metadata(read _2.metadata); return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
@@ -18848,7 +18781,7 @@ def «sys_shm_word» : Body := ⟨[
 def «sys_shm_len» : Body := ⟨[
   ⟨"Return", [], "_0 = copy (*self)._2; return;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/segment.rs:88
+-- runtime/src/shm/segment.rs:93
 def «shm_segment_default» : Body := ⟨[
   ⟨"core::sync::atomic::default", [1, 7], "_1 = impl_Default_for_Atomic_u32::default() -> bb1 (unwind: bb7);"⟩,
   ⟨"core::default::default", [2, 7], "_2 = impl_Default_for_u32::default() -> bb2 (unwind: bb7);"⟩,
@@ -18859,7 +18792,7 @@ def «shm_segment_default» : Body := ⟨[
   ⟨"Return", [], "_0 = Slab { refs: move _1, seed: move _2, state: move _3, offset: move _4, locks: move _5, plan: move _6 }; return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/segment.rs:93
+-- runtime/src/shm/segment.rs:98
 def «shm_segment_valid» : Body := ⟨[
   ⟨"Switch", [1, 2], "_6 = copy (*self).offset; _5 = move _6 & const 7usize; _4 = move _5 != const 0usize; if move _4 -> bb1 else -> bb2;"⟩,
   ⟨"Goto", [3], "bad = const true; goto bb3;"⟩,
@@ -18897,7 +18830,7 @@ def «shm_segment_valid» : Body := ⟨[
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/segment.rs:109
+-- runtime/src/shm/segment.rs:114
 def «shm_segment_slab» : Body := ⟨[
   ⟨"sys::shm::payload", [1, 10], "_6 = &(*self); _7 = copy (*ent).offset; _8 = copy (*ent).len; _5 = bpftime_runtime::sys::shm::{Region<H, S, Q>[TraitClause0, TraitClause1, TraitClause2]}::payload<'35, Header, Handler, AsyncRing, u8>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}, {built_in impl Sized for u8}](move _6, move _7, move _8) -> bb1 (unwind: bb10);"⟩,
   ⟨"core::option::branch", [2, 10], "_4 = impl_Try_for_Option::branch<NonNull<u8>>[{built_in impl Sized for NonNull<u8>}](move _5) -> bb2 (unwind: bb10);"⟩,
@@ -18911,7 +18844,7 @@ def «shm_segment_slab» : Body := ⟨[
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/segment.rs:153
+-- runtime/src/shm/segment.rs:158
 def «shm_segment_writer» : Body := ⟨[
   ⟨"shm::segment::locks", [1, 25], "_9 = &(*self); _8 = locks<'86, '90>(move _9) -> bb1 (unwind: bb25);"⟩,
   ⟨"core::slice::first", [2, 25], "_7 = &(*_8) with_metadata(read _8.metadata); _6 = core::slice::{[T]}::first<'94, RawLock>[{built_in impl Sized for RawLock}](move _7) -> bb2 (unwind: bb25);"⟩,
@@ -18940,14 +18873,14 @@ def «shm_segment_writer» : Body := ⟨[
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/segment.rs:158
+-- runtime/src/shm/segment.rs:163
 def «shm_segment_data» : Body := ⟨[
   ⟨"sys::shm::deref", [1, 3], "_2 = &(*self); _5 = &(*self); _4 = impl_Deref_for_View::deref<'15, '19, Slab>[{built_in impl Sized for Slab}](move _5) -> bb1 (unwind: bb3);"⟩,
   ⟨"sys::shm::offset", [2, 3], "_3 = copy (*_4).offset; _0 = bpftime_runtime::sys::shm::{View<'a, T>[TraitClause0]}::offset<'22, '26, Slab>[{built_in impl Sized for Slab}](move _2, move _3) -> bb2 (unwind: bb3);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/segment.rs:161
+-- runtime/src/shm/segment.rs:166
 def «shm_segment_locks» : Body := ⟨[
   ⟨"core::mem::size_of", [1, 5], "// Reserve initializes exactly this many aligned locks after the header. _4 = &(*self); _5 = size_of<Slab>[{built_in impl Sized for Slab}]() -> bb1 (unwind: bb5);"⟩,
   ⟨"sys::shm::deref", [2, 5], "_8 = &(*self); _7 = impl_Deref_for_View::deref<'29, '33, Slab>[{built_in impl Sized for Slab}](move _8) -> bb2 (unwind: bb5);"⟩,
@@ -18956,7 +18889,7 @@ def «shm_segment_locks» : Body := ⟨[
   ⟨"Return", [], "_0 = &(*_2) with_metadata(read _2.metadata); return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/segment.rs:165
+-- runtime/src/shm/segment.rs:170
 def «shm_segment_bytes» : Body := ⟨[
   ⟨"sys::shm::deref", [1, 5], "// The published slab extent includes the plan's entire data region. _5 = &(*self); _8 = &(*self); _7 = impl_Deref_for_View::deref<'34, '38, Slab>[{built_in impl Sized for Slab}](move _8) -> bb1 (unwind: bb5);"⟩,
   ⟨"sys::shm::deref", [2, 5], "_6 = copy (*_7).offset; _11 = &(*self); _10 = impl_Deref_for_View::deref<'40, '44, Slab>[{built_in impl Sized for Slab}](move _11) -> bb2 (unwind: bb5);"⟩,
@@ -18965,7 +18898,7 @@ def «shm_segment_bytes» : Body := ⟨[
   ⟨"Return", [], "_2 = &(*_3) with_metadata(read _3.metadata); _0 = ShmSlice { _0: move _2 }; return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/segment.rs:171
+-- runtime/src/shm/segment.rs:176
 def «shm_segment_payload» : Body := ⟨[
   ⟨"shm::segment::data", [1, 11], "set T: '0; _6 = &(*self); _5 = bpftime_runtime::shm::segment::{View<'a, Slab>[{built_in impl Sized for Slab}]}::data<'27, '31>(move _6) -> bb1 (unwind: bb11);"⟩,
   ⟨"core::ptr::non_null::new", [2, 11], "_4 = core::ptr::non_null::{NonNull<T>}::new<u8>(move _5) -> bb2 (unwind: bb11);"⟩,
@@ -18980,7 +18913,7 @@ def «shm_segment_payload» : Body := ⟨[
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/segment.rs:177
+-- runtime/src/shm/segment.rs:182
 def «shm_segment_MAGIC» : Body := ⟨[
   ⟨"Goto", [1], "_24 = read bpftime_runtime::shm::segment::MAGIC::{promoted_const}; _3 = &(*_24); _2 = &(*_3); rest = unsize_cast<&'15 [Layout], 10usize>(move _2); tag = const 4778396532461094152u64; goto bb1;"⟩,
   ⟨"Switch", [2, 8], "_6 = noretag copy rest.metadata; _5 = move _6; _7 = const 1usize; _8 = move _5 >= move _7; if move _8 -> bb2 else -> bb8;"⟩,
@@ -18991,6 +18924,13 @@ def «shm_segment_MAGIC» : Body := ⟨[
   ⟨"Goto", [1], "tag = move _17; _23 = &(*tail) with_metadata(read tail.metadata); rest = move _23; goto bb1;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩,
   ⟨"Return", [], "_0 = copy tag; return;"⟩], by decide +kernel⟩
+
+-- runtime/src/sys/shm.rs:115
+def «sys_shm_offset_2» : Body := ⟨[
+  ⟨"core::ptr::non_null::as_ptr", [1, 3], "_4 = copy (*self).region.ptr; _3 = core::ptr::non_null::{NonNull<T>}::as_ptr<u8>(move _4) -> bb1 (unwind: bb3);"⟩,
+  ⟨"core::ptr::mut_ptr::wrapping_add", [2, 3], "_5 = copy off; _0 = core::ptr::mut_ptr::{*mut T}::wrapping_add<u8>[{built_in impl Sized for u8}](move _3, move _5) -> bb2 (unwind: bb3);"⟩,
+  ⟨"Return", [], "return;"⟩,
+  ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
 -- runtime/src/shm/session.rs:14
 def «shm_session_GENERATION» : Body := ⟨[
@@ -20108,23 +20048,19 @@ def «sys_shm_eq» : Body := ⟨[
 
 -- runtime/src/sys/shm.rs:222
 def «sys_shm_header» : Body := ⟨[
-  ⟨"core::ptr::non_null::cast", [1, 7], "_4 = copy (*self).ptr; raw = core::ptr::non_null::{NonNull<T>}::cast<u8, H>[TraitClause0](move _4) -> bb1 (unwind: bb7);"⟩,
-  ⟨"Switch", [2, 4], "// Openers may already read magic. Never borrow the whole header mutably. _5 = copy created; if move _5 -> bb2 else -> bb4;"⟩,
-  ⟨"core::ptr::non_null::as_mut", [3, 7], "_9 = &two-phase-mut raw; _8 = core::ptr::non_null::{NonNull<T>}::as_mut<'37, '41, H>(move _9) -> bb3 (unwind: bb7);"⟩,
-  ⟨"Goto", [6], "_7 = &mut (*_8); _6 = &two-phase-mut (*_7); _0 = Result::Ok { _0: move _6 }; goto bb6;"⟩,
-  ⟨"core::ptr::non_null::as_ref", [5, 7], "_12 = &raw; _11 = core::ptr::non_null::{NonNull<T>}::as_ref<'44, '48, H>(move _12) -> bb5 (unwind: bb7);"⟩,
-  ⟨"Goto", [6], "_10 = &(*_11); _0 = Result::Err { _0: move _10 }; goto bb6;"⟩,
-  ⟨"Return", [], "return;"⟩,
+  ⟨"core::ptr::non_null::cast", [1, 3], "_5 = copy (*self).ptr; _4 = core::ptr::non_null::{NonNull<T>}::cast<u8, H>[TraitClause0](move _5) -> bb1 (unwind: bb3);"⟩,
+  ⟨"core::ptr::non_null::as_ref", [2, 3], "_3 = &_4; _2 = core::ptr::non_null::{NonNull<T>}::as_ref<'9, '13, H>(move _3) -> bb2 (unwind: bb3);"⟩,
+  ⟨"Return", [], "_0 = &(*_2); return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/sys/shm.rs:230
+-- runtime/src/sys/shm.rs:227
 def «sys_shm_drop_2» : Body := ⟨[
   ⟨"core::ptr::non_null::as_ptr", [1, 3], "// Only successful mappings transfer ownership here. _4 = copy (*self).ptr; _3 = core::ptr::non_null::{NonNull<T>}::as_ptr<u8>(move _4) -> bb1 (unwind: bb3);"⟩,
   ⟨"sys::linux::munmap", [2, 3], "_5 = copy (*self).len; _2 = munmap(move _3, move _5) -> bb2 (unwind: bb3);"⟩,
   ⟨"Return", [], "_0 = (); return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/sys/shm.rs:236
+-- runtime/src/sys/shm.rs:233
 def «sys_shm_info» : Body := ⟨[
   ⟨"sys::linux::stat_at", [1, 19], "_6 = copy (*self)._0; _8 = &bpftime_runtime::sys::shm::{Fd}::info::{promoted_const} with_metadata(const 1usize); _7 = &(*_8) with_metadata(read _8.metadata); _5 = stat_at<'9>(move _6, move _7, const 0i32) -> bb1 (unwind: bb19);"⟩,
   ⟨"core::result::ok", [2, 19], "_4 = core::result::{Result<T, E>[TraitClause0, TraitClause1]}::ok<[u64; 6usize], i32>[{built_in impl Sized for [u64; 6usize]}, {built_in impl Sized for i32}, {built_in impl Destruct for [u64; 6usize]}, {built_in impl Destruct for i32}](move _5) -> bb2 (unwind: bb19);"⟩,
@@ -20147,11 +20083,11 @@ def «sys_shm_info» : Body := ⟨[
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/sys/shm.rs:241
+-- runtime/src/sys/shm.rs:238
 def «sys_shm_MAP_FAILED» : Body := ⟨[
   ⟨"Return", [], "_0 = const -1i32; return;"⟩], by decide +kernel⟩
 
--- runtime/src/sys/shm.rs:242
+-- runtime/src/sys/shm.rs:239
 def «sys_shm_BAD_SIZE» : Body := ⟨[
   ⟨"Return", [], "_0 = const -2i32; return;"⟩], by decide +kernel⟩
 
@@ -20416,7 +20352,7 @@ def «attach_owner_attached_program_Closure_DropGlue» : Body := ⟨[
 def «attach_owner_destroy_program_call_once» : Body := ⟨[
   ⟨"Return", [], "_3 = copy (*_1._0); _0 = StandaloneProg { _0: move _3 }; return;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:184
+-- runtime/src/shm/handler_manager.rs:183
 def «shm_handler_manager_call_once» : Body := ⟨[
   ⟨"shm::handler_manager::snapshot", [1, 2], "_0 = bpftime_runtime::shm::handler_manager::{Handler}::snapshot<'3>(move _2._0) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
@@ -20668,7 +20604,7 @@ def «attach_owner_initialize_call_once» : Body := ⟨[
   ⟨"Return", [], "_0 = (move _4, move _6); return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:282
+-- runtime/src/shm/handler_manager.rs:281
 def «shm_handler_manager_live_fds_call» : Body := ⟨[
   ⟨"core::intrinsics::add_with_overflow", [1, 6], "_3 = noretag move tupled_args._0; fd = copy (*_3); _8 = copy fd; _9 = add_with_overflow<i32>[{built_in impl Sized for i32}, impl_Copy_for_i32](copy _8, const 1i32) -> bb1 (unwind: bb6);"⟩,
   ⟨"Assert", [2, 5], "assert assert(move _9._1 == false) (overflow) -> bb2 (unwind: bb5);"⟩,
@@ -20729,7 +20665,7 @@ def «attach_owner_initialize_call_mut_4» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:282
+-- runtime/src/shm/handler_manager.rs:281
 def «shm_handler_manager_live_fds_call_mut» : Body := ⟨[
   ⟨"shm::handler_manager::live_fds::call", [1, 2], "_3 = &(*state); _0 = {impl Fn<(&'_0 i32,)> for bpftime_runtime::shm::handler_manager::live_fds::{closure}}::call<'_0, '2>(move _3, move args) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
@@ -21310,7 +21246,7 @@ def «shm_session_call_once» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:420
+-- runtime/src/shm/handler_manager.rs:391
 def «shm_handler_manager_publish_program_call_once» : Body := ⟨[
   ⟨"shm::handler_manager::new", [1, 25], "view = noretag move tupled_args._0; _5 = &(*_1._0) with_metadata(read _1._0.metadata); slot = bpftime_runtime::shm::handler_manager::{Handler}::new<'43>(const 3i32, move _5) -> bb1 (unwind: bb25);"⟩,
   ⟨"core::slice::len", [2, 25], "_11 = copy (*_1._1); _14 = &(*_1._2) with_metadata(read _1._2.metadata); _13 = core::slice::{[T]}::len<'50, u8>[{built_in impl Sized for u8}](move _14) -> bb2 (unwind: bb25);"⟩,
@@ -21339,26 +21275,26 @@ def «shm_handler_manager_publish_program_call_once» : Body := ⟨[
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:473
+-- runtime/src/shm/handler_manager.rs:444
 def «shm_handler_manager_probe_event_call_once» : Body := ⟨[
   ⟨"logger::log_named", [1, 2], "ring = noretag move tupled_args._0; _4 = &(*ring); _5 = &(*_1._0) with_metadata(read _1._0.metadata); _6 = &(*_1._1) with_metadata(read _1._1.metadata); _7 = copy (*_1._2); _0 = log_named<'24, '25, '26>(move _4, const 2i32, move _5, move _6, move _7) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:458
+-- runtime/src/shm/handler_manager.rs:429
 def «shm_handler_manager_event_call_mut» : Body := ⟨[
   ⟨"core::sync::atomic::compare_exchange", [1, 3], "_3 = noretag move tupled_args._0; cl = &(*_3)._1; _7 = &(*(*cl)).state; _8 = core::sync::atomic::Ordering::AcqRel {  }; _9 = core::sync::atomic::Ordering::Acquire {  }; _6 = core::sync::atomic::{Atomic<u32>[{built_in impl Sized for u32}, impl_AtomicPrimitive_for_u32]}::compare_exchange<'24>(move _7, const 0u32, const 1u32, move _8, move _9) -> bb1 (unwind: bb3);"⟩,
   ⟨"core::result::is_ok", [2, 3], "_5 = &_6; _0 = is_ok<'28, u32, u32>[{built_in impl Sized for u32}, {built_in impl Sized for u32}](move _5) -> bb2 (unwind: bb3);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:319
+-- runtime/src/shm/handler_manager.rs:318
 def «shm_handler_manager_call_once_2» : Body := ⟨[
   ⟨"shm::handler_manager::release_name", [1, 2], "_0 = release_name(move _2._0) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:483
+-- runtime/src/map/dispatch.rs:484
 def «map_dispatch_map_lookup_call_once» : Body := ⟨[
   ⟨"sys::shm::deref", [1, 24], "slab = noretag move tupled_args._0; _8 = &slab; _7 = impl_Deref_for_View::deref<'81, '85, Slab>[{built_in impl Sized for Slab}](move _8) -> bb1 (unwind: bb24);"⟩,
   ⟨"map::dispatch::route", [2, 24], "_6 = &(*_7).plan; _10 = copy (*_1._0); _9 = move _10 == const -1i32; _5 = route<'91>(move _6, const 0u32, move _9, const false) -> bb2 (unwind: bb24);"⟩,
@@ -21386,7 +21322,7 @@ def «map_dispatch_map_lookup_call_once» : Body := ⟨[
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:503
+-- runtime/src/map/dispatch.rs:504
 def «map_dispatch_map_apply_call_once» : Body := ⟨[
   ⟨"sys::shm::deref", [1, 24], "slab = noretag move tupled_args._0; _8 = &slab; _7 = impl_Deref_for_View::deref<'161, '165, Slab>[{built_in impl Sized for Slab}](move _8) -> bb1 (unwind: bb24);"⟩,
   ⟨"core::ptr::mut_ptr::is_null", [2, 24], "_6 = &(*_7).plan; _9 = copy (*_1._0); _10 = copy (*_1._1); _13 = copy (*_1._2); _12 = core::ptr::mut_ptr::{*mut T}::is_null<u8>(move _13) -> bb2 (unwind: bb24);"⟩,
@@ -21414,7 +21350,7 @@ def «map_dispatch_map_apply_call_once» : Body := ⟨[
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:379
+-- runtime/src/shm/handler_manager.rs:350
 def «shm_handler_manager_unpublish_call_once» : Body := ⟨[
   ⟨"Switch", [1, 4], "pid = noretag move tupled_args._0; _5 = copy pid; _4 = move _5 != const 0i32; if move _4 -> bb1 else -> bb4;"⟩,
   ⟨"sys::os::local_pid", [2, 3], "_6 = copy pid; _7 = local_pid() -> bb2 (unwind: bb3);"⟩,
@@ -21423,13 +21359,13 @@ def «shm_handler_manager_unpublish_call_once» : Body := ⟨[
   ⟨"Goto", [5], "_0 = const false; goto bb5;"⟩,
   ⟨"Return", [], "return;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:381
+-- runtime/src/shm/handler_manager.rs:352
 def «shm_handler_manager_unpublish_call_once_2» : Body := ⟨[
   ⟨"shm::handler_manager::clear", [1, 2], "_3 = &(*_1._0); _4 = copy (*_1._1); _5 = copy (*_1._2); _0 = bpftime_runtime::shm::handler_manager::{Region<Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}]}::clear<'13>(move _3, move _4, move _5) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:383
+-- runtime/src/shm/handler_manager.rs:354
 def «shm_handler_manager_unpublish_call_once_3» : Body := ⟨[
   ⟨"shm::handler_manager::release_fd", [1, 2], "_3 = copy (*_1._0); _0 = release_fd(move _3) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
@@ -21442,7 +21378,7 @@ def «shm_ring_poll_ringbuf_call_once» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:313
+-- runtime/src/map/dispatch.rs:314
 def «map_dispatch_with_slab_call_once» : Body := ⟨[
   ⟨"Indirect", [1, 3], "_3 = noretag move tupled_args._0; slab = move _3._1; _5 = move _1._0; _7 = move slab; _6 = (move _7,); _0 = TraitClause2<'29>::call_once(move _5, move _6) -> bb1 (unwind: bb3);"⟩,
   ⟨"Drop", [2, 5], "conditional_drop[{impl Destruct for bpftime_runtime::map::dispatch::with_slab::{closure}<'_0, '_1, T, T1>[TraitClause0, TraitClause1, for<'_0_1 where Slab: '_0_1> TraitClause2<'_0_1>]}::drop_glue<'_0, '_1, '43, T, T1>[TraitClause0, TraitClause1, for<'_0_1> TraitClause2<'40>]] _1 -> bb2 (unwind: bb5);"⟩,
@@ -21453,7 +21389,7 @@ def «map_dispatch_with_slab_call_once» : Body := ⟨[
   ⟨"UnwindTerminate", [], "unwind_terminate(in_cleanup);"⟩,
   ⟨"UnwindTerminate", [], "unwind_terminate(in_cleanup);"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:313
+-- runtime/src/map/dispatch.rs:314
 def «map_dispatch_with_slab_Closure_DropGlue» : Body := ⟨[
   ⟨"Drop", [1, 2], "drop[{built_in impl Destruct for T1}::drop_glue<'7>] (*_1)._0 -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "_0 = (); return;"⟩,
@@ -22236,7 +22172,7 @@ def «map_dispatch_value_size_call_once» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:229
+-- runtime/src/map/dispatch.rs:230
 def «map_dispatch_create_call_mut» : Body := ⟨[
   ⟨"core::option::is_some", [1, 53], "bytes = noretag move tupled_args._0; _5 = &(*(*_1)._0); _4 = is_some<'242, View<'228, Slab>[{built_in impl Sized for Slab}]>[{built_in impl Sized for View<'228, Slab>[{built_in impl Sized for Slab}]}](move _5) -> bb1 (unwind: bb53);"⟩,
   ⟨"Switch", [2, 3], "if move _4 -> bb2 else -> bb3;"⟩,
@@ -22293,13 +22229,13 @@ def «map_dispatch_create_call_mut» : Body := ⟨[
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:229
+-- runtime/src/map/dispatch.rs:230
 def «map_dispatch_create_call_once» : Body := ⟨[
   ⟨"map::dispatch::create::call_mut", [1, 2], "// End the exclusive header borrow before projecting the trailing locks. _3 = &mut _1; _0 = {impl FnMut<(usize,)> for bpftime_runtime::map::dispatch::create::{closure}<'_0, '_1, '_2, '_3, '_4, '_5, '_6, '_7, '_8, '_9, '_10, '_11, '_12, '_13, '_14, '_15, '_16, '_17, '_18, '_19, '_20, '_21, '_22>}::call_mut<'_0, '_1, '_2, '_3, '_4, '_5, '_6, '_7, '_8, '_9, '_10, '_11, '_12, '_13, '_14, '_15, '_16, '_17, '_18, '_19, '_20, '_21, '_22, '118>(move _3, move _2) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:259
+-- runtime/src/map/dispatch.rs:260
 def «map_dispatch_create_call_mut_2» : Body := ⟨[
   ⟨"Switch", [1, 2], "bytes = noretag move tupled_args._0; _5 = copy bytes; _6 = cast<usize>(read core::num::{isize}::MAX); _4 = move _5 > move _6; if move _4 -> bb1 else -> bb2;"⟩,
   ⟨"Goto", [10], "_0 = Option::None {  }; goto bb10;"⟩,
@@ -22315,13 +22251,13 @@ def «map_dispatch_create_call_mut_2» : Body := ⟨[
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:269
+-- runtime/src/map/dispatch.rs:270
 def «map_dispatch_create_call_once_2» : Body := ⟨[
   ⟨"Indirect", [1, 2], "imp = noretag move tupled_args._0; _4 = &(*imp) with_metadata(read imp.metadata); _5 = copy (*_1._0); _7 = &(*_1._1); _6 = &(*_7); _11 = bpftime_runtime::map::dispatch::create::{closure#2}::{closure} {  }; _10 = &mut _11; _9 = &mut (*_10); _8 = unsize_cast<&'97 mut (dyn FnMut<(usize,), ImpliedClause1::Output = Option<&'99 mut [u8]>[{built_in impl Sized for &'102 mut [u8]}]> + '98), &{impl FnMut<(usize,)> for bpftime_runtime::map::dispatch::create::{closure#2}::{closure}<'_0, '_1, '_2, '_3, '_4, '_5, '_6>}::{vtable}<'150, '151, '152, '153, '154, '155, '156>>(move _9); _12 = vtable_lookup<method_create>(read _4.metadata); _0 = (read _12)<'166, '167, '168, '169>(move _4, move _5, move _6, move _8) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:274
+-- runtime/src/map/dispatch.rs:275
 def «map_dispatch_create_call_once_3» : Body := ⟨[
   ⟨"core::option::as_ref", [1, 9], "_7 = &(*_1._0); _6 = core::option::{Option<T>[TraitClause0]}::as_ref<'126, View<'112, Slab>[{built_in impl Sized for Slab}]>[{built_in impl Sized for View<'112, Slab>[{built_in impl Sized for Slab}]}](move _7) -> bb1 (unwind: bb9);"⟩,
   ⟨"core::option::branch", [2, 9], "_5 = impl_Try_for_Option::branch<&'147 View<'148, Slab>[{built_in impl Sized for Slab}]>[{built_in impl Sized for &'147 View<'148, Slab>[{built_in impl Sized for Slab}]}](move _6) -> bb2 (unwind: bb9);"⟩,
@@ -22334,13 +22270,13 @@ def «map_dispatch_create_call_once_3» : Body := ⟨[
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:338
+-- runtime/src/map/dispatch.rs:339
 def «map_dispatch_call_once» : Body := ⟨[
   ⟨"map::dispatch::hash_map", [1, 2], "_0 = hash_map<'a, '21>(move _2._0) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:291
+-- runtime/src/map/dispatch.rs:292
 def «map_dispatch_release_map_call_once» : Body := ⟨[
   ⟨"sys::shm::deref", [1, 14], "_7 = &(*_1._0); _6 = impl_Deref_for_View::deref<'199, '203, Slab>[{built_in impl Sized for Slab}](move _7) -> bb1 (unwind: bb14);"⟩,
   ⟨"Switch", [2, 3], "_5 = copy (*_6).plan.backend; _4 = move _5 != read DEVICE_MAP; if move _4 -> bb2 else -> bb3;"⟩,
@@ -22358,7 +22294,7 @@ def «map_dispatch_release_map_call_once» : Body := ⟨[
   ⟨"Return", [], "_0 = (); return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:517
+-- runtime/src/map/dispatch.rs:518
 def «map_dispatch_bpftime_map_storage_call_once» : Body := ⟨[
   ⟨"core::slice::as_ptr", [1, 4], "map_ref = noretag move tupled_args._0; _6 = &(*map_ref.storage) with_metadata(read map_ref.storage.metadata); _5 = core::slice::{[T]}::as_ptr<'8, Atomic<u8>[{built_in impl Sized for u8}, impl_AtomicPrimitive_for_u8]>[{built_in impl Sized for Atomic<u8>[{built_in impl Sized for u8}, impl_AtomicPrimitive_for_u8]}](move _6) -> bb1 (unwind: bb4);"⟩,
   ⟨"core::ptr::const_ptr::cast_mut", [2, 4], "_4 = cast_mut<Atomic<u8>[{built_in impl Sized for u8}, impl_AtomicPrimitive_for_u8]>(move _5) -> bb2 (unwind: bb4);"⟩,
@@ -22366,14 +22302,14 @@ def «map_dispatch_bpftime_map_storage_call_once» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:520
+-- runtime/src/map/dispatch.rs:521
 def «map_dispatch_with_map_storage_call» : Body := ⟨[
   ⟨"Switch", [1, 2], "plan = noretag move tupled_args._0; _5 = copy (*plan).backend; _4 = move _5 != read DEVICE_MAP; if move _4 -> bb1 else -> bb2;"⟩,
   ⟨"Goto", [3], "_0 = const true; goto bb3;"⟩,
   ⟨"Goto", [3], "_6 = copy (*plan).bytes; _0 = move _6 != const 0usize; goto bb3;"⟩,
   ⟨"Return", [], "return;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:521
+-- runtime/src/map/dispatch.rs:522
 def «map_dispatch_with_map_storage_call_once» : Body := ⟨[
   ⟨"sys::shm::deref", [1, 7], "slab = noretag move tupled_args._0; _5 = &(*_1._0); _10 = &slab; _9 = impl_Deref_for_View::deref<'45, '49, Slab>[{built_in impl Sized for Slab}](move _10) -> bb1 (unwind: bb7);"⟩,
   ⟨"map::dispatch::with_map_storage::call", [2, 7], "_8 = &(*_9).plan; _7 = &(*_8); _6 = (move _7,); _4 = {impl Fn<(&'_0 MapPlan,)> for bpftime_runtime::map::dispatch::with_map_storage::{closure}<T, T1>[TraitClause0, TraitClause1, for<'_0_1> TraitClause2<'_0_1>]}::call<'66, '78, T, T1>[TraitClause0, TraitClause1, for<'_0_1> TraitClause2<'67>](move _5, move _6) -> bb2 (unwind: bb7);"⟩,
@@ -22386,13 +22322,13 @@ def «map_dispatch_with_map_storage_call_once» : Body := ⟨[
   ⟨"UnwindResume", [], "unwind_continue;"⟩,
   ⟨"UnwindTerminate", [], "unwind_terminate(in_cleanup);"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:521
+-- runtime/src/map/dispatch.rs:522
 def «map_dispatch_with_map_storage_Closure1_DropGlue» : Body := ⟨[
   ⟨"Drop", [1, 2], "drop[{built_in impl Destruct for T1}::drop_glue<'7>] (*_1)._1 -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "_0 = (); return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:524
+-- runtime/src/map/dispatch.rs:525
 def «map_dispatch_with_map_lock_call_once» : Body := ⟨[
   ⟨"shm::segment::locks", [1, 7], "slab = noretag move tupled_args._0; _7 = &slab; _6 = locks<'26, '30>(move _7) -> bb1 (unwind: bb7);"⟩,
   ⟨"core::slice::get", [2, 7], "_5 = &(*_6) with_metadata(read _6.metadata); _8 = copy (*_1._0); _4 = core::slice::{[T]}::get<'42, RawLock, usize>[{built_in impl Sized for RawLock}, {built_in impl Sized for usize}, impl_SliceIndex_slice_for_usize<RawLock>[{built_in impl Sized for RawLock}]](move _5, move _8) -> bb2 (unwind: bb7);"⟩,
@@ -22405,13 +22341,13 @@ def «map_dispatch_with_map_lock_call_once» : Body := ⟨[
   ⟨"UnwindResume", [], "unwind_continue;"⟩,
   ⟨"UnwindTerminate", [], "unwind_terminate(in_cleanup);"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:524
+-- runtime/src/map/dispatch.rs:525
 def «map_dispatch_with_map_lock_Closure_DropGlue» : Body := ⟨[
   ⟨"Drop", [1, 2], "drop[{built_in impl Destruct for T1}::drop_glue<'6>] (*_1)._1 -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "_0 = (); return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:528
+-- runtime/src/map/dispatch.rs:529
 def «map_dispatch_ring_view_call_once» : Body := ⟨[
   ⟨"sys::shm::deref", [1, 28], "slab = noretag move tupled_args._0; _8 = &slab; _7 = impl_Deref_for_View::deref<'21, '25, Slab>[{built_in impl Sized for Slab}](move _8) -> bb1 (unwind: bb28);"⟩,
   ⟨"Assert", [2, 28], "_6 = copy (*_7).plan.bytes; _9 = const 2usize == const 0usize; assert assert(move _9 == false) (division_by_zero) -> bb2 (unwind: bb28);"⟩,
@@ -22443,56 +22379,56 @@ def «map_dispatch_ring_view_call_once» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:545
+-- runtime/src/map/dispatch.rs:546
 def «map_dispatch_map_value_size_call_once» : Body := ⟨[
   ⟨"Switch", [1, 2], "_3 = noretag move tupled_args._0; _5 = copy (*_1._1); _4 = move _5 == read DEVICE_MAP; if move _4 -> bb1 else -> bb2;"⟩,
   ⟨"Goto", [3], "_6 = copy (*_1._0); _0 = move _6 != const 0usize; goto bb3;"⟩,
   ⟨"Goto", [3], "_0 = const false; goto bb3;"⟩,
   ⟨"Return", [], "return;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:547
+-- runtime/src/map/dispatch.rs:548
 def «map_dispatch_map_value_size_call_once_2» : Body := ⟨[
   ⟨"Return", [], "_3 = noretag move tupled_args._0; _0 = read INVALID; return;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:552
+-- runtime/src/map/dispatch.rs:553
 def «map_dispatch_bpftime_map_refs_call_once» : Body := ⟨[
   ⟨"sys::shm::deref", [1, 3], "slab = noretag move tupled_args._0; _6 = &slab; _5 = impl_Deref_for_View::deref<'12, '16, Slab>[{built_in impl Sized for Slab}](move _6) -> bb1 (unwind: bb3);"⟩,
   ⟨"core::sync::atomic::load", [2, 3], "_4 = &(*_5).refs; _7 = core::sync::atomic::Ordering::Acquire {  }; _0 = core::sync::atomic::{Atomic<u32>[{built_in impl Sized for u32}, impl_AtomicPrimitive_for_u32]}::load<'20>(move _4, move _7) -> bb2 (unwind: bb3);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:555
+-- runtime/src/map/dispatch.rs:556
 def «map_dispatch_shared_perf_event_output_call» : Body := ⟨[
   ⟨"sys::shm::deref", [1, 3], "slab = noretag move tupled_args._0; _5 = &slab; _6 = &(*(*_1)._0) with_metadata(read (*_1)._0.metadata); out = bpftime_runtime::map::dispatch::shared_perf_event_output::{closure}::{closure} { _0: move _5, _1: move _6 }; _10 = &slab; _9 = impl_Deref_for_View::deref<'65, '69, Slab>[{built_in impl Sized for Slab}](move _10) -> bb1 (unwind: bb3);"⟩,
   ⟨"core::bool::then", [2, 3], "_8 = copy (*_9).plan.ty; _7 = move _8 == const 1004i32; _12 = &out; _11 = bpftime_runtime::map::dispatch::shared_perf_event_output::{closure}::{closure#1} { _0: move _12 }; _0 = then<i32, bpftime_runtime::map::dispatch::shared_perf_event_output::{closure}::{closure#1}<'168, '169, '170, '171, '172, '173, '174>>[{built_in impl Sized for i32}, {built_in impl Sized for bpftime_runtime::map::dispatch::shared_perf_event_output::{closure}::{closure#1}<'168, '169, '170, '171, '172, '173, '174>}, {impl FnOnce<()> for bpftime_runtime::map::dispatch::shared_perf_event_output::{closure}::{closure#1}<'_0, '_1, '_2, '_3, '_4, '_5, '_6>}<'168, '169, '170, '171, '172, '173, '174>, {built_in impl Destruct for bpftime_runtime::map::dispatch::shared_perf_event_output::{closure}::{closure#1}<'168, '169, '170, '171, '172, '173, '174>}](move _7, move _11) -> bb2 (unwind: bb3);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:555
+-- runtime/src/map/dispatch.rs:556
 def «map_dispatch_shared_perf_event_output_call_once» : Body := ⟨[
   ⟨"map::dispatch::shared_perf_event_output::call_mut", [1, 2], "_3 = &mut _1; _0 = {impl FnMut<(View<'_2, Slab>[{built_in impl Sized for Slab}],)> for bpftime_runtime::map::dispatch::shared_perf_event_output::{closure}<'_0, '_1>}::call_mut<'_0, '_1, '_2, '25>(move _3, move _2) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:567
+-- runtime/src/map/dispatch.rs:568
 def «map_dispatch_map_lookup_copy_call_once» : Body := ⟨[
   ⟨"sys::atomic::new", [1, 2], "_4 = copy (*_1._0); _3 = cast<*const u8>(move _4); _5 = copy (*_1._1); _0 = bpftime_runtime::sys::atomic::{ShmSlice<'a>}::new<'0>(move _3, move _5) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:568
+-- runtime/src/map/dispatch.rs:569
 def «map_dispatch_map_lookup_copy_call_once_2» : Body := ⟨[
   ⟨"sys::atomic::new", [1, 2], "_4 = copy (*_1._0); _3 = cast<*const u8>(move _4); _5 = copy (*_1._1); _0 = bpftime_runtime::sys::atomic::{ShmSlice<'a>}::new<'0>(move _3, move _5) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:569
+-- runtime/src/map/dispatch.rs:570
 def «map_dispatch_map_lookup_copy_call_once_3» : Body := ⟨[
   ⟨"map::dispatch::copy_lookup", [1, 2], "slab = noretag move tupled_args._0; _4 = &slab; _5 = copy (*_1._0); _6 = copy (*_1._1); _7 = copy (*_1._2); _0 = copy_lookup<'100, '108, '109, '110>(move _4, move _5, move _6, move _7) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:573
+-- runtime/src/map/dispatch.rs:574
 def «map_dispatch_hash_frames_call» : Body := ⟨[
   ⟨"core::num::wrapping_add", [1, 6], "seed = noretag move tupled_args._0; val = noretag move tupled_args._1; _6 = copy val; mixed = core::num::{u64}::wrapping_add(move _6, const 11400714819323198485u64) -> bb1 (unwind: bb6);"⟩,
   ⟨"Assert", [2, 6], "_7 = copy seed; _10 = copy mixed; _12 = copy seed; _13 = cast<u32>(const 6i32); _14 = move _13 < const 64u32; assert assert(move _14 == true) (overflow) -> bb2 (unwind: bb6);"⟩,
@@ -22502,7 +22438,7 @@ def «map_dispatch_hash_frames_call» : Body := ⟨[
   ⟨"Return", [], "_0 = move _7 ^ move _8; return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:578
+-- runtime/src/map/dispatch.rs:579
 def «map_dispatch_hash_frames_call_mut» : Body := ⟨[
   ⟨"map::dispatch::hash_frames::call", [1, 2], "seed = noretag move tupled_args._0; _4 = noretag move tupled_args._1; val = copy (*_4); _6 = &(*(*_1)._0); _8 = copy seed; _9 = copy val; _7 = (move _8, move _9); _0 = {impl Fn<(u64, u64)> for bpftime_runtime::map::dispatch::hash_frames::{closure}<'_0>}::call<'18, '24>(move _6, move _7) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
@@ -23174,7 +23110,7 @@ def «sys_task_call_once_2» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:332
+-- runtime/src/shm/handler_manager.rs:331
 def «shm_handler_manager_call_once_3» : Body := ⟨[
   ⟨"shm::handler_manager::object_slice", [1, 2], "_0 = object_slice<'3>(move _2._0) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
@@ -23539,23 +23475,23 @@ def «shm_async_ring_my_sched_getcpu_call_once_2» : Body := ⟨[
   ⟨"Return", [], "_0 = (move _3, move _5); return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:34
+-- runtime/src/shm/handler_manager.rs:33
 def «shm_handler_manager_release_fd_call_once» : Body := ⟨[
   ⟨"Indirect", [1, 2], "free_fn = noretag move tupled_args._0; _4 = copy free_fn; _5 = copy (*_1._0); _0 = (move _4)(move _5) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:119
+-- runtime/src/shm/handler_manager.rs:118
 def «shm_handler_manager_next_live_call_mut» : Body := ⟨[
   ⟨"shm::handler_manager::live", [1, 2], "_3 = noretag move tupled_args._0; idx = copy (*_3); _6 = &(*(*_1)._0) with_metadata(read (*_1)._0.metadata); _8 = copy idx; _7 = cast<i32>(move _8); _5 = bpftime_runtime::shm::handler_manager::live<'12>(move _6, move _7) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "_0 = move _5 != const 0u64; return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:120
+-- runtime/src/shm/handler_manager.rs:119
 def «shm_handler_manager_next_live_call_once» : Body := ⟨[
   ⟨"Return", [], "idx = noretag move tupled_args._0; _4 = copy idx; _0 = cast<i32>(move _4); return;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:125
+-- runtime/src/shm/handler_manager.rs:124
 def «shm_handler_manager_transition_call_once» : Body := ⟨[
   ⟨"Indirect", [1, 3], "_3 = move _1._0; _5 = copy (*_1._1); _4 = (move _5,); _0 = TraitClause1::call_once(move _3, move _4) -> bb1 (unwind: bb3);"⟩,
   ⟨"Drop", [2, 5], "conditional_drop[{impl Destruct for bpftime_runtime::shm::handler_manager::transition::{closure}<'_0, '_1, T0>[TraitClause0, TraitClause1]}::drop_glue<'_0, '_1, '9, T0>[TraitClause0, TraitClause1]] _1 -> bb2 (unwind: bb5);"⟩,
@@ -23566,19 +23502,19 @@ def «shm_handler_manager_transition_call_once» : Body := ⟨[
   ⟨"UnwindTerminate", [], "unwind_terminate(in_cleanup);"⟩,
   ⟨"UnwindTerminate", [], "unwind_terminate(in_cleanup);"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:125
+-- runtime/src/shm/handler_manager.rs:124
 def «shm_handler_manager_transition_Closure_DropGlue» : Body := ⟨[
   ⟨"Drop", [1, 2], "drop[{built_in impl Destruct for T0}::drop_glue<'4>] (*_1)._0 -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "_0 = (); return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:58
+-- runtime/src/shm/handler_manager.rs:57
 def «shm_handler_manager_call_once_4» : Body := ⟨[
   ⟨"shm::handler_manager::busy", [1, 2], "_0 = bpftime_runtime::shm::handler_manager::busy(move _2._0) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:148
+-- runtime/src/shm/handler_manager.rs:147
 def «shm_handler_manager_prepare_call» : Body := ⟨[
   ⟨"shm::handler_manager::next", [1, 4], "word = noretag move tupled_args._0; _6 = copy word; _5 = move _6 & read bpftime_runtime::shm::handler_manager::GENERATION; _8 = copy word; _7 = bpftime_runtime::shm::handler_manager::next(move _8) -> bb1 (unwind: bb4);"⟩,
   ⟨"core::convert::num::from", [2, 4], "_4 = [move _5, move _7]; _10 = copy (*(*_1)._0); _9 = impl_From_bool_for_usize::from(move _10) -> bb2 (unwind: bb4);"⟩,
@@ -23586,17 +23522,17 @@ def «shm_handler_manager_prepare_call» : Body := ⟨[
   ⟨"Return", [], "_0 = copy _4[copy _9]; return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:149
+-- runtime/src/shm/handler_manager.rs:148
 def «shm_handler_manager_prepare_call_once» : Body := ⟨[
   ⟨"shm::handler_manager::prepare::call", [1, 2], "word = noretag move tupled_args._0; _5 = &(*_1._0); _7 = copy word; _6 = (move _7,); _4 = {impl Fn<(u64,)> for bpftime_runtime::shm::handler_manager::prepare::{closure}<'_0, '_1>}::call<'22, '23, '33>(move _5, move _6) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "_0 = move _4 | read PREPARING; return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:158
+-- runtime/src/shm/handler_manager.rs:157
 def «shm_handler_manager_installed_call_once» : Body := ⟨[
   ⟨"Return", [], "word = noretag move tupled_args._0; _5 = copy word; _4 = move _5 & read bpftime_runtime::shm::handler_manager::GENERATION; _0 = move _4 | read RESERVED; return;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:164
+-- runtime/src/shm/handler_manager.rs:163
 def «shm_handler_manager_claim_reset_call_mut» : Body := ⟨[
   ⟨"Switch", [1, 3, 9, 12], "word = noretag move tupled_args._0; _5 = copy word; _4 = move _5 & read STATE; switch copy _4 -> 7u64: bb1, 3u64: bb3, 1u64: bb9, 2u64: bb9, otherwise: bb12;"⟩,
   ⟨"shm::handler_manager::next", [2, 11], "_8 = copy word; _7 = bpftime_runtime::shm::handler_manager::next(move _8) -> bb2 (unwind: bb11);"⟩,
@@ -23613,31 +23549,31 @@ def «shm_handler_manager_claim_reset_call_mut» : Body := ⟨[
   ⟨"Goto", [13], "_0 = Option::None {  }; goto bb13;"⟩,
   ⟨"Return", [], "return;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:171
+-- runtime/src/shm/handler_manager.rs:170
 def «shm_handler_manager_claim_reset_call_once» : Body := ⟨[
   ⟨"Switch", [1, 2], "word = noretag move tupled_args._0; _5 = copy word; _4 = move _5 & read STATE; switch copy _4 -> 1u64: bb1, 2u64: bb1, otherwise: bb2;"⟩,
   ⟨"Goto", [3], "_0 = const true; goto bb3;"⟩,
   ⟨"Goto", [3], "_0 = const false; goto bb3;"⟩,
   ⟨"Return", [], "return;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:61
+-- runtime/src/shm/handler_manager.rs:60
 def «shm_handler_manager_call_once_5» : Body := ⟨[
   ⟨"shm::handler_manager::next", [1, 2], "_0 = bpftime_runtime::shm::handler_manager::next(move _2._0) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:283
+-- runtime/src/shm/handler_manager.rs:282
 def «shm_handler_manager_live_fds_PromotedConst» : Body := ⟨[
   ⟨"Return", [], "_1 = const -1i32; _0 = &_1; return;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:305
+-- runtime/src/shm/handler_manager.rs:304
 def «shm_handler_manager_bpftime_reserve_fd_call» : Body := ⟨[
   ⟨"core::slice::get", [1, 3], "fd = noretag move tupled_args._0; _5 = &(*(*_1)._0) with_metadata(read (*_1)._0.metadata); _7 = copy fd; _6 = cast<usize>(move _7); _4 = core::slice::{[T]}::get<'21, Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64], usize>[{built_in impl Sized for Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]}, {built_in impl Sized for usize}, impl_SliceIndex_slice_for_usize<Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]>[{built_in impl Sized for Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]}]](move _5, move _6) -> bb1 (unwind: bb3);"⟩,
   ⟨"core::option::is_some_and", [2, 3], "_0 = is_some_and<&'40 Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64], for<'_0_1> is_free<'_0_1>>[{built_in impl Sized for &'40 Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]}, {built_in impl Sized for for<'_0_2> is_free<'_0_2>}, {impl FnOnce<(&'_0 Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64],)> for for<'_0_1> is_free<'_0_1>}<'40>, {built_in impl Destruct for for<'_0_2> is_free<'_0_2>}](move _4, const is_free<'66>) -> bb2 (unwind: bb3);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:307
+-- runtime/src/shm/handler_manager.rs:306
 def «shm_handler_manager_bpftime_reserve_fd_call_2» : Body := ⟨[
   ⟨"shm::handler_manager::bpftime_reserve_fd::call", [1, 6], "_3 = noretag move tupled_args._0; fd = copy (*_3); _6 = &(*(*_1)._0); _8 = copy fd; _7 = (move _8,); _5 = {impl Fn<(i32,)> for bpftime_runtime::shm::handler_manager::bpftime_reserve_fd::{closure}<'_0>}::call<'29, '35>(move _6, move _7) -> bb1 (unwind: bb6);"⟩,
   ⟨"Switch", [2, 4], "if move _5 -> bb2 else -> bb4;"⟩,
@@ -23647,46 +23583,26 @@ def «shm_handler_manager_bpftime_reserve_fd_call_2» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:307
+-- runtime/src/shm/handler_manager.rs:306
 def «shm_handler_manager_bpftime_reserve_fd_call_mut» : Body := ⟨[
   ⟨"shm::handler_manager::bpftime_reserve_fd::call", [1, 2], "_3 = &(*state); _0 = {impl Fn<(&'_3 i32,)> for bpftime_runtime::shm::handler_manager::bpftime_reserve_fd::{closure#1}<'_0, '_1, '_2>}::call<'_0, '_1, '_2, '_3, '2>(move _3, move args) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:321
+-- runtime/src/shm/handler_manager.rs:320
 def «shm_handler_manager_release_name_call_once» : Body := ⟨[
   ⟨"sys::shm::deref", [1, 3], "hdr = noretag move tupled_args._0; _7 = &(*hdr); _6 = impl_Deref_for_Region::deref<'27, Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}](move _7) -> bb1 (unwind: bb3);"⟩,
   ⟨"core::slice::get", [2, 3], "_5 = &(*_6).names; _4 = unsize_cast<&'28 [Spill], 32usize>(move _5); _9 = copy (*_1._0); _8 = cast<usize>(move _9); _0 = core::slice::{[T]}::get<'34, Spill, usize>[{built_in impl Sized for Spill}, {built_in impl Sized for usize}, impl_SliceIndex_slice_for_usize<Spill>[{built_in impl Sized for Spill}]](move _4, move _8) -> bb2 (unwind: bb3);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:322
+-- runtime/src/shm/handler_manager.rs:321
 def «shm_handler_manager_release_name_call_once_2» : Body := ⟨[
   ⟨"core::sync::atomic::store", [1, 2], "ent = noretag move tupled_args._0; _4 = &(*ent).state; _5 = core::sync::atomic::Ordering::Release {  }; _0 = core::sync::atomic::{Atomic<u32>[{built_in impl Sized for u32}, impl_AtomicPrimitive_for_u32]}::store<'8>(move _4, const 0u32, move _5) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:358
-def «shm_handler_manager_aot_call_once» : Body := ⟨[
-  ⟨"core::bool::then", [1, 16], "is_live = noretag move tupled_args._0; _7 = copy is_live; _9 = &(*_1._0); _10 = &(*_1._1); _8 = bpftime_runtime::shm::handler_manager::aot::{closure}::{closure} { _0: move _9, _1: move _10 }; _6 = then<Option<&'264 UnsafeCell<Handler>[{built_in impl MetaSized for Handler}]>[{built_in impl Sized for &'264 UnsafeCell<Handler>[{built_in impl MetaSized for Handler}]}], bpftime_runtime::shm::handler_manager::aot::{closure}::{closure}<'268, '269, '270, '271, '272, '273, '274, '275>>[{built_in impl Sized for Option<&'264 UnsafeCell<Handler>[{built_in impl MetaSized for Handler}]>[{built_in impl Sized for &'264 UnsafeCell<Handler>[{built_in impl MetaSized for Handler}]}]}, {built_in impl Sized for bpftime_runtime::shm::handler_manager::aot::{closure}::{closure}<'268, '269, '270, '271, '272, '273, '274, '275>}, {impl FnOnce<()> for bpftime_runtime::shm::handler_manager::aot::{closure}::{closure}<'_0, '_1, '_2, '_3, '_4, '_5, '_6, '_7>}<'268, '269, '270, '271, '272, '273, '274, '275>, {built_in impl Destruct for bpftime_runtime::shm::handler_manager::aot::{closure}::{closure}<'268, '269, '270, '271, '272, '273, '274, '275>}](move _7, move _8) -> bb1 (unwind: bb16);"⟩,
-  ⟨"core::option::flatten", [2, 16], "_5 = core::option::{Option<Option<T>[TraitClause0]>[{built_in impl Sized for Option<T>[TraitClause0]}]}::flatten<&'496 UnsafeCell<Handler>[{built_in impl MetaSized for Handler}]>[{built_in impl Sized for &'496 UnsafeCell<Handler>[{built_in impl MetaSized for Handler}]}](move _6) -> bb2 (unwind: bb16);"⟩,
-  ⟨"Switch", [3, 4, 15], "_11 = @discriminant(_5); switch move _11 -> 0isize: bb3, 1isize: bb4, otherwise: bb15;"⟩,
-  ⟨"Goto", [8], "_0 = read INVALID; goto bb8;"⟩,
-  ⟨"core::cell::get", [5, 16], "v = copy (_5 as variant Option::Some)._0; cell = copy v; _17 = &(*cell); _16 = core::cell::{UnsafeCell<T>[TraitClause0]}::get<'522, Handler>[{built_in impl MetaSized for Handler}](move _17) -> bb5 (unwind: bb16);"⟩,
-  ⟨"shm::handler_manager::snapshot", [6, 16], "_15 = &(*_16); _14 = &(*_15); next = bpftime_runtime::shm::handler_manager::{Handler}::snapshot<'526>(move _14) -> bb6 (unwind: bb16);"⟩,
-  ⟨"Switch", [7, 9], "_19 = copy next.kind; _18 = move _19 != const 3i32; if move _18 -> bb7 else -> bb9;"⟩,
-  ⟨"Goto", [8], "_0 = read INVALID; goto bb8;"⟩,
-  ⟨"Goto", [14], "goto bb14;"⟩,
-  ⟨"shm::handler_manager::object", [10, 16], "_24 = &next; _23 = &(*_24); _22 = object<'530>(move _23) -> bb10 (unwind: bb16);"⟩,
-  ⟨"core::option::unwrap_or_default", [11, 16], "_21 = core::option::{Option<T>[TraitClause0]}::unwrap_or_default<(*mut u8, usize)>[{built_in impl Sized for (*mut u8, usize)}, {impl Default for (U, T)}<*mut u8, usize>[{built_in impl Sized for *mut u8}, {built_in impl Sized for usize}, {impl Default for *mut T}<u8>[{built_in impl MetaSized for u8}, impl_Thin_for_T<u8>[{built_in impl Pointee for u8 where Metadata  = ()}]], impl_Default_for_usize]](move _22) -> bb11 (unwind: bb16);"⟩,
-  ⟨"core::cell::get", [12, 16], "_20 = copy _21._0; (*_1._2) = move _20; _29 = copy (*_1._3); _28 = cast<u64>(move _29); _31 = copy (*_1._4); _30 = cast<u64>(move _31); _27 = (move _28, move _30); _25 = copy _27._0; _26 = copy _27._1; _32 = copy _25; next.value = move _32; _33 = copy _26; next.aot_len = move _33; _36 = &(*cell); _35 = core::cell::{UnsafeCell<T>[TraitClause0]}::get<'538, Handler>[{built_in impl MetaSized for Handler}](move _36) -> bb12 (unwind: bb16);"⟩,
-  ⟨"core::ptr::mut_ptr::write", [13, 16], "_37 = move next; _34 = core::ptr::mut_ptr::{*mut T}::write<Handler>[{built_in impl Sized for Handler}](move _35, move _37) -> bb13 (unwind: bb16);"⟩,
-  ⟨"Goto", [14], "_0 = const 0i32; goto bb14;"⟩,
-  ⟨"Return", [], "return;"⟩,
-  ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
-  ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
-
--- runtime/src/shm/handler_manager.rs:390
+-- runtime/src/shm/handler_manager.rs:361
 def «shm_handler_manager_bpftime_map_dup3_call_once» : Body := ⟨[
   ⟨"Switch", [1, 3], "is_live = noretag move tupled_args._0; _5 = copy (*_1._0); _4 = move _5 < const 0i32; if move _4 -> bb1 else -> bb3;"⟩,
   ⟨"Assert", [2, 25], "_6 = read EBADF == const -2147483648i32; assert assert(move _6 == false) (overflow_neg) -> bb2 (unwind: bb25);"⟩,
@@ -23715,15 +23631,15 @@ def «shm_handler_manager_bpftime_map_dup3_call_once» : Body := ⟨[
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:435
+-- runtime/src/shm/handler_manager.rs:406
 def «shm_handler_manager_maps_dup_PromotedConst» : Body := ⟨[
   ⟨"Return", [], "_1 = []; _0 = &_1; return;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:493
+-- runtime/src/shm/handler_manager.rs:464
 def «shm_handler_manager_map_type_call_once» : Body := ⟨[
   ⟨"Return", [], "ent = noretag move tupled_args._0; _0 = copy (*ent).ty; return;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:496
+-- runtime/src/shm/handler_manager.rs:467
 def «shm_handler_manager_set_event_enabled_call_once» : Body := ⟨[
   ⟨"Return", [], "ent = noretag move tupled_args._0; _0 = &(*ent).enabled; return;"⟩], by decide +kernel⟩
 
@@ -23802,7 +23718,7 @@ def «shm_perf_bpftime_perf_data_call_once» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:192
+-- runtime/src/shm/handler_manager.rs:191
 def «shm_handler_manager_call_once_6» : Body := ⟨[
   ⟨"shm::handler_manager::perf", [1, 2], "_0 = perf<'3>(move _2._0) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
@@ -24004,71 +23920,78 @@ def «shm_segment_create_async_ring_call_mut_4» : Body := ⟨[
 
 -- runtime/src/shm/segment.rs:62
 def «shm_segment_open_mapped_call_once» : Body := ⟨[
-  ⟨"sys::shm::header", [1, 64], "// Header is zero-valid on creation; openers validate magic before trusting layout. _5 = &two-phase-mut _1._0; _6 = copy (*_1._1); _4 = header<'67, Header>[{built_in impl Sized for Header}](move _5, move _6) -> bb1 (unwind: bb64);"⟩,
-  ⟨"Switch", [2, 10, 63], "_7 = @discriminant(_4); switch move _7 -> 0isize: bb2, 1isize: bb10, otherwise: bb63;"⟩,
-  ⟨"core::intrinsics::add_with_overflow", [3, 9], "hdr_8 = move (_4 as variant Result::Ok)._0; _11 = copy (*_1._2).max_fd_count; _12 = add_with_overflow<usize>[{built_in impl Sized for usize}, impl_Copy_for_usize](copy _11, const 1usize) -> bb3 (unwind: bb9);"⟩,
-  ⟨"Assert", [4, 64], "assert assert(move _12._1 == false) (overflow) -> bb4 (unwind: bb64);"⟩,
-  ⟨"sys::platform::bpftime_possible_cpus", [5, 64], "_10 = move _12._0; _13 = ~(const 1usize); cnt_9 = move _10 & move _13; _15 = bpftime_possible_cpus() -> bb5 (unwind: bb64);"⟩,
-  ⟨"core::convert::into", [6, 64], "cpus = cast<u32>(move _15); _21 = copy cnt_9; _20 = into<usize, Atomic<usize>[{built_in impl Sized for usize}, impl_AtomicPrimitive_for_usize]>[{built_in impl Sized for usize}, {built_in impl Sized for Atomic<usize>[{built_in impl Sized for usize}, impl_AtomicPrimitive_for_usize]}, impl_From_usize_for_Atomic_usize](move _21) -> bb6 (unwind: bb64);"⟩,
-  ⟨"shm::segment::layout", [7, 64], "_23 = copy cnt_9; _22 = bpftime_runtime::shm::segment::layout(move _23) -> bb7 (unwind: bb64);"⟩,
-  ⟨"core::cell::new", [8, 64], "_24 = copy (*_1._3); _19 = (move _20, move _22, move _24); _16 = move _19._0; _17 = copy _19._1; _18 = copy _19._2; _25 = move _16; (*hdr_8).count = move _25; _26 = copy _17; (*hdr_8).first = move _26; _27 = copy _18; (*hdr_8).size = move _27; _33 = copy (*_1._2); _32 = core::cell::{UnsafeCell<T>[TraitClause0::ImpliedClause0]}::new<RuntimeConfig>[{built_in impl Sized for RuntimeConfig}](move _33) -> bb8 (unwind: bb64);"⟩,
-  ⟨"Goto", [11], "_34 = copy (*_1._4); _35 = copy cpus; _31 = (move _32, move _34, move _35); _28 = move _31._0; _29 = copy _31._1; _30 = copy _31._2; _36 = move _28; (*hdr_8).config = move _36; _37 = copy _29; (*hdr_8).page = move _37; _38 = copy _30; (*hdr_8).cpus = move _38; hdr_3 = &(*hdr_8); goto bb11;"⟩,
+  ⟨"sys::shm::header", [1, 71], "// Header is zero-valid on creation; openers validate magic before trusting layout. _4 = &_1._0; hdr = header<'52, Header>[{built_in impl Sized for Header}](move _4) -> bb1 (unwind: bb71);"⟩,
+  ⟨"Switch", [2, 15], "_5 = copy (*_1._1); if move _5 -> bb2 else -> bb15;"⟩,
+  ⟨"core::intrinsics::add_with_overflow", [3, 14], "_8 = copy (*_1._2).max_fd_count; _9 = add_with_overflow<usize>[{built_in impl Sized for usize}, impl_Copy_for_usize](copy _8, const 1usize) -> bb3 (unwind: bb14);"⟩,
+  ⟨"Assert", [4, 71], "assert assert(move _9._1 == false) (overflow) -> bb4 (unwind: bb71);"⟩,
+  ⟨"core::sync::atomic::store", [5, 71], "_7 = move _9._0; _10 = ~(const 1usize); cnt_6 = move _7 & move _10; _12 = &(*hdr).count; _13 = copy cnt_6; _14 = core::sync::atomic::Ordering::Relaxed {  }; _11 = core::sync::atomic::{Atomic<usize>[{built_in impl Sized for usize}, impl_AtomicPrimitive_for_usize]}::store<'71>(move _12, move _13, move _14) -> bb5 (unwind: bb71);"⟩,
+  ⟨"shm::segment::layout", [6, 71], "_16 = &(*hdr).first; _18 = copy cnt_6; _17 = bpftime_runtime::shm::segment::layout(move _18) -> bb6 (unwind: bb71);"⟩,
+  ⟨"core::sync::atomic::store", [7, 71], "_19 = core::sync::atomic::Ordering::Relaxed {  }; _15 = core::sync::atomic::{Atomic<usize>[{built_in impl Sized for usize}, impl_AtomicPrimitive_for_usize]}::store<'83>(move _16, move _17, move _19) -> bb7 (unwind: bb71);"⟩,
+  ⟨"core::sync::atomic::store", [8, 71], "_21 = &(*hdr).size; _22 = copy (*_1._3); _23 = core::sync::atomic::Ordering::Relaxed {  }; _20 = core::sync::atomic::{Atomic<usize>[{built_in impl Sized for usize}, impl_AtomicPrimitive_for_usize]}::store<'91>(move _21, move _22, move _23) -> bb8 (unwind: bb71);"⟩,
+  ⟨"core::sync::atomic::store", [9, 71], "_25 = &(*hdr).page; _26 = copy (*_1._4); _27 = core::sync::atomic::Ordering::Relaxed {  }; _24 = core::sync::atomic::{Atomic<usize>[{built_in impl Sized for usize}, impl_AtomicPrimitive_for_usize]}::store<'98>(move _25, move _26, move _27) -> bb9 (unwind: bb71);"⟩,
+  ⟨"sys::platform::bpftime_possible_cpus", [10, 71], "_29 = &(*hdr).cpus; _31 = bpftime_possible_cpus() -> bb10 (unwind: bb71);"⟩,
+  ⟨"core::sync::atomic::store", [11, 71], "_30 = cast<u32>(move _31); _32 = core::sync::atomic::Ordering::Relaxed {  }; _28 = core::sync::atomic::{Atomic<u32>[{built_in impl Sized for u32}, impl_AtomicPrimitive_for_u32]}::store<'117>(move _29, move _30, move _32) -> bb11 (unwind: bb71);"⟩,
+  ⟨"core::cell::get", [12, 71], "// Exclusive creator initializes `config` before release-publishing `magic`. _35 = &(*hdr).config; _34 = core::cell::{UnsafeCell<T>[TraitClause0]}::get<'122, RuntimeConfig>[{built_in impl MetaSized for RuntimeConfig}](move _35) -> bb12 (unwind: bb71);"⟩,
+  ⟨"core::ptr::mut_ptr::write", [13, 71], "_36 = copy (*_1._2); _33 = core::ptr::mut_ptr::{*mut T}::write<RuntimeConfig>[{built_in impl Sized for RuntimeConfig}](move _34, move _36) -> bb13 (unwind: bb71);"⟩,
+  ⟨"Goto", [15], "goto bb15;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
-  ⟨"Goto", [11], "hdr_39 = copy (_4 as variant Result::Err)._0; hdr_3 = &(*hdr_39); goto bb11;"⟩,
-  ⟨"Switch", [16, 12], "_40 = copy (*_1._1); if move _40 -> bb16 else -> bb12;"⟩,
-  ⟨"core::sync::atomic::load", [13, 64], "_43 = &(*hdr_3).magic; _44 = core::sync::atomic::Ordering::Acquire {  }; _42 = core::sync::atomic::{Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]}::load<'110>(move _43, move _44) -> bb13 (unwind: bb64);"⟩,
-  ⟨"Switch", [14, 15], "_41 = move _42 != read bpftime_runtime::shm::segment::MAGIC; if move _41 -> bb14 else -> bb15;"⟩,
-  ⟨"Goto", [56], "_0 = Option::None {  }; goto bb56;"⟩,
-  ⟨"Goto", [16], "goto bb16;"⟩,
-  ⟨"core::sync::atomic::load", [17, 64], "_49 = &(*hdr_3).count; _50 = core::sync::atomic::Ordering::Acquire {  }; _48 = core::sync::atomic::{Atomic<usize>[{built_in impl Sized for usize}, impl_AtomicPrimitive_for_usize]}::load<'106>(move _49, move _50) -> bb17 (unwind: bb64);"⟩,
-  ⟨"Switch", [18, 19], "_51 = copy (*hdr_3).first; _47 = (move _48, move _51); cnt_45 = copy _47._0; first = copy _47._1; _54 = copy (*hdr_3).size; _55 = copy (*_1._3); _53 = move _54 != move _55; if move _53 -> bb18 else -> bb19;"⟩,
-  ⟨"Goto", [23], "goto bb23;"⟩,
-  ⟨"Switch", [20, 21], "_57 = copy (*hdr_3).page; _58 = copy (*_1._4); _56 = move _57 != move _58; if move _56 -> bb20 else -> bb21;"⟩,
-  ⟨"Goto", [23], "goto bb23;"⟩,
-  ⟨"Switch", [22, 24], "_60 = copy (*hdr_3).cpus; _59 = move _60 > const 1024u32; if move _59 -> bb22 else -> bb24;"⟩,
-  ⟨"Goto", [23], "goto bb23;"⟩,
-  ⟨"Goto", [25], "bad = const true; goto bb25;"⟩,
-  ⟨"Goto", [25], "_61 = copy cnt_45; bad = move _61 > const 1048576usize; goto bb25;"⟩,
-  ⟨"Switch", [26, 27], "_65 = copy cnt_45; _64 = move _65 & const 1usize; _63 = move _64 != const 0usize; if move _63 -> bb26 else -> bb27;"⟩,
-  ⟨"Goto", [30], "goto bb30;"⟩,
-  ⟨"shm::segment::layout", [28, 64], "_67 = copy first; _69 = copy cnt_45; _68 = bpftime_runtime::shm::segment::layout(move _69) -> bb28 (unwind: bb64);"⟩,
-  ⟨"Switch", [29, 31], "_66 = move _67 != move _68; if move _66 -> bb29 else -> bb31;"⟩,
-  ⟨"Goto", [30], "goto bb30;"⟩,
-  ⟨"Goto", [34], "bad_tbl = const true; goto bb34;"⟩,
-  ⟨"core::intrinsics::sub_with_overflow", [32, 62], "_70 = copy first; _72 = copy (*_1._3); _73 = sub_with_overflow<usize>[{built_in impl Sized for usize}, impl_Copy_for_usize](copy _72, const 8usize) -> bb32 (unwind: bb62);"⟩,
-  ⟨"Assert", [33, 64], "assert assert(move _73._1 == false) (overflow) -> bb33 (unwind: bb64);"⟩,
-  ⟨"Goto", [34], "_71 = move _73._0; bad_tbl = move _70 > move _71; goto bb34;"⟩,
-  ⟨"Switch", [36, 35], "_74 = copy bad; if move _74 -> bb36 else -> bb35;"⟩,
-  ⟨"Switch", [36, 37], "_75 = copy bad_tbl; if move _75 -> bb36 else -> bb37;"⟩,
-  ⟨"Goto", [55], "_0 = Option::None {  }; goto bb55;"⟩,
-  ⟨"sys::shm::new", [38, 60], "_77 = move _1._0; _78 = copy (*_1._1); _79 = copy cnt_45; _80 = copy first; seg = bpftime_runtime::sys::shm::{Region<H, S, Q>[TraitClause0, TraitClause1, TraitClause2]}::new<Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}](move _77, move _78, move _79, move _80) -> bb38 (unwind: bb60);"⟩,
-  ⟨"Switch", [39, 44], "_81 = copy seg.created; if move _81 -> bb39 else -> bb44;"⟩,
-  ⟨"shm::segment::create_async_ring", [40, 58], "_86 = &mut seg; _85 = &two-phase-mut (*_86); _84 = create_async_ring<'134>(move _85) -> bb40 (unwind: bb58);"⟩,
-  ⟨"core::option::is_none", [41, 58], "_83 = &_84; _82 = is_none<'143, ()>[{built_in impl Sized for ()}](move _83) -> bb41 (unwind: bb58);"⟩,
-  ⟨"Switch", [42, 43], "if move _82 -> bb42 else -> bb43;"⟩,
-  ⟨"Goto", [53], "_0 = Option::None {  }; goto bb53;"⟩,
-  ⟨"Goto", [44], "goto bb44;"⟩,
-  ⟨"sys::shm::deref", [45, 58], "_88 = &two-phase-mut seg; _92 = &seg; _91 = impl_Deref_for_Region::deref<'138, Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}](move _92) -> bb45 (unwind: bb58);"⟩,
-  ⟨"core::sync::atomic::load", [46, 58], "_90 = &(*_91).ring; _93 = core::sync::atomic::Ordering::Acquire {  }; _89 = core::sync::atomic::{Atomic<usize>[{built_in impl Sized for usize}, impl_AtomicPrimitive_for_usize]}::load<'146>(move _90, move _93) -> bb46 (unwind: bb58);"⟩,
-  ⟨"sys::shm::attach_queue", [47, 58], "_94 = fn_def_to_fn_ptr(const valid_queue<'151, '152>); ok = attach_queue<'156, Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}](move _88, move _89, move _94) -> bb47 (unwind: bb58);"⟩,
-  ⟨"Switch", [48, 52], "_95 = copy ok; if move _95 -> bb48 else -> bb52;"⟩,
-  ⟨"core::bool::then", [49, 58], "_97 = copy seg.created; _99 = &seg; _98 = bpftime_runtime::shm::segment::open_mapped::{closure}::{closure} { _0: move _99 }; _96 = then<(), bpftime_runtime::shm::segment::open_mapped::{closure}::{closure}<'242, '243, '244, '245, '246, '247>>[{built_in impl Sized for ()}, {built_in impl Sized for bpftime_runtime::shm::segment::open_mapped::{closure}::{closure}<'242, '243, '244, '245, '246, '247>}, {impl FnOnce<()> for bpftime_runtime::shm::segment::open_mapped::{closure}::{closure}<'_0, '_1, '_2, '_3, '_4, '_5>}<'242, '243, '244, '245, '246, '247>, {built_in impl Destruct for bpftime_runtime::shm::segment::open_mapped::{closure}::{closure}<'242, '243, '244, '245, '246, '247>}](move _97, move _98) -> bb49 (unwind: bb58);"⟩,
-  ⟨"Drop", [50, 58], "_100 = move seg; _0 = Option::Some { _0: move _100 }; conditional_drop[impl_Destruct_for_Region::drop_glue<'362, Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}]] _100 -> bb50 (unwind: bb58);"⟩,
-  ⟨"Drop", [51, 64], "conditional_drop[impl_Destruct_for_Region::drop_glue<'363, Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}]] seg -> bb51 (unwind: bb64);"⟩,
-  ⟨"Drop", [57, 65], "conditional_drop[{impl Destruct for bpftime_runtime::shm::segment::open_mapped::{closure}<'_0, '_1, '_2, '_3, '_4>}::drop_glue<'_0, '_1, '_2, '_3, '_4, '374>] _1 -> bb57 (unwind: bb65);"⟩,
-  ⟨"Goto", [53], "_0 = Option::None {  }; goto bb53;"⟩,
-  ⟨"Drop", [54, 64], "conditional_drop[impl_Destruct_for_Region::drop_glue<'157, Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}]] seg -> bb54 (unwind: bb64);"⟩,
-  ⟨"Goto", [55], "goto bb55;"⟩,
-  ⟨"Goto", [56], "goto bb56;"⟩,
-  ⟨"Drop", [57, 65], "conditional_drop[{impl Destruct for bpftime_runtime::shm::segment::open_mapped::{closure}<'_0, '_1, '_2, '_3, '_4>}::drop_glue<'_0, '_1, '_2, '_3, '_4, '126>] _1 -> bb57 (unwind: bb65);"⟩,
+  ⟨"Switch", [20, 16], "_37 = copy (*_1._1); if move _37 -> bb20 else -> bb16;"⟩,
+  ⟨"core::sync::atomic::load", [17, 71], "_40 = &(*hdr).magic; _41 = core::sync::atomic::Ordering::Acquire {  }; _39 = core::sync::atomic::{Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]}::load<'80>(move _40, move _41) -> bb17 (unwind: bb71);"⟩,
+  ⟨"Switch", [18, 19], "_38 = move _39 != read bpftime_runtime::shm::segment::MAGIC; if move _38 -> bb18 else -> bb19;"⟩,
+  ⟨"Goto", [64], "_0 = Option::None {  }; goto bb64;"⟩,
+  ⟨"Goto", [20], "goto bb20;"⟩,
+  ⟨"core::sync::atomic::load", [21, 71], "_46 = &(*hdr).count; _47 = core::sync::atomic::Ordering::Acquire {  }; _45 = core::sync::atomic::{Atomic<usize>[{built_in impl Sized for usize}, impl_AtomicPrimitive_for_usize]}::load<'76>(move _46, move _47) -> bb21 (unwind: bb71);"⟩,
+  ⟨"core::sync::atomic::load", [22, 71], "_49 = &(*hdr).first; _50 = core::sync::atomic::Ordering::Relaxed {  }; _48 = core::sync::atomic::{Atomic<usize>[{built_in impl Sized for usize}, impl_AtomicPrimitive_for_usize]}::load<'86>(move _49, move _50) -> bb22 (unwind: bb71);"⟩,
+  ⟨"core::sync::atomic::load", [23, 71], "_44 = (move _45, move _48); cnt_42 = copy _44._0; first = copy _44._1; _54 = &(*hdr).size; _55 = core::sync::atomic::Ordering::Relaxed {  }; _53 = core::sync::atomic::{Atomic<usize>[{built_in impl Sized for usize}, impl_AtomicPrimitive_for_usize]}::load<'94>(move _54, move _55) -> bb23 (unwind: bb71);"⟩,
+  ⟨"Switch", [24, 25], "_56 = copy (*_1._3); _52 = move _53 != move _56; if move _52 -> bb24 else -> bb25;"⟩,
+  ⟨"Goto", [31], "goto bb31;"⟩,
+  ⟨"core::sync::atomic::load", [26, 71], "_59 = &(*hdr).page; _60 = core::sync::atomic::Ordering::Relaxed {  }; _58 = core::sync::atomic::{Atomic<usize>[{built_in impl Sized for usize}, impl_AtomicPrimitive_for_usize]}::load<'113>(move _59, move _60) -> bb26 (unwind: bb71);"⟩,
+  ⟨"Switch", [27, 28], "_61 = copy (*_1._4); _57 = move _58 != move _61; if move _57 -> bb27 else -> bb28;"⟩,
+  ⟨"Goto", [31], "goto bb31;"⟩,
+  ⟨"core::sync::atomic::load", [29, 71], "_64 = &(*hdr).cpus; _65 = core::sync::atomic::Ordering::Relaxed {  }; _63 = core::sync::atomic::{Atomic<u32>[{built_in impl Sized for u32}, impl_AtomicPrimitive_for_u32]}::load<'126>(move _64, move _65) -> bb29 (unwind: bb71);"⟩,
+  ⟨"Switch", [30, 32], "_62 = move _63 > const 1024u32; if move _62 -> bb30 else -> bb32;"⟩,
+  ⟨"Goto", [31], "goto bb31;"⟩,
+  ⟨"Goto", [33], "bad = const true; goto bb33;"⟩,
+  ⟨"Goto", [33], "_66 = copy cnt_42; bad = move _66 > const 1048576usize; goto bb33;"⟩,
+  ⟨"Switch", [34, 35], "_70 = copy cnt_42; _69 = move _70 & const 1usize; _68 = move _69 != const 0usize; if move _68 -> bb34 else -> bb35;"⟩,
+  ⟨"Goto", [38], "goto bb38;"⟩,
+  ⟨"shm::segment::layout", [36, 71], "_72 = copy first; _74 = copy cnt_42; _73 = bpftime_runtime::shm::segment::layout(move _74) -> bb36 (unwind: bb71);"⟩,
+  ⟨"Switch", [37, 39], "_71 = move _72 != move _73; if move _71 -> bb37 else -> bb39;"⟩,
+  ⟨"Goto", [38], "goto bb38;"⟩,
+  ⟨"Goto", [42], "bad_tbl = const true; goto bb42;"⟩,
+  ⟨"core::intrinsics::sub_with_overflow", [40, 70], "_75 = copy first; _77 = copy (*_1._3); _78 = sub_with_overflow<usize>[{built_in impl Sized for usize}, impl_Copy_for_usize](copy _77, const 8usize) -> bb40 (unwind: bb70);"⟩,
+  ⟨"Assert", [41, 71], "assert assert(move _78._1 == false) (overflow) -> bb41 (unwind: bb71);"⟩,
+  ⟨"Goto", [42], "_76 = move _78._0; bad_tbl = move _75 > move _76; goto bb42;"⟩,
+  ⟨"Switch", [44, 43], "_79 = copy bad; if move _79 -> bb44 else -> bb43;"⟩,
+  ⟨"Switch", [44, 45], "_80 = copy bad_tbl; if move _80 -> bb44 else -> bb45;"⟩,
+  ⟨"Goto", [63], "_0 = Option::None {  }; goto bb63;"⟩,
+  ⟨"sys::shm::new", [46, 68], "_82 = move _1._0; _83 = copy (*_1._1); _84 = copy cnt_42; _85 = copy first; seg = bpftime_runtime::sys::shm::{Region<H, S, Q>[TraitClause0, TraitClause1, TraitClause2]}::new<Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}](move _82, move _83, move _84, move _85) -> bb46 (unwind: bb68);"⟩,
+  ⟨"Switch", [47, 52], "_86 = copy seg.created; if move _86 -> bb47 else -> bb52;"⟩,
+  ⟨"shm::segment::create_async_ring", [48, 66], "_91 = &mut seg; _90 = &two-phase-mut (*_91); _89 = create_async_ring<'134>(move _90) -> bb48 (unwind: bb66);"⟩,
+  ⟨"core::option::is_none", [49, 66], "_88 = &_89; _87 = is_none<'143, ()>[{built_in impl Sized for ()}](move _88) -> bb49 (unwind: bb66);"⟩,
+  ⟨"Switch", [50, 51], "if move _87 -> bb50 else -> bb51;"⟩,
+  ⟨"Goto", [61], "_0 = Option::None {  }; goto bb61;"⟩,
+  ⟨"Goto", [52], "goto bb52;"⟩,
+  ⟨"sys::shm::deref", [53, 66], "_93 = &two-phase-mut seg; _97 = &seg; _96 = impl_Deref_for_Region::deref<'138, Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}](move _97) -> bb53 (unwind: bb66);"⟩,
+  ⟨"core::sync::atomic::load", [54, 66], "_95 = &(*_96).ring; _98 = core::sync::atomic::Ordering::Acquire {  }; _94 = core::sync::atomic::{Atomic<usize>[{built_in impl Sized for usize}, impl_AtomicPrimitive_for_usize]}::load<'146>(move _95, move _98) -> bb54 (unwind: bb66);"⟩,
+  ⟨"sys::shm::attach_queue", [55, 66], "_99 = fn_def_to_fn_ptr(const valid_queue<'151, '152>); ok = attach_queue<'156, Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}](move _93, move _94, move _99) -> bb55 (unwind: bb66);"⟩,
+  ⟨"Switch", [56, 60], "_100 = copy ok; if move _100 -> bb56 else -> bb60;"⟩,
+  ⟨"core::bool::then", [57, 66], "_102 = copy seg.created; _104 = &seg; _103 = bpftime_runtime::shm::segment::open_mapped::{closure}::{closure} { _0: move _104 }; _101 = then<(), bpftime_runtime::shm::segment::open_mapped::{closure}::{closure}<'242, '243, '244, '245, '246, '247>>[{built_in impl Sized for ()}, {built_in impl Sized for bpftime_runtime::shm::segment::open_mapped::{closure}::{closure}<'242, '243, '244, '245, '246, '247>}, {impl FnOnce<()> for bpftime_runtime::shm::segment::open_mapped::{closure}::{closure}<'_0, '_1, '_2, '_3, '_4, '_5>}<'242, '243, '244, '245, '246, '247>, {built_in impl Destruct for bpftime_runtime::shm::segment::open_mapped::{closure}::{closure}<'242, '243, '244, '245, '246, '247>}](move _102, move _103) -> bb57 (unwind: bb66);"⟩,
+  ⟨"Drop", [58, 66], "_105 = move seg; _0 = Option::Some { _0: move _105 }; conditional_drop[impl_Destruct_for_Region::drop_glue<'362, Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}]] _105 -> bb58 (unwind: bb66);"⟩,
+  ⟨"Drop", [59, 71], "conditional_drop[impl_Destruct_for_Region::drop_glue<'363, Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}]] seg -> bb59 (unwind: bb71);"⟩,
+  ⟨"Drop", [65, 72], "conditional_drop[{impl Destruct for bpftime_runtime::shm::segment::open_mapped::{closure}<'_0, '_1, '_2, '_3, '_4>}::drop_glue<'_0, '_1, '_2, '_3, '_4, '374>] _1 -> bb65 (unwind: bb72);"⟩,
+  ⟨"Goto", [61], "_0 = Option::None {  }; goto bb61;"⟩,
+  ⟨"Drop", [62, 71], "conditional_drop[impl_Destruct_for_Region::drop_glue<'157, Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}]] seg -> bb62 (unwind: bb71);"⟩,
+  ⟨"Goto", [63], "goto bb63;"⟩,
+  ⟨"Goto", [64], "goto bb64;"⟩,
+  ⟨"Drop", [65, 72], "conditional_drop[{impl Destruct for bpftime_runtime::shm::segment::open_mapped::{closure}<'_0, '_1, '_2, '_3, '_4>}::drop_glue<'_0, '_1, '_2, '_3, '_4, '110>] _1 -> bb65 (unwind: bb72);"⟩,
   ⟨"Return", [], "return;"⟩,
-  ⟨"Drop", [64, 59], "conditional_drop[impl_Destruct_for_Region::drop_glue<'139, Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}]] seg -> bb64 (unwind: bb59);"⟩,
+  ⟨"Drop", [71, 67], "conditional_drop[impl_Destruct_for_Region::drop_glue<'139, Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}]] seg -> bb71 (unwind: bb67);"⟩,
   ⟨"UnwindTerminate", [], "unwind_terminate(in_cleanup);"⟩,
-  ⟨"Drop", [64, 61], "conditional_drop[impl_Destruct_for_Mapping::drop_glue<'130>] _77 -> bb64 (unwind: bb61);"⟩,
+  ⟨"Drop", [71, 69], "conditional_drop[impl_Destruct_for_Mapping::drop_glue<'130>] _82 -> bb71 (unwind: bb69);"⟩,
   ⟨"UnwindTerminate", [], "unwind_terminate(in_cleanup);"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
-  ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
-  ⟨"Drop", [65, 66], "conditional_drop[{impl Destruct for bpftime_runtime::shm::segment::open_mapped::{closure}<'_0, '_1, '_2, '_3, '_4>}::drop_glue<'_0, '_1, '_2, '_3, '_4, '78>] _1 -> bb65 (unwind: bb66);"⟩,
+  ⟨"Drop", [72, 73], "conditional_drop[{impl Destruct for bpftime_runtime::shm::segment::open_mapped::{closure}<'_0, '_1, '_2, '_3, '_4>}::drop_glue<'_0, '_1, '_2, '_3, '_4, '63>] _1 -> bb72 (unwind: bb73);"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩,
   ⟨"UnwindTerminate", [], "unwind_terminate(in_cleanup);"⟩], by decide +kernel⟩
 
@@ -24080,7 +24003,7 @@ def «sys_shm_Mapping_DropGlue» : Body := ⟨[
 
 -- runtime/src/shm/segment.rs:62
 def «shm_segment_open_mapped_Closure_DropGlue» : Body := ⟨[
-  ⟨"Drop", [1, 2], "// Header is zero-valid on creation; openers validate magic before trusting layout. drop[impl_Destruct_for_Mapping::drop_glue<'7>] (*_1)._0 -> bb1 (unwind: bb2);"⟩,
+  ⟨"Drop", [1, 2], "// Header is zero-valid on creation; openers validate magic before trusting layout. // Exclusive creator initializes `config` before release-publishing `magic`. drop[impl_Destruct_for_Mapping::drop_glue<'7>] (*_1)._0 -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "_0 = (); return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
@@ -24506,14 +24429,14 @@ def «sys_shm_Fd_DropGlue» : Body := ⟨[
   ⟨"Return", [], "_0 = (); return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/sys/shm.rs:264
+-- runtime/src/sys/shm.rs:261
 def «sys_shm_map_call» : Body := ⟨[
   ⟨"core::ptr::non_null::as_ptr", [1, 3], "ptr = noretag move tupled_args._0; _6 = copy (*ptr); _5 = core::ptr::non_null::{NonNull<T>}::as_ptr<u8>(move _6) -> bb1 (unwind: bb3);"⟩,
   ⟨"core::ptr::mut_ptr::addr", [2, 3], "_4 = core::ptr::mut_ptr::{*mut T}::addr<u8>(move _5) -> bb2 (unwind: bb3);"⟩,
   ⟨"Return", [], "_7 = cast<usize>(const -4095isize); _0 = move _4 < move _7; return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/sys/shm.rs:264
+-- runtime/src/sys/shm.rs:261
 def «sys_shm_map_call_once» : Body := ⟨[
   ⟨"sys::shm::map::call_mut", [1, 2], "_3 = &mut _1; _0 = {impl FnMut<(&'_0 NonNull<u8>,)> for bpftime_runtime::sys::shm::map::{closure}}::call_mut<'_0, '15>(move _3, move _2) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
@@ -24626,21 +24549,21 @@ def «attach_owner_backend_call_once» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:198
+-- runtime/src/shm/handler_manager.rs:197
 def «shm_handler_manager_label_cstr_call_once» : Body := ⟨[
   ⟨"sys::shm::deref", [1, 3], "hdr = noretag move tupled_args._0; _7 = &(*hdr); _6 = impl_Deref_for_Region::deref<'28, Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}](move _7) -> bb1 (unwind: bb3);"⟩,
   ⟨"core::slice::get", [2, 3], "_5 = &(*_6).names; _4 = unsize_cast<&'29 [Spill], 32usize>(move _5); _9 = copy (*_1._0).spill; _8 = cast<usize>(move _9); _0 = core::slice::{[T]}::get<'35, Spill, usize>[{built_in impl Sized for Spill}, {built_in impl Sized for usize}, impl_SliceIndex_slice_for_usize<Spill>[{built_in impl Sized for Spill}]](move _4, move _8) -> bb2 (unwind: bb3);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:199
+-- runtime/src/shm/handler_manager.rs:198
 def «shm_handler_manager_label_cstr_call_once_2» : Body := ⟨[
   ⟨"core::cell::get", [1, 3], "ent = noretag move tupled_args._0; _6 = &(*ent).name; _5 = core::cell::{UnsafeCell<T>[TraitClause0]}::get<'9, [i8; 2048usize]>[{built_in impl MetaSized for [i8; 2048usize]}](move _6) -> bb1 (unwind: bb3);"⟩,
   ⟨"core::ptr::mut_ptr::cast", [2, 3], "_4 = core::ptr::mut_ptr::{*mut T}::cast<[i8; 2048usize], i8>[{built_in impl Sized for i8}](move _5) -> bb2 (unwind: bb3);"⟩,
   ⟨"Return", [], "_0 = cast<*const i8>(move _4); return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:204
+-- runtime/src/shm/handler_manager.rs:203
 def «shm_handler_manager_insns_call_once» : Body := ⟨[
   ⟨"core::slice::raw::from_raw_parts", [1, 2], "_4 = copy (*_1._0); _3 = cast<*const u8>(move _4); _5 = copy (*_1._1).len; _0 = from_raw_parts<'11, u8>[{built_in impl Sized for u8}](move _3, move _5) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
@@ -24735,7 +24658,7 @@ def «attach_owner_call_once» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:282
+-- runtime/src/shm/handler_manager.rs:281
 def «shm_handler_manager_live_fds_call_once» : Body := ⟨[
   ⟨"shm::handler_manager::live_fds::call_mut", [1, 2], "_3 = &mut _1; _0 = {impl FnMut<(&'_0 i32,)> for bpftime_runtime::shm::handler_manager::live_fds::{closure}}::call_mut<'_0, '15>(move _3, move _2) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
@@ -25129,33 +25052,33 @@ def «attach_Attach_notify_VTableMethod» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:237
+-- runtime/src/shm/handler_manager.rs:236
 def «shm_handler_manager_install_fd_call_once» : Body := ⟨[
   ⟨"Return", [], "err = noretag move tupled_args._0; _0 = copy err; return;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:237
+-- runtime/src/shm/handler_manager.rs:236
 def «shm_handler_manager_install_fd_call_once_2» : Body := ⟨[
   ⟨"shm::handler_manager::publish", [1, 2], "ent = noretag move tupled_args._0; _4 = move ent; _5 = &(*_1._0); _6 = &(*_1._1); _7 = copy (*_1._2); _9 = copy (*_1._3); _8 = move _9 >= const 0i32; _0 = bpftime_runtime::shm::handler_manager::{Handler}::publish<'21, '22>(move _4, move _5, move _6, move _7, move _8) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:238
+-- runtime/src/shm/handler_manager.rs:237
 def «shm_handler_manager_install_fd_call_once_3» : Body := ⟨[
   ⟨"shm::handler_manager::release_fd", [1, 2], "_3 = copy (*_1._0); _0 = release_fd(move _3) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:223
+-- runtime/src/shm/handler_manager.rs:222
 def «shm_handler_manager_link_PromotedConst» : Body := ⟨[
   ⟨"Return", [], "_1 = []; _0 = &_1; return;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:458
+-- runtime/src/shm/handler_manager.rs:429
 def «shm_handler_manager_event_call_once» : Body := ⟨[
   ⟨"shm::handler_manager::event::call_mut", [1, 2], "_3 = &mut _1; _0 = {impl FnMut<(&'_2 (usize, &'_1 Spill),)> for bpftime_runtime::shm::handler_manager::event::{closure}<'_0, '_1>}::call_mut<'_0, '_1, '_2, '41>(move _3, move _2) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:229
+-- runtime/src/shm/handler_manager.rs:228
 def «shm_handler_manager_install_call_once» : Body := ⟨[
   ⟨"Return", [], "_3 = noretag move tupled_args._0; _4 = move _1._0; _0 = Result::Ok { _0: move _4 }; return;"⟩], by decide +kernel⟩
 
@@ -25165,7 +25088,7 @@ def «ffi_bpftime_get_array_map_raw_data_Closure_call_once» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/segment.rs:105
+-- runtime/src/shm/segment.rs:110
 def «shm_segment_entry_call_once» : Body := ⟨[
   ⟨"shm::segment::slab", [1, 8], "ent = noretag move tupled_args._0; _5 = copy ent; _9 = &(*_1._0); _10 = &(*ent); _8 = slab<'129, '130>(move _9, move _10) -> bb1 (unwind: bb8);"⟩,
   ⟨"core::option::branch", [2, 8], "_7 = impl_Try_for_Option::branch<View<'139, Slab>[{built_in impl Sized for Slab}]>[{built_in impl Sized for View<'139, Slab>[{built_in impl Sized for Slab}]}](move _8) -> bb2 (unwind: bb8);"⟩,
@@ -25599,7 +25522,7 @@ def «map_dispatch_install_call_once_3» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:340
+-- runtime/src/map/dispatch.rs:341
 def «map_dispatch_hash_map_call_once» : Body := ⟨[
   ⟨"shm::hash::slots_valid", [1, 7], "map = noretag move tupled_args._0; _5 = &(*map); _4 = slots_valid<'26, '30>(move _5) -> bb1 (unwind: bb7);"⟩,
   ⟨"Switch", [2, 5], "if move _4 -> bb2 else -> bb5;"⟩,
@@ -25610,20 +25533,20 @@ def «map_dispatch_hash_map_call_once» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:259
+-- runtime/src/map/dispatch.rs:260
 def «map_dispatch_create_call_once_4» : Body := ⟨[
   ⟨"map::dispatch::create::call_mut", [1, 2], "// Exclusive private reservation before publication. _3 = &mut _1; _0 = {impl FnMut<(usize,)> for bpftime_runtime::map::dispatch::create::{closure#1}<'_0, '_1, '_2, '_3, '_4, '_5, '_6, '_7, '_8, '_9, '_10, '_11, '_12, '_13, '_14, '_15, '_16, '_17, '_18, '_19, '_20, '_21, '_22, '_23, '_24>}::call_mut<'_0, '_1, '_2, '_3, '_4, '_5, '_6, '_7, '_8, '_9, '_10, '_11, '_12, '_13, '_14, '_15, '_16, '_17, '_18, '_19, '_20, '_21, '_22, '_23, '_24, '140>(move _3, move _2) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:352
+-- runtime/src/map/dispatch.rs:353
 def «map_dispatch_backend_call» : Body := ⟨[
   ⟨"core::ptr::const_ptr::is_null", [1, 3], "ptr = noretag move tupled_args._0; len = noretag move tupled_args._1; _7 = copy ptr; _6 = core::ptr::const_ptr::{*const T}::is_null<u8>(move _7) -> bb1 (unwind: bb3);"⟩,
   ⟨"core::bool::then", [2, 3], "_5 = ~(move _6); _9 = &ptr; _10 = &len; _8 = bpftime_runtime::map::dispatch::{View<'a, Slab>[{built_in impl Sized for Slab}]}::backend::{closure}::{closure} { _0: move _9, _1: move _10 }; _0 = then<&'125 [u8], bpftime_runtime::map::dispatch::{View<'a, Slab>[{built_in impl Sized for Slab}]}::backend::{closure}::{closure}<'126, '127, '128, '129, '130, '131>>[{built_in impl Sized for &'125 [u8]}, {built_in impl Sized for bpftime_runtime::map::dispatch::{View<'a, Slab>[{built_in impl Sized for Slab}]}::backend::{closure}::{closure}<'126, '127, '128, '129, '130, '131>}, {impl FnOnce<()> for bpftime_runtime::map::dispatch::{View<'a, Slab>[{built_in impl Sized for Slab}]}::backend::{closure}::{closure}<'a, '_1, '_2, '_3, '_4, '_5>}<'126, '127, '128, '129, '130, '131>, {built_in impl Destruct for bpftime_runtime::map::dispatch::{View<'a, Slab>[{built_in impl Sized for Slab}]}::backend::{closure}::{closure}<'126, '127, '128, '129, '130, '131>}](move _5, move _8) -> bb2 (unwind: bb3);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:361
+-- runtime/src/map/dispatch.rs:362
 def «map_dispatch_backend_call_once» : Body := ⟨[
   ⟨"core::slice::as_ptr", [1, 4], "out = noretag move tupled_args._0; _6 = &(*out) with_metadata(read out.metadata); _5 = core::slice::{[T]}::as_ptr<'9, Atomic<u8>[{built_in impl Sized for u8}, impl_AtomicPrimitive_for_u8]>[{built_in impl Sized for Atomic<u8>[{built_in impl Sized for u8}, impl_AtomicPrimitive_for_u8]}](move _6) -> bb1 (unwind: bb4);"⟩,
   ⟨"core::ptr::const_ptr::cast_mut", [2, 4], "_4 = cast_mut<Atomic<u8>[{built_in impl Sized for u8}, impl_AtomicPrimitive_for_u8]>(move _5) -> bb2 (unwind: bb4);"⟩,
@@ -25631,11 +25554,11 @@ def «map_dispatch_backend_call_once» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:357
+-- runtime/src/map/dispatch.rs:358
 def «map_dispatch_backend_PromotedConst» : Body := ⟨[
   ⟨"Return", [], "_1 = []; _0 = &mut _1; return;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:371
+-- runtime/src/map/dispatch.rs:372
 def «map_dispatch_apply_safe_call» : Body := ⟨[
   ⟨"core::option::branch", [1, 16], "inp = noretag move tupled_args._0; _14 = copy inp; _13 = impl_Try_for_Option::branch<Input<'95>>[{built_in impl Sized for Input<'95>}](move _14) -> bb1 (unwind: bb16);"⟩,
   ⟨"Switch", [2, 11, 15], "_15 = @discriminant(_13); switch move _15 -> 0isize: bb2, 1isize: bb11, otherwise: bb15;"⟩,
@@ -25655,21 +25578,21 @@ def «map_dispatch_apply_safe_call» : Body := ⟨[
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:409
+-- runtime/src/map/dispatch.rs:410
 def «map_dispatch_apply_safe_call_once» : Body := ⟨[
   ⟨"Return", [], "_3 = noretag move tupled_args._0; _4 = copy (*_1._0); _0 = move _4 == const 1u32; return;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:409
+-- runtime/src/map/dispatch.rs:410
 def «map_dispatch_apply_safe_call_once_2» : Body := ⟨[
   ⟨"Return", [], "val = noretag move tupled_args._0; _4 = copy val; _5 = copy (*_1._0); _0 = (move _4, move _5); return;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:412
+-- runtime/src/map/dispatch.rs:413
 def «map_dispatch_apply_safe_call_once_3» : Body := ⟨[
   ⟨"shm::hash::remove_row", [1, 2], "idx = noretag move tupled_args._0; _4 = &(*_1._0); _5 = copy idx; _6 = copy (*_1._1); _0 = remove_row<'74, '75, '76>(move _4, move _5, move _6) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:429
+-- runtime/src/map/dispatch.rs:430
 def «map_dispatch_lookup_in_call» : Body := ⟨[
   ⟨"core::option::branch", [1, 16], "_13 = copy (*(*_1)._0); _12 = impl_Try_for_Option::branch<Input<'106>>[{built_in impl Sized for Input<'106>}](move _13) -> bb1 (unwind: bb16);"⟩,
   ⟨"Switch", [2, 11, 15], "_14 = @discriminant(_12); switch move _14 -> 0isize: bb2, 1isize: bb11, otherwise: bb15;"⟩,
@@ -25689,44 +25612,44 @@ def «map_dispatch_lookup_in_call» : Body := ⟨[
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:462
+-- runtime/src/map/dispatch.rs:463
 def «map_dispatch_lookup_in_call_once» : Body := ⟨[
   ⟨"shm::hash::lookup_row", [1, 3], "idx = noretag move tupled_args._0; _5 = &(*_1._0); _6 = copy idx; _4 = lookup_row<'20, '21>(move _5, move _6) -> bb1 (unwind: bb3);"⟩,
   ⟨"core::ptr::mut_ptr::cast", [2, 3], "_0 = core::ptr::mut_ptr::{*mut T}::cast<u64, u8>[{built_in impl Sized for u8}](move _4) -> bb2 (unwind: bb3);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:520
+-- runtime/src/map/dispatch.rs:521
 def «map_dispatch_with_map_storage_call_once_2» : Body := ⟨[
   ⟨"map::dispatch::with_map_storage::call_mut", [1, 2], "_3 = &mut _1; _0 = {impl FnMut<(&'_0 MapPlan,)> for bpftime_runtime::map::dispatch::with_map_storage::{closure}<T, T1>[TraitClause0, TraitClause1, for<'_0_1> TraitClause2<'_0_1>]}::call_mut<'_0, '27, T, T1>[TraitClause0, TraitClause1, for<'_0_1> TraitClause2<'16>](move _3, move _2) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:520
+-- runtime/src/map/dispatch.rs:521
 def «map_dispatch_with_map_storage_call_mut» : Body := ⟨[
   ⟨"map::dispatch::with_map_storage::call", [1, 2], "_3 = &(*state); _0 = {impl Fn<(&'_0 MapPlan,)> for bpftime_runtime::map::dispatch::with_map_storage::{closure}<T, T1>[TraitClause0, TraitClause1, for<'_0_1> TraitClause2<'_0_1>]}::call<'_0, '7, T, T1>[TraitClause0, TraitClause1, for<'_0_1> TraitClause2<'8>](move _3, move args) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:555
+-- runtime/src/map/dispatch.rs:556
 def «map_dispatch_shared_perf_event_output_call_mut» : Body := ⟨[
   ⟨"map::dispatch::shared_perf_event_output::call", [1, 2], "_3 = &(*state); _0 = {impl Fn<(View<'_2, Slab>[{built_in impl Sized for Slab}],)> for bpftime_runtime::map::dispatch::shared_perf_event_output::{closure}<'_0, '_1>}::call<'_0, '_1, '_2, '2>(move _3, move args) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:573
+-- runtime/src/map/dispatch.rs:574
 def «map_dispatch_hash_frames_call_once» : Body := ⟨[
   ⟨"map::dispatch::hash_frames::call_mut", [1, 2], "_3 = &mut _1; _0 = {impl FnMut<(u64, u64)> for bpftime_runtime::map::dispatch::hash_frames::{closure}<'_0>}::call_mut<'_0, '7>(move _3, move _2) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:573
+-- runtime/src/map/dispatch.rs:574
 def «map_dispatch_hash_frames_call_mut_2» : Body := ⟨[
   ⟨"map::dispatch::hash_frames::call", [1, 2], "_3 = &(*state); _0 = {impl Fn<(u64, u64)> for bpftime_runtime::map::dispatch::hash_frames::{closure}<'_0>}::call<'_0, '2>(move _3, move args) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:578
+-- runtime/src/map/dispatch.rs:579
 def «map_dispatch_hash_frames_call_once_2» : Body := ⟨[
   ⟨"map::dispatch::hash_frames::call_mut", [1, 2], "_3 = &mut _1; _0 = {impl FnMut<(u64, &'_1 u64)> for bpftime_runtime::map::dispatch::hash_frames::{closure#1}<'_0, '_1, '_2>}::call_mut<'_0, '_1, '_2, '28>(move _3, move _2) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
@@ -26448,93 +26371,94 @@ def «prog_vm_bpftime_is_map_referenced_by_prog_call_once_3» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:79
+-- runtime/src/shm/handler_manager.rs:78
 def «shm_handler_manager_dispose_call_once» : Body := ⟨[
-  ⟨"shm::segment::deallocate", [1, 2], "_3 = noretag move tupled_args._0; ptr = copy _3._0; _5 = copy ptr; _0 = deallocate(move _5) -> bb1 (unwind: bb2);"⟩,
+  ⟨"sys::atomic::ptr", [1, 3], "slice = noretag move tupled_args._0; _5 = copy slice; _4 = ptr<'10>(move _5) -> bb1 (unwind: bb3);"⟩,
+  ⟨"shm::segment::deallocate", [2, 3], "_0 = deallocate(move _4) -> bb2 (unwind: bb3);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:289
+-- runtime/src/map/dispatch.rs:290
 def «map_dispatch_call_once_2» : Body := ⟨[
   ⟨"map::dispatch::release_map", [1, 2], "// The final reference exclusively owns the backend allocation and its locks. // Descriptors and links share the same view until the last release. _0 = release_map<'3>(move _2._0) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:99
+-- runtime/src/shm/handler_manager.rs:98
 def «shm_handler_manager_clear_call» : Body := ⟨[
   ⟨"Switch", [1, 2], "link = noretag move tupled_args._0; _5 = copy (*(*_1)._0); if move _5 -> bb1 else -> bb2;"⟩,
   ⟨"Goto", [3], "_4 = copy (*(*link)).ty; goto bb3;"⟩,
   ⟨"Goto", [3], "_4 = copy (*(*link)).id; goto bb3;"⟩,
   ⟨"Return", [], "_6 = copy (*(*_1)._1); _0 = move _4 == move _6; return;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:99
+-- runtime/src/shm/handler_manager.rs:98
 def «shm_handler_manager_clear_call_once» : Body := ⟨[
   ⟨"shm::handler_manager::clear::call_mut", [1, 2], "_3 = &mut _1; _0 = {impl FnMut<(&'_3 &'_4 Handler,)> for bpftime_runtime::shm::handler_manager::{Region<Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}]}::clear::{closure}<'_0, '_1, '_2>}::call_mut<'_0, '_1, '_2, '_3, '_4, '45>(move _3, move _2) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:119
+-- runtime/src/shm/handler_manager.rs:118
 def «shm_handler_manager_next_live_call_once_2» : Body := ⟨[
   ⟨"shm::handler_manager::next_live::call_mut", [1, 2], "_3 = &mut _1; _0 = {impl FnMut<(&'_2 usize,)> for bpftime_runtime::shm::handler_manager::next_live::{closure}<'_0, '_1>}::call_mut<'_0, '_1, '_2, '25>(move _3, move _2) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:148
+-- runtime/src/shm/handler_manager.rs:147
 def «shm_handler_manager_prepare_call_once_2» : Body := ⟨[
   ⟨"shm::handler_manager::prepare::call_mut", [1, 2], "_3 = &mut _1; _0 = {impl FnMut<(u64,)> for bpftime_runtime::shm::handler_manager::prepare::{closure}<'_0, '_1>}::call_mut<'_0, '_1, '13>(move _3, move _2) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:148
+-- runtime/src/shm/handler_manager.rs:147
 def «shm_handler_manager_prepare_call_mut» : Body := ⟨[
   ⟨"shm::handler_manager::prepare::call", [1, 2], "_3 = &(*state); _0 = {impl Fn<(u64,)> for bpftime_runtime::shm::handler_manager::prepare::{closure}<'_0, '_1>}::call<'_0, '_1, '2>(move _3, move args) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:164
+-- runtime/src/shm/handler_manager.rs:163
 def «shm_handler_manager_claim_reset_call_once_2» : Body := ⟨[
   ⟨"shm::handler_manager::claim_reset::call_mut", [1, 2], "// Payload may be partially written or already disposed. Never drop it twice. _3 = &mut _1; _0 = {impl FnMut<(u64,)> for bpftime_runtime::shm::handler_manager::claim_reset::{closure}<'_0>}::call_mut<'_0, '7>(move _3, move _2) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:189
+-- runtime/src/shm/handler_manager.rs:188
 def «shm_handler_manager_data_call_once» : Body := ⟨[
   ⟨"sys::shm::payload", [1, 2], "seg = noretag move tupled_args._0; _4 = &(*seg); _5 = copy (*_1._0).offset; _6 = copy (*_1._0).len; _0 = bpftime_runtime::sys::shm::{Region<H, S, Q>[TraitClause0, TraitClause1, TraitClause2]}::payload<'12, Header, Handler, AsyncRing, u8>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}, {built_in impl Sized for u8}](move _4, move _5, move _6) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:257
+-- runtime/src/shm/handler_manager.rs:256
 def «shm_handler_manager_publish_call_once» : Body := ⟨[
   ⟨"shm::handler_manager::clear", [1, 2], "_3 = &(*_1._0); _4 = copy (*_1._1); _0 = bpftime_runtime::shm::handler_manager::{Region<Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}]}::clear<'12>(move _3, move _4, const true) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:259
+-- runtime/src/shm/handler_manager.rs:258
 def «shm_handler_manager_publish_call_once_2» : Body := ⟨[
   ⟨"shm::handler_manager::dispose", [1, 2], "_3 = &(*_1._0); _5 = &(*_1._1); _4 = &(*_5); _0 = dispose<'17, '18>(move _3, move _4) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:270
+-- runtime/src/shm/handler_manager.rs:269
 def «shm_handler_manager_publish_call_once_3» : Body := ⟨[
   ⟨"core::cell::get", [1, 3], "cell = noretag move tupled_args._0; _5 = &(*cell); _4 = core::cell::{UnsafeCell<T>[TraitClause0]}::get<'9, Handler>[{built_in impl MetaSized for Handler}](move _5) -> bb1 (unwind: bb3);"⟩,
   ⟨"core::ptr::mut_ptr::write", [2, 3], "_6 = move _1._0; _0 = core::ptr::mut_ptr::{*mut T}::write<Handler>[{built_in impl Sized for Handler}](move _4, move _6) -> bb2 (unwind: bb3);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:305
+-- runtime/src/shm/handler_manager.rs:304
 def «shm_handler_manager_bpftime_reserve_fd_call_once» : Body := ⟨[
   ⟨"shm::handler_manager::bpftime_reserve_fd::call_mut", [1, 2], "_3 = &mut _1; _0 = {impl FnMut<(i32,)> for bpftime_runtime::shm::handler_manager::bpftime_reserve_fd::{closure}<'_0>}::call_mut<'_0, '8>(move _3, move _2) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:305
+-- runtime/src/shm/handler_manager.rs:304
 def «shm_handler_manager_bpftime_reserve_fd_call_mut_2» : Body := ⟨[
   ⟨"shm::handler_manager::bpftime_reserve_fd::call", [1, 2], "_3 = &(*state); _0 = {impl Fn<(i32,)> for bpftime_runtime::shm::handler_manager::bpftime_reserve_fd::{closure}<'_0>}::call<'_0, '2>(move _3, move args) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:307
+-- runtime/src/shm/handler_manager.rs:306
 def «shm_handler_manager_bpftime_reserve_fd_call_once_2» : Body := ⟨[
   ⟨"shm::handler_manager::bpftime_reserve_fd::call_mut", [1, 2], "_3 = &mut _1; _0 = {impl FnMut<(&'_3 i32,)> for bpftime_runtime::shm::handler_manager::bpftime_reserve_fd::{closure#1}<'_0, '_1, '_2>}::call_mut<'_0, '_1, '_2, '_3, '30>(move _3, move _2) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
@@ -27221,7 +27145,7 @@ def «shm_segment_create_async_ring_call_once_4» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/segment.rs:114
+-- runtime/src/shm/segment.rs:119
 def «shm_segment_slab_call_once» : Body := ⟨[
   ⟨"sys::shm::deref", [1, 4], "view = noretag move tupled_args._0; _8 = &(*view); _7 = impl_Deref_for_View::deref<'19, '23, Slab>[{built_in impl Sized for Slab}](move _8) -> bb1 (unwind: bb4);"⟩,
   ⟨"shm::segment::valid", [2, 4], "_6 = &(*_7); _9 = copy (*_1._0).len; _5 = bpftime_runtime::shm::segment::{Slab}::valid<'29>(move _6, move _9) -> bb2 (unwind: bb4);"⟩,
@@ -27229,7 +27153,7 @@ def «shm_segment_slab_call_once» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/segment.rs:179
+-- runtime/src/shm/segment.rs:184
 def «shm_segment_MAGIC_PromotedConst» : Body := ⟨[
   ⟨"core::alloc::layout::new", [1, 20], "_2 = core::alloc::layout::{Layout}::new<Header>[{built_in impl Sized for Header}]() -> bb1 (unwind: bb20);"⟩,
   ⟨"core::alloc::layout::new", [2, 19], "_3 = core::alloc::layout::{Layout}::new<Handler>[{built_in impl Sized for Handler}]() -> bb2 (unwind: bb19);"⟩,
@@ -27259,7 +27183,7 @@ def «shm_session_path_call_once_2» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩], by decide +kernel⟩
 
--- runtime/src/sys/shm.rs:280
+-- runtime/src/sys/shm.rs:277
 def «sys_shm_call_mut» : Body := ⟨[
   ⟨"sys::shm::dead", [1, 2], "_0 = dead(move _2._0) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
@@ -27414,7 +27338,7 @@ def «sys_shm_drop_call_once» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/sys/shm.rs:264
+-- runtime/src/sys/shm.rs:261
 def «sys_shm_map_call_mut» : Body := ⟨[
   ⟨"sys::shm::map::call", [1, 2], "_3 = &(*state); _0 = {impl Fn<(&'_0 NonNull<u8>,)> for bpftime_runtime::sys::shm::map::{closure}}::call<'_0, '2>(move _3, move args) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
@@ -27504,7 +27428,7 @@ def «attach_owner_reset_Closure6_call_mut» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:282
+-- runtime/src/shm/handler_manager.rs:281
 def «shm_handler_manager_live_fds_Closure_call_once» : Body := ⟨[
   ⟨"Return", [], "_3 = noretag move tupled_args._0; next = copy (*_3); _5 = copy next; _0 = move _5 >= const 0i32; return;"⟩], by decide +kernel⟩
 
@@ -27638,46 +27562,46 @@ def «ffi_register_c_ops_Closure_call_once_3» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:427
+-- runtime/src/shm/handler_manager.rs:398
 def «shm_handler_manager_publish_program_Closure_call_once» : Body := ⟨[
   ⟨"shm::handler_manager::data", [1, 3], "_3 = noretag move tupled_args._0; _5 = &(*_1._0); _4 = bpftime_runtime::shm::handler_manager::{Handler}::data<'17>(move _5) -> bb1 (unwind: bb3);"⟩,
   ⟨"shm::segment::deallocate", [2, 3], "_0 = deallocate(move _4) -> bb2 (unwind: bb3);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:491
+-- runtime/src/map/dispatch.rs:492
 def «map_dispatch_map_lookup_Closure_call_once» : Body := ⟨[
   ⟨"sys::atomic::fail", [1, 2], "rc = noretag move tupled_args._0; _4 = &two-phase-mut (*_1._0); _5 = copy rc; _0 = fail<'13>(move _4, move _5) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:494
+-- runtime/src/map/dispatch.rs:495
 def «map_dispatch_map_lookup_Closure_call_once_2» : Body := ⟨[
   ⟨"sys::atomic::new", [1, 2], "_3 = copy (*_1._0); _4 = copy (*_1._1); _0 = bpftime_runtime::sys::atomic::{Input<'a>}::new<'0>(move _3, move _4) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:506
+-- runtime/src/map/dispatch.rs:507
 def «map_dispatch_map_apply_Closure_call_once» : Body := ⟨[
   ⟨"Return", [], "rc = noretag move tupled_args._0; _0 = copy rc; return;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:506
+-- runtime/src/map/dispatch.rs:507
 def «map_dispatch_map_apply_Closure_call_once_2» : Body := ⟨[
   ⟨"Return", [], "_3 = noretag move tupled_args._0; _0 = const 0i64; return;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:509
+-- runtime/src/map/dispatch.rs:510
 def «map_dispatch_map_apply_Closure_call_once_3» : Body := ⟨[
   ⟨"sys::atomic::new", [1, 2], "_3 = copy (*_1._0); _4 = copy (*_1._1); _0 = bpftime_runtime::sys::atomic::{Input<'a>}::new<'0>(move _3, move _4) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:510
+-- runtime/src/map/dispatch.rs:511
 def «map_dispatch_map_apply_Closure_call_once_4» : Body := ⟨[
   ⟨"sys::atomic::new", [1, 2], "_4 = copy (*_1._0); _3 = cast<*const u8>(move _4); _5 = copy (*_1._1); _0 = bpftime_runtime::sys::atomic::{Input<'a>}::new<'0>(move _3, move _5) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:511
+-- runtime/src/map/dispatch.rs:512
 def «map_dispatch_map_apply_Closure_call_once_5» : Body := ⟨[
   ⟨"sys::atomic::new", [1, 2], "_4 = copy (*_1._0); _3 = cast<*const u8>(move _4); _5 = copy (*_1._1); _0 = bpftime_runtime::sys::atomic::{ShmSlice<'a>}::new<'0>(move _3, move _5) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
@@ -27806,66 +27730,66 @@ def «map_dispatch_install_call_mut» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:238
+-- runtime/src/map/dispatch.rs:239
 def «map_dispatch_create_Closure_call_once» : Body := ⟨[
   ⟨"sys::bloom_seed", [1, 2], "_3 = bloom_seed() -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "(*_1._0) = move _3; _0 = (); return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:241
+-- runtime/src/map/dispatch.rs:242
 def «map_dispatch_create_Closure_call_mut» : Body := ⟨[
   ⟨"sys::lock::init", [1, 2], "lock = noretag move tupled_args._0; _5 = &(*lock); _4 = bpftime_runtime::sys::lock::{RawLock}::init<'32>(move _5) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "_0 = ~(move _4); return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:269
+-- runtime/src/map/dispatch.rs:270
 def «map_dispatch_create_Closure2_call_mut» : Body := ⟨[
   ⟨"Return", [], "_3 = noretag move tupled_args._0; _0 = Option::None {  }; return;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:294
+-- runtime/src/map/dispatch.rs:295
 def «map_dispatch_release_map_Closure_call_once» : Body := ⟨[
   ⟨"sys::shm::deref", [1, 3], "_6 = &(*_1._0); _5 = impl_Deref_for_View::deref<'50, '54, Slab>[{built_in impl Sized for Slab}](move _6) -> bb1 (unwind: bb3);"⟩,
   ⟨"map::dispatch::map_backend", [2, 3], "_4 = &(*_5).plan; _3 = &(*_4); _0 = map_backend<'58>(move _3) -> bb2 (unwind: bb3);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:352
+-- runtime/src/map/dispatch.rs:353
 def «map_dispatch_backend_call_once_2» : Body := ⟨[
   ⟨"map::dispatch::backend::call_mut", [1, 2], "_3 = &mut _1; _0 = {impl FnMut<(*const u8, usize)> for bpftime_runtime::map::dispatch::{View<'a, Slab>[{built_in impl Sized for Slab}]}::backend::{closure}<'a, '_1, '_2>}::call_mut<'a, '_1, '_2, '30>(move _3, move _2) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:352
+-- runtime/src/map/dispatch.rs:353
 def «map_dispatch_backend_call_mut» : Body := ⟨[
   ⟨"map::dispatch::backend::call", [1, 2], "_3 = &(*state); _0 = {impl Fn<(*const u8, usize)> for bpftime_runtime::map::dispatch::{View<'a, Slab>[{built_in impl Sized for Slab}]}::backend::{closure}<'a, '_1, '_2>}::call<'a, '_1, '_2, '2>(move _3, move args) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:371
+-- runtime/src/map/dispatch.rs:372
 def «map_dispatch_apply_safe_call_once_4» : Body := ⟨[
   ⟨"map::dispatch::apply_safe::call_mut", [1, 2], "_3 = &mut _1; _0 = {impl FnMut<(Option<Input<'_5>>[{built_in impl Sized for Input<'_5>}],)> for bpftime_runtime::map::dispatch::{View<'a, Slab>[{built_in impl Sized for Slab}]}::apply_safe::{closure}<'a, '_1, '_2, '_3, '_4>}::call_mut<'a, '_1, '_2, '_3, '_4, '_5, '82>(move _3, move _2) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:371
+-- runtime/src/map/dispatch.rs:372
 def «map_dispatch_apply_safe_call_mut» : Body := ⟨[
   ⟨"map::dispatch::apply_safe::call", [1, 2], "_3 = &(*state); _0 = {impl Fn<(Option<Input<'_5>>[{built_in impl Sized for Input<'_5>}],)> for bpftime_runtime::map::dispatch::{View<'a, Slab>[{built_in impl Sized for Slab}]}::apply_safe::{closure}<'a, '_1, '_2, '_3, '_4>}::call<'a, '_1, '_2, '_3, '_4, '_5, '2>(move _3, move args) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:429
+-- runtime/src/map/dispatch.rs:430
 def «map_dispatch_lookup_in_call_once_2» : Body := ⟨[
   ⟨"map::dispatch::lookup_in::call_mut", [1, 2], "_3 = &mut _1; _0 = {impl FnMut<()> for bpftime_runtime::map::dispatch::{View<'a, Slab>[{built_in impl Sized for Slab}]}::lookup_in::{closure}<'a, '_1, '_2, '_3, '_4, '_5>}::call_mut<'a, '_1, '_2, '_3, '_4, '_5, '33>(move _3, move _2) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:429
+-- runtime/src/map/dispatch.rs:430
 def «map_dispatch_lookup_in_call_mut» : Body := ⟨[
   ⟨"map::dispatch::lookup_in::call", [1, 2], "_3 = &(*state); _0 = {impl Fn<()> for bpftime_runtime::map::dispatch::{View<'a, Slab>[{built_in impl Sized for Slab}]}::lookup_in::{closure}<'a, '_1, '_2, '_3, '_4, '_5>}::call<'a, '_1, '_2, '_3, '_4, '_5, '2>(move _3, move args) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:521
+-- runtime/src/map/dispatch.rs:522
 def «map_dispatch_with_map_storage_Closure1_call_once» : Body := ⟨[
   ⟨"map::dispatch::map_ref", [1, 4], "_3 = move _1._0; _6 = &(*_1._1); _7 = copy (*_1._2); _5 = map_ref<'24, '28>(move _6, move _7) -> bb1 (unwind: bb4);"⟩,
   ⟨"Indirect", [2, 4], "_4 = (move _5,); _0 = TraitClause2<'35>::call_once(move _3, move _4) -> bb2 (unwind: bb4);"⟩,
@@ -27877,20 +27801,20 @@ def «map_dispatch_with_map_storage_Closure1_call_once» : Body := ⟨[
   ⟨"UnwindTerminate", [], "unwind_terminate(in_cleanup);"⟩,
   ⟨"UnwindTerminate", [], "unwind_terminate(in_cleanup);"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:521
+-- runtime/src/map/dispatch.rs:522
 def «map_dispatch_with_map_storage_Closure1_Closure_DropGlue» : Body := ⟨[
   ⟨"Drop", [1, 2], "drop[{built_in impl Destruct for T1}::drop_glue<'11>] (*_1)._0 -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "_0 = (); return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:556
+-- runtime/src/map/dispatch.rs:557
 def «map_dispatch_shared_perf_event_output_Closure_call» : Body := ⟨[
   ⟨"shm::segment::bytes", [1, 3], "be = noretag move tupled_args._0; _4 = &(*be) with_metadata(read be.metadata); _7 = &(*(*_1)._0); _6 = bpftime_runtime::shm::segment::{View<'a, Slab>[{built_in impl Sized for Slab}]}::bytes<'32, '36>(move _7) -> bb1 (unwind: bb3);"⟩,
   ⟨"Indirect", [2, 3], "_5 = &(*_6._0) with_metadata(read _6._0.metadata); _8 = &(*(*_1)._1) with_metadata(read (*_1)._1.metadata); _9 = vtable_lookup<method_output>(read _4.metadata); _0 = (read _9)<'47, '48, '49>(move _4, move _5, move _8) -> bb2 (unwind: bb3);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:557
+-- runtime/src/map/dispatch.rs:558
 def «map_dispatch_shared_perf_event_output_Closure_call_once» : Body := ⟨[
   ⟨"map::dispatch::backend", [1, 4], "_3 = bpftime_runtime::map::dispatch::backend(const false) -> bb1 (unwind: bb4);"⟩,
   ⟨"Assert", [2, 4], "_6 = read ENOTSUP == const -9223372036854775808i64; assert assert(move _6 == false) (overflow_neg) -> bb2 (unwind: bb4);"⟩,
@@ -28187,76 +28111,70 @@ def «prog_vm_exec_loop_Closure2_PromotedConst» : Body := ⟨[
 def «prog_vm_bpftime_is_map_referenced_by_prog_Closure_call_mut» : Body := ⟨[
   ⟨"Return", [], "id = noretag move tupled_args._0; _4 = copy id; _5 = copy (*(*_1)._0); _0 = move _4 == move _5; return;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:99
+-- runtime/src/shm/handler_manager.rs:98
 def «shm_handler_manager_clear_call_mut» : Body := ⟨[
   ⟨"shm::handler_manager::clear::call", [1, 2], "_3 = &(*state); _0 = {impl Fn<(&'_3 &'_4 Handler,)> for bpftime_runtime::shm::handler_manager::{Region<Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}]}::clear::{closure}<'_0, '_1, '_2>}::call<'_0, '_1, '_2, '_3, '_4, '2>(move _3, move args) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:108
+-- runtime/src/shm/handler_manager.rs:107
 def «shm_handler_manager_call_once_7» : Body := ⟨[
   ⟨"shm::handler_manager::is_free", [1, 2], "_0 = is_free<'3>(move _2._0) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:307
+-- runtime/src/shm/handler_manager.rs:306
 def «shm_handler_manager_bpftime_reserve_fd_Closure1_call_once» : Body := ⟨[
   ⟨"Indirect", [1, 2], "func = noretag move tupled_args._0; _5 = copy func; _6 = copy (*_1._0); _4 = (move _5)(move _6) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "_0 = move _4 == const 0i32; return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:359
-def «shm_handler_manager_aot_Closure_call_once» : Body := ⟨[
-  ⟨"sys::shm::slot", [1, 2], "_3 = &(*_1._0); _4 = copy (*_1._1); _0 = bpftime_runtime::sys::shm::{Region<H, S, Q>[TraitClause0, TraitClause1, TraitClause2]}::slot<'28, Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}](move _3, move _4) -> bb1 (unwind: bb2);"⟩,
-  ⟨"Return", [], "return;"⟩,
-  ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
-
--- runtime/src/shm/handler_manager.rs:396
+-- runtime/src/shm/handler_manager.rs:367
 def «shm_handler_manager_bpftime_map_dup3_Closure_call_once» : Body := ⟨[
   ⟨"sys::shm::slot", [1, 2], "_3 = &(*_1._0); _4 = copy (*_1._1); _0 = bpftime_runtime::sys::shm::{Region<H, S, Q>[TraitClause0, TraitClause1, TraitClause2]}::slot<'28, Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}](move _3, move _4) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:397
+-- runtime/src/shm/handler_manager.rs:368
 def «shm_handler_manager_bpftime_map_dup3_Closure_call_once_2» : Body := ⟨[
   ⟨"core::cell::get", [1, 2], "cell = noretag move tupled_args._0; _5 = &(*cell); _4 = core::cell::{UnsafeCell<T>[TraitClause0]}::get<'15, Handler>[{built_in impl MetaSized for Handler}](move _5) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "_0 = &(*_4); return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:398
+-- runtime/src/shm/handler_manager.rs:369
 def «shm_handler_manager_bpftime_map_dup3_Closure_call_once_3» : Body := ⟨[
   ⟨"Switch", [1, 2], "ent = noretag move tupled_args._0; _5 = copy (*(*ent)).kind; _4 = move _5 == const 1i32; if move _4 -> bb1 else -> bb2;"⟩,
   ⟨"Goto", [3], "_6 = copy (*(*ent)).ty; _0 = move _6 == read RINGBUF; goto bb3;"⟩,
   ⟨"Goto", [3], "_0 = const false; goto bb3;"⟩,
   ⟨"Return", [], "return;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:399
+-- runtime/src/shm/handler_manager.rs:370
 def «shm_handler_manager_bpftime_map_dup3_Closure_call_once_4» : Body := ⟨[
   ⟨"shm::segment::slab", [1, 2], "ent = noretag move tupled_args._0; _4 = &(*_1._0); _5 = &(*ent); _0 = slab<'32, '33>(move _4, move _5) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:400
+-- runtime/src/shm/handler_manager.rs:371
 def «shm_handler_manager_bpftime_map_dup3_Closure_call_once_5» : Body := ⟨[
   ⟨"shm::segment::data", [1, 3], "sl = noretag move tupled_args._0; _5 = &sl; _4 = bpftime_runtime::shm::segment::{View<'a, Slab>[{built_in impl Sized for Slab}]}::data<'14, '18>(move _5) -> bb1 (unwind: bb3);"⟩,
   ⟨"core::ptr::mut_ptr::cast", [2, 3], "_0 = core::ptr::mut_ptr::{*mut T}::cast<u8, c_void>[{built_in impl Sized for c_void}](move _4) -> bb2 (unwind: bb3);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:406
+-- runtime/src/shm/handler_manager.rs:377
 def «shm_handler_manager_bpftime_map_dup3_Closure_call_once_6» : Body := ⟨[
   ⟨"shm::handler_manager::clear", [1, 2], "_3 = &(*_1._0); _4 = copy (*_1._1); _0 = bpftime_runtime::shm::handler_manager::{Region<Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}]}::clear<'15>(move _3, move _4, const true) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:407
+-- runtime/src/shm/handler_manager.rs:378
 def «shm_handler_manager_bpftime_map_dup3_Closure_call_once_7» : Body := ⟨[
   ⟨"core::cell::get", [1, 3], "cell = noretag move tupled_args._0; _5 = &(*cell); _4 = core::cell::{UnsafeCell<T>[TraitClause0]}::get<'12, Handler>[{built_in impl MetaSized for Handler}](move _5) -> bb1 (unwind: bb3);"⟩,
   ⟨"core::ptr::mut_ptr::write", [2, 3], "_6 = move _1._0; _0 = core::ptr::mut_ptr::{*mut T}::write<Handler>[{built_in impl Sized for Handler}](move _4, move _6) -> bb2 (unwind: bb3);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/handler_manager.rs:392
+-- runtime/src/shm/handler_manager.rs:363
 def «shm_handler_manager_bpftime_map_dup3_Closure_PromotedConst» : Body := ⟨[
   ⟨"Return", [], "_1 = []; _0 = &_1; return;"⟩], by decide +kernel⟩
 
@@ -28546,14 +28464,14 @@ def «shm_session_rules_Closure1_call_once» : Body := ⟨[
   ⟨"Return", [], "_0 = ~(move _4); return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/segment.rs:83
+-- runtime/src/shm/segment.rs:88
 def «shm_segment_open_mapped_Closure_call_once» : Body := ⟨[
   ⟨"sys::shm::deref", [1, 3], "_5 = &(*_1._0); _4 = impl_Deref_for_Region::deref<'16, Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}](move _5) -> bb1 (unwind: bb3);"⟩,
   ⟨"core::sync::atomic::store", [2, 3], "_3 = &(*_4).magic; _6 = core::sync::atomic::Ordering::Release {  }; _0 = core::sync::atomic::{Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]}::store<'20>(move _3, read bpftime_runtime::shm::segment::MAGIC, move _6) -> bb2 (unwind: bb3);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/sys/shm.rs:280
+-- runtime/src/sys/shm.rs:277
 def «sys_shm_call_once» : Body := ⟨[
   ⟨"sys::shm::dead", [1, 2], "_0 = dead(move _2._0) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
@@ -28672,31 +28590,31 @@ def «logger_log_level_Closure1_Closure_call_once» : Body := ⟨[
   ⟨"Return", [], "_0 = ~(move _4); return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:241
+-- runtime/src/map/dispatch.rs:242
 def «map_dispatch_create_Closure_call_once_2» : Body := ⟨[
   ⟨"map::dispatch::create::Closure::call_mut", [1, 2], "_3 = &mut _1; _0 = {impl FnMut<(&'_23 RawLock,)> for bpftime_runtime::map::dispatch::create::{closure}::{closure#1}<'_0, '_1, '_2, '_3, '_4, '_5, '_6, '_7, '_8, '_9, '_10, '_11, '_12, '_13, '_14, '_15, '_16, '_17, '_18, '_19, '_20, '_21, '_22, '_23>}::call_mut<'_0, '_1, '_2, '_3, '_4, '_5, '_6, '_7, '_8, '_9, '_10, '_11, '_12, '_13, '_14, '_15, '_16, '_17, '_18, '_19, '_20, '_21, '_22, '_23, '133>(move _3, move _2) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:269
+-- runtime/src/map/dispatch.rs:270
 def «map_dispatch_create_Closure2_call_once» : Body := ⟨[
   ⟨"map::dispatch::create::Closure2::call_mut", [1, 2], "_3 = &mut _1; _0 = {impl FnMut<(usize,)> for bpftime_runtime::map::dispatch::create::{closure#2}::{closure}<'_0, '_1, '_2, '_3, '_4, '_5, '_6>}::call_mut<'_0, '_1, '_2, '_3, '_4, '_5, '_6, '50>(move _3, move _2) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:352
+-- runtime/src/map/dispatch.rs:353
 def «map_dispatch_backend_Closure_call_once» : Body := ⟨[
   ⟨"core::slice::raw::from_raw_parts", [1, 2], "_3 = copy (*_1._0); _4 = copy (*_1._1); _0 = from_raw_parts<'13, u8>[{built_in impl Sized for u8}](move _3, move _4) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:556
+-- runtime/src/map/dispatch.rs:557
 def «map_dispatch_shared_perf_event_output_Closure_call_once_2» : Body := ⟨[
   ⟨"map::dispatch::shared_perf_event_output::Closure::call_mut", [1, 2], "_3 = &mut _1; _0 = {impl FnMut<(&'_6 (dyn MapBackend + '_6),)> for bpftime_runtime::map::dispatch::shared_perf_event_output::{closure}::{closure}<'_0, '_1, '_2, '_3, '_4, '_5>}::call_mut<'_0, '_1, '_2, '_3, '_4, '_5, '_6, '58>(move _3, move _2) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩], by decide +kernel⟩
 
--- runtime/src/map/dispatch.rs:556
+-- runtime/src/map/dispatch.rs:557
 def «map_dispatch_shared_perf_event_output_Closure_call_mut» : Body := ⟨[
   ⟨"map::dispatch::shared_perf_event_output::Closure::call", [1, 2], "_3 = &(*state); _0 = {impl Fn<(&'_6 (dyn MapBackend + '_6),)> for bpftime_runtime::map::dispatch::shared_perf_event_output::{closure}::{closure}<'_0, '_1, '_2, '_3, '_4, '_5>}::call<'_0, '_1, '_2, '_3, '_4, '_5, '_6, '2>(move _3, move args) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
