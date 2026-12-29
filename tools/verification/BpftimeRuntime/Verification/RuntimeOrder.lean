@@ -658,9 +658,11 @@ def TeardownOrder : Prop :=
   ops attach_owner_reset 37 = some "_93 = core::iter::traits::iterator::Iterator::for_each<Filter<Iter<'10472, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}], bpftime_runtime::attach::owner::reset::{closure#1}<'10475>>[{built_in impl Sized for Iter<'10472, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}, {built_in impl Sized for bpftime_runtime::attach::owner::reset::{closure#1}<'10475>}], for<'_0_1> bpftime_runtime::attach::owner::{bpftime_runtime::attach::owner::Slot}::clear<'_0_1>>[impl_Iterator_for_Filter<Iter<'10472, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}], bpftime_runtime::attach::owner::reset::{closure#1}<'10475>>[{built_in impl Sized for bpftime_runtime::attach::owner::reset::{closure#1}<'10475>}, impl_Iterator_for_Iter<'10472, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}], for<'_0_2> {impl FnMut<(&'_1 &'_2 bpftime_runtime::attach::owner::Slot,)> for bpftime_runtime::attach::owner::reset::{closure#1}<'_0>}<'10475, '10484, '10472>, {built_in impl Sized for Iter<'10472, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}], {built_in impl Sized for for<'_0_2> bpftime_runtime::attach::owner::{bpftime_runtime::attach::owner::Slot}::clear<'_0_2>}, {built_in impl Sized for Filter<Iter<'10472, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}], bpftime_runtime::attach::owner::reset::{closure#1}<'10475>>[{built_in impl Sized for Iter<'10472, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}, {built_in impl Sized for bpftime_runtime::attach::owner::reset::{closure#1}<'10475>}]}, {impl FnMut<(&'_0 bpftime_runtime::attach::owner::Slot,)> for for<'_0_1> bpftime_runtime::attach::owner::{bpftime_runtime::attach::owner::Slot}::clear<'_0_1>}<'10472>](move _94, const bpftime_runtime::attach::owner::{bpftime_runtime::attach::owner::Slot}::clear<'10682>) -> bb38 (unwind: bb41);" ∧
   ops attach_owner_reset 38 = some "_99 = copy unmap; _101 = &(*slots) with_metadata(read slots.metadata); _100 = bpftime_runtime::attach::owner::reset::{closure#7} { _0: move _101 }; _98 = then<i32, bpftime_runtime::attach::owner::reset::{closure#7}<'10711, '10712>>[{built_in impl Sized for i32}, {built_in impl Sized for bpftime_runtime::attach::owner::reset::{closure#7}<'10711, '10712>}, {impl FnOnce<()> for bpftime_runtime::attach::owner::reset::{closure#7}<'_0, '_1>}<'10711, '10712>, {built_in impl Destruct for bpftime_runtime::attach::owner::reset::{closure#7}<'10711, '10712>}](move _99, move _100) -> bb39 (unwind: bb41);" ∧
   Requires attach_owner_reset_call_once_5 0 1 "Return" 0 "core::iter::traits::iterator::Iterator::for_each" ∧
-  Requires attach_owner_clear 0 3 "core::cell::replace" 1 "core::sync::atomic::store" ∧
-  ops attach_owner_clear 0 = some "_4 = const 4usize; _5 = copy _4 < const 5usize; assert assert(move _5 == true) (bounds_check) -> bb1 (unwind: bb14);" ∧
-  ops attach_owner_clear 1 = some "_3 = &(*self).link[copy _4]; _6 = core::sync::atomic::Ordering::SeqCst {  }; _2 = core::sync::atomic::{Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]}::store<'17>(move _3, const 0u64, move _6) -> bb2 (unwind: bb14);" ∧
+  Requires attach_owner_clear 0 4 "core::cell::replace" 1 "core::sync::atomic::store" ∧
+  Requires attach_owner_clear 0 4 "core::cell::replace" 3 "core::cell::set" ∧
+  ops attach_owner_clear 0 = some "_4 = const 4usize; _5 = copy _4 < const 5usize; assert assert(move _5 == true) (bounds_check) -> bb1 (unwind: bb15);" ∧
+  ops attach_owner_clear 1 = some "_3 = &(*self).link[copy _4]; _6 = core::sync::atomic::Ordering::SeqCst {  }; _2 = core::sync::atomic::{Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]}::store<'19>(move _3, const 0u64, move _6) -> bb2 (unwind: bb15);" ∧
+  ops attach_owner_clear 3 = some "// Detach or backend destruction has quiesced links. Programs // are unpublished and all readers have drained before reclamation. _11 = &(*self).reported; _10 = set<'26, i32>[{built_in impl Sized for i32}, {built_in impl Destruct for i32}](move _11, const 0i32) -> bb4 (unwind: bb15);" ∧
   Requires attach_owner_reset_call_once_6 0 4 "Return" 3 "sys::linux::munmap"
 
 theorem teardownOrder : TeardownOrder :=
@@ -746,8 +748,9 @@ theorem teardownOrder : TeardownOrder :=
    rfl, rfl, rfl, rfl, rfl, rfl,
    rfl,
    requires_of_cut [0] [] (by decide +kernel),
-   requires_of_cut [0, 1, 14] [1, 2] (by decide +kernel),
-   rfl, rfl,
+   requires_of_cut [0, 1, 15] [1, 2, 3] (by decide +kernel),
+   requires_of_cut [0, 1, 2, 3, 15] [1, 2, 3] (by decide +kernel),
+   rfl, rfl, rfl,
    requires_of_cut [0, 1, 2, 3, 5] [1, 2, 3] (by decide +kernel)⟩
 
 def AllocationOrder : Prop :=
