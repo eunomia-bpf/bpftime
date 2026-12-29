@@ -227,7 +227,7 @@ pub(super) fn raw_trace(trace: &RawTrace, host: impl FnOnce() -> i32) -> i32 {
         let mut byte = [0];
         let addr = trace.name.wrapping_add(offset as u64);
         return_if!(
-            !bpftime_perf_event::os::copy(getpid(), addr, &mut byte),
+            !bpftime_runtime::linux::vm_read(getpid(), addr, &mut byte),
             -EFAULT
         );
         return_if!(byte[0] != *expected, host());
