@@ -312,7 +312,6 @@ fn sample_routes_task_stack_and_remote_memory_helpers() {
     );
 }
 
-#[cfg(target_arch = "x86_64")]
 #[test]
 fn thread_bases_in_anonymous_and_named_mappings() {
     let _session = session();
@@ -328,8 +327,7 @@ fn thread_bases_in_anonymous_and_named_mappings() {
         let (rx, tx) = UnixDatagram::pair().unwrap();
         let child = Child::start(|| {
             let report = || {
-                let fs: usize;
-                unsafe { core::arch::asm!("mov {}, fs:[0]", out(reg) fs) };
+                let fs = bpftime_runtime::linux::tp() as usize;
                 let ok = !named || name_mapping(fs);
                 let pair = [gettid() as u64, if ok { fs as u64 } else { 0 }];
                 tx.send(pair.map(u64::to_ne_bytes).as_flattened()).unwrap();

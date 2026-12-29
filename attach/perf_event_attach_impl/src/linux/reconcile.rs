@@ -17,7 +17,7 @@ pub(super) struct Task {
 }
 
 // Per-TID counters are shared by all subscriptions for that thread.
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub(super) struct Activity {
     tid: i32,
     generation: u64,
@@ -40,15 +40,11 @@ impl State {
         let mut pids = Table::EMPTY;
         if specs.iter().any(|spec| spec.target <= 0) {
             let (me, uid) = (sys::pid(), sys::euid());
-            for slot in slots {
-                let pid = slot.load(Acquire);
-                (pid > 0 && pid != me).then(|| pids.insert(pid, |&item| item));
-            }
-            ids(0, |pid| {
-                (pid != me && same_uid(pid, uid)).then(|| pids.insert(pid, |&item| item).is_some())
-            });
+            let mut add = |pid| (pid != me).then(|| pids.insert(pid, |&item| item).is_some());
+            live_pids(slots).for_each(|pid| _ = add(pid));
+            ids(0, |pid| same_uid(pid, uid).then(|| add(pid)));
         }
-        let (mut tasks, act) = (Table::EMPTY, &mut self.activity);
+        let (mut tasks, act, zero) = (Table::EMPTY, &mut self.activity, Activity::default());
         let key = |task: &Task| (task.event, task.tid);
         for &spec in specs {
             let target = core::slice::from_ref(&spec.target);
@@ -56,18 +52,14 @@ impl State {
                 ids(pid, |tid| {
                     let index = tasks.len();
                     let task = tasks.push(Task { pid, tid, ..spec })?;
-                    let fresh = Activity {
-                        tid,
-                        ..Activity::default()
-                    };
-                    let activity = act.insert(fresh, |row| row.tid)?;
-                    if activity.generation != now {
-                        update_stat(activity, read(pid, tid, c"stat", &mut [0; 512]), now);
+                    let row = act.insert(Activity { tid, ..zero }, |row| row.tid)?;
+                    if row.generation != now {
+                        update_stat(row, read(pid, tid, c"stat", &mut [0; 512]), now);
                     }
-                    (task.meta, task.delta) = (activity.meta, activity.delta);
+                    (task.meta, task.delta) = (row.meta, row.delta);
                     // Stable hot-first ordering without the generic sort's panic path.
                     // Insert after equally hot tasks to preserve discovery order.
-                    let pos = tasks[..index].partition_point(|item| item.delta >= activity.delta);
+                    let pos = tasks[..index].partition_point(|item| item.delta >= row.delta);
                     tasks.items_mut()[pos..].rotate_right(1);
                     Some(())
                 });
@@ -76,42 +68,33 @@ impl State {
         act.retain(|row| row.generation == now);
         let live = |pid| pids.contains(&pid) || specs.iter().any(|spec| spec.target == pid);
         let activity = |tid| act.iter().find(|row| row.tid == tid);
-        self.tls.reconcile(live, |tid| activity(tid).is_some());
+        let Tls(cache, backoff) = &mut self.tls;
+        cache.retain(|row| live(row.0) && activity(row.1).is_some());
+        backoff.retain(|row| live(row.0));
         let filter = tasks.len() > 64;
         self.entries.retain(|entry| {
             let live = tasks.iter().find(|task| key(task) == key(&entry.task));
             let ok = !(filter && activity(entry.task.tid).is_some_and(|row| row.idle >= 6));
-            live.filter(|_| ok)
-                .inspect(|task| entry.task.meta = task.meta)
-                .is_some()
+            ok && live.inspect(|task| entry.task.meta = task.meta).is_some()
         });
         self.times[1] = if specs.is_empty() { 0 } else { now };
         return_if!(specs.is_empty(), self.cursor = 0);
         refresh_samples();
-        let (page, stack) = (sys::getpagesize().max(1) as usize, stack_bytes());
+        let env_u64 = |key, def| nonzero(env(key, |val| number(val?, 10)).unwrap_or(0), def);
+        let page = sys::getpagesize().max(1) as usize;
+        let stack = env_u64(c"BPFTIME_PERF_STACK_BYTES", 32768).clamp(1024, 65528) as u32 & !7;
         let min = (2 * (stack as usize + 4096)).div_ceil(page);
-        let raw = bpftime_runtime::env(c"BPFTIME_PERF_RING_PAGES", |val| maps::number(val?, 10));
-        let want = nonzero(raw.unwrap_or(0), 65536usize.div_ceil(page) as u64);
+        let want = env_u64(c"BPFTIME_PERF_RING_PAGES", 65536usize.div_ceil(page) as u64);
         let pages = (want as usize).max(min).min(1024).next_power_of_two();
-        let max = sys::nofile_limit()
-            .filter(|&limit| limit > 256)
-            .map_or(256, |limit| (limit / 2).min(2048));
+        let limit = sys::nofile_limit().filter(|&val| val > 256);
+        let max = limit.map_or(256, |val| (val / 2).min(2048));
+        let entries = &mut self.entries;
         tasks.iter().any(|&task| {
-            return_if!(
-                self.entries.len() >= max || (filter && task.delta == 0),
-                true
-            );
-            return_if!(
-                self.entries
-                    .iter()
-                    .any(|entry| key(&entry.task) == key(&task)),
-                false
-            );
-            let opened = open_entry(task, page, pages, stack);
-            matches!(
-                opened.and_then(|entry| self.entries.push(entry).ok_or(-1)),
-                Err(-1)
-            )
+            return_if!(entries.len() >= max || (filter && task.delta == 0), true);
+            let seen = entries.iter().any(|item| key(&item.task) == key(&task));
+            return_if!(seen, false);
+            let res = open_entry(task, page, pages, stack);
+            matches!(res.and_then(|item| entries.push(item).ok_or(-1)), Err(-1))
         });
     }
 }
