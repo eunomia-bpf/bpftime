@@ -60,13 +60,16 @@ def prepare():
 
 def layout():
     crate = json.loads(llbc.read_text())["translated"]
-    types = {"bpftime_runtime::shm::segment::Slab": "shm.segment.Slab",
+    types = {"bpftime_vm::patch::Insn": "bpftime_vm.patch.Insn",
+             "bpftime_runtime::shm::segment::Slab": "shm.segment.Slab",
              "bpftime_runtime::sys::lock::RawLock": "sys.lock.RawLock"}
     result = []
     for item in crate["type_decls"]:
-        if not item or not item["item_meta"]["is_local"]:
+        if not item:
             continue
         name = path(item)
+        if not item["item_meta"]["is_local"] and name != "bpftime_vm::patch::Insn":
+            continue
         if name not in types:
             continue
         [target] = item["layout"]
@@ -92,6 +95,8 @@ def notation(line):
             if not lhs or int(count[1]) >= 32 or int(lhs[1]) << int(count[1]) >= 2**32:
                 raise ValueError(line)
     line = re.sub(r"#(?:usize|uscalar|[iu]\d+)\b", "", line)
+    # A comparison bound before then_some needs an explicit Boolean result.
+    line = re.sub(r"ok \((\w+ <= \w+)\)", r"ok (decide (\1))", line)
     line = line.replace(" + ", " +? ").replace(" - ", " -? ").replace(" * ", " *? ")
     return line.replace(" <<< ", " <<? ").replace(" >>> ", " >>? ")
 
@@ -104,7 +109,7 @@ for label, dep in [("Types", "Scalar"), ("Funs", "External")]:
     src = Path(".lake/values_out", label + ".lean").read_text()
     src = src[src.index("namespace bpftime_runtime"):]
     src = re.sub(r"target/[^']*/out/sys_abi.rs", "sys_abi.rs", src)
-    src = re.sub(r"@\[(?:global_simps|discriminant)[^\]]*\]\s*", "", src)
+    src = re.sub(r"@\[(?:global_simps|discriminant|rust_type)[^\]]*\]\s*", "", src)
     parts = re.split(r"(/-.*?-/|--[^\n]*)", src, flags=re.S)
     src = "".join(part if i % 2 else "".join(map(notation, part.splitlines(True)))
                   for i, part in enumerate(parts))

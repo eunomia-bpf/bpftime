@@ -13,6 +13,16 @@ inductive core.sync.atomic.Ordering where
 | AcqRel : core.sync.atomic.Ordering
 | SeqCst : core.sync.atomic.Ordering
 
+/-- [bpftime_vm::patch::Insn]
+    Source: 'vm/vm-core/src/patch.rs', lines 15:0-15:15
+    Name pattern: [bpftime_vm::patch::Insn]
+    Visibility: public -/
+structure bpftime_vm.patch.Insn where
+  code : Std.U8
+  regs : Std.U8
+  off : Std.I16
+  imm : Std.I32
+
 /-- [bpftime_runtime::map::MapAttr]
     Source: 'runtime/src/lib.rs', lines 119:8-119:49; this code is generated from a macro invocation at: 'runtime/src/map/mod.rs', lines 64:0-68:25
     Visibility: public -/
@@ -31,10 +41,10 @@ structure map.MapAttr where
   kernel_bpf_map_id : Std.U32
   gpu_thread_count : Std.U64
 
-/-- [bpftime_runtime::handler::table::Handler]
-    Source: 'runtime/src/lib.rs', lines 119:8-119:49; this code is generated from a macro invocation at: 'runtime/src/handler/table.rs', lines 18:0-22:3
+/-- [bpftime_runtime::shm::handler_manager::Handler]
+    Source: 'runtime/src/lib.rs', lines 119:8-119:49; this code is generated from a macro invocation at: 'runtime/src/shm/handler_manager.rs', lines 25:0-29:3
     Visibility: public -/
-structure handler.table.Handler where
+structure shm.handler_manager.Handler where
   kind : Std.I32
   ty : Std.I32
   id : Std.I32
@@ -88,20 +98,16 @@ def shm.lock.try_lease_slot.closure_1 := Unit
 def shm.lock.try_lease_slot.closure := Slice sys.lock.RawLock
 
 /-- [bpftime_runtime::shm::ring::scan::{closure}]
-    Source: 'runtime/src/shm/ring.rs', lines 27:21-27:65 -/
+    Source: 'runtime/src/shm/ring.rs', lines 30:21-30:65 -/
 def shm.ring.scan.closure := Std.Usize × Std.Usize
 
 /-- [bpftime_runtime::shm::ring::Ring]
-    Source: 'runtime/src/shm/ring.rs', lines 29:0-29:30 -/
+    Source: 'runtime/src/shm/ring.rs', lines 89:0-89:30 -/
 @[reducible]
 def shm.ring.Ring := Std.Usize
 
-/-- [bpftime_runtime::shm::ring::{bpftime_runtime::shm::ring::Ring}::end::{closure}]
-    Source: 'runtime/src/shm/ring.rs', lines 45:20-45:36 -/
-def shm.ring.Ring.end.closure := Std.U64 × Std.U64
-
 /-- [bpftime_runtime::shm::segment::Slab]
-    Source: 'runtime/src/lib.rs', lines 119:8-119:49; this code is generated from a macro invocation at: 'runtime/src/shm/segment.rs', lines 13:0-15:12
+    Source: 'runtime/src/lib.rs', lines 119:8-119:49; this code is generated from a macro invocation at: 'runtime/src/shm/segment.rs', lines 88:0-90:12
     Visibility: public -/
 structure shm.segment.Slab where
   refs : core.sync.atomic.Atomic Std.U32 (core.sync.atomic.private.Align4
@@ -115,5 +121,6 @@ structure shm.segment.Slab where
 
 instance : Layout shm.segment.Slab := ⟨88⟩
 instance : Layout sys.lock.RawLock := ⟨48⟩
+instance : Layout bpftime_vm.patch.Insn := ⟨8⟩
 
 end bpftime_runtime

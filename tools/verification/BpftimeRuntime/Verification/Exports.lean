@@ -13,34 +13,36 @@ def direct : List String := [
   "core::cmp::impls::max", "core::cmp::impls::min", "core::intrinsics::add_with_overflow",
   "core::option::filter", "core::option::flatten", "core::option::unwrap_or_default",
   "core::ptr::const_ptr::cast_mut", "core::slice::raw::from_raw_parts", "ffi::register_c_ops",
-  "handler::ring::poll_ringbuf", "handler::table::attach_link", "handler::table::create_link",
-  "handler::table::create_map", "handler::table::detach_global_shm", "handler::table::event",
-  "handler::table::initialize_global_shm", "handler::table::probe_event", "handler::table::publish_program",
-  "handler::table::unpublish", "map::dispatch::map_apply", "map::dispatch::map_lookup",
-  "map::dispatch::with_slab", "name_bytes", "prog::instruction_bytes",
+  "map::dispatch::map_apply", "map::dispatch::map_lookup", "map::dispatch::with_slab",
+  "name_bytes", "prog::instruction_bytes",
+  "shm::handler_manager::attach_link", "shm::handler_manager::create_link",
+  "shm::handler_manager::create_map", "shm::handler_manager::event",
+  "shm::handler_manager::probe_event", "shm::handler_manager::publish_program",
+  "shm::handler_manager::unpublish", "shm::ring::poll_ringbuf",
+  "shm::session::detach_global_shm", "shm::session::initialize_global_shm",
   "shm::session::is_shm_initialized", "shm::session::remove_global_shm", "shm::session::shm_status"]
 
 -- Bind each symbol to its own block events, including the cleanup blocks.
 def exportEvents : List (Body × List String) := [
     (ffi_bpftime_rs_shm_status, ["name_bytes", "shm::session::shm_status", "Return", "UnwindResume"]),
     (ffi_bpftime_global_shm_is_initialized, ["shm::session::is_shm_initialized", "Return", "UnwindResume"]),
-    (ffi_bpftime_initialize_global_shm, ["handler::table::initialize_global_shm", "Return", "UnwindResume"]),
-    (ffi_bpftime_destroy_global_shm, ["handler::table::detach_global_shm", "Return", "UnwindResume"]),
+    (ffi_bpftime_initialize_global_shm, ["shm::session::initialize_global_shm", "Return", "UnwindResume"]),
+    (ffi_bpftime_destroy_global_shm, ["shm::session::detach_global_shm", "Return", "UnwindResume"]),
     (ffi_bpftime_remove_global_shm, ["shm::session::remove_global_shm", "Return", "UnwindResume"]),
     (ffi_bpftime_progs_create,
       ["prog::instruction_bytes", "Switch", "Goto", "Switch", "Goto", "Goto", "core::slice::raw::from_raw_parts",
-       "name_bytes", "handler::table::publish_program",
+       "name_bytes", "shm::handler_manager::publish_program",
        "Goto", "Return", "UndefinedBehavior", "UnwindResume"]),
-    (ffi_bpftime_link_create, ["handler::table::create_link", "Return", "UnwindResume"]),
-    (ffi_bpftime_attach_perf_to_bpf, ["handler::table::attach_link", "Return", "UnwindResume"]),
+    (ffi_bpftime_link_create, ["shm::handler_manager::create_link", "Return", "UnwindResume"]),
+    (ffi_bpftime_attach_perf_to_bpf, ["shm::handler_manager::attach_link", "Return", "UnwindResume"]),
     (ffi_bpftime_uprobe_create,
-      ["name_bytes", "core::intrinsics::add_with_overflow", "Assert", "handler::table::probe_event", "Return", "UndefinedBehavior", "UnwindResume"]),
-    (ffi_bpftime_add_custom_perf_event, ["name_bytes", "handler::table::event", "Return", "UnwindResume"]),
+      ["name_bytes", "core::intrinsics::add_with_overflow", "Assert", "shm::handler_manager::probe_event", "Return", "UndefinedBehavior", "UnwindResume"]),
+    (ffi_bpftime_add_custom_perf_event, ["name_bytes", "shm::handler_manager::event", "Return", "UnwindResume"]),
     (ffi_bpftime_map_lookup_elem, ["map::dispatch::map_lookup", "Return", "UnwindResume"]),
     (ffi_bpftime_map_update_elem,
       ["core::ptr::const_ptr::cast_mut", "map::dispatch::map_apply", "Return", "UnwindResume"]),
-    (ffi_bpftime_close, ["handler::table::unpublish", "Return", "UnwindResume"]),
-    (ffi_bpftime_poll_from_ringbuf, ["handler::ring::poll_ringbuf", "Return", "UnwindResume"]),
+    (ffi_bpftime_close, ["shm::handler_manager::unpublish", "Return", "UnwindResume"]),
+    (ffi_bpftime_poll_from_ringbuf, ["shm::ring::poll_ringbuf", "Return", "UnwindResume"]),
     (ffi_bpftime_attach_ctx_register_ops,
       ["core::option::filter", "Switch", "Goto", "core::slice::raw::from_raw_parts",
        "ffi::register_c_ops", "Goto", "Return", "UndefinedBehavior", "UnwindResume"]),
@@ -49,7 +51,7 @@ def exportEvents : List (Body × List String) := [
     (ffi_bpftime_attach_ctx_detach_all, ["attach::owner::ctx_run", "Return", "UnwindResume"]),
     (ffi_bpftime_attach_ctx_destroy, ["attach::owner::close_context", "Return", "UnwindResume"]),
     (ffi_bpftime_attach_ctx_create, ["attach::owner::create_context", "Return", "UnwindResume"]),
-    (ffi_bpftime_maps_create, ["name_bytes", "handler::table::create_map", "Return", "UnwindResume"]),
+    (ffi_bpftime_maps_create, ["name_bytes", "shm::handler_manager::create_map", "Return", "UnwindResume"]),
     (ffi_bpftime_get_array_map_raw_data,
       ["map::dispatch::with_slab", "core::option::flatten", "core::option::unwrap_or_default", "Return", "UnwindResume"])]
 
@@ -67,7 +69,7 @@ def assertions := exports.flatMap fun f =>
 theorem export_arithmetic :
     assertions = ["assert assert(move _16._1 == false) (overflow) -> bb3 (unwind: bb6);"] ∧
     ops ffi_bpftime_uprobe_create 1 = some "_9 = &(*_10) with_metadata(read _10.metadata); _12 = copy value; _15 = copy ret; _14 = cast<i32>(move _15); _16 = add_with_overflow<i32>[{built_in impl Sized for i32}, impl_Copy_for_i32](const 6i32, copy _14) -> bb2 (unwind: bb5);" ∧
-    ops handler_table_create_link 9 = some "_14 = read EBADF == const -2147483648i32; assert assert(move _14 == false) (overflow_neg) -> bb10 (unwind: bb15);" ∧
+    ops shm_handler_manager_create_link 9 = some "_14 = read EBADF == const -2147483648i32; assert assert(move _14 == false) (overflow_neg) -> bb10 (unwind: bb15);" ∧
     ops ffi_attach 23 = some "_8 = read ENOTSUP == const -9223372036854775808i64; assert assert(move _8 == false) (overflow_neg) -> bb24 (unwind: bb26);" ∧
     ops ffi_attach 24 = some "_7 = wrap.-(read ENOTSUP); _6 = cast<i32>(move _7); _0 = Result::Err { _0: move _6 }; goto bb25;" ∧
     ops sys_abi_EBADF 0 = some "_0 = const 9i32; return;" ∧
@@ -118,7 +120,7 @@ theorem exit_path {f pc assign js} (h : exits f pc assign js = true) :
 theorem rejected_inputs :
     exits ffi_bpftime_progs_create 2 "_0 = read INVALID; " [5,10] ∧
     exits ffi_bpftime_progs_create 4 "_0 = read INVALID; " [5,10] ∧
-    exits handler_table_create_link 10 "_0 = wrap.-(read EBADF); " [14] ∧
+    exits shm_handler_manager_create_link 10 "_0 = wrap.-(read EBADF); " [14] ∧
     exits ffi_bpftime_attach_ctx_register_ops 2 "_0 = read INVALID; " [6] ∧
     exits ffi_attach_dispatch 2 "_0 = read INVALID; " [18] ∧
     exits ffi_attach 21 "_0 = Result::Err { _0: read INVALID }; " [22,25] ∧

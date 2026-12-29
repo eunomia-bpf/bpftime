@@ -19,7 +19,8 @@ def attach.UPROBE_TYPES : Array Std.I32 4 :=
 
 /-- [bpftime_runtime::attach::owner::uprobe_pid]:
     Source: 'runtime/src/attach/owner.rs', lines 65:0-68:1 -/
-def attach.owner.uprobe_pid (ev : handler.table.Handler) : RustM Std.I32 := do
+def attach.owner.uprobe_pid
+  (ev : shm.handler_manager.Handler) : RustM Std.I32 := do
   let s ← lift (Array.to_slice attach.UPROBE_TYPES)
   let b ← core.slice.Slice.contains core.cmp.PartialEqI32 s ev.ty
   if b
@@ -68,13 +69,13 @@ def helper.valid_buffer (addr : Std.U64) (len : Std.U64) : RustM Bool := do
     else ok false
 
 /-- [bpftime_runtime::map::dispatch::stride]:
-    Source: 'runtime/src/map/dispatch.rs', lines 49:0-51:1 -/
+    Source: 'runtime/src/map/dispatch.rs', lines 48:0-50:1 -/
 def map.dispatch.stride (size : Std.U32) : RustM Std.Usize := do
   let i ← lift (UScalar.cast .Usize size)
   core.num.Usize.next_multiple_of i 8
 
 /-- [bpftime_runtime::map::dispatch::{bpftime_runtime::map::MapPlan}::width]:
-    Source: 'runtime/src/map/dispatch.rs', lines 124:4-128:5 -/
+    Source: 'runtime/src/map/dispatch.rs', lines 123:4-127:5 -/
 def map.dispatch.MapPlan.width
   (self : map.MapPlan) (slots : Std.U32) : RustM Std.Usize := do
   if slots = 0
@@ -84,8 +85,36 @@ def map.dispatch.MapPlan.width
     let i1 ← lift (UScalar.cast .Usize slots)
     i *? i1
 
+/-- [bpftime_runtime::prog::instruction_bytes]:
+    Source: 'runtime/src/prog/mod.rs', lines 8:0-12:1 -/
+def prog.instruction_bytes
+  (addr : Std.Usize) (count : Std.Usize) : RustM (Option Std.Usize) := do
+  let i ← core.mem.size_of bpftime_vm.patch.Insn
+  let o ← lift (Usize.checked_mul count i)
+  let cf ← core.option.Option.Insts.CoreOpsTry_traitTry.branch o
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue val =>
+    let o1 ← lift (Usize.checked_add addr val)
+    let cf1 ← core.option.Option.Insts.CoreOpsTry_traitTry.branch o1
+    match cf1 with
+    | core.ops.control_flow.ControlFlow.Continue _ =>
+      let b ←
+        if addr != 0
+        then
+          do
+          let i1 ← lift (IScalar.hcast .Usize core.num.Isize.MAX)
+          ok (decide (val <= i1))
+        else ok false
+      core.bool.Bool.then_some b val
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual
+        Std.Usize residual
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual
+      Std.Usize residual
+
 /-- [bpftime_runtime::shm::hash::STRIPES]
-    Source: 'runtime/src/shm/hash.rs', lines 14:0-14:37 -/
+    Source: 'runtime/src/shm/hash.rs', lines 13:0-13:37 -/
 def shm.hash.STRIPES : Std.Usize := 64
 
 /-- [bpftime_runtime::shm::lock::DEFAULT_TRYLOCK_ATTEMPTS]
@@ -212,11 +241,11 @@ def shm.lock.try_lease_slot
       slot (-1) ()
 
 /-- [bpftime_runtime::shm::ring::DISCARD]
-    Source: 'runtime/src/shm/ring.rs', lines 19:0-19:40 -/
+    Source: 'runtime/src/shm/ring.rs', lines 22:0-22:40 -/
 def shm.ring.DISCARD : RustM Std.U32 := 1 <<? 30
 
 /-- [bpftime_runtime::shm::ring::HEADER]
-    Source: 'runtime/src/shm/ring.rs', lines 20:0-20:35 -/
+    Source: 'runtime/src/shm/ring.rs', lines 23:0-23:35 -/
 def shm.ring.HEADER : Std.Usize := 8
 
 /-- [bpftime_runtime::sys::abi::E2BIG]
@@ -232,7 +261,7 @@ def sys.align_up
   core.num.Usize.checked_next_multiple_of n align
 
 /-- [bpftime_runtime::shm::ring::{bpftime_runtime::shm::ring::Ring}::record_size]:
-    Source: 'runtime/src/shm/ring.rs', lines 34:4-36:5
+    Source: 'runtime/src/shm/ring.rs', lines 94:4-96:5
     Visibility: public -/
 def shm.ring.Ring.record_size
   (header : Std.Usize) (payload : Std.Usize) : RustM (Option Std.Usize) := do
@@ -245,7 +274,7 @@ def shm.ring.Ring.record_size
       Std.Usize residual
 
 /-- [bpftime_runtime::shm::ring::record_size]:
-    Source: 'runtime/src/shm/ring.rs', lines 21:0-24:1 -/
+    Source: 'runtime/src/shm/ring.rs', lines 24:0-27:1 -/
 def shm.ring.record_size
   (size : Std.Usize) : RustM (core.result.Result Std.Usize Std.I64) := do
   let i ← shm.ring.DISCARD
@@ -259,7 +288,7 @@ def shm.ring.record_size
     core.option.Option.ok_or o i2
 
 /-- [bpftime_runtime::shm::ring::scan::{impl core::ops::function::FnMut<(usize,), (usize, bool)> for bpftime_runtime::shm::ring::scan::{closure}}::call_mut]:
-    Source: 'runtime/src/shm/ring.rs', lines 27:21-27:65 -/
+    Source: 'runtime/src/shm/ring.rs', lines 30:21-30:65 -/
 def
   shm.ring.scan.closure.Insts.CoreOpsFunctionFnMutTupleUsizePairUsizeBool.call_mut
   (c : shm.ring.scan.closure) (tupled_args : Std.Usize) :
@@ -272,7 +301,7 @@ def
   ok ((i4, tupled_args >= i1), c)
 
 /-- [bpftime_runtime::shm::ring::scan::{impl core::ops::function::FnOnce<(usize,), (usize, bool)> for bpftime_runtime::shm::ring::scan::{closure}}::call_once]:
-    Source: 'runtime/src/shm/ring.rs', lines 27:21-27:65 -/
+    Source: 'runtime/src/shm/ring.rs', lines 30:21-30:65 -/
 def
   shm.ring.scan.closure.Insts.CoreOpsFunctionFnOnceTupleUsizePairUsizeBool.call_once
   (c : shm.ring.scan.closure) (i : Std.Usize) : RustM (Std.Usize × Bool) := do
@@ -282,7 +311,7 @@ def
   ok p
 
 /-- Trait implementation: [bpftime_runtime::shm::ring::scan::{impl core::ops::function::FnOnce<(usize,), (usize, bool)> for bpftime_runtime::shm::ring::scan::{closure}}]
-    Source: 'runtime/src/shm/ring.rs', lines 27:21-27:65 -/
+    Source: 'runtime/src/shm/ring.rs', lines 30:21-30:65 -/
 @[reducible]
 def shm.ring.scan.closure.Insts.CoreOpsFunctionFnOnceTupleUsizePairUsizeBool :
   core.ops.function.FnOnce shm.ring.scan.closure Std.Usize (Std.Usize × Bool)
@@ -292,7 +321,7 @@ def shm.ring.scan.closure.Insts.CoreOpsFunctionFnOnceTupleUsizePairUsizeBool :
 }
 
 /-- Trait implementation: [bpftime_runtime::shm::ring::scan::{impl core::ops::function::FnMut<(usize,), (usize, bool)> for bpftime_runtime::shm::ring::scan::{closure}}]
-    Source: 'runtime/src/shm/ring.rs', lines 27:21-27:65 -/
+    Source: 'runtime/src/shm/ring.rs', lines 30:21-30:65 -/
 @[reducible]
 def shm.ring.scan.closure.Insts.CoreOpsFunctionFnMutTupleUsizePairUsizeBool :
   core.ops.function.FnMut shm.ring.scan.closure Std.Usize (Std.Usize × Bool)
@@ -304,7 +333,7 @@ def shm.ring.scan.closure.Insts.CoreOpsFunctionFnMutTupleUsizePairUsizeBool :
 }
 
 /-- [bpftime_runtime::shm::ring::scan]:
-    Source: 'runtime/src/shm/ring.rs', lines 26:0-28:1 -/
+    Source: 'runtime/src/shm/ring.rs', lines 29:0-31:1 -/
 def shm.ring.scan
   (start : Std.Usize) (cap : Std.Usize) :
   RustM (core.iter.adapters.map.Map (core.ops.range.Range Std.Usize)
@@ -317,14 +346,14 @@ def shm.ring.scan
     { start := 0, «end» := i } (start, cap)
 
 /-- [bpftime_runtime::shm::ring::{bpftime_runtime::shm::ring::Ring}::new]:
-    Source: 'runtime/src/shm/ring.rs', lines 31:4-33:5
+    Source: 'runtime/src/shm/ring.rs', lines 91:4-93:5
     Visibility: public -/
 def shm.ring.Ring.new (cap : Std.Usize) : RustM (Option shm.ring.Ring) := do
   let b ← core.num.Usize.is_power_of_two cap
   core.bool.Bool.then_some b cap
 
 /-- [bpftime_runtime::shm::ring::{bpftime_runtime::shm::ring::Ring}::span]:
-    Source: 'runtime/src/shm/ring.rs', lines 37:4-40:5
+    Source: 'runtime/src/shm/ring.rs', lines 97:4-100:5
     Visibility: public -/
 def shm.ring.Ring.span
   (self : shm.ring.Ring) (pos : Std.U64) : RustM (Std.Usize × Std.Usize) := do
@@ -344,55 +373,37 @@ def sys.abi.ENOSPC : Std.I64 := 28
     Visibility: public -/
 def sys.abi.EINVAL : Std.I64 := 22
 
-/-- [bpftime_runtime::shm::ring::{bpftime_runtime::shm::ring::Ring}::end::{impl core::ops::function::FnOnce<(&'_3 u64,), bool> for bpftime_runtime::shm::ring::{bpftime_runtime::shm::ring::Ring}::end::{closure}<'_0, '_1, '_2>}::call_once]:
-    Source: 'runtime/src/shm/ring.rs', lines 45:20-45:36 -/
-def
-  shm.ring.Ring.end.closure.Insts.CoreOpsFunctionFnOnceTupleShared3U64Bool.call_once
-  (c : shm.ring.Ring.end.closure) (tupled_args : Std.U64) : RustM Bool := do
-  let (i, i1) := c
-  ok (i <= i1)
-
-/-- Trait implementation: [bpftime_runtime::shm::ring::{bpftime_runtime::shm::ring::Ring}::end::{impl core::ops::function::FnOnce<(&'_3 u64,), bool> for bpftime_runtime::shm::ring::{bpftime_runtime::shm::ring::Ring}::end::{closure}<'_0, '_1, '_2>}]
-    Source: 'runtime/src/shm/ring.rs', lines 45:20-45:36 -/
-@[reducible]
-def shm.ring.Ring.end.closure.Insts.CoreOpsFunctionFnOnceTupleShared3U64Bool :
-  core.ops.function.FnOnce shm.ring.Ring.end.closure Std.U64 Bool := {
-  call_once :=
-    shm.ring.Ring.end.closure.Insts.CoreOpsFunctionFnOnceTupleShared3U64Bool.call_once
-}
-
 /-- [bpftime_runtime::shm::ring::{bpftime_runtime::shm::ring::Ring}::end]:
-    Source: 'runtime/src/shm/ring.rs', lines 42:4-49:5
+    Source: 'runtime/src/shm/ring.rs', lines 102:4-107:5
     Visibility: public -/
 def shm.ring.Ring.end
-  (self : shm.ring.Ring) (head : Std.U64) (tail : Std.U64) (n : Std.Usize)
+  (self : shm.ring.Ring) (head : Std.U64) (tail : Std.U64) (bytes : Std.Usize)
   (slack : Std.Usize) :
   RustM (core.result.Result Std.U64 Std.I64)
   := do
-  let i ← lift (UScalar.cast .U64 n)
+  let i ← lift (UScalar.cast .U64 bytes)
   let o ← lift (U64.checked_add head i)
-  let o1 ←
-    core.option.Option.filter
-      shm.ring.Ring.end.closure.Insts.CoreOpsFunctionFnOnceTupleShared3U64Bool
-      o (tail, head)
   let i1 ← -. sys.abi.EINVAL
-  let r ← core.option.Option.ok_or o1 i1
+  let r ← core.option.Option.ok_or o i1
   let cf ← core.result.Result.Insts.CoreOpsTry.branch r
   match cf with
   | core.ops.control_flow.ControlFlow.Continue val =>
-    let i2 ← val -? tail
-    let i3 ← self -? slack
-    let i4 ← lift (UScalar.cast .U64 i3)
-    if i2 > i4
-    then let i5 ← -. sys.abi.ENOSPC
-         ok (core.result.Result.Err i5)
-    else ok (core.result.Result.Ok val)
+    if tail > head
+    then ok (core.result.Result.Err i1)
+    else
+      let i2 ← val -? tail
+      let i3 ← self -? slack
+      let i4 ← lift (UScalar.cast .U64 i3)
+      if i2 > i4
+      then let i5 ← -. sys.abi.ENOSPC
+           ok (core.result.Result.Err i5)
+      else ok (core.result.Result.Ok val)
   | core.ops.control_flow.ControlFlow.Break residual =>
     core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
       Std.U64 (core.convert.FromSame Std.I64) residual
 
 /-- [bpftime_runtime::shm::ring::query]:
-    Source: 'runtime/src/shm/ring.rs', lines 62:0-71:1
+    Source: 'runtime/src/shm/ring.rs', lines 118:0-127:1
     Visibility: public -/
 def shm.ring.query
   (tail : core.sync.atomic.Atomic Std.U64 (core.sync.atomic.private.Align8
@@ -418,7 +429,7 @@ def shm.ring.query
   | _ => ok 0
 
 /-- [bpftime_runtime::shm::segment::{bpftime_runtime::shm::segment::Slab}::valid]:
-    Source: 'runtime/src/shm/segment.rs', lines 18:4-23:5 -/
+    Source: 'runtime/src/shm/segment.rs', lines 93:4-98:5 -/
 def shm.segment.Slab.valid
   (self : shm.segment.Slab) (len : Std.Usize) : RustM (Option Unit) := do
   let i ← lift (self.offset &&& 7)

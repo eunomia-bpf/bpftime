@@ -47,14 +47,12 @@ theorem end_safe {cap head tail n slack v : Nat}
     tail ≤ head ∧ v = head + n ∧ v < 2^64 ∧ slack ≤ cap ∧ v - tail ≤ cap - slack := by
   simp [Ring.end, UScalar.cast, I64.neg, sys.abi.EINVAL, sys.abi.ENOSPC,
     Nat.mod_eq_of_lt (show n < 18446744073709551616 from hn), lift, U64.checked_add, Usize.checked_add, checked,
-    core.option.Option.filter,
-    Ring.end.closure.Insts.CoreOpsFunctionFnOnceTupleShared3U64Bool.call_once,
-    core.bool.Bool.then_some, core.option.Option.ok_or, core.result.Result.Insts.CoreOpsTry.branch,
+    core.option.Option.ok_or, core.result.Result.Insts.CoreOpsTry.branch,
     core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual, Usize.checked_sub,
     ok] at h
   have bound := Nat.mod_le (cap - slack) 18446744073709551616
   by_cases ha : head + n < 18446744073709551616 <;> simp [ha] at h
-  by_cases ht : tail ≤ head <;> simp [ht] at h
+  by_cases ht : head < tail <;> simp [ht] at h
   have ht' : tail ≤ head + n := by omega
   simp [ht'] at h
   split at h <;> simp_all <;> try omega
@@ -78,9 +76,54 @@ theorem slab_safe (s : shm.segment.Slab) (len : Nat)
   split at h <;> try simp at h
   exact ⟨by assumption, Nat.le_of_not_lt (by assumption), ha, by assumption, by simpa [Nat.add_sub_of_le hs] using Nat.add_le_add_left h s.offset⟩
 
-theorem end_filter (tail head n : Nat) :
-    Ring.end.closure.Insts.CoreOpsFunctionFnOnceTupleShared3U64Bool.call_once
-      (tail,head) n = ok (decide (tail ≤ head)) := rfl
+-- The filter in Mapped::slab keeps exactly the view accepted by Slab::valid.
+theorem slab_filter (view : Option shm.segment.Slab) (len : Nat) (s : shm.segment.Slab) :
+    core.option.Option.filter
+      ⟨fun n v => (v.valid n).map Option.isSome⟩ view len = ok (some s) ↔
+    view = some s ∧ s.valid len = ok (some ()) := by
+  cases view with
+  | none => simp [core.option.Option.filter, ok]
+  | some v =>
+    cases h : v.valid len with
+    | none => simp [core.option.Option.filter, h, ok]; rintro rfl; simp [h]
+    | some result =>
+      cases result <;> simp [core.option.Option.filter, core.bool.Bool.then_some, h, ok]
+      · rintro rfl; simp [h]
+      · rintro rfl; exact h
+
+-- The ordering check is now directly in Ring.end, after checked addition.
+theorem end_filter (cap head tail n slack : Nat) :
+    Ring.end cap head tail n slack = ok (.Err (-22)) ↔
+      head + n % 2^64 ≥ 2^64 ∨ head < tail := by
+  simp [Ring.end, UScalar.cast, I64.neg, sys.abi.EINVAL, sys.abi.ENOSPC,
+    lift, U64.checked_add, Usize.checked_add, checked, core.option.Option.ok_or,
+    core.result.Result.Insts.CoreOpsTry.branch,
+    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual,
+    core.convert.FromSame, Usize.checked_sub, ok]
+  by_cases fit : head + n % 18446744073709551616 < 18446744073709551616
+  · simp [fit, Nat.not_le.mpr fit]
+    by_cases order : head < tail
+    · simp [order, Nat.not_le.mpr order]
+    simp [order, Nat.le_of_not_lt order, show tail ≤ head + n % 18446744073709551616 by omega]
+    by_cases space : slack ≤ cap <;> simp [space]
+    split <;> simp
+  · simp [fit, Nat.le_of_not_lt fit]
+
+theorem instruction_extent (addr count bytes : Nat) :
+    prog.instruction_bytes addr count = ok (some bytes) ↔
+      addr ≠ 0 ∧ bytes = count * 8 ∧ bytes < 2^63 ∧ addr + bytes < 2^64 := by
+  simp [prog.instruction_bytes, core.mem.size_of, show Layout.bytes bpftime_vm.patch.Insn = 8 from rfl,
+    Usize.checked_mul, Usize.checked_add, checked, lift, ok, IScalar.hcast, core.num.Isize.MAX,
+    core.option.Option.Insts.CoreOpsTry_traitTry.branch, core.bool.Bool.then_some,
+    core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual]
+  by_cases mul : count * 8 < 18446744073709551616 <;> simp [mul] <;> try omega
+  by_cases add : addr + count * 8 < 18446744073709551616 <;> simp [add] <;> try omega
+  split <;> simp_all <;> try omega
+  constructor
+  · rintro ⟨le, rfl⟩
+    exact ⟨rfl, by omega, add⟩
+  · rintro ⟨rfl, lt, _⟩
+    exact ⟨by omega, rfl⟩
 
 theorem scan_range (start cap : Nat) (small : 2 * cap < 2^64) :
     scan start cap = ok (⟨0,2*cap⟩,(start,cap)) := by

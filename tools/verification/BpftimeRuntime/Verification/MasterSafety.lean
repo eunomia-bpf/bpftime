@@ -28,6 +28,7 @@ structure AttachSafety : Prop where
 
 structure MemorySafety : Prop where
   slab : type_of% slab_safe
+  filter : type_of% slab_filter
   alignment : type_of% @align_up_safe
   capacity : type_of% ring_new
   record : type_of% @record_size_safe
@@ -35,6 +36,8 @@ structure MemorySafety : Prop where
   discard : type_of% large_record_rejected
   span : type_of% span_safe
   reservation : type_of% @end_safe
+  rejection : type_of% end_filter
+  instructions : type_of% instruction_extent
   scan : type_of% scan_range
   index : type_of% scan_bounds
   query : type_of% query_values
@@ -70,8 +73,8 @@ theorem bpftime_safety_boundaries : SafetyBoundaries :=
   ⟨⟨lockOrder, retryOrder, @bounded_retry, stripe_delay_safe, @exhausted_busy, @owner_dead, failed_locks,
     @reentry_exit, empty_lease, try_lease_slot_safe⟩,
    ⟨probe_scope, pin_generation, leaseOrder, teardownOrder, rejected_links⟩,
-   ⟨slab_safe, @align_up_safe, ring_new, @record_size_safe, @record_payload, large_record_rejected,
-    span_safe, @end_safe, scan_range, scan_bounds, query_values, query_available, stride_aligned,
-    map_width, @plan_extent, ring_extent, allocationOrder, viewOrder⟩,
+   ⟨slab_safe, slab_filter, @align_up_safe, ring_new, @record_size_safe, @record_payload, large_record_rejected,
+    span_safe, @end_safe, end_filter, instruction_extent, scan_range, scan_bounds, query_values,
+    query_available, stride_aligned, map_width, @plan_extent, ring_extent, allocationOrder, viewOrder⟩,
    ⟨valid_buffer_iff, link_fields, link_round_trip, link_encoding, export_targets, export_arithmetic,
     dispatch_length, @program_before_link, rejected_inputs, @exit_path, bufferOrder, dispatchOrder⟩⟩

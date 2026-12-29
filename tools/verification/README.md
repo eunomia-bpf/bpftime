@@ -27,11 +27,12 @@ any certificates. Lake needs no network dependencies.
 
 * **Values.** `roots.txt` selects definitions in the actual crate.
   `values.py` adapts the generated imports, attributes, scalar notation and
-  source paths, and reads the two structure sizes from the compiler layouts.
+  source paths, and reads the sizes of `Slab`, `RawLock` and `Insn` from
+  the compiler layouts.
   The audit finds 23/23 emitted functions, including closure bodies, directly
-  in theorem statements. All 47 named definitions, including constants,
+  in theorem statements. All 45 named definitions, including constants,
   match helpers and dictionaries, are reachable from those statements.
-* **Control flow.** `flow.py` lowers all 2,261 local bodies (21,533 blocks)
+* **Control flow.** `flow.py` lowers all 2,342 local bodies (22,105 blocks)
   including closures, cleanup paths and initializers. Each successor set must
   match the targets in the printed terminator. The operation strings
   retain the disassembly apart from storage markers, fake reads,
@@ -41,16 +42,16 @@ any certificates. Lake needs no network dependencies.
   path and proves every walk to the target visits the guard first. A
   nonzero start selects a branch. `Excludes` checks the target event and
   rules out all walks from the selected start. The kernel checks the
-  regions without a trace-length cutoff. `RuntimeOrder.lean` has 207
-  ordering obligations, 92 exclusions and 451 operand equalities.
+  regions without a trace-length cutoff. `RuntimeOrder.lean` has 239
+  ordering obligations, 98 exclusions and 511 operand equalities.
   `Retry.lean` adds two ordering obligations and four operand equalities
   for owner death. `Exports.lean` checks 18 operand equalities, including
-  seven for link encoding. The totals are 209 ordering obligations,
-  92 exclusions and 473 operand equalities.
-* **Audit.** The build checks 5,630 declarations. It rejects axiom and
+  seven for link encoding. The totals are 241 ordering obligations,
+  98 exclusions and 533 operand equalities.
+* **Audit.** The build checks 5,855 declarations. It rejects axiom and
   opaque declarations in the imported proof modules and permits only
   `propext`, `Classical.choice` and `Quot.sound` as axiom dependencies.
-  There are 60 named theorems in `Verification/` and five in `Flow.lean`.
+  There are 62 named theorems in `Verification/` and five in `Flow.lean`.
   Generated equation lemmas and structure projections do not count
   toward function coverage.
 
@@ -111,20 +112,30 @@ and native callback lifetimes.
 a checked header of 88 + 48 × locks bytes and an in-range payload. The
 allocator validates alignment, nonzero bytes and span geometry. On the
 split branch the tail store precedes the busy word. Guard release precedes
-zeroing. Separate obligations cover entry and slab views, hash slots, trie
-nodes and plan sizing. Instruction reads check the byte count against
-the handler length. Object views go through the mapped payload and span
-checks for size, offset, base pointer and alignment.
+the arena slice check and `sys::atomic::ShmSlice::clear`. The proofs bind
+the zero defaults for the 8-, 4-, 2- and 1-byte atomic stores.
+`shm::segment` uses `and_then` for handler lookup and `filter` for slab
+validation. The filter keeps exactly the view accepted by `Slab::valid`.
+Separate obligations cover hash slots, trie nodes and plan sizing.
+`prog::instruction_bytes` succeeds exactly when the address is nonzero,
+`count × 8` is below 2⁶³ and `address + count × 8` is below 2⁶⁴.
+`shm::handler_manager` checks the byte count against the handler length.
+Object views use `shm::segment::mapped` and the region payload check.
+`sys::shm::map` checks the base for null before constructing the mapping.
+`sys::shm::span` checks size and offset before pointer arithmetic and
+requires an aligned, non-null result.
 The value proofs cover rounding, per-CPU stride and
 width, checked array/queue extents and the doubled ring extent under the
 stated page and alignment bounds. Ring results cover power-of-two capacity,
 8-byte records, rejection at 2³⁰ bytes, span, end, query and two-lap scan.
+`shm::ring::Ring::end` returns `-EINVAL` exactly when the reservation
+overflows or the tail exceeds the head.
 Use positive capacity, slack within capacity, a reservation length below
 2⁶⁴ and representable scan arithmetic. Available bytes are bounded for
 ordered, capacity-consistent snapshots. Flag zero otherwise uses
 wrapping subtraction.
 
-**C ABI.** The visibility flag covers 502 local definitions, including
+**C ABI.** The visibility flag covers 524 local definitions, including
 Rust APIs and seven mangled C-ABI callbacks outside `ffi.rs`. The
 extraction checks each explicitly named symbol for a C ABI and origin
 in `runtime/src/ffi.rs`. Visible functions there require an explicit
@@ -136,7 +147,9 @@ or one without overflow and selects a dangling pointer for an empty slice.
 The proofs also cover ticket packing and unpacking, program and output
 checks, map fallback, registration and rejected dispatch.
 
-Link validation now runs in `handler::table::create_link`. After a failed
+Initialization and detachment call `shm::session` functions. Ring polling
+calls `shm::ring::poll_ringbuf`. Link validation runs in
+`shm::handler_manager::create_link`. After a failed
 perf check, block 4 sets `bad` and block 8 reads it. Excluding the
 inconsistent path 4 → 8 → 11 proves that every path to link creation
 checks the program. Rejection certificates identify the assignment and

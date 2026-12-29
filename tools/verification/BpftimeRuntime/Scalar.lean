@@ -8,6 +8,7 @@ abbrev Std.U32 := Nat
 abbrev Std.U8 := Nat
 abbrev Std.I64 := Int
 abbrev Std.I32 := Int
+abbrev Std.I16 := Int
 abbrev Std.I8 := Int
 abbrev RustM := Option
 abbrev ok {α : Type} (a : α) : RustM α := some a

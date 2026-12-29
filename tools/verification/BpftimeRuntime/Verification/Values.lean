@@ -2,7 +2,7 @@ import BpftimeRuntime.Extraction.Funs
 namespace bpftime_runtime
 open shm.lock
 
-theorem probe_scope (ev : handler.table.Handler) :
+theorem probe_scope (ev : shm.handler_manager.Handler) :
     attach.owner.uprobe_pid ev = ok (if (ev.ty = 6 ∨ ev.ty = 7 ∨ ev.ty = 1008 ∨ ev.ty = 1009)
         ∧ 0 < ev.id then ev.id else 0) := by
   simp [attach.owner.uprobe_pid, attach.UPROBE_TYPES, Array.make, Array.to_slice, lift, ok,
