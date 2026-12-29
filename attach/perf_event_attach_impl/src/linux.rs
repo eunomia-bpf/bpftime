@@ -19,6 +19,7 @@ use unwind::*;
 const SECOND: u64 = 1_000_000_000;
 const X86: bool = cfg!(target_arch = "x86_64");
 type Comm = [c_char; 16];
+type Meta = (u32, u32, Comm); // (task_flags, nr_threads, comm)
 
 fn nonzero<T: From<u8> + Eq>(value: T, default: T) -> T {
     return_if!(value == 0.into(), default);
@@ -26,9 +27,7 @@ fn nonzero<T: From<u8> + Eq>(value: T, default: T) -> T {
 }
 
 fn run_sample<T>(fd: i32, ticket: u64, mut sample: PerfSample, comm: &Comm, data: &mut [T]) {
-    if comm[0] != 0 {
-        sample.comm = comm.as_ptr();
-    }
+    (comm[0] != 0).then(|| sample.comm = comm.as_ptr());
     unsafe { exec_sample(fd, ticket, &sample, data) };
 }
 
@@ -81,9 +80,9 @@ fn drain_async() -> usize {
     drained
 }
 
-// TLS fsbase cache and per-PID scan backoff. The 128 KiB remote-read window
-// and BFS scratch tables are mapped transiently only on a cache miss.
-struct Tls(Table<(i32, i32, u64)>, Table<(i32, u64)>);
+// Per-PID /proc cache: (pid, tid, fsbase), (pid, tls_backoff, exec_lo, exec_hi), r-xp ranges.
+struct Pid(i32, u64, usize, usize);
+struct Tls(Table<(i32, i32, u64)>, Table<Pid>, Table<(u64, u64)>);
 
 // Static scratch holds one perf sample or wall stack; TLS scans allocate
 // their 128 KiB read window transiently so static Sampler stays at ~64 KiB .bss.
@@ -106,7 +105,7 @@ impl Sampler {
             activity: Table::EMPTY,
             entries: Table::EMPTY,
             wall: Table::EMPTY,
-            tls: Tls(Table::EMPTY, Table::EMPTY),
+            tls: Tls::EMPTY,
             scratch: [0; 65536],
             times: [0; 2],
             cursors: [0; 2],
@@ -216,14 +215,12 @@ fn open_event(tid: i32, [cfg, rate, kind, fl, reg, sz]: [u64; 6]) -> Result<Owne
 // A ring owns its mapping and fd together. Its data follows the metadata page.
 struct Entry {
     task: Task,
-    name: Comm,
     map: MappedRegion,
     _fd: OwnedFd,
     size: usize,
     clock: bool,
 }
-fn open_entry(mut task: Task, page: usize, mut pages: usize, stack: u32) -> Result<Entry, i32> {
-    task.rate = nonzero(task.rate, if task.freq { 20 } else { SECOND / 20 });
+fn open_entry(task: Task, page: usize, mut pages: usize, stack: u32) -> Result<Entry, i32> {
     let flags = (1 << 5) | (1 << 6) | ((task.freq as u64) << 10);
     let (config, rate) = (task.event.1 as u64, task.rate);
     let open = |clock: u64| {
@@ -236,16 +233,14 @@ fn open_entry(mut task: Task, page: usize, mut pages: usize, stack: u32) -> Resu
     // Header, IP, PID/TID, time, ABI, registers, stack size, data and dyn_size.
     // Leave one byte free so the ring can distinguish full from empty.
     let min = ((size_of::<[u64; REGS + 7]>() + stack as usize) / page + 1).next_power_of_two();
-    let prot = PROT_READ | PROT_WRITE;
     let map = loop {
-        match MappedRegion::shared(&_fd, (pages + 1) * page, prot, 0) {
+        match MappedRegion::shared(&_fd, (pages + 1) * page, PROT_READ | PROT_WRITE, 0) {
             Err(-1) if pages > min => pages /= 2,
             other => break other?,
         }
     };
     return_if!(page < 1040 || map.as_ptr().is_null(), Err(0));
     Ok(Entry {
-        name: comm(task.pid, task.tid),
         task,
         map,
         _fd,
@@ -254,8 +249,7 @@ fn open_entry(mut task: Task, page: usize, mut pages: usize, stack: u32) -> Resu
     })
 }
 
-fn emit(tls: &mut Tls, (task, regs, ktime_ns, stack): Frame, name: &Comm) {
-    let (task_flags, nr_threads) = task.meta;
+fn emit(tls: &mut Tls, (task, regs, ktime_ns, stack): Frame) {
     let mut data = registers(regs, if task.freq { 0 } else { task.rate });
     let sample = PerfSample {
         pid: task.pid,
@@ -265,11 +259,11 @@ fn emit(tls: &mut Tls, (task, regs, ktime_ns, stack): Frame, name: &Comm) {
         stack_data: stack.first().map_or(ptr::null(), ptr::from_ref),
         stack_len: stack.len(),
         ktime_ns,
-        task_flags,
-        nr_threads,
+        task_flags: task.meta.0,
+        nr_threads: task.meta.1,
         ..PerfSample::default()
     };
-    run_sample(task.event.0, 0, sample, name, &mut data);
+    run_sample(task.event.0, 0, sample, &task.meta.2, &mut data);
 }
 
 impl State {
@@ -286,11 +280,13 @@ impl State {
             let (event, prog) = handler_fields(fd, 2, |h| (h.id, h.ty))?;
             enabled_event_target(event)?;
             let sw = unsafe { bpftime_perf_data(event).as_ref() }?;
+            let freq = sw.is_freq.load(Acquire);
+            let raw = sw.sample_period_or_freq.load(Acquire);
             matches!(sw.config, 0 | 1).then_some(Task {
                 event: (prog, sw.config),
                 target: sw.target_pid.load(Acquire),
-                rate: sw.sample_period_or_freq.load(Acquire),
-                freq: sw.is_freq.load(Acquire),
+                rate: nonzero(raw, if freq { 20 } else { SECOND / 20 }),
+                freq,
                 ..Task::default()
             })
         };
@@ -348,7 +344,7 @@ impl State {
                     let rec = &mut self.scratch[..len];
                     read(tail, rec);
                     if let Some(frame) = sample(e.task, e.clock, rec) {
-                        emit(&mut self.tls, frame, &e.name);
+                        emit(&mut self.tls, frame);
                     }
                     left -= 1;
                 }
