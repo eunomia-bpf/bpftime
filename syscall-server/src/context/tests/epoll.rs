@@ -20,10 +20,12 @@ fn source(rb: bool) -> i32 {
 fn submit(fd: i32) {
     unsafe {
         if map_type(fd) == RINGBUF {
-            let p = ring_reserve(fd, 8).unwrap();
-            assert!(!p.is_null());
-            p.cast::<u64>().write(42);
-            bpftime_ringbuf_submit(fd, p, 0);
+            let entry = helper_entries(1)
+                .iter()
+                .find(|entry| entry.id == 130)
+                .unwrap();
+            let output: Helper = core::mem::transmute(entry.func);
+            assert_eq!(output(fd as u64, &42u64 as *const u64 as u64, 8, 0, 0), 0);
         } else {
             assert_eq!(bpftime_perf_event_output(fd, &42, 8), 0)
         }
