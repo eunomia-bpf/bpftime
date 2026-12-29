@@ -52,6 +52,7 @@ struct Slot {
     ticket: AtomicU64,
     link: [AtomicU64; 5],
     owner: Cell<Owner>,
+    reported: Cell<i32>,
 }
 #[repr(u8)]
 #[derive(Clone, Copy)]
@@ -154,6 +155,11 @@ fn prepare(guard: &mut AttachGuard, fd: i32, ent: &Entry, late: bool) -> Result<
     let (old, owner) = (slot.ticket.load(Relaxed), slot.owner.get());
     return_if!(old != 0 && old != *ticket, Err(MISSING));
     slot.ticket.store(*ticket, Release);
+    if hdr.kind == 3 {
+        if let Empty(rc) = owner {
+            return_if!(rc < 0, Err(rc));
+        }
+    }
     return_if!(!matches!(owner, Empty(_)), Ok(owner));
     let result = match hdr.kind {
         3 => load_handler(fd, ent)
@@ -166,6 +172,9 @@ fn prepare(guard: &mut AttachGuard, fd: i32, ent: &Entry, late: bool) -> Result<
         2 => bind_link(guard, fd, ent, late),
         _ => Ok(Empty(0)),
     };
+    if !matches!(&result, Err(rc) if *rc == slot.reported.get()) {
+        slot.reported.set(0);
+    }
     slot.owner.set(result.unwrap_or_else(Empty));
     result
 }
@@ -388,6 +397,7 @@ impl Slot {
         self.ticket.store(0, Release);
         // Detach or backend destruction has quiesced links. Programs
         // are unpublished and all readers have drained before reclamation.
+        self.reported.set(0);
         match self.owner.replace(Empty(0)) {
             Event(imp, _, data) => imp.free_event(data),
             Owner::Program(prog) => drop(StandaloneProg(prog)),
@@ -481,21 +491,26 @@ fn initialize(guard: &mut AttachGuard, action: i32) -> i32 {
         Empty(rc @ ..0) => Some((idx as i32, rc)),
         _ => None,
     };
-    let mut errors = CTX.slots().iter().take(len).enumerate().filter_map(err);
+    let errors = CTX.slots().iter().take(len).enumerate().filter_map(err);
     let failures = errors.clone().count() as i32;
     return_if!(failures == 0, 0);
+    let slots = CTX.slots();
+    let errors = errors.filter(|(idx, rc)| slots[*idx as usize].reported.get() != *rc);
+    let unreported = errors.clone().count() as i32;
+    return_if!(unreported == 0, failures);
     let (mut buf, mut sep) = ([0u8; logger::MAX + 1], &b""[..]);
     let (mut num_a, mut num_b) = (NumBuffer::new(), NumBuffer::new());
-    let total = failures.format_into(&mut num_a).as_bytes();
+    let total = unreported.format_into(&mut num_a).as_bytes();
     let msg = b" handler(s) could not be instantiated: ";
     let mut pos = maps::join(&mut buf, &[b"bpftime: ", total, msg]).unwrap_or(0);
-    let _ = errors.try_for_each(|(slot_id, err_code)| {
+    let _ = errors.clone().try_for_each(|(slot_id, err_code)| {
         let id_str = slot_id.format_into(&mut num_a).as_bytes();
         let err_str = err_code.format_into(&mut num_b).as_bytes();
         pos += maps::join(&mut buf[pos..], &[sep, id_str, b" (", err_str, b")"])?;
         sep = b", ";
         Some(())
     });
+    errors.for_each(|(idx, rc)| slots[idx as usize].reported.set(rc));
     log_emit(3, &buf[..pos]);
     failures
 }
