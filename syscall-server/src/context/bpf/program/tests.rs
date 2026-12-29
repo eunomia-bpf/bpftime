@@ -105,6 +105,35 @@ fn reserved_handles() {
         assert!(tmp().is_subset(&before));
     })
 }
+
+#[test]
+fn unsupported_trace_iter_is_not_published() {
+    session(|| unsafe {
+        let code = [ins(0xb7, 0, 0, 0), EXIT];
+        let mut attr = Load {
+            ty: 26,
+            attach: 28,
+            count: code.len() as u32,
+            code: code.as_ptr() as u64,
+            license: c"GPL".as_ptr() as u64,
+            ..Load::default()
+        };
+        let published = || {
+            live_fds()
+                .filter(|fd| handler_fields(*fd, 3, |hdr| hdr.ty == 26).unwrap_or(false))
+                .count()
+        };
+        let before = (fd_count(), published());
+        for btf in [0, u32::MAX] {
+            attr.attach_btf_id = btf;
+            fail(bpf(LOAD, &mut attr), ENOSYS);
+            assert_eq!((fd_count(), published()), before);
+        }
+        let fd = prog(2, &code);
+        assert_eq!(handler_fields(fd, 3, |hdr| hdr.ty), Some(2));
+        release(fd);
+    });
+}
 #[test]
 fn uprobe_links() {
     session(|| unsafe {
