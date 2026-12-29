@@ -6,15 +6,18 @@
 
 //! Byte positions in a power-of-two ring and BPF ring/queue/stack protocol
 //! over caller-owned preallocated shared memory. Callers publish only after writing.
-use super::lock::ShmLockGuard;
-use crate::map::{Data, Key};
-use crate::sys::{
-    align_up, atom64, atomic_load_bytes, atomic_store_bytes, Input, E2BIG, EBUSY, EINVAL, ENOENT,
-    ENOSPC,
-};
-use crate::{logger::MAX, LogRecord, Ptr, INVALID};
+use super::handler_manager::{get, Handler};
+use super::lock::ShmLock;
+use super::perf::PerfData;
+use crate::sys::View;
+use crate::sys::{align_up, atom64, Input, ShmSlice};
+use crate::sys::{E2BIG, EBUSY, EINVAL, ENOENT, ENOSPC};
+use crate::{logger::MAX, map::Data, ring_view, LogRecord, Ptr, INVALID};
+use crate::{AsyncFrame, AsyncRing, AsyncSlot};
 use core::ops::Range;
-use core::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering::*};
+use core::sync::atomic::AtomicU8;
+use core::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, Ordering::*};
+use core::{cell::UnsafeCell, num::NonZeroUsize, slice::from_raw_parts_mut};
 pub const BUSY: u32 = 1 << 31;
 pub(crate) const DISCARD: u32 = 1 << 30;
 pub(crate) const HEADER: usize = 8;
@@ -25,6 +28,63 @@ fn record_size(size: usize) -> Result<usize, i64> {
 // Both fixed-slot producers scan a full lap before attempting recovery.
 pub(crate) fn scan(start: usize, cap: usize) -> impl Iterator<Item = (usize, bool)> {
     (0..2 * cap).map(move |i| ((start + i) & (cap - 1), i >= cap))
+}
+#[allow(unsafe_code)]
+impl View<'_, AsyncRing> {
+    pub(crate) fn slot(&self, idx: u32) -> Option<&UnsafeCell<AsyncSlot>> {
+        let cap = self.capacity as usize;
+        let slots = unsafe { self.slice::<UnsafeCell<AsyncSlot>>(size_of::<AsyncRing>(), cap) }?;
+        slots.get(idx as usize)
+    }
+    pub(crate) fn flags(&self, idx: u32) -> Option<(&ShmLock, &AtomicU8, &AtomicU8)> {
+        let ptr = self.slot(idx)?.get();
+        // Never form a shared reference over a producer's mutable payload.
+        unsafe { Some((&(*ptr).lock, &(*ptr).frame.ready, &(*ptr).frame.executing)) }
+    }
+    /// Borrow the thread's leased slot payload while `ready == 0`, then publish it.
+    /// Restores the TLS lease slot unconditionally after callback execution.
+    pub(crate) fn publish_leased(
+        &self,
+        tls: &crate::sys::platform::Tls,
+        fill: impl FnOnce(&mut AsyncFrame, &mut [u8]) -> bool,
+    ) -> bool {
+        let saved = tls.slot.replace(-1);
+        let slot = u32::try_from(saved).ok();
+        let hit = slot.and_then(|idx| self.slot(idx).zip(self.flags(idx)));
+        if let Some((ptr, (_, ready, exec))) = hit.filter(|(_, (_, rd, _))| rd.load(Acquire) == 0) {
+            let max = self.max_stack_bytes as usize;
+            let off = AsyncRing::size(self.capacity as usize, 0) + saved as usize * max;
+            // SAFETY: `tls.slot` proves exclusive lease ownership; `ready == 0` excludes readers.
+            let stack = NonZeroUsize::new(max).map_or(&mut [][..], |len| unsafe {
+                from_raw_parts_mut(self.offset(off), len.get())
+            });
+            let ok = fill(unsafe { &mut (*ptr.get()).frame }, stack);
+            exec.store(0, Relaxed);
+            ready.swap(1, AcqRel);
+            // Either reset cleared ready or our swap invalidated this old target.
+            (!ok).then(|| ready.store(0, Release));
+            self.enqueued.fetch_add(1, Relaxed);
+            tls.slot.set(saved);
+            return true;
+        }
+        tls.slot.set(saved);
+        self.sync_fallbacks.fetch_add(1, Relaxed);
+        false
+    }
+}
+#[allow(unsafe_code)]
+pub(crate) fn leave(tls: &crate::sys::platform::Tls) {
+    let slot = tls.slot.replace(-1) as u32;
+    let cpu = tls.leased.replace(false).then(|| tls.cpu.get() as usize);
+    let slot_lk = super::async_ring::ring()
+        .and_then(|view| view.flags(slot))
+        .map(|(lk, ..)| lk);
+    let cpu_lk = cpu.and_then(|num| super::segment::mapped()?.vcpus().get(num));
+    for lk in [slot_lk, cpu_lk].into_iter().flatten() {
+        unsafe { lk.release() };
+    }
+    // enter overwrites the preference before a fresh claim.
+    tls.init();
 }
 pub(crate) struct Ring(usize);
 impl Ring {
@@ -39,24 +99,20 @@ impl Ring {
         (offset, self.0 - offset)
     }
     // Split samples keep one byte free. Contiguous writers include any tail padding in n.
-    pub fn end(&self, head: u64, tail: u64, n: usize, slack: usize) -> Result<u64, i64> {
-        let end = head
-            .checked_add(n as u64)
-            .filter(|_| tail <= head)
-            .ok_or(-EINVAL)?;
+    pub fn end(&self, head: u64, tail: u64, bytes: usize, slack: usize) -> Result<u64, i64> {
+        let end = head.checked_add(bytes as u64).ok_or(-EINVAL)?;
+        return_if!(tail > head, Err(-EINVAL));
         return_if!(end - tail > (self.0 - slack) as u64, Err(-ENOSPC));
         Ok(end)
     }
     /// Copy one part of a reserved split record from non-overlapping storage.
-    #[allow(unsafe_code)]
     #[inline]
-    pub unsafe fn write(&self, base: Data, pos: u64, src: Key, len: usize) {
-        return_if!(len == 0);
+    pub fn write(&self, base: ShmSlice<'_>, pos: u64, src: &[u8]) {
+        return_if!(src.is_empty());
         let (off, first) = self.span(pos);
-        unsafe { core::ptr::copy_nonoverlapping(src, base.add(off), len.min(first)) };
-        if len > first {
-            unsafe { core::ptr::copy_nonoverlapping(src.add(first), base, len - first) };
-        }
+        let (head, tail) = src.split_at(src.len().min(first));
+        base.range(off, head.len()).store(head);
+        (!tail.is_empty()).then(|| base.range(0, tail.len()).store(tail));
     }
 }
 pub fn query(tail: &AtomicU64, head: &AtomicU64, capacity: u32, flags: u64) -> u64 {
@@ -104,39 +160,32 @@ impl Claims {
     }
 }
 pub(crate) type RingbufFetchCb = extern "C" fn(Ptr, Ptr, usize) -> i32;
-record! { RingView { data:Data, tail:*mut u64, head:*mut u64, cap:u32 }, Default }
+record! { RingView { data: Data, tail: *mut u64, head: *mut u64, cap: u32 }, Default }
 type Parts<'a> = (Ring, &'a AtomicU64, &'a AtomicU64, &'a Claims);
+#[allow(unsafe_code)]
 impl RingView {
     // The producer page contains the head and the private claim table.
-    #[allow(unsafe_code)]
     #[inline(always)]
     fn parts(&self) -> Option<Parts<'_>> {
-        return_if!(self.cap < HEADER as u32, None);
-        let ring = Ring::new(self.cap as usize)?;
+        let ok = self.cap >= HEADER as u32 && !self.tail.is_null() && !self.head.is_null();
+        let ring = ok.then(|| Ring::new(self.cap as usize)).flatten()?;
         let (tail, head) = unsafe { (atom64(self.tail), atom64(self.head)) };
-        let claims = unsafe { &*self.head.add(1).cast() };
-        Some((ring, tail, head, claims))
+        Some((ring, tail, head, unsafe { &*self.head.add(1).cast() }))
     }
-    #[inline(always)]
-    fn slot_ptr(&self, off: usize, shadow: bool) -> Option<Data> {
-        let cap = self.cap as usize;
-        let aligned = !self.data.is_null() && (self.data.addr() | off) & 7 == 0;
-        (aligned && cap.checked_sub(off)? >= HEADER)
-            .then(|| self.data.wrapping_add(if shadow { cap + off } else { off }))
+    pub(crate) fn query(&self, flags: u64) -> u64 {
+        let (_, tail, head, _) = some_or_return!(self.parts(), 0);
+        query(tail, head, self.cap, flags)
     }
     // Padded records leave the second half for ready ends and odd owner tags.
-    #[allow(unsafe_code)]
     #[inline(always)]
-    fn tag(&self, off: usize) -> Option<&AtomicU64> {
-        self.slot_ptr(off, true).map(|p| unsafe { &*p.cast() })
-    }
-    #[allow(unsafe_code)]
-    #[inline(always)]
-    fn record_hdr(&self, off: usize) -> Option<&[AtomicU32; 2]> {
-        self.slot_ptr(off, false).map(|p| unsafe { &*p.cast() })
+    fn slot_ref<T>(&self, off: usize, shadow: bool) -> Option<&T> {
+        let cap = self.cap as usize;
+        let aligned = !self.data.is_null() && (self.data.addr() | off) & 7 == 0;
+        let addr = self.data.wrapping_add(if shadow { cap + off } else { off });
+        (aligned && cap.checked_sub(off)? >= HEADER).then(|| unsafe { &*addr.cast() })
     }
     fn ready_end(&self, off: usize, pos: u64) -> Option<u64> {
-        let end = self.tag(off)?.load(Acquire);
+        let end = self.slot_ref::<AtomicU64>(off, true)?.load(Acquire);
         (end > pos && end & 7 == 0).then_some(end)
     }
     // Order ready tags before checking head and vice versa. Both producers
@@ -193,10 +242,11 @@ impl RingView {
             }
             claim.start.store(pos, Relaxed);
             let next = (end << SHIFT) | index as u64;
-            let cas = claims
+            if claims
                 .cursor
-                .compare_exchange_weak(cursor, next, AcqRel, Acquire);
-            if cas.is_ok() {
+                .compare_exchange_weak(cursor, next, AcqRel, Acquire)
+                .is_ok()
+            {
                 // Helpers need an RMW only if we stop between the CAS and this store.
                 claim.end.store(end, Release);
                 return Ok((parts, pos + padding as u64..end, claim));
@@ -207,7 +257,7 @@ impl RingView {
         let ((ring, _, head, claims), slot, claim) = self.claim(size)?;
         // Only the reserving writer touches the fd before releasing the header.
         let publish = |off: usize, len| {
-            if let Some([header, id]) = self.record_hdr(off) {
+            if let Some([header, id]) = self.slot_ref::<[AtomicU32; 2]>(off, false) {
                 id.store(fd as u32, Relaxed);
                 header.store(len, Release);
             }
@@ -217,14 +267,17 @@ impl RingView {
         (start < slot.start).then(|| publish(first, (remaining - HEADER) as u32 | DISCARD));
         let off = ring.span(slot.start).0;
         #[cfg(target_os = "linux")]
-        let _ = (size != 0).then(|| {
-            self.tag(off + HEADER)
-                .map(|t| t.store(claim.owner.load(Acquire), Release))
-        });
+        if let Some(tag) = (size != 0)
+            .then(|| self.slot_ref::<AtomicU64>(off + HEADER, true))
+            .flatten()
+        {
+            tag.store(claim.owner.load(Acquire), Release);
+        }
         publish(off, size as u32 | BUSY);
         // Publish directly when there is no gap. Otherwise leave a ready end tag.
-        let direct = head.load(Acquire) == start;
-        _ = (if direct { Some(head) } else { self.tag(first) }).map(|d| d.store(slot.end, Release));
+        let same = head.load(Acquire) == start;
+        let dst = same.then_some(head).or_else(|| self.slot_ref(first, true));
+        _ = dst.map(|word| word.store(slot.end, Release));
         claim.owner.store(0, Release);
         self.advance(&ring, head, claims);
         Ok(self.data.wrapping_add(off + HEADER))
@@ -262,12 +315,12 @@ impl RingView {
                 self.advance(&ring, head, claims);
                 continue;
             }
-            let [header, _] = some_or_return!(self.record_hdr(off), count);
+            let [header, _] = some_or_return!(self.slot_ref::<[AtomicU32; 2]>(off, false), count);
             let mut len = header.load(Acquire);
             if len & BUSY != 0 {
                 return_if!(len == BUSY || remaining < 2 * HEADER, count);
-                let owner = some_or_return!(self.tag(off + HEADER), count).load(Acquire);
-                return_if!(!abandoned(owner), count);
+                let slot = some_or_return!(self.slot_ref::<AtomicU64>(off + HEADER, true), count);
+                return_if!(!abandoned(slot.load(Acquire)), count);
                 // A final submit may have raced the owner check.
                 if header.load(Acquire) != len {
                     continue;
@@ -288,48 +341,75 @@ impl RingView {
         }
         count
     }
+    // Safe record publication after bounds/alignment validation against the ring view.
+    pub(crate) fn submit(&self, addr: usize, discard: i32) {
+        let off = addr.saturating_sub(self.data.addr());
+        return_if!(!addr.is_multiple_of(4) || !(HEADER..=self.cap as usize).contains(&off));
+        let [hdr, _] = some_or_return!(self.slot_ref::<[AtomicU32; 2]>(off - HEADER, false));
+        let bits = (hdr.load(Acquire) & !BUSY) | if discard != 0 { DISCARD } else { 0 };
+        hdr.store(bits, Release);
+    }
+}
+#[allow(unsafe_code)]
+pub unsafe fn bpftime_ringbuf_submit(fd: i32, sample: Data, discard: i32) {
+    ring_view(fd).submit(sample.addr(), discard);
+}
+/// Drain committed records, invoking `cb` per payload. Stop at a BUSY header
+/// or negative callback and return the count or that negative error.
+#[allow(unsafe_code)]
+pub(crate) unsafe fn poll_ringbuf(fd: i32, ctx: Ptr, cb: Option<RingbufFetchCb>) -> i32 {
+    cb.map_or(INVALID, |func| ring_view(fd).consume(ctx, Some(func)))
+}
+pub fn bpftime_ready(fd: i32) -> bool {
+    match get(fd, 4).and_then(Handler::perf).and_then(PerfData::ring) {
+        Some(ring) => ring.head.load(Acquire) != ring.tail.load(Acquire),
+        None => ring_view(fd).consume(Ptr::default(), None) > 0,
+    }
 }
 // BPF queue and stack operations differ only at the removal end.
 // The existing map lock covers both the data and the packed head/count.
 // Queue capacity need not be a power of two.
-type QueueSlot<'a> = (ShmLockGuard<'a>, Data, Option<u64>, bool);
 impl crate::sys::View<'_, crate::Slab> {
-    fn queue_op(&self, op: u32, flags: u64, has_val: bool) -> Result<QueueSlot<'_>, i64> {
+    pub(crate) fn queue(
+        &self,
+        src: Option<Input<'_>>,
+        dst: Option<ShmSlice<'_>>,
+        op: u32,
+        flags: u64,
+    ) -> Result<Data, i64> {
         let push = matches!(op, 1 | 5);
-        return_if!(push && (!has_val || flags & !2 != 0), Err(-EINVAL));
-        let guard = self.writer()?;
-        let (p, old) = (&self.plan, self.state.load(Acquire));
+        return_if!(push && (src.is_none() || flags & !2 != 0), Err(-EINVAL));
+        let _guard = self.writer()?;
+        let (plan, old) = (&self.plan, self.state.load(Acquire));
         let (head, count) = (old as u32, (old >> 32) as u32);
-        let (full, bad) = (count == p.entries, head >= p.entries || count > p.entries);
-        let (offset, advance, n) = if push {
+        let full = count == plan.entries;
+        let bad = head >= plan.entries || count > plan.entries;
+        let (offset, advance, next_cnt) = if push {
             return_if!(bad, Err(-EINVAL));
             return_if!(full && flags == 0, Err(-E2BIG));
             (count, full, count + u32::from(!full))
         } else {
             return_if!(bad || count == 0, Err(-ENOENT));
-            let stack = p.ty == crate::map::dispatch::STACK;
+            let stack = plan.ty == crate::map::dispatch::STACK;
             (if stack { count - 1 } else { 0 }, !stack, count - 1)
         };
         // Head and logical index each span at most one lap.
-        let index = |i: u32| {
-            let sum = head as u64 + i as u64;
-            sum.checked_sub(p.entries as u64).unwrap_or(sum)
+        let index = |step: u32| {
+            let sum = head as u64 + step as u64;
+            sum.checked_sub(plan.entries as u64).unwrap_or(sum)
         };
-        let row = p.slot(self.bytes(), index(offset) as u32, 0)?;
-        let next = (!matches!(op, 0 | 6)).then(|| (n as u64) << 32 | index(advance.into()));
-        Ok((guard, row, next, push))
-    }
-    #[allow(unsafe_code)]
-    pub(crate) unsafe fn queue(&self, value: Data, op: u32, flags: u64) -> Result<Data, i64> {
-        let (_guard, row, next, push) = self.queue_op(op, flags, !value.is_null())?;
-        let size = self.plan.size as usize;
+        let bytes = self.bytes();
+        let row_ptr = plan.slot(bytes, index(offset) as u32, 0)?;
+        let off = row_ptr.addr().wrapping_sub(bytes.ptr().addr());
+        let row = bytes.range(off, plan.size as usize);
         if push {
-            unsafe { atomic_store_bytes(row, value, size) };
-        } else if !value.is_null() {
-            unsafe { atomic_load_bytes(row, value, size) };
+            row.copy(src.ok_or(-EINVAL)?);
+        } else if let Some(out) = dst {
+            out.copy(row.input());
         }
-        _ = next.map(|state| self.state.store(state, Release));
-        Ok(row)
+        let next = (next_cnt as u64) << 32 | index(advance.into());
+        (!matches!(op, 0 | 6)).then(|| self.state.store(next, Release));
+        Ok(row.ptr())
     }
 }
 // Fixed-size log records on the shared byte ring. Producers never retry.
@@ -379,14 +459,34 @@ impl LogRing {
                 break;
             }
             let next = pos.wrapping_add(STRIDE as u64);
-            return_if!(
-                self.tail
-                    .compare_exchange(pos, next, AcqRel, Relaxed)
-                    .is_err(),
-                count
-            );
+            let cas = self.tail.compare_exchange(pos, next, AcqRel, Relaxed);
+            return_if!(cas.is_err(), count);
             (len <= MAX as u64).then(|| (*record, count) = (copy, count + 1));
         }
         count
     }
+}
+static LOG_BOUND: AtomicBool = AtomicBool::new(false);
+// Pair unbind and the reader/writer check with active ring access in one total order.
+static DRAINS: AtomicU64 = AtomicU64::new(0);
+pub(crate) fn bind_log_ring(bound: bool) -> bool {
+    bpftime_vm::set_error_log(|msg| with_log_ring(|log| _ = log.push(4, msg)));
+    LOG_BOUND.store(bound, SeqCst);
+    DRAINS.load(SeqCst) == 0
+}
+pub(crate) fn with_log_ring<R: Default>(func: impl FnOnce(&LogRing) -> R) -> R {
+    DRAINS.fetch_add(1, SeqCst);
+    // Unbinding clears the gate and waits for DRAINS == 0 before unmapping.
+    let on = LOG_BOUND.load(SeqCst);
+    let seg = on.then(super::segment::mapped).flatten();
+    let out = seg.map_or_else(R::default, |hdr| func(&hdr.log));
+    DRAINS.fetch_sub(1, SeqCst);
+    out
+}
+pub fn log_emit(level: i32, data: &[u8]) {
+    with_log_ring(|ring| _ = ring.push(level, data));
+}
+pub fn drain_logs(out: &mut [LogRecord]) -> usize {
+    return_if!(out.is_empty(), 0);
+    with_log_ring(|ring| ring.drain(out))
 }

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#![forbid(unsafe_code)]
 //! Native LP64 layout shared by task helpers, iterators and CO-RE relocations.
 use core::mem::offset_of;
 

@@ -4,7 +4,6 @@ pub(crate) mod hash;
 pub(crate) mod lock;
 pub(crate) mod lpm_trie;
 pub(crate) mod perf;
-pub(crate) mod pid_set;
 pub(crate) mod ring;
 pub(crate) mod segment;
 pub(crate) mod session;
