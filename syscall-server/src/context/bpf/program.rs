@@ -71,8 +71,7 @@ fn verify_program(kind: i32, code: &[u8]) -> Result<(), i32> {
 fn matches_not_load(name: &CStr) -> bool {
     let mut buf = [0u8; 4096];
     let ok = env(c"BPFTIME_NOT_LOAD_PATTERN", |val| join(&mut buf, &[val?]));
-    let pat = some_or_return!(ok.and_then(|_| cstr(&buf)), false);
-    return_if!(pat.is_empty(), false);
+    let pat = some_or_return!(ok.and_then(|_| cstr(&buf)).filter(|s| !s.is_empty()), false);
     let (mut storage, mut mat) = ([0u64; 32], [0; 2]);
     let rc = unsafe { regcomp(&mut storage, pat.as_ptr(), 1) };
     return_if!(rc != 0, false);
@@ -118,10 +117,9 @@ pub(super) fn load(arg: &mut Load, size: usize, host: impl FnOnce() -> i32) -> i
     let bytes = (len != 0).then(read).unwrap_or(&[]);
     let imm = |word: &[u8; 8]| i32::from_ne_bytes([word[4], word[5], word[6], word[7]]);
     if kernel() {
-        let stub = [0xb7u64, 0x95];
         let fd = if matches_not_load(name) {
             // Only the userspace copy executes the original program in this mode.
-            (arg.code, arg.count) = (stub.as_ptr() as u64, 2);
+            (arg.code, arg.count) = ((&[0xb7u64, 0x95]).as_ptr() as u64, 2);
             arg.debug_info.fill(0);
             unsafe { hooks::bpf_attr(LOAD, arg, size) }
         } else {
@@ -206,12 +204,11 @@ static LAST_ENTRY: AtomicI32 = AtomicI32::new(0);
 pub(in crate::context) fn entry(fd: i32) -> Option<(i32, i32)> {
     let (prog, target) = handler_fields(fd, 2, |ent| (ent.ty, ent.id))?;
     let is_bpf = |ent: &Handler| ent.ty == 2 && ent.value == utils::BPF_ENTRY as u64;
-    let matched = match handler_fields(prog, 3, |ent| ent.ty)? {
-        RAW_TP => target == SYS_ENTER,
-        5 => handler_fields(target, 4, is_bpf)?,
-        _ => false,
-    };
-    matched.then_some((prog, target))
+    match handler_fields(prog, 3, |ent| ent.ty)? {
+        RAW_TP if target == SYS_ENTER => Some((prog, target)),
+        5 if handler_fields(target, 4, is_bpf)? => Some((prog, target)),
+        _ => None,
+    }
 }
 pub(in crate::context) fn entries() -> impl Iterator<Item = (i32, i32)> {
     (3..=LAST_ENTRY.load(Acquire)).filter_map(entry)
@@ -221,16 +218,12 @@ pub(in crate::context) fn attach(fd: i32) -> i32 {
     fd
 }
 pub(super) fn raw_trace(trace: &RawTrace, host: impl FnOnce() -> i32) -> i32 {
-    let ty = some_or_return!(handler_fields(trace.prog, 3, |ent| ent.ty), host());
-    return_if!(ty != RAW_TP, -EINVAL);
-    for (offset, expected) in b"sys_enter\0".iter().enumerate() {
-        let mut byte = [0];
-        let addr = trace.name.wrapping_add(offset as u64);
-        return_if!(
-            !bpftime_runtime::linux::vm_read(getpid(), addr, &mut byte),
-            -EFAULT
-        );
-        return_if!(byte[0] != *expected, host());
+    let prog_type = some_or_return!(handler_fields(trace.prog, 3, |ent| ent.ty), host());
+    return_if!(prog_type != RAW_TP, -EINVAL);
+    for (off, &expected) in b"sys_enter\0".iter().enumerate() {
+        let (mut byte, addr) = ([0], trace.name.wrapping_add(off as u64));
+        return_if!(!linux::vm_read(getpid(), addr, &mut byte), -EFAULT);
+        return_if!(byte[0] != expected, host());
     }
     attach(create_link(-1, trace.prog, SYS_ENTER, 0, 0))
 }
@@ -243,13 +236,12 @@ pub(super) fn enter(cmd: i32, addr: u64, size: usize, tid: u32) {
     let saved = state.caller.replace(tid);
     for (prog, target) in entries() {
         let raw_tp = target == SYS_ENTER;
-        if !raw_tp && !enabled_event_target(target).is_some_and(enabled) {
-            continue;
+        if raw_tp || enabled_event_target(target).is_some_and(enabled) {
+            let sp = u64::from(raw_tp) * (ZERO_STACK.as_ptr() as u64 + 4096);
+            let mut ctx = [sp, BPF as _, cmd as _, addr, size as _, 0, 0, 0].map(u64::to_ne_bytes);
+            let len = if raw_tp { 16 } else { 64 };
+            let _ = unsafe { run_program(prog, &mut ctx.as_flattened_mut()[..len], 1, RUN_MODE) };
         }
-        let sp = u64::from(raw_tp) * (ZERO_STACK.as_ptr() as u64 + 4096);
-        let mut ctx = [sp, BPF as _, cmd as _, addr, size as _, 0, 0, 0].map(u64::to_ne_bytes);
-        let len = if raw_tp { 16 } else { 64 };
-        let _ = unsafe { run_program(prog, &mut ctx.as_flattened_mut()[..len], 1, RUN_MODE) };
     }
     state.caller.set(saved);
 }

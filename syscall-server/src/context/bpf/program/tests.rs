@@ -505,15 +505,15 @@ fn syscall_entry_layouts() {
 #[test]
 fn raw_tracepoint_names_are_checked() {
     session(|| unsafe {
-        let p = prog(17, &[ins(0xb7, 0, 0, 0), EXIT]);
+        let prog_fd = prog(17, &[ins(0xb7, 0, 0, 0), EXIT]);
         for name in [0, 1] {
-            fail(bpf(RAW_TRACE, &mut [name, p as u64]), EFAULT);
+            fail(bpf(RAW_TRACE, &mut [name, prog_fd as u64]), EFAULT);
         }
-        let fd = check(bpf(
+        let link_fd = check(bpf(
             RAW_TRACE,
-            &mut [c"sys_enter".as_ptr() as u64, p as u64],
+            &mut [c"sys_enter".as_ptr() as u64, prog_fd as u64],
         ));
-        release(fd);
+        release(link_fd);
         let page = linux::getpagesize() as usize;
         let mem = linux::MappedRegion::writable(page * 2).unwrap();
         let guard = mem.as_ptr().add(page);
@@ -521,7 +521,7 @@ fn raw_tracepoint_names_are_checked() {
         for name in [&b"sys_enter\0"[..], &b"s\0"[..]] {
             let ptr = guard.sub(name.len());
             core::ptr::copy_nonoverlapping(name.as_ptr(), ptr, name.len());
-            let mut request = [ptr as u64, p as u64];
+            let mut request = [ptr as u64, prog_fd as u64];
             if name == b"sys_enter\0" {
                 release(check(bpf(RAW_TRACE, &mut request)));
             } else {
@@ -539,6 +539,6 @@ fn raw_tracepoint_names_are_checked() {
             }
         }
         assert_eq!(linux::mprotect(guard.cast(), page, 3), 0);
-        release(p);
+        release(prog_fd);
     });
 }
