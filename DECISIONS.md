@@ -15,6 +15,18 @@ Newest first. Read before starting a change. A pull request that reverses an
 entry is a design problem until a maintainer decides again. Every entry quotes
 the maintainer verbatim; changing a decision means adding a new entry.
 
+- **2026-12-28: keep `perf_event` on-CPU only** (supersedes 2026-12-19 #1356).
+  > bpftime perf 启动 on cpu 的时候不应该采集 off cpu 的吧? off cpu 应该是 bpf iter 来做的?
+  > wall 这个应该单独开一个 PR 删掉, 并且应该要支持在 bpf iter 的时候采样? 说说是吧?
+
+  Software `PERF_COUNT_SW_CPU_CLOCK` and `PERF_COUNT_SW_TASK_CLOCK` perf-event sampling in
+  `attach/perf_event_attach_impl/` is strictly kernel-faithful on-CPU sampling via Linux
+  `perf_event_open`. This supersedes the 2026-12-19 #1356 combined on-CPU and out-of-process
+  wall-clock default: out-of-process `/proc/<tid>/syscall` wall-clock polling (`sample_wall`,
+  `wall_registers`, executable-range caching, and AArch64 `strip_pac` / `leaf_lr` frame recovery)
+  is removed from `attach/perf_event_attach_impl/`. Off-CPU / blocked-thread sampling belongs in
+  `bpf_iter` task iteration rather than `perf_event`.
+
 - **2026-12-24: keep all generic SHM concurrent data structures and locks inside `runtime/src/shm/`**
   > 直接用现有的 runtime/src/shm/ 做通用 SHM 并发数据结构层，把 runtime/src/map/ 退化成极薄的 BPF 语义适配层：对，明确记住，不允许其他自己做数据结构。也不允许除了我们指定的原语以外其他自己造锁。这样验证也简单
 
