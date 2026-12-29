@@ -1,8 +1,7 @@
+#![forbid(unsafe_code)]
 //! Bloom filter operations over caller-owned atomic bits.
-use crate::{
-    sys::{Input, EINVAL, ENOENT},
-    BloomFilter,
-};
+use crate::sys::{Input, EINVAL, ENOENT};
+use crate::BloomFilter;
 // Two hash blocks keep successive reads on the same eight-byte alignment.
 pub(crate) const CHUNK: usize = 24;
 
@@ -34,9 +33,8 @@ fn jhash(chunks: impl Iterator<Item = [u8; CHUNK]>, mut len: u32, seed: u32) -> 
     b
 }
 pub(crate) fn bits_needed(entries: u32, hashes: u32) -> u64 {
-    ((entries as u64 * hashes as u64).saturating_mul(7) / 5)
-        .clamp(64, 1 << 31)
-        .next_power_of_two()
+    let scaled = (entries as u64 * hashes as u64).saturating_mul(7) / 5;
+    scaled.clamp(64, 1 << 31).next_power_of_two()
 }
 impl BloomFilter<'_> {
     pub(crate) fn apply(&self, value: Input, flags: Option<u64>) -> i64 {

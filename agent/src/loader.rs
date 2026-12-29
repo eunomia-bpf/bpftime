@@ -13,42 +13,44 @@ bpftime_attach_common::preload_main!(dlsym, main = MAIN, skip_agent, start_prelo
 
 #[cfg(all(feature = "rocm", not(test)))]
 type RocmInit = extern "C" fn() -> bool;
+type Sym = Option<NonNull<c_void>>;
+type Text = Option<NonNull<c_char>>;
+type Ctrl = unsafe extern "C" fn(Text);
 unsafe extern "C" {
     pub(super) safe fn pthread_setcancelstate(mode: i32, previous: &mut i32) -> i32;
     safe fn usleep(us: u32) -> i32;
-    fn setenv(key: Str, value: Str, overwrite: i32) -> i32;
+}
+extern "C" {
+    fn setenv(key: NonNull<u8>, value: NonNull<u8>, overwrite: i32) -> i32;
     fn dlsym(handle: Addr, symbol: Str) -> Addr;
     #[cfg(feature = "rocm")]
     fn bpftime_rocm_register(ctx: Addr) -> i32;
     #[cfg(all(feature = "rocm", not(test)))]
-    fn configure_rocm_profiler(_: u32, _: Addr, _: RocmInit, _: extern "C" fn()) -> Addr;
+    fn configure_rocm_profiler(_: u32, _: Sym, _: RocmInit, _: extern "C" fn()) -> Sym;
     #[cfg(target_os = "linux")]
-    static program_invocation_short_name: Str;
+    static program_invocation_short_name: Text;
 }
 
-unsafe fn cstr<'a>(ptr: Str) -> Option<&'a CStr> {
-    (!ptr.is_null()).then(|| unsafe { CStr::from_ptr(ptr) })
-}
-fn sym(handle: Addr, name: &CStr) -> Option<Addr> {
-    NonNull::new(unsafe { dlsym(handle, name.as_ptr()) }).map(NonNull::as_ptr)
+fn sym(next: bool, name: &CStr) -> Sym {
+    let handle = without_provenance_mut(if next { usize::MAX } else { 0 });
+    NonNull::new(unsafe { dlsym(handle, name.as_ptr()) })
 }
 
 fn skip_agent(argv: Option<&CStr>) -> bool {
-    let bytes = |ptr: Str| unsafe { cstr(ptr) }.map_or(&[][..], CStr::to_bytes);
     let cfg = unsafe { &*agent_config() };
     return_if!(cfg.invalid_process_filter, true);
-    let [allow, deny] = [&cfg.allow_process, &cfg.deny_process].map(|it| bytes(it.as_ptr()));
-    return_if!(allow.is_empty() && deny.is_empty(), false);
+    return_if!(cfg.allow_process[0] == 0 && cfg.deny_process[0] == 0, false);
+    let [allow, deny] = [&cfg.allow_process, &cfg.deny_process].map(|arr| arr.map(|ch| ch as u8));
+    let [allow, deny] = [&allow, &deny].map(|arr| arr.split(|&ch| ch == 0).next().unwrap_or(&[]));
     #[cfg(target_os = "linux")]
     let (mut buf, fallback) = ([0u8; 4096], unsafe { program_invocation_short_name });
     #[cfg(target_os = "linux")]
-    let exe_len = bpftime_runtime::linux::readlink_exe(&mut buf);
-    #[cfg(target_os = "linux")]
-    let exe = &buf[..exe_len];
+    let len = linux::readlink_exe(&mut buf);
     #[cfg(target_os = "macos")]
-    let (fallback, exe) = (bpftime_runtime::sys::os::getprogname(), &[][..]);
-    let name = argv.map_or_else(|| bytes(fallback), CStr::to_bytes);
-    filtered(deny, allow, name, exe)
+    let (buf, len, fallback) = ([0u8; 0], 0, NonNull::new(sys::os::getprogname().cast_mut()));
+    let alt = || fallback.map(|ptr| unsafe { CStr::from_ptr(ptr.as_ptr()) });
+    let name = argv.or_else(alt).map_or(&[][..], CStr::to_bytes);
+    filtered(deny, allow, name, &buf[..len])
 }
 
 #[no_mangle]
@@ -79,20 +81,19 @@ fn dlopen_hook(ctx: Addr, arm: bool) {
     return_if!(!cfg!(target_os = "linux") || ctx.is_null() || (HOOKS[0].load(Acquire) != 0) == arm);
     let disarm = || {
         let ids = HOOKS.iter().map(|slot| slot.swap(0, AcqRel));
-        for id in ids.filter(|&id| id > 0) {
-            _ = detach_callback(ctx, 7, id - 1);
-        }
+        ids.filter(|&id| id > 0)
+            .for_each(|id| _ = detach_callback(ctx, 7, id - 1));
     };
     EPOCH.fetch_add(1, Release);
     return_if!(!arm, disarm());
-    let find = |nm| sym(null_mut(), nm).or_else(|| sym(usize::MAX as Addr, nm));
+    let find = |nm| sym(false, nm).or_else(|| sym(true, nm));
     // Hook _dl_catch_exception instead of dlopen return so dlopen sees the real
     // caller return address ($ORIGIN). Track per-thread nesting to ignore dlsym,
     // and fail closed when _dl_catch_exception is unavailable.
     let (open, catch) = some_or_return!(find(c"dlopen").zip(find(c"_dl_catch_exception")));
     let specs = [(open, 6, 1), (catch, 6, 2), (catch, 7, 3)];
     for (slot, (target, ty, phase)) in HOOKS.iter().zip(specs) {
-        let id = attach_callback(ctx, ty, target as usize, Callback::Fn(on_dlopen, phase));
+        let id = attach_callback(ctx, ty, target.addr().get(), Callback::Fn(on_dlopen, phase));
         return_if!(id < 0, disarm());
         slot.store(id + 1, Release);
     }
@@ -113,9 +114,7 @@ pub(super) extern "C" fn fini() {
     // A fork child owns at most its own slot, never the parent's trace.
     let owner = OWNER.load(Acquire) == pid;
     return_if!(!owner && active != pid);
-    if owner {
-        notify_backends(None, false);
-    }
+    owner.then(|| notify_backends(None, false));
     leave_shm(pid, false);
 }
 
@@ -137,9 +136,7 @@ fn update_session(data: Option<&[u8]>, retry: bool) -> i32 {
             let rc = detach(CTX.load(Acquire));
             // Restore default Yama ptrace_scope after explicit detach.
             #[cfg(target_os = "linux")]
-            if rc == 0 {
-                _ = unsafe { sys!(SYS_PRCTL, 0x5961_6d61, 0usize) };
-            }
+            (rc == 0).then(|| unsafe { sys!(SYS_PRCTL, 0x5961_6d61, 0usize) });
             rc
         });
         let done = !retry || rc != BUSY || data.is_some() && retries.next().is_none();
@@ -191,7 +188,8 @@ fn initialize(ctx: Addr, args: &[u8]) -> bool {
     notify_backends(None, true);
     // Only mutate process environment during single-threaded preload startup.
     if !bpftime_agent_injected.load(Acquire) {
-        unsafe { setenv(c"BPFTIME_USED".as_ptr(), c"1".as_ptr(), 0) };
+        let cstr = |txt: &CStr| NonNull::from(txt.to_bytes_with_nul()).cast();
+        unsafe { setenv(cstr(c"BPFTIME_USED"), cstr(c"1"), 0) };
     }
     true
 }
@@ -224,35 +222,38 @@ fn arm(ctx: Addr, args: &[u8]) -> i32 {
 }
 
 fn forward(data: Option<&CStr>) -> bool {
-    let other = some_or_return!(sym(usize::MAX as Addr, c"bpftime_agent_control"), false);
-    return_if!(other == bpftime_agent_control as Addr, false);
-    let ptr = data.map_or(core::ptr::null(), CStr::as_ptr);
+    let other = some_or_return!(sym(true, c"bpftime_agent_control"), false);
+    let current = bpftime_agent_control as Ctrl as usize;
+    return_if!(other.addr().get() == current, false);
+    let arg = data.map(|txt| NonNull::from(txt.to_bytes_with_nul()).cast());
     // Only the matching control symbol from another loaded object is callable.
-    unsafe { core::mem::transmute::<Addr, unsafe extern "C" fn(Str)>(other)(ptr) };
+    unsafe { core::mem::transmute::<NonNull<c_void>, Ctrl>(other)(arg) };
     true
 }
 
-fn dispatch_control(data: Option<&CStr>, main: bool) -> bool {
+fn dispatch_control(data: Option<&CStr>, is_main: bool) -> bool {
     if data == Some(c"detach") {
-        if !main || !forward(data) {
+        if !is_main || !forward(data) {
             update_session(None, true);
         }
         return false;
     }
     bpftime_agent_injected.store(true, Release);
-    return_if!(main || STATE.load(Acquire) == IDLE, start_agent(data));
+    return_if!(is_main || STATE.load(Acquire) == IDLE, start_agent(data));
     update_session(Some(data.map_or(&[][..], CStr::to_bytes)), true);
     true
 }
 
 #[no_mangle]
-unsafe extern "C" fn bpftime_agent_control(data: Str) {
-    dispatch_control(unsafe { cstr(data) }, false);
+unsafe extern "C" fn bpftime_agent_control(data: Text) {
+    let raw = data.map(|ptr| unsafe { CStr::from_ptr(ptr.as_ptr()) });
+    dispatch_control(raw, false);
 }
 
 #[no_mangle]
-unsafe extern "C" fn bpftime_agent_main(data: Str, resident: &mut i32) {
-    *resident = dispatch_control(unsafe { cstr(data) }, true).into();
+unsafe extern "C" fn bpftime_agent_main(data: Text, resident: &mut i32) {
+    let raw = data.map(|ptr| unsafe { CStr::from_ptr(ptr.as_ptr()) });
+    *resident = dispatch_control(raw, true).into();
 }
 
 // Only the winning initializer may publish a context.
@@ -269,9 +270,7 @@ fn start_agent(data: Option<&CStr>) -> bool {
     // The first force_reinit wins. Apply overrides only after admission.
     let mut parts = args.split(|byte| matches!(byte, b';' | b' ' | b'\t'));
     let reinit = parts.find_map(|tok| tok.strip_prefix(b"force_reinit="));
-    if matches!(reinit, Some(b"1" | b"true" | b"yes")) {
-        update_session(Some(args), true);
-    }
+    matches!(reinit, Some(b"1" | b"true" | b"yes")).then(|| update_session(Some(args), true));
     true
 }
 
@@ -304,9 +303,7 @@ extern "C" fn _bpftime__setup_syscall_trace_callback(hook: Option<&mut Hook>) {
 
 #[cfg(all(feature = "rocm", not(test)))]
 extern "C" fn rocm_init() -> bool {
-    if STATE.load(Acquire) == IDLE {
-        start_preload();
-    }
+    (STATE.load(Acquire) == IDLE).then(|| start_preload());
     !matches!(STATE.load(Acquire), IDLE | STARTING | EXITING)
 }
 #[cfg(all(feature = "rocm", not(test)))]
@@ -315,9 +312,8 @@ extern "C" fn rocm_fini() {
 }
 #[cfg(all(feature = "rocm", not(test)))]
 #[no_mangle]
-unsafe extern "C" fn rocprofiler_configure(version: u32, _: Str, _: u32, client: Addr) -> Addr {
-    let off = env(c"BPFTIME_ROCM_ATTACH", |val| val != Some(b"1"));
-    return_if!(off, null_mut());
+unsafe extern "C" fn rocprofiler_configure(version: u32, _: Text, _: u32, client: Sym) -> Sym {
+    return_if!(env(c"BPFTIME_ROCM_ATTACH", |val| val != Some(b"1")), None);
     unsafe { configure_rocm_profiler(version, client, rocm_init, rocm_fini) }
 }
 
@@ -362,8 +358,7 @@ fn exit_during_update() {
 
             std::thread::spawn(|| -> () { fini() }).join().unwrap();
             assert!(!registered());
-            let ctx = CTX.load(Acquire);
-            assert_eq!(arm(ctx, b""), INVALID);
+            assert_eq!(arm(CTX.load(Acquire), b""), INVALID);
             assert!(!registered());
             assert!(bpftime_agent_pid(pid, true));
             assert!(registered());

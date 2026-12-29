@@ -581,7 +581,7 @@ fixture! { in_shm, retained_array_survives_fd_reuse, || unsafe {
     let a = attr(ARRAY, 4, 8, 2);
     create(FD, a);
     let retained = map_slab(FD).unwrap();
-    retained.retain();
+    retained.refs.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
     let data = bpftime_get_array_map_raw_data(FD).cast::<[u64; 2]>();
     assert_put_any(FD, &0, &123u64, true);
     bpftime_close(FD);
@@ -740,12 +740,14 @@ fn concurrent_segment_allocations_reclaim_full_capacity() {
             let mut end = start;
             for (off, bytes) in spans {
                 assert!(off >= end, "overlapping allocations");
-                let p = span::<u8>(base, len, off, bytes).unwrap();
+                let ptr = span::<u8>(core::ptr::NonNull::new(base).unwrap(), len, off, bytes)
+                    .unwrap()
+                    .as_ptr();
                 end = off + bytes;
-                let payload = unsafe { core::slice::from_raw_parts_mut(p, bytes) };
+                let payload = unsafe { core::slice::from_raw_parts_mut(ptr, bytes) };
                 assert!(payload.iter().all(|&b| b == 0));
                 payload.fill(0xa5); // Make the next allocation prove it clears reused bytes.
-                segment::deallocate(p);
+                segment::deallocate(ptr);
             }
         }
         check_capacity();
@@ -987,6 +989,14 @@ fixture! { in_shm, cpu_identity_across_migration, || unsafe {
 }}
 
 fixture! { in_shm, dead_vcpu_owner_and_borrowed_slot, || unsafe {
+    let try_lease_vcpu = |idx| {
+        segment::mapped().map_or(-1, |hdr| crate::shm::lock::try_lease_slot(hdr.vcpus(), idx))
+    };
+    let release_vcpu = |idx: i32| {
+        if let Some(lk) = segment::mapped().and_then(|hdr| hdr.vcpus().get(idx as usize)) {
+            lk.release();
+        }
+    };
     run_child(9, || {
         assert_eq!(try_lease_vcpu(0), 0);
         raise(9);

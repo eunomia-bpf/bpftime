@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#![forbid(unsafe_code)]
 use crate::env;
 use core::ffi::{c_char, CStr};
 record! { BootstrapConfig {

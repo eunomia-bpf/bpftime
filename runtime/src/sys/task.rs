@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MIT
-use super::platform;
-use crate::TaskStruct;
-use core::mem::DropGuard;
+use super::{lock::Bss, platform};
+use core::mem::{DropGuard, MaybeUninit};
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering::*};
 use core::{cell::*, ffi::*, ptr::*};
+
+pub(crate) const MAX_THREADS: usize = 16384;
 
 pub(crate) const SUPPORTED: bool = cfg!(all(
     target_os = "linux",
@@ -12,19 +13,17 @@ pub(crate) const SUPPORTED: bool = cfg!(all(
 pub fn tp() -> u64 {
     #[cfg(target_os = "linux")]
     unsafe {
-        let p: u64;
+        let base: u64;
         #[cfg(target_arch = "x86_64")]
-        core::arch::asm!("mov {}, fs:[0]",out(reg)p,options(readonly,nostack));
+        core::arch::asm!("mov {}, fs:[0]", out(reg) base, options(readonly, nostack));
         #[cfg(target_arch = "aarch64")]
-        core::arch::asm!("mrs {}, tpidr_el0",out(reg)p,options(nomem,nostack));
+        core::arch::asm!("mrs {}, tpidr_el0", out(reg) base, options(nomem, nostack));
         #[cfg(target_arch = "riscv64")]
-        core::arch::asm!("mv {}, tp",out(reg)p,options(nomem,nostack));
-        p
+        core::arch::asm!("mv {}, tp", out(reg) base, options(nomem, nostack));
+        base
     }
     #[cfg(target_os = "macos")]
-    {
-        0
-    }
+    0
 }
 
 pub(crate) const SIZE: usize = 65536;
@@ -75,8 +74,6 @@ record!(ProbeWindow {
     storage: [u8; 512] = [0; 512],
 });
 pub struct ThreadState {
-    pub task: UnsafeCell<TaskStruct>,
-    pub signal: UnsafeCell<crate::btf::SignalStruct>,
     pub sample: Cell<*const PerfSample>,
     pub caller: Cell<u32>,
     pub depth: Cell<u32>,
@@ -93,7 +90,7 @@ pub struct ThreadState {
 pub(crate) type CallbackCtx = (*const (), Option<fn() -> core::any::TypeId>);
 pub(crate) struct Local {
     pub(crate) helpers: ThreadState,
-    scratch: UnsafeCell<i32>,
+    scratch: Cell<i32>,
     execution: platform::Tls,
     pub(crate) callbacks: CallbackCells,
     pub(crate) ctx: Cell<CallbackCtx>,
@@ -103,27 +100,37 @@ pub(crate) struct Local {
 }
 pub(crate) struct ThreadSlot {
     pub(crate) owner: AtomicU64,
-    state: UnsafeCell<Local>,
+    state: Bss<MaybeUninit<Local>>,
 }
 // Only the winning thread may access state until it exits. Zero is unowned.
-unsafe impl Sync for ThreadSlot {}
-pub(crate) static THREADS: [ThreadSlot; 16384] = [const { unsafe { core::mem::zeroed() } }; 16384];
+pub(crate) static THREADS: [ThreadSlot; MAX_THREADS] = [const {
+    ThreadSlot {
+        owner: AtomicU64::new(0),
+        state: Bss::new(MaybeUninit::zeroed()),
+    }
+}; MAX_THREADS];
 
 // A fresh TLS guard distinguishes a recycled thread pointer from a nested
 // callback. A signal interrupting the initial claim must skip tracing.
 // The hidden initial-exec TLS symbol `bpftime_guard` is compiled by build.rs.
+#[inline(always)]
+fn tls_guard() -> &'static AtomicPtr<ThreadSlot> {
+    // Only this thread and its signal handlers see the aligned TLS word.
+    unsafe { &*crate::tls!("bpftime_guard", AtomicPtr<ThreadSlot>) }
+}
 #[inline]
 pub(crate) fn slot() -> Option<(&'static Local, &'static AtomicU64)> {
-    // Only this thread and its signal handlers see the aligned TLS word.
-    let guard = unsafe { &*crate::tls!("bpftime_guard", AtomicPtr<ThreadSlot>) };
-    let p = match guard.load(Acquire) {
-        p if p.is_null() => claim(guard),
-        p => p,
-    };
+    let guard = tls_guard();
+    let raw = guard.load(Acquire);
     // Only a claimed slot can be dereferenced, including after a lost claim.
-    return_if!(p == dangling_mut(), None);
-    let slot = unsafe { p.as_ref()? };
-    Some((unsafe { &*slot.state.get() }, &slot.owner))
+    return_if!(raw == dangling_mut(), None);
+    let entry = unsafe { raw.as_ref() }.or_else(|| claim(guard))?;
+    Some((unsafe { &*entry.state.0.get().cast() }, &entry.owner))
+}
+#[inline]
+pub(crate) fn slot_index() -> Option<usize> {
+    let offset = (from_ref(slot()?.1) as usize).checked_sub(THREADS.as_ptr() as usize)?;
+    Some(offset / size_of::<ThreadSlot>()).filter(|&idx| idx < THREADS.len())
 }
 
 pub(crate) fn local() -> Option<&'static Local> {
@@ -137,15 +144,17 @@ fn next_owner(old: u64, tid: u32) -> u64 {
 // The guard is private to this thread and can only contain a slot it owns,
 // null, or the in-progress/disabled sentinel.
 #[cold]
-fn claim(guard: &AtomicPtr<ThreadSlot>) -> *mut ThreadSlot {
-    if let Err(p) = guard.compare_exchange(null_mut(), dangling_mut(), Acquire, Acquire) {
-        return p;
+fn claim(guard: &AtomicPtr<ThreadSlot>) -> Option<&'static ThreadSlot> {
+    if let Err(prev) = guard.compare_exchange(Default::default(), dangling_mut(), Acquire, Acquire)
+    {
+        return_if!(prev == dangling_mut(), None);
+        return unsafe { prev.as_ref() };
     }
     let key = from_ref(guard) as usize;
     #[cfg(target_os = "linux")]
     let tid = super::os::tid();
     #[cfg(target_os = "linux")]
-    return_if!(tid as i32 <= 0, null_mut());
+    return_if!(tid as i32 <= 0, None);
     // Darwin claims by TLS address and leaves TID lookup lazy.
     let (before, after) = THREADS.split_at(((key >> 12) ^ (key >> 3)) % THREADS.len());
     for slot in after.iter().chain(before) {
@@ -153,34 +162,23 @@ fn claim(guard: &AtomicPtr<ThreadSlot>) -> *mut ThreadSlot {
         #[cfg(target_os = "linux")]
         // Only ESRCH proves death. Compare the generation too in case
         // another claimant recycled this TID during tgkill.
-        let next = if old == 0 || (old as u32 != tid && super::os::thread_dead(old as u32)) {
-            next_owner(old, tid)
-        } else {
-            continue;
-        };
+        let ok = old == 0 || (old as u32 != tid && super::os::thread_dead(old as u32));
+        #[cfg(target_os = "linux")]
+        let next = next_owner(old, tid);
         #[cfg(target_os = "macos")]
-        let next = if old == 0 || old == key as u64 {
-            key as u64
-        } else {
+        let (ok, next) = (old == 0 || old == key as u64, key as u64);
+        let own = &slot.owner;
+        if !ok || own.compare_exchange(old, next, AcqRel, Relaxed).is_err() {
             continue;
-        };
-        if slot
-            .owner
-            .compare_exchange(old, next, AcqRel, Relaxed)
-            .is_ok()
-        {
-            let p = slot.state.get();
-            unsafe {
-                p.write_bytes(0, 1);
-                (*p).execution.init();
-            }
-            let slot_ptr = from_ref(slot).cast_mut();
-            guard.store(slot_ptr, Release);
-            return slot_ptr;
         }
+        let local_ptr = slot.state.0.get().cast::<Local>();
+        unsafe { local_ptr.write_bytes(0, 1) };
+        unsafe { &*local_ptr }.execution.init();
+        guard.store(from_ref(slot).cast_mut(), Release);
+        return Some(slot);
     }
     // At live capacity, keep this guard disabled to avoid scanning on every event.
-    null_mut()
+    None
 }
 #[cfg(all(
     test,
@@ -190,13 +188,18 @@ fn claim(guard: &AtomicPtr<ThreadSlot>) -> *mut ThreadSlot {
 pub(crate) fn fill_slots() {
     let guards = [const { AtomicPtr::new(null_mut()) }; THREADS.len()];
     for guard in &guards {
-        let Some(slot) = (unsafe { claim(guard).as_ref() }) else {
+        let Some(slot_ref) = claim(guard) else {
             panic!("early slot exhaustion");
         };
-        unsafe { (*slot.state.get()).callbacks.depth.set(1) };
+        unsafe {
+            (*slot_ref.state.0.get().cast::<Local>())
+                .callbacks
+                .depth
+                .set(1)
+        };
     }
     let exhausted = AtomicPtr::new(null_mut());
-    assert!(claim(&exhausted).is_null());
+    assert!(claim(&exhausted).is_none());
     assert_eq!(exhausted.load(Acquire), dangling_mut());
 }
 /// Borrow the current thread's claimed helper state slot (never shared across threads).
@@ -222,28 +225,11 @@ pub(crate) fn with_window<T>(run: impl FnOnce() -> T) -> T {
     state.window.set(prev);
     out
 }
-pub fn current() -> u64 {
-    return_if!(!SUPPORTED || crate::with_config(|cfg| cfg.external_btf), 0);
-    let (state, id) = (some_or_return!(thread_state(), 0), crate::identity());
-    let pick = |ev: &PerfSample| (ev.fsbase, ev.task_flags, ev.nr_threads);
-    let (base, flags, threads) = state.with_sample(pick).unwrap_or_else(|| (tp(), 0, 0));
-    // The active callback owns both the task bytes and the optional sample.
-    unsafe {
-        (*state.signal.get()).nr_threads = threads;
-        let (task, sig) = (&mut *state.task.get(), state.signal.get() as usize);
-        (task.pid, task.tgid, task.flags) = (id as u32, (id >> 32) as u32, flags);
-        (task.thread.fsbase, task.thread.uw.tp_value) = (base, base);
-        (task.stack, task.group_leader) = (ZERO_STACK.as_ptr() as usize, from_mut(task) as usize);
-        task.signal = if threads != 0 { sig } else { 0 };
-        crate::comm(task.comm.as_mut_ptr().cast(), 16);
-        task.group_leader as u64
-    }
-}
 pub fn execution() -> Option<&'static platform::Tls> {
     Some(&local()?.execution)
 }
-pub(crate) fn scratch() -> *mut i32 {
-    local().map_or(null_mut(), |t| t.scratch.get())
+pub(crate) fn scratch_cell() -> Option<&'static Cell<i32>> {
+    Some(&local()?.scratch)
 }
 pub(crate) fn active() -> bool {
     local().is_some_and(|loc| loc.callbacks.depth.get() != 0)
@@ -310,22 +296,23 @@ pub fn suppress_callbacks(value: bool) -> bool {
 /// Called only by the child fork handler while the child is single-threaded.
 pub(crate) unsafe fn reset_identity() {
     // The survivor keeps its active callback, execution scope and pinned frames.
-    let _ = [&PROCESS.pid, &PROCESS.host_pid].map(|a| a.store(0, Relaxed));
-    let _ = [&PROCESS.cgroup, &PROCESS.ino, &PROCESS.dev].map(|a| a.store(0, Relaxed));
-    PROCESS.comm.store(null_mut(), Relaxed);
+    let _ = [&PROCESS.pid, &PROCESS.host_pid].map(|atom| atom.store(0, Relaxed));
+    let _ = [&PROCESS.cgroup, &PROCESS.ino, &PROCESS.dev].map(|atom| atom.store(0, Relaxed));
+    PROCESS.comm.store(Default::default(), Relaxed);
     PROCESS.fork_gen.fetch_add(1, Relaxed);
     // Do not claim a parent's slot just to discard it.
-    let guard = unsafe { &*crate::tls!("bpftime_guard", AtomicPtr<ThreadSlot>) };
+    let guard = tls_guard();
     let survivor = guard.load(Acquire);
     for slot in &THREADS {
         let old = slot.owner.load(Relaxed);
         if eq(slot, survivor) {
-            unsafe { (&raw mut (*slot.state.get()).helpers).write_bytes(0, 1) };
+            let local = slot.state.0.get().cast::<Local>();
+            unsafe { (&raw mut (*local).helpers).write_bytes(0, 1) };
             #[cfg(target_os = "linux")]
             slot.owner.store(next_owner(old, super::os::tid()), Relaxed);
         } else if old != 0 {
             slot.owner.store(0, Relaxed);
         }
     }
-    let _ = guard.compare_exchange(dangling_mut(), null_mut(), Release, Relaxed);
+    let _ = guard.compare_exchange(dangling_mut(), Default::default(), Release, Relaxed);
 }

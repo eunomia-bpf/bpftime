@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#![forbid(unsafe_code)]
 use crate::Result;
 use std::{collections::BTreeMap, fmt::Write, str::FromStr};
 
@@ -68,11 +69,10 @@ impl<'a> Parser<'a> {
         self.0
     }
     fn take(&mut self, prefix: &str) -> bool {
-        let Some(tail) = self.0.strip_prefix(prefix) else {
-            return false;
-        };
-        self.0 = tail;
-        true
+        self.0
+            .strip_prefix(prefix)
+            .map(|tail| self.0 = tail)
+            .is_some()
     }
     fn next(&mut self) -> Result<char> {
         let ch = self.0.chars().next().ok_or("unexpected end of JSON")?;
@@ -147,12 +147,8 @@ impl<'a> Parser<'a> {
             _ => {}
         }
         self.take("-");
-        if !self.take("0") {
-            self.digits()?;
-        }
-        if self.take(".") {
-            self.digits()?;
-        }
+        (!self.take("0")).then(|| self.digits()).transpose()?;
+        self.take(".").then(|| self.digits()).transpose()?;
         if self.take("e") || self.take("E") {
             _ = self.take("+") || self.take("-");
             self.digits()?;

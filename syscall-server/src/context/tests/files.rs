@@ -218,14 +218,15 @@ fn synthetic_files() {
         );
         assert_eq!(munmap::call(p, data.len()), 0);
         release(file.into_raw_fd());
-        let fd = check(hooks::open_file(None, path.as_ptr(), 0, 0));
+        let open_args = [AT_FDCWD, path.as_ptr() as i64, 0, 0, 0, 0];
+        let fd = check(hooks::dispatch(OPENAT, open_args, 0) as i32);
         assert_eq!(
             raw(READ, fd.into(), buf.as_mut_ptr() as i64, 32, 0, 0, 0),
             data.len() as i64
         );
         assert_eq!(&buf[..data.len()], data);
         release(fd);
-        stream(hooks::bpftime_fopen(path.as_ptr(), c"re".as_ptr()), data);
+        stream(hooks::test_fopen(path, c"re"), data);
         let name = CString::new(first.as_str()).unwrap();
         let mut stx = [0u32; 64];
         let p = name.as_ptr() as i64;
@@ -272,9 +273,17 @@ fn tracefs_event_lists() {
                 let mut file = open_at(&name);
                 assert_eq!(file.read(&mut [0]).unwrap(), 0);
                 assert_eq!(fcntl(file.as_raw_fd(), 1), 1);
-                stream(hooks::bpftime_fopen(name.as_ptr(), c"re".as_ptr()), b"");
+                stream(hooks::test_fopen(&name, c"re"), b"");
                 let native = io(Io::Open(&name, (CLOEXEC | 1).into(), 0));
-                let fd = hooks::open_file(None, name.as_ptr(), CLOEXEC | 1, 0);
+                let args = [
+                    AT_FDCWD,
+                    name.as_ptr() as i64,
+                    (CLOEXEC | 1).into(),
+                    0,
+                    0,
+                    0,
+                ];
+                let fd = hooks::dispatch(OPENAT, args, 0) as i32;
                 if native < 0 {
                     fail(posix(fd), -native as i32)
                 } else {
@@ -332,7 +341,7 @@ fn backing_paths() {
             File::from_raw_fd(fd).read_to_end(&mut buf).unwrap();
             assert_eq!(buf, data);
             stream(fopen::call(accessible.as_ptr(), c"re".as_ptr()), data);
-            stream(hooks::bpftime_fopen(path.as_ptr(), c"re".as_ptr()), data);
+            stream(hooks::test_fopen(&path, c"re"), data);
             if pid == "self" {
                 continue;
             }

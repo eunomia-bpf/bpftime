@@ -79,7 +79,7 @@ pub(crate) fn offload(
     let state = some_or_return!(sys::task::thread_state(), false);
     return_if!(!state.sample.get().is_null() || state.pushing.get(), false);
     let depth = state.depth.get();
-    let ring = some_or_return!(sys::shm::ring(), false);
+    let ring = some_or_return!(shm::async_ring::ring(), false);
     if let Some(idx) = idx {
         let rules = ring.rules.iter().take(ring.rule_count as usize);
         // Count every matching rule, even after a previous rule fired.

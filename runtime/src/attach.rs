@@ -499,7 +499,7 @@ pub(crate) extern "C" fn after_fork() {
             CTX.frozen.store(true, Release);
             let _ =
                 [&USERS, &BACKEND_LEN, &TYPE_LEN, &SLOT_COUNT].map(|slot| slot.store(0, Release));
-            bind_log_ring(without_provenance_mut(0));
+            bind_log_ring(false);
             shm::session::INITIALIZED.store(false, Release);
             unsafe { segment::close_session() };
         }

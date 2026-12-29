@@ -59,18 +59,14 @@ fn run(owner: u8, apply: impl FnOnce() -> i32) -> i32 {
     pthread_setcancelstate(cfg!(target_os = "linux") as i32, &mut old);
     let result = match cas(if owner == STARTING { IDLE } else { READY }, owner) {
         Ok(prev) => {
-            if prev == IDLE {
-                OWNER.store(getpid(), Release);
-            }
+            (prev == IDLE).then(|| OWNER.store(getpid(), Release));
             // Exit can take the session between the claim and publication.
             let ok = STATE.load(Acquire) == owner;
             let rc = if ok { apply() } else { INVALID };
             // Exit cannot wait on a partially initialized context. Finish
             // any publication that raced shutdown on the owning thread.
             let next = if rc == 0 { READY } else { prev };
-            if cas(owner, next).is_err() {
-                fini();
-            }
+            cas(owner, next).is_err().then(fini);
             rc
         }
         Err(IDLE | STARTING | EXITING) => INVALID,

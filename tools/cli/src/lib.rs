@@ -14,13 +14,10 @@ use bpftime_kernel_user_map as _;
 use bpftime_trap as _;
 
 pub mod ffi;
-#[forbid(unsafe_code)]
 mod json;
-#[forbid(unsafe_code)]
 mod shm_json;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-pub use bpftime_runtime::bpftime_unpublish;
 use bpftime_runtime::*;
 use std::path::{Path, PathBuf};
 use std::{collections::VecDeque, ffi::OsStr, io, os::unix::ffi::OsStrExt};
@@ -69,12 +66,10 @@ pub fn parse_int(val: &OsStr) -> std::result::Result<i32, String> {
 }
 
 pub fn shm_path() -> std::result::Result<PathBuf, &'static str> {
-    with_shm_name(|raw| {
-        let name = OsStr::from_bytes(raw.strip_prefix(b"/").unwrap_or(raw));
-        (Path::new(name).file_name() == Some(name))
-            .then(|| Path::new("/dev/shm").join(name))
-            .ok_or("trace: invalid SHM name")
-    })
+    let mut buf = [0; 265];
+    let path = with_shm_name(|raw| bpftime_runtime::path(&mut buf, raw));
+    path.map(|val| OsStr::from_bytes(val.to_bytes()).into())
+        .map_err(|_| "trace: invalid SHM name")
 }
 
 pub fn open_shm(create: bool) -> Result<()> {
@@ -156,9 +151,7 @@ fn tool_cmd(bin: &str, args: &[impl AsRef<OsStr>]) -> Result<i32> {
     let help = |raw: &OsStr, sub| {
         let bytes = raw.as_bytes();
         let hit = matches!(bytes, b"-h" | b"--help") || bytes.starts_with(b"--help=");
-        return_if!(!hit, false);
-        print!("{}", tool_usage(bin, sub));
-        true
+        hit.then(|| print!("{}", tool_usage(bin, sub))).is_some()
     };
     let first = rem.pop_front().ok_or("a command is required")?;
     return_if!(help(first, ""), Ok(0));
@@ -174,7 +167,7 @@ fn tool_cmd(bin: &str, args: &[impl AsRef<OsStr>]) -> Result<i32> {
             continue;
         }
         let key = split_long(raw, &mut rem);
-        let next = rem.pop_front_if(|it| !is_option(it));
+        let next = rem.pop_front_if(|arg| !is_option(arg));
         let it = next.ok_or("Too few arguments");
         match (cmd, key.to_str().unwrap_or_default()) {
             ("remove", "--prog") if fd.is_none() => fd = Some(range(it?, 0, "prog")?),

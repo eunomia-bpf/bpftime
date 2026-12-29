@@ -280,7 +280,7 @@ fn async_flags(prog: &ProgState) -> u8 {
 // A kernel fd or an incomplete chain makes the whole chain ineligible.
 fn chain_flags(prog: &ProgState) -> u8 {
     let (bits, ok) = (prog.async_bits, prog.async_bits & 1 != 0);
-    let ring = some_or_return!(sys::shm::ring(), 0);
+    let ring = some_or_return!(shm::async_ring::ring(), 0);
     let rules = ring.rules.iter().take(ring.rule_count as usize);
     let matches = |name: &[u8], index| rules.clone().any(|rule| rule.matches(name, index));
     let has_array =

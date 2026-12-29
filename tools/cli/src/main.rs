@@ -5,13 +5,13 @@
 use bpftime_runtime::{log_threshold, return_if};
 #[cfg(test)]
 use bpftime_standalone::LogFile;
-use bpftimetool::ffi::{kill_pid, on_signals, set_signal, spawn_setup};
+use bpftimetool::ffi::{kill_pid, set_signal, spawn_setup};
 use bpftimetool::{is_option as option, parse_int as number, *};
 use std::collections::{HashSet, VecDeque};
 use std::os::unix::prelude::*;
 use std::process::{Child, Command, ExitStatus};
 use std::sync::atomic::{AtomicI32, Ordering::Relaxed};
-use std::{env, env::var_os, ffi::*, fs, io, io::Write, path::*};
+use std::{env, env::var_os, ffi::*, fs, io, io::Write, mem::DropGuard, path::*};
 
 static MIN_LOG: AtomicI32 = AtomicI32::new(6);
 static CHILD: AtomicI32 = AtomicI32::new(0);
@@ -32,9 +32,9 @@ use frida::attach;
 type CliResult<T> = std::result::Result<T, String>;
 type Exit = CliResult<i32>;
 type Vars = Vec<(&'static str, OsString)>;
+type Guard = DropGuard<Child, fn(Child)>;
 
 const PIPE: i32 = 13;
-const SIG_IGN: usize = 1;
 // Data-driven `load` option table: (flag, env_var, kind: 0=flag, 1=str, 2=int).
 const LOAD_OPTS: &[(&str, &str, u8)] = &[
     ("--no-jit", "BPFTIME_DISABLE_JIT", 0),
@@ -63,13 +63,11 @@ fn exit_code(st: ExitStatus) -> i32 {
 }
 
 extern "C" fn forward(sig: i32) {
-    match CHILD.load(Relaxed) {
-        pid if pid > 0 => _ = kill_pid(pid, sig),
-        _ if sig == 15 => {
-            _ = set_signal(15, 0);
-            kill_pid(std::process::id() as i32, 15);
-        }
-        _ => {}
+    if let pid @ 1.. = CHILD.load(Relaxed) {
+        _ = kill_pid(pid, sig);
+    } else if sig == 15 {
+        _ = set_signal(15, false, None);
+        kill_pid(std::process::id() as i32, 15);
     }
 }
 
@@ -132,9 +130,7 @@ fn merge_env(mut entries: Vec<CString>, vars: &[(&str, OsString)]) -> Vec<CStrin
         // Keep the first position, replacing that entry and dropping later copies.
         entries.retain_mut(|ent| {
             return_if!(!ent.as_bytes().starts_with(pfx.as_bytes()), true);
-            let Some(val) = next.take() else { return false };
-            *ent = val;
-            true
+            next.take().map(|val| *ent = val).is_some()
         });
         entries.extend(next);
     }
@@ -142,24 +138,15 @@ fn merge_env(mut entries: Vec<CString>, vars: &[(&str, OsString)]) -> Vec<CStrin
 }
 
 fn child_command(program: &OsStr) -> io::Result<(Command, bool)> {
-    let keep = set_signal(PIPE, SIG_IGN)? == SIG_IGN;
-    if !keep {
-        set_signal(PIPE, 0)?;
-    }
+    let keep = set_signal(PIPE, true, None)?;
+    (!keep).then(|| set_signal(PIPE, false, None)).transpose()?;
     Ok((Command::new(program), keep))
 }
 
-struct Forwarding;
-impl Drop for Forwarding {
-    fn drop(&mut self) {
-        CHILD.store(0, Relaxed);
-    }
-}
-
-fn spawn(cmd: &mut Command) -> io::Result<(Child, Forwarding)> {
-    let ch = cmd.spawn()?;
-    CHILD.store(ch.id() as i32, Relaxed);
-    Ok((ch, Forwarding))
+fn spawn(cmd: &mut Command) -> io::Result<Guard> {
+    let child = cmd.spawn()?;
+    CHILD.store(child.id() as i32, Relaxed);
+    Ok(DropGuard::new(child, |_| CHILD.store(0, Relaxed)))
 }
 
 fn default_install(mut home: OsString) -> PathBuf {
@@ -207,9 +194,7 @@ fn parse(input: &[OsString]) -> CliResult<Options<'_>> {
             let cur = if short.is_empty() { &raw_b[1..] } else { short };
             let (&ch, rest) = cur.split_first().ok_or_else(unk)?;
             short = rest;
-            if !short.is_empty() {
-                args.push_front(raw);
-            }
+            (!short.is_empty()).then(|| args.push_front(raw));
             match ch {
                 b'h' => "--help",
                 b'v' => "--version",
@@ -335,7 +320,7 @@ fn run(mut opt: Options<'_>, had_input: bool) -> Exit {
     let env = merge_env(inherited(), &opt.vars);
     spawn_setup(&mut cmd, env, keep, u8::from(sub == "start"));
     let st = match spawn(&mut cmd) {
-        Ok((mut child, _guard)) => child.wait().map_err(|err| format!("wait: {err}"))?,
+        Ok(mut child) => child.wait().map_err(|err| format!("wait: {err}"))?,
         Err(err) => return Ok(spawn_error(&cmd, err)),
     };
     match (st.signal(), st.code()) {
@@ -358,7 +343,7 @@ fn main() {
         std::process::exit(bpftimetool::run_tool(&prog, rest));
     }
     let tstp = if cfg!(target_os = "macos") { 18 } else { 20 };
-    on_signals(&[2, 15, tstp], forward);
+    _ = [2, 15, tstp].map(|sig| set_signal(sig, false, Some(forward)));
     let res = parse(&args).and_then(|opt| run(opt, !args.is_empty()));
     std::process::exit(res.unwrap_or_else(|err| {
         log!(LOG_ERR, "{err}");
