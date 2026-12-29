@@ -501,3 +501,19 @@ fn syscall_entry_layouts() {
         }
     })
 }
+
+#[test]
+fn raw_tracepoint_names_are_checked() {
+    session(|| unsafe {
+        let p = prog(17, &[ins(0xb7, 0, 0, 0), EXIT]);
+        for name in [0, 1] {
+            fail(bpf(RAW_TRACE, &mut [name, p as u64]), EFAULT);
+        }
+        let fd = check(bpf(
+            RAW_TRACE,
+            &mut [c"sys_enter".as_ptr() as u64, p as u64],
+        ));
+        release(fd);
+        release(p);
+    });
+}

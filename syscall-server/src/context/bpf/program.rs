@@ -221,10 +221,17 @@ pub(in crate::context) fn attach(fd: i32) -> i32 {
     fd
 }
 pub(super) fn raw_trace(trace: &RawTrace, host: impl FnOnce() -> i32) -> i32 {
-    let name = (trace.name != 0).then(|| unsafe { CStr::from_ptr(trace.name as _) });
-    return_if!(name != Some(c"sys_enter"), host());
-    let ty = handler_fields(trace.prog, 3, |ent| ent.ty);
-    return_if!(ty != Some(RAW_TP), -EINVAL);
+    let ty = some_or_return!(handler_fields(trace.prog, 3, |ent| ent.ty), host());
+    return_if!(ty != RAW_TP, -EINVAL);
+    for (offset, expected) in b"sys_enter\0".iter().enumerate() {
+        let mut byte = [0];
+        let addr = trace.name.wrapping_add(offset as u64);
+        return_if!(
+            !bpftime_perf_event::os::copy(getpid(), addr, &mut byte),
+            -EFAULT
+        );
+        return_if!(byte[0] != *expected, host());
+    }
     attach(create_link(-1, trace.prog, SYS_ENTER, 0, 0))
 }
 pub(super) fn enter(cmd: i32, addr: u64, size: usize, tid: u32) {
