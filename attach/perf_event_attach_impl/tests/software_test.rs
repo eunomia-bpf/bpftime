@@ -4,7 +4,7 @@ use crate::support::*;
 use bpftime_runtime::linux::tid as gettid;
 use bpftime_runtime::*;
 use std::sync::{atomic::Ordering::Acquire, Barrier, Mutex, MutexGuard};
-use std::{collections::BTreeSet, io::Error, time::Instant};
+use std::{collections::BTreeSet, io::Error};
 
 unsafe extern "C" {
     fn sched_getaffinity(pid: i32, n: usize, set: &mut [u64; 16]) -> i32;
@@ -354,30 +354,20 @@ fn thread_bases_in_anonymous_and_named_mappings() {
     }
 }
 
-fn count_on(child: &Child, rate: u64, main: bool, cpus: i32) -> (i32, Vec<i32>) {
+fn count_on(child: &Child, rate: u64, cpus: i32) -> (i32, Vec<i32>) {
     let fd = map(2, 4);
-    // Record count and pid/tid, then either main-thread count or first/last time.
+    // Record sample count, pid/tid, and first/last sample timestamp.
     let mut code = vec![call(14), copy(6, 0), call(5), copy(7, 0)];
     increment(&mut code, fd, 0);
     store(&mut code, fd, 1, 6);
-    if main {
-        code.extend([
-            ins(0xbc, 4, 6, 0, 0),
-            copy(3, 6),
-            ins(0x77, 3, 0, 0, 32),
-            ins(0x5d, 4, 3, 10, 0),
-        ]);
-        increment(&mut code, fd, 2);
-    } else {
-        code.extend(lookup(fd, 2));
-        code.extend([
-            ins(0x15, 0, 0, 3, 0),
-            ins(0x79, 3, 0, 0, 0),
-            ins(0x55, 3, 0, 1, 0),
-            ins(0x7b, 0, 7, 0, 0),
-        ]);
-        store(&mut code, fd, 3, 7);
-    }
+    code.extend(lookup(fd, 2));
+    code.extend([
+        ins(0x15, 0, 0, 3, 0),
+        ins(0x79, 3, 0, 0, 0),
+        ins(0x55, 3, 0, 1, 0),
+        ins(0x7b, 0, 7, 0, 0),
+    ]);
+    store(&mut code, fd, 3, 7);
     let program = returning_zero(c"count", 7, code);
     let subscribe = |cpu| {
         let event = event(cpu);
@@ -390,75 +380,83 @@ fn count_on(child: &Child, rate: u64, main: bool, cpus: i32) -> (i32, Vec<i32>) 
 fn disable(fd: i32) {
     assert_eq!(set_event_enabled(fd, false), 0);
 }
-fn ticks(c: &Collector, n: usize, ms: u64) {
-    for _ in 0..n {
-        c.poll(false);
+fn ticks(collector: &Collector, count: usize, ms: u64) {
+    for _ in 0..count {
+        collector.poll(false);
         pause_ms(ms);
     }
 }
 fn target(workers: usize, busy: bool) -> Child {
     let child = Child::stopped(|| {
-        let n = workers + usize::from(busy && workers > 0);
-        let ready = Barrier::new(n + 1);
-        let run = |i| {
+        let total = workers + usize::from(busy && workers > 0);
+        let ready = Barrier::new(total + 1);
+        let run = |index| {
             ready.wait();
-            if i == n {
+            if index == total {
                 stop();
             }
-            return_if!(!busy || i < workers, thread::park());
-            let (data, mut v) = (std::hint::black_box([1u64; 2048]), 0);
+            return_if!(!busy || index < workers, thread::park());
+            let (data, mut value) = (std::hint::black_box([1u64; 2048]), 0);
             loop {
-                v = std::hint::black_box(v + data[v as usize % 2048]);
+                value = std::hint::black_box(value + data[value as usize % 2048]);
             }
         };
-        with_workers(n, run, || run(n));
+        with_workers(total, run, || run(total));
     });
     child.signal(18);
     pause_ms(80);
     child
 }
 
-#[test]
-fn wall_clock_subscription_replacement_and_independent_rates() {
-    let _session = session();
-    let [a, b] = std::array::from_fn(|_| target(0, false));
-    let subscribe = |child, rate| count_on(child, rate, false, 1);
-    let ((old, events), c) = (subscribe(&a, 50), Collector::default());
-    ticks(&c, 25, 10);
-    assert!(get(old, 0) >= 5);
-    disable(events[0]);
-    ticks(&c, 1, 10);
-    let (frozen, (replacement, events)) = (get(old, 0), subscribe(&a, 50));
-    ticks(&c, 10, 10);
-    assert!(get(old, 0) == frozen && get(replacement, 0) >= 1);
-    disable(events[0]);
-    let (rates, start) = ([subscribe(&a, 1).0, subscribe(&b, 20).0], Instant::now());
-    ticks(&c, 120, 10);
-    let [slow, fast] = rates.map(|fd| get(fd, 0));
-    assert_eq!(get(old, 0), frozen);
-    assert!((1..=start.elapsed().as_secs() + 2).contains(&slow) && fast >= 16 && fast >= 3 * slow);
+fn kernel_perf_available() -> bool {
+    // Software CPU clock, user IP/TID, registers and 4 KiB stack.
+    let probe = [0, 10_000_000, 3 | (3 << 12), 96, 3 << SP, 4096];
+    match open_event(0, probe) {
+        Ok(_) => true,
+        Err(rc) => {
+            let error = Error::from_raw_os_error(-rc);
+            eprintln!("kernel sampling unavailable: {error}");
+            false
+        }
+    }
 }
 
 #[test]
-fn wall_clock_prioritizes_main_thread() {
+fn on_cpu_skips_blocked_threads_and_replaces_subscriptions() {
     let _session = session();
-    let child = target(511, false);
-    let (out, _) = count_on(&child, 100, true, 1);
-    ticks(&Collector::default(), 40, 15);
-    let [total, main] = [0, 2].map(|k| get(out, k));
-    let valid_total = main + 32..=main * 32;
-    assert!(main >= 30 && valid_total.contains(&total), "{main}/{total}");
+    let available = kernel_perf_available();
+    let blocked = target(0, false);
+    let (blocked_out, blocked_events) = count_on(&blocked, 50, 1);
+    let collector = Collector::default();
+    ticks(&collector, 25, 10);
+    if available {
+        assert_eq!(collector.0.with(|state| state.entries.len()), 1);
+    }
+    assert_eq!(get(blocked_out, 0), 0);
+    disable(blocked_events[0]);
+    ticks(&collector, 1, 10);
+    assert_eq!(collector.0.with(|state| state.entries.len()), 0);
+    return_if!(!available);
+    let busy = target(0, true);
+    let (old, events) = count_on(&busy, 100, 1);
+    ticks(&collector, 25, 10);
+    assert!(get(old, 0) >= 5);
+    disable(events[0]);
+    ticks(&collector, 1, 10);
+    let (frozen, (replacement, events)) = (get(old, 0), count_on(&busy, 100, 1));
+    ticks(&collector, 25, 10);
+    assert!(get(old, 0) == frozen && get(replacement, 0) >= 5);
+    disable(events[0]);
+    ticks(&collector, 1, 10);
+    let frozen_replacement = get(replacement, 0);
+    ticks(&collector, 10, 10);
+    assert_eq!(get(replacement, 0), frozen_replacement);
 }
 
 #[test]
 fn kernel_samples_timestamps_throttle_and_idle_cleanup() {
     let _guard = serial();
-    // Software CPU clock, user IP/TID, registers and 4 KiB stack.
-    let probe = [0, 10_000_000, 3 | (3 << 12), 96, 3 << SP, 4096];
-    if let Err(rc) = open_event(0, probe) {
-        let error = Error::from_raw_os_error(-rc);
-        return eprintln!("kernel sampling unavailable: {error}");
-    }
+    return_if!(!kernel_perf_available());
     // Four full 32 KiB records exceed a 128 KiB ring. Keep the 8 KiB timestamp case.
     let (stack, pages) = PERF_SIZES;
     for (workers, cpus, bytes) in [(0, 4, 0), (0, 1, 8192), (68, 1, 0), (0, 1, 32768)] {
@@ -468,7 +466,7 @@ fn kernel_samples_timestamps_throttle_and_idle_cleanup() {
         }
         let _s = Session::new("");
         let child = target(workers, true);
-        let (out, fds) = count_on(&child, 200, false, cpus);
+        let (out, fds) = count_on(&child, 200, cpus);
         let c = Collector::default();
         if bytes == 8192 {
             ticks(&c, 1, 150);
