@@ -170,12 +170,12 @@ unsafe extern "C" fn map_syscall(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64,
         return unsafe { probe_syscall(n, a, b, c, d, e, f) };
     }
     KERNEL.store(false, Relaxed);
-    let rc = unsafe { bpf::handle(a as i32, b as Ptr, c as usize, 0) };
+    let rc = unsafe { hooks::dispatch(BPF, [a, b, c, 0, 0, 0], 0) };
     KERNEL.store(true, Relaxed);
     if a == 0 {
-        MAP_FD.store(rc, Relaxed);
+        MAP_FD.store(rc as i32, Relaxed);
     }
-    rc.into()
+    rc
 }
 
 #[no_mangle]
@@ -205,7 +205,15 @@ fn existing_map_returns_host_fd() {
         assert!(active());
         KERNEL.store(true, Relaxed);
         let mut attr = [2u32, 4, 8, 1];
-        let fd = unsafe { bpf::handle(0, attr.as_mut_ptr().cast(), size_of_val(&attr), 0) };
+        let args = [
+            0,
+            attr.as_mut_ptr() as i64,
+            size_of_val(&attr) as i64,
+            0,
+            0,
+            0,
+        ];
+        let fd = unsafe { hooks::dispatch(BPF, args, 0) as i32 };
         let host = MAP_FD.load(Relaxed);
         assert!(host >= 3 && is_map(host));
         assert_eq!(fd, host);

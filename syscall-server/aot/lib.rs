@@ -21,15 +21,19 @@ pub fn compile(code: &[u8]) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-type Publish = unsafe extern "C" fn(*mut c_void, *const u8, usize, *const u8, usize) -> i32;
+type Bytes = *const u8;
+type Publish = unsafe extern "C" fn(*mut c_void, Bytes, usize, Bytes, usize) -> i32;
 
 #[no_mangle]
 unsafe extern "C" fn bpftime_compile_prog(
-    code: *const u8,
+    code: Bytes,
     len: usize,
     ctx: *mut c_void,
     publish: Publish,
 ) -> i32 {
+    if code.is_null() || len == 0 || len > isize::MAX as usize {
+        return -22;
+    }
     // Publish exactly the instruction snapshot used to produce the object.
     let bytes = std::slice::from_raw_parts(code, len).to_vec();
     let object = compile(&bytes).unwrap_or_default();

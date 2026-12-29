@@ -16,24 +16,28 @@ const SEND: i64 = 0xc0182101;
 syscall_attrs! {
     Request { id: u64, pid: u32, flags: u32, nr: i32, arch: u32, ip: u64, args: [i64; 6] }
     Response { id: u64, val: i64, error: i32, flags: u32 }
-    Program { len: u16, filter: *const Insn }
+    Program { len: u16, filter: u64 }
 }
 const _: () = assert!(size_of::<Request>() == 80 && size_of::<Response>() == 24);
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 use tests::{raw, spawn};
+type Start = extern "C" fn(usize) -> usize;
 #[cfg_attr(test, allow(dead_code))]
 unsafe extern "C" {
     static __ehdr_start: u8;
     static etext: u8;
-    fn pthread_create(tid: &mut usize, attr: Ptr, run: extern "C" fn(Ptr) -> Ptr, arg: Ptr) -> i32;
+    fn pthread_create(tid: &mut usize, attr: usize, run: Start, arg: usize) -> i32;
     fn pthread_detach(tid: usize) -> i32;
+}
+fn sc(nr: i64, a0: i64, a1: i64, a2: i64) -> i64 {
+    unsafe { raw(nr, a0, a1, a2, 0, 0, 0) }
 }
 #[cfg(not(test))]
 fn spawn() -> Option<()> {
     let mut tid = 0;
-    let rc = unsafe { pthread_create(&mut tid, null_mut(), worker, null_mut()) };
+    let rc = unsafe { pthread_create(&mut tid, 0, worker, 0) };
     return_if!(rc != 0, None);
     unsafe { pthread_detach(tid) };
     Some(())
@@ -42,16 +46,16 @@ fn spawn() -> Option<()> {
 // Keep both bounds local even when the executable exports etext.
 core::arch::global_asm!(".hidden __ehdr_start", ".hidden etext");
 
-extern "C" fn worker(_: Ptr) -> Ptr {
+extern "C" fn worker(_: usize) -> usize {
     let owner = i64::from(getpid());
-    let raw_fd = wait_while(&LISTENER, STARTING);
-    return_if!(raw_fd < 3, null_mut());
-    let fd = i64::from(raw_fd - 3);
+    let fd = i64::from(wait_while(&LISTENER, STARTING)) - 3;
+    return_if!(fd < 0, 0);
+    let send = |resp: &mut Response| retry(|| sc(IOCTL, fd, SEND, from_mut(resp) as i64));
     loop {
         let mut req = Request::default();
-        match unsafe { raw(IOCTL, fd, RECV, &raw mut req as i64, 0, 0, 0) } {
+        match sc(IOCTL, fd, RECV, from_mut(&mut req) as i64) {
             -4 | -2 => continue,
-            n if n < 0 => return null_mut(),
+            rc if rc < 0 => return 0,
             _ => {}
         }
         // Children inherit the filter, not the parent's address space or fd table.
@@ -59,7 +63,7 @@ extern "C" fn worker(_: Ptr) -> Ptr {
             id: req.id,
             ..Response::default()
         };
-        if unsafe { raw(TGKILL, owner, req.pid.into(), 0, 0, 0, 0) } != 0 {
+        if sc(TGKILL, owner, req.pid.into(), 0) != 0 {
             resp.flags = CONTINUE;
         } else {
             match unsafe { dispatch(req.nr.into(), req.args, req.pid) } {
@@ -67,9 +71,6 @@ extern "C" fn worker(_: Ptr) -> Ptr {
                 rc => resp.val = rc,
             }
         }
-        let send = |r: &mut Response| {
-            retry(|| unsafe { raw(IOCTL, fd, SEND, core::ptr::from_mut(r) as i64, 0, 0, 0) })
-        };
         let mut rc = send(&mut resp);
         // Pre-5.5 kernels reject CONTINUE. Always answer the caller.
         if rc == -22 && resp.flags == CONTINUE {
@@ -124,14 +125,17 @@ fn listen() -> Option<i32> {
     };
     // Resolve each CHECK directly to the shared IP test (no jump stubs).
     let guard = code.len() - 12;
-    for (i, rule) in code[..guard].iter_mut().enumerate() {
-        let target = |j| if j == CHECK { (guard - i - 1) as u8 } else { j };
-        rule.off = i16::from_ne_bytes(rule.off.to_ne_bytes().map(target));
+    for (idx, rule) in code[..guard].iter_mut().enumerate() {
+        let to = (guard - idx - 1) as u8;
+        let map = |op| if op == CHECK { to } else { op };
+        rule.off = i16::from_ne_bytes(rule.off.to_ne_bytes().map(map));
     }
-    let (len, filter) = (code.len() as u16, code.as_ptr());
-    let program = Program { len, filter };
-    return_if!(unsafe { raw(PRCTL, 38, 1, 0, 0, 0, 0) } < 0, None);
-    let set = |flags| unsafe { raw(SECCOMP, 1, flags, &raw const program as i64, 0, 0, 0) };
+    let program = Program {
+        len: code.len() as u16,
+        filter: code.as_ptr() as u64,
+    };
+    return_if!(sc(PRCTL, 38, 1, 0) < 0, None);
+    let set = |flags| sc(SECCOMP, 1, flags, core::ptr::from_ref(&program) as i64);
     // TSYNC_ESRCH distinguishes a failing sibling TID from a listener fd.
     let fd = match set(NEW_LISTENER | TSYNC_ESRCH) {
         -22 | -3 => set(NEW_LISTENER), // old kernel or divergent sibling
@@ -141,7 +145,7 @@ fn listen() -> Option<i32> {
 }
 pub(super) fn install() -> bool {
     let fd = listen();
-    LISTENER.store(fd.map_or(1, |n| n as u32 + 3), Release);
+    LISTENER.store(fd.map_or(1, |num| num as u32 + 3), Release);
     wake(&LISTENER, true);
     fd.inspect(|_| message(2, b"Using rootless seccomp notification for Go syscalls"))
         .is_some()
