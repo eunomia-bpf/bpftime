@@ -140,8 +140,8 @@ theorem rejected_links :
 theorem failed_locks :
     exits sys_lock_take 15 "_0 = Option::None {  }; " [16] ∧
     exits shm_lock_try_lease_slot 4 "_0 = const -1i32; " [15] ∧
-    exits shm_lock_retry 44
-      "_57 = wrap.-(read bpftime_runtime::sys::abi::EBUSY); _56 = cast<i32>(move _57); _0 = Result::Err { _0: move _56 }; " [45] := by
+    exits shm_lock_retry 49
+      "_64 = wrap.-(read bpftime_runtime::sys::abi::EBUSY); _63 = cast<i32>(move _64); _0 = Result::Err { _0: move _63 }; " [50] := by
   decide +kernel
 theorem link_encoding :
     ops ffi_attach 1 = some "fd = copy (cb as variant Callback::Link)._0; tkt = copy (cb as variant Callback::Link)._1; _13 = copy fd; _14 = copy tkt; _12 = link_fits(move _13, move _14) -> bb2 (unwind: bb26);" ∧

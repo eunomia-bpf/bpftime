@@ -3,7 +3,11 @@
 pub use crate::sys::lock::{RawLock as ShmLock, ShmLockGuard};
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 
-pub const DEFAULT_TRYLOCK_ATTEMPTS: u8 = 16;
+pub const DEFAULT_TRYLOCK_ATTEMPTS: u32 = 16;
+pub const MAX_TRYLOCK_ATTEMPTS: u32 = 65_536;
+const fn call_attempts(from_syscall: bool) -> u32 {
+    [DEFAULT_TRYLOCK_ATTEMPTS, MAX_TRYLOCK_ATTEMPTS][from_syscall as usize]
+}
 static SHM_TRYLOCK_SKIPS: AtomicU64 = AtomicU64::new(0);
 pub fn skipped() {
     SHM_TRYLOCK_SKIPS.fetch_add(1, Relaxed);
@@ -24,21 +28,29 @@ impl ShmLock {
     pub fn acquire(&self) -> Result<ShmLockGuard<'_>, i32> {
         self.acquire_with_retries(DEFAULT_TRYLOCK_ATTEMPTS)
     }
-    pub fn acquire_with_retries(&self, attempts: u8) -> Result<ShmLockGuard<'_>, i32> {
-        self.retry(attempts.max(1), None)
+    pub fn acquire_with_retries(&self, attempts: u32) -> Result<ShmLockGuard<'_>, i32> {
+        self.retry(attempts.clamp(1, MAX_TRYLOCK_ATTEMPTS), None)
     }
-    pub fn acquire_stripe(&self, generation: &AtomicU32) -> Result<ShmLockGuard<'_>, i32> {
-        self.retry(DEFAULT_TRYLOCK_ATTEMPTS, Some(generation))
+    pub fn acquire_for_call(&self, from_syscall: bool) -> Result<ShmLockGuard<'_>, i32> {
+        self.acquire_with_retries(call_attempts(from_syscall))
     }
-    // Only changing buckets get another batch. A stopped or reentrant
-    // owner exhausts one batch of immediate attempts.
+    pub fn acquire_stripe(&self, stripe: &AtomicU32, sys: bool) -> Result<ShmLockGuard<'_>, i32> {
+        self.retry(call_attempts(sys), Some(stripe))
+    }
+    // Only changing buckets get another batch. The batch limit keeps the total
+    // attempt count within MAX_TRYLOCK_ATTEMPTS; a stopped owner stops earlier.
     #[inline]
-    fn retry(&self, attempts: u8, stripe: Option<&AtomicU32>) -> Result<ShmLockGuard<'_>, i32> {
-        let generation = || stripe.map(|g| g.load(Relaxed));
-        for _ in 0..DEFAULT_TRYLOCK_ATTEMPTS {
+    fn retry(&self, attempts: u32, stripe: Option<&AtomicU32>) -> Result<ShmLockGuard<'_>, i32> {
+        let generation = || stripe.map(|value| value.load(Relaxed));
+        let batch_limit = (MAX_TRYLOCK_ATTEMPTS / attempts).min(DEFAULT_TRYLOCK_ATTEMPTS);
+        for _ in 0..batch_limit {
             let before = generation();
-            for i in 0..attempts {
-                let delay = if stripe.is_some() { i * 3 } else { i.min(1) };
+            for attempt in 0..attempts {
+                let delay = if stripe.is_some() && attempt < DEFAULT_TRYLOCK_ATTEMPTS {
+                    attempt * 3
+                } else {
+                    attempt.min(1)
+                };
                 for _ in 0..delay {
                     core::hint::spin_loop();
                 }

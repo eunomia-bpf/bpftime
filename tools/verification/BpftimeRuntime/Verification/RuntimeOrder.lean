@@ -235,44 +235,54 @@ def RetryOrder : Prop :=
   Requires shm_lock_bpftime_shm_lock_try_acquire 0 2 "core::option::is_some" 0 "sys::lock::take" ∧
   Requires shm_lock_acquire 0 1 "Return" 0 "shm::lock::acquire_with_retries" ∧
   ops shm_lock_acquire 0 = some "_2 = &(*self); _0 = acquire_with_retries<'18>(move _2, read DEFAULT_TRYLOCK_ATTEMPTS) -> bb1 (unwind: bb2);" ∧
-  Requires shm_lock_acquire_with_retries 0 1 "shm::lock::retry" 0 "core::cmp::impls::max" ∧
-  ops shm_lock_acquire_with_retries 0 = some "_3 = &(*self); _5 = copy attempts; _4 = impl_Ord_for_u8::max(move _5, const 1u8) -> bb1 (unwind: bb3);" ∧
+  Requires shm_lock_acquire_with_retries 0 1 "shm::lock::retry" 0 "core::cmp::impls::clamp" ∧
+  ops shm_lock_acquire_with_retries 0 = some "_3 = &(*self); _5 = copy attempts; _4 = impl_Ord_for_u32::clamp(move _5, const 1u32, read MAX_TRYLOCK_ATTEMPTS) -> bb1 (unwind: bb3);" ∧
   ops shm_lock_acquire_with_retries 1 = some "_6 = Option::None {  }; _0 = retry<'40, '41>(move _3, move _4, move _6) -> bb2 (unwind: bb3);" ∧
-  Requires shm_lock_acquire_stripe 0 1 "Return" 0 "shm::lock::retry" ∧
-  ops shm_lock_acquire_stripe 0 = some "_3 = &(*self); _5 = &(*generation); _4 = Option::Some { _0: move _5 }; _0 = retry<'42, '43>(move _3, read DEFAULT_TRYLOCK_ATTEMPTS, move _4) -> bb1 (unwind: bb2);" ∧
-  Requires shm_lock_retry 0 7 "core::iter::range::next" 2 "core::iter::range::next" ∧
-  Requires shm_lock_retry 0 19 "core::iter::range::next" 7 "core::iter::range::next" ∧
-  Requires shm_lock_retry 0 21 "sys::lock::take" 19 "core::iter::range::next" ∧
-  Requires shm_lock_retry 0 44 "Goto" 42 "shm::lock::skipped" ∧
-  Requires shm_lock_retry 42 45 "Return" 44 "Goto" ∧
-  Requires shm_lock_retry 38 42 "shm::lock::skipped" 39 "core::option::eq" ∧
-  Excludes shm_lock_retry 23 42 "shm::lock::skipped" ∧
-  Excludes shm_lock_retry 42 21 "sys::lock::take" ∧
-  ops shm_lock_retry 41 = some "goto bb42;" ∧
-  ops shm_lock_retry 42 = some "_55 = skipped() -> bb43 (unwind: bb54);" ∧
-  ops shm_lock_retry 0 = some "_5 = &stripe; generation = bpftime_runtime::shm::lock::{RawLock}::retry::{closure} { _0: move _5 }; _7 = Range { start: const 0u8, end: read DEFAULT_TRYLOCK_ATTEMPTS }; _6 = impl_IntoIterator_for_T::into_iter<Range<u8>[{built_in impl Sized for u8}]>[{built_in impl Sized for Range<u8>[{built_in impl Sized for u8}]}, impl_Iterator_for_Range<u8>[{built_in impl Sized for u8}, impl_Step_for_u8]](move _7) -> bb1 (unwind: bb54);" ∧
-  ops shm_lock_retry 3 = some "_12 = @discriminant(_9); switch move _12 -> 0isize: bb42, 1isize: bb4, otherwise: bb53;" ∧
-  ops shm_lock_retry 5 = some "_18 = copy attempts; _17 = Range { start: const 0u8, end: move _18 }; _16 = impl_IntoIterator_for_T::into_iter<Range<u8>[{built_in impl Sized for u8}]>[{built_in impl Sized for Range<u8>[{built_in impl Sized for u8}]}, impl_Iterator_for_Range<u8>[{built_in impl Sized for u8}, impl_Step_for_u8]](move _17) -> bb6 (unwind: bb54);" ∧
-  ops shm_lock_retry 8 = some "_23 = @discriminant(_20); switch move _23 -> 0isize: bb38, 1isize: bb9, otherwise: bb52;" ∧
-  ops shm_lock_retry 4 = some "_14 = &generation; _15 = (); before = {impl Fn<()> for bpftime_runtime::shm::lock::{RawLock}::retry::{closure}<'_0, '_1, '_2, '_3>}::call<'114, '115, '116, '117, '135>(move _14, move _15) -> bb5 (unwind: bb54);" ∧
-  ops shm_lock_retry 9 = some "i = copy (_20 as variant Option::Some)._0; _27 = &stripe; _26 = is_some<'169, &'155 Atomic<u32>[{built_in impl Sized for u32}, impl_AtomicPrimitive_for_u32]>[{built_in impl Sized for &'155 Atomic<u32>[{built_in impl Sized for u32}, impl_AtomicPrimitive_for_u32]}](move _27) -> bb10 (unwind: bb54);" ∧
-  ops shm_lock_retry 10 = some "if move _26 -> bb11 else -> bb15;" ∧
-  ops shm_lock_retry 11 = some "_28 = copy i; _29 = mul_with_overflow<u8>[{built_in impl Sized for u8}, impl_Copy_for_u8](copy _28, const 3u8) -> bb12 (unwind: bb14);" ∧
-  ops shm_lock_retry 15 = some "_30 = copy i; delay = impl_Ord_for_u8::min(move _30, const 1u8) -> bb16 (unwind: bb54);" ∧
-  ops shm_lock_retry 17 = some "_33 = copy delay; _32 = Range { start: const 0u8, end: move _33 }; _31 = impl_IntoIterator_for_T::into_iter<Range<u8>[{built_in impl Sized for u8}]>[{built_in impl Sized for Range<u8>[{built_in impl Sized for u8}]}, impl_Iterator_for_Range<u8>[{built_in impl Sized for u8}, impl_Step_for_u8]](move _32) -> bb18 (unwind: bb54);" ∧
-  ops shm_lock_retry 20 = some "_38 = @discriminant(_35); switch move _38 -> 0isize: bb21, 1isize: bb49, otherwise: bb51;" ∧
-  ops shm_lock_retry 22 = some "_42 = @discriminant(_40); switch move _42 -> 1isize: bb23, otherwise: bb31;" ∧
-  ops shm_lock_retry 23 = some "guard = move (_40 as variant Option::Some)._0; _44 = move guard; _0 = Result::Ok { _0: move _44 }; conditional_drop[impl_Destruct_for_ShmLockGuard::drop_glue<'241, '242>] _44 -> bb24 (unwind: bb27);" ∧
-  ops shm_lock_retry 40 = some "if move _49 -> bb41 else -> bb46;" ∧
-  ops shm_lock_retry 32 = some "_46 = &stripe; _45 = is_none<'266, &'252 Atomic<u32>[{built_in impl Sized for u32}, impl_AtomicPrimitive_for_u32]>[{built_in impl Sized for &'252 Atomic<u32>[{built_in impl Sized for u32}, impl_AtomicPrimitive_for_u32]}](move _46) -> bb33 (unwind: bb54);" ∧
-  ops shm_lock_retry 33 = some "if move _45 -> bb34 else -> bb47;" ∧
-  ops shm_lock_retry 34 = some "_48 = &(*self); _47 = ready<'318>(move _48) -> bb35 (unwind: bb54);" ∧
-  ops shm_lock_retry 35 = some "if move _47 -> bb36 else -> bb37;" ∧
-  ops shm_lock_retry 38 = some "_52 = &generation; _53 = (); _51 = {impl Fn<()> for bpftime_runtime::shm::lock::{RawLock}::retry::{closure}<'_0, '_1, '_2, '_3>}::call<'170, '171, '172, '173, '191>(move _52, move _53) -> bb39 (unwind: bb54);" ∧
-  ops shm_lock_retry 39 = some "_50 = &_51; _54 = &before; _49 = impl_PartialEq_Option_for_Option::eq<'198, '199, u32>[{built_in impl Sized for u32}, impl_PartialEq_u32_for_u32](move _50, move _54) -> bb40 (unwind: bb54);" ∧
-  ops shm_lock_retry 46 = some "goto bb2;" ∧
-  ops shm_lock_retry 49 = some "_39 = spin_loop() -> bb50 (unwind: bb54);" ∧
-  ops shm_lock_retry 44 = some "_57 = wrap.-(read bpftime_runtime::sys::abi::EBUSY); _56 = cast<i32>(move _57); _0 = Result::Err { _0: move _56 }; goto bb45;" ∧
+  ops shm_lock_call_attempts 0 = some "_2 = [read DEFAULT_TRYLOCK_ATTEMPTS, read MAX_TRYLOCK_ATTEMPTS]; _4 = copy from_syscall; _3 = cast<usize>(move _4); _5 = copy _3 < const 2usize; assert assert(move _5 == true) (bounds_check) -> bb1 (unwind: bb2);" ∧
+  ops shm_lock_call_attempts 1 = some "_0 = copy _2[copy _3]; return;" ∧
+  Requires shm_lock_acquire_for_call 0 1 "shm::lock::acquire_with_retries" 0 "shm::lock::call_attempts" ∧
+  Requires shm_lock_acquire_for_call 0 2 "Return" 1 "shm::lock::acquire_with_retries" ∧
+  ops shm_lock_acquire_for_call 0 = some "_3 = &(*self); _5 = copy from_syscall; _4 = call_attempts(move _5) -> bb1 (unwind: bb3);" ∧
+  ops shm_lock_acquire_for_call 1 = some "_0 = acquire_with_retries<'18>(move _3, move _4) -> bb2 (unwind: bb3);" ∧
+  Requires shm_lock_acquire_stripe 0 1 "shm::lock::retry" 0 "shm::lock::call_attempts" ∧
+  Requires shm_lock_acquire_stripe 0 2 "Return" 1 "shm::lock::retry" ∧
+  ops shm_lock_acquire_stripe 0 = some "_4 = &(*self); _6 = copy sys; _5 = call_attempts(move _6) -> bb1 (unwind: bb3);" ∧
+  ops shm_lock_acquire_stripe 1 = some "_8 = &(*stripe); _7 = Option::Some { _0: move _8 }; _0 = retry<'42, '43>(move _4, move _5, move _7) -> bb2 (unwind: bb3);" ∧
+  Requires shm_lock_retry 0 9 "core::iter::range::next" 4 "core::iter::range::next" ∧
+  Requires shm_lock_retry 0 24 "core::iter::range::next" 9 "core::iter::range::next" ∧
+  Requires shm_lock_retry 0 26 "sys::lock::take" 24 "core::iter::range::next" ∧
+  Requires shm_lock_retry 0 49 "Goto" 47 "shm::lock::skipped" ∧
+  Requires shm_lock_retry 47 50 "Return" 49 "Goto" ∧
+  Requires shm_lock_retry 43 47 "shm::lock::skipped" 44 "core::option::eq" ∧
+  Excludes shm_lock_retry 28 47 "shm::lock::skipped" ∧
+  Excludes shm_lock_retry 47 26 "sys::lock::take" ∧
+  ops shm_lock_retry 46 = some "goto bb47;" ∧
+  ops shm_lock_retry 47 = some "_62 = skipped() -> bb48 (unwind: bb59);" ∧
+  ops shm_lock_retry 0 = some "_5 = &stripe; generation = bpftime_runtime::shm::lock::{RawLock}::retry::{closure} { _0: move _5 }; _8 = copy attempts; _9 = copy _8 == const 0u32; assert assert(move _9 == false) (division_by_zero) -> bb1 (unwind: bb59);" ∧
+  ops shm_lock_retry 1 = some "_7 = read MAX_TRYLOCK_ATTEMPTS ub./ move _8; batch_limit = impl_Ord_for_u32::min(move _7, read DEFAULT_TRYLOCK_ATTEMPTS) -> bb2 (unwind: bb59);" ∧
+  ops shm_lock_retry 2 = some "_12 = copy batch_limit; _11 = Range { start: const 0u32, end: move _12 }; _10 = impl_IntoIterator_for_T::into_iter<Range<u32>[{built_in impl Sized for u32}]>[{built_in impl Sized for Range<u32>[{built_in impl Sized for u32}]}, impl_Iterator_for_Range<u32>[{built_in impl Sized for u32}, impl_Step_for_u32]](move _11) -> bb3 (unwind: bb59);" ∧
+  ops shm_lock_retry 5 = some "_17 = @discriminant(_14); switch move _17 -> 0isize: bb47, 1isize: bb6, otherwise: bb58;" ∧
+  ops shm_lock_retry 7 = some "_23 = copy attempts; _22 = Range { start: const 0u32, end: move _23 }; _21 = impl_IntoIterator_for_T::into_iter<Range<u32>[{built_in impl Sized for u32}]>[{built_in impl Sized for Range<u32>[{built_in impl Sized for u32}]}, impl_Iterator_for_Range<u32>[{built_in impl Sized for u32}, impl_Step_for_u32]](move _22) -> bb8 (unwind: bb59);" ∧
+  ops shm_lock_retry 10 = some "_28 = @discriminant(_25); switch move _28 -> 0isize: bb43, 1isize: bb11, otherwise: bb57;" ∧
+  ops shm_lock_retry 6 = some "_19 = &generation; _20 = (); before = {impl Fn<()> for bpftime_runtime::shm::lock::{RawLock}::retry::{closure}<'_0, '_1, '_2, '_3>}::call<'114, '115, '116, '117, '135>(move _19, move _20) -> bb7 (unwind: bb59);" ∧
+  ops shm_lock_retry 11 = some "attempt = copy (_25 as variant Option::Some)._0; _32 = &stripe; _31 = is_some<'169, &'155 Atomic<u32>[{built_in impl Sized for u32}, impl_AtomicPrimitive_for_u32]>[{built_in impl Sized for &'155 Atomic<u32>[{built_in impl Sized for u32}, impl_AtomicPrimitive_for_u32]}](move _32) -> bb12 (unwind: bb59);" ∧
+  ops shm_lock_retry 12 = some "if move _31 -> bb13 else -> bb19;" ∧
+  ops shm_lock_retry 14 = some "_35 = copy attempt; _36 = mul_with_overflow<u32>[{built_in impl Sized for u32}, impl_Copy_for_u32](copy _35, const 3u32) -> bb15 (unwind: bb17);" ∧
+  ops shm_lock_retry 20 = some "_37 = copy attempt; delay = impl_Ord_for_u32::min(move _37, const 1u32) -> bb21 (unwind: bb59);" ∧
+  ops shm_lock_retry 22 = some "_40 = copy delay; _39 = Range { start: const 0u32, end: move _40 }; _38 = impl_IntoIterator_for_T::into_iter<Range<u32>[{built_in impl Sized for u32}]>[{built_in impl Sized for Range<u32>[{built_in impl Sized for u32}]}, impl_Iterator_for_Range<u32>[{built_in impl Sized for u32}, impl_Step_for_u32]](move _39) -> bb23 (unwind: bb59);" ∧
+  ops shm_lock_retry 25 = some "_45 = @discriminant(_42); switch move _45 -> 0isize: bb26, 1isize: bb54, otherwise: bb56;" ∧
+  ops shm_lock_retry 27 = some "_49 = @discriminant(_47); switch move _49 -> 1isize: bb28, otherwise: bb36;" ∧
+  ops shm_lock_retry 28 = some "guard = move (_47 as variant Option::Some)._0; _51 = move guard; _0 = Result::Ok { _0: move _51 }; conditional_drop[impl_Destruct_for_ShmLockGuard::drop_glue<'241, '242>] _51 -> bb29 (unwind: bb32);" ∧
+  ops shm_lock_retry 45 = some "if move _56 -> bb46 else -> bb51;" ∧
+  ops shm_lock_retry 37 = some "_53 = &stripe; _52 = is_none<'266, &'252 Atomic<u32>[{built_in impl Sized for u32}, impl_AtomicPrimitive_for_u32]>[{built_in impl Sized for &'252 Atomic<u32>[{built_in impl Sized for u32}, impl_AtomicPrimitive_for_u32]}](move _53) -> bb38 (unwind: bb59);" ∧
+  ops shm_lock_retry 38 = some "if move _52 -> bb39 else -> bb52;" ∧
+  ops shm_lock_retry 39 = some "_55 = &(*self); _54 = ready<'318>(move _55) -> bb40 (unwind: bb59);" ∧
+  ops shm_lock_retry 40 = some "if move _54 -> bb41 else -> bb42;" ∧
+  ops shm_lock_retry 43 = some "_59 = &generation; _60 = (); _58 = {impl Fn<()> for bpftime_runtime::shm::lock::{RawLock}::retry::{closure}<'_0, '_1, '_2, '_3>}::call<'170, '171, '172, '173, '191>(move _59, move _60) -> bb44 (unwind: bb59);" ∧
+  ops shm_lock_retry 44 = some "_57 = &_58; _61 = &before; _56 = impl_PartialEq_Option_for_Option::eq<'198, '199, u32>[{built_in impl Sized for u32}, impl_PartialEq_u32_for_u32](move _57, move _61) -> bb45 (unwind: bb59);" ∧
+  ops shm_lock_retry 51 = some "goto bb4;" ∧
+  ops shm_lock_retry 54 = some "_46 = spin_loop() -> bb55 (unwind: bb59);" ∧
+  ops shm_lock_retry 49 = some "_64 = wrap.-(read bpftime_runtime::sys::abi::EBUSY); _63 = cast<i32>(move _64); _0 = Result::Err { _0: move _63 }; goto bb50;" ∧
   Requires shm_lock_skipped 0 1 "Return" 0 "core::sync::atomic::fetch_add" ∧
   ops shm_lock_skipped 0 = some "_3 = &SHM_TRYLOCK_SKIPS; _2 = &(*_3); _4 = core::sync::atomic::Ordering::Relaxed {  }; _1 = core::sync::atomic::{Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]}::fetch_add<'7>(move _2, const 1u64, move _4) -> bb1 (unwind: bb2);" ∧
   Requires shm_lock_try_lease_slot 0 7 "core::iter::adapters::chain::find" 2 "core::num::checked_rem" ∧
@@ -308,19 +318,28 @@ theorem retryOrder : RetryOrder :=
    rfl,
    requires_of_cut [0] [] (by decide +kernel),
    rfl, rfl,
+   rfl, rfl,
    requires_of_cut [0] [] (by decide +kernel),
-   rfl,
-   requires_of_cut [0, 1, 2, 54] [1, 2, 3, 4, 5, 6] (by decide +kernel),
-   requires_of_cut [0, 1, 2, 3, 4, 5, 6, 7, 42, 43, 44, 45, 53, 54] [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 15, 16, 17, 18] (by decide +kernel),
-   requires_of_cut [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 38, 39, 40, 41, 42, 43, 44, 45, 46, 52, 53, 54] [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 15, 16, 17, 18, 19, 20] (by decide +kernel),
-   requires_of_cut [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54] [1, 2, 3, 42, 43] (by decide +kernel),
-   requires_of_cut [42, 43, 44, 54] [43, 44] (by decide +kernel),
-   requires_of_cut [38, 39, 54] [39, 40, 41] (by decide +kernel),
-   excludes_walk [23, 24, 25, 26, 27, 28, 29, 30, 45, 54] (by decide +kernel),
-   excludes_walk [42, 43, 44, 45, 54] (by decide +kernel),
+   requires_of_cut [0, 1, 3] [1] (by decide +kernel),
+   rfl, rfl,
+   requires_of_cut [0] [] (by decide +kernel),
+   requires_of_cut [0, 1, 3] [1] (by decide +kernel),
+   rfl, rfl,
+   requires_of_cut [0, 1, 2, 3, 4, 59] [1, 2, 3, 4, 5, 6, 7, 8] (by decide +kernel),
+   requires_of_cut (List.range 10 ++ [47, 48, 49, 50, 58, 59])
+     [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 19, 20, 21, 22, 23] (by decide +kernel),
+   requires_of_cut (List.range 25 ++ List.range' 43 11 ++ [56, 57, 58, 59])
+     [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 19, 20, 21, 22, 23, 24, 25]
+     (by decide +kernel),
+   requires_of_cut (List.range 48 ++ [50] ++ List.range' 51 9)
+     [1, 2, 3, 4, 5, 47, 48] (by decide +kernel),
+   requires_of_cut [47, 48, 49, 59] [48, 49] (by decide +kernel),
+   requires_of_cut [43, 44, 59] [44, 45, 46] (by decide +kernel),
+   excludes_walk [28, 29, 30, 31, 32, 33, 34, 35, 50, 59] (by decide +kernel),
+   excludes_walk [47, 48, 49, 50, 59] (by decide +kernel),
    rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl,
    rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl,
-   rfl, rfl, rfl, rfl, rfl,
+   rfl, rfl, rfl, rfl, rfl, rfl, rfl,
    requires_of_cut [0] [] (by decide +kernel),
    rfl,
    requires_of_cut [0, 1, 2, 17] [1, 2, 3, 5, 6] (by decide +kernel),
@@ -793,7 +812,7 @@ def AllocationOrder : Prop :=
   ops shm_segment_allocate 1 = some "if move _5 -> bb2 else -> bb119;" ∧
   ops shm_segment_allocate 2 = some "_8 = copy align; _9 = copy size; _7 = move _8 > move _9; if move _7 -> bb3 else -> bb4;" ∧
   ops shm_segment_allocate 4 = some "_11 = copy bytes; _10 = move _11 == const 0usize; if move _10 -> bb5 else -> bb6;" ∧
-  ops shm_segment_allocate 7 = some "_16 = &(*_17).lock; _15 = acquire_with_retries<'135>(move _16, const 255u8) -> bb8 (unwind: bb123);" ∧
+  ops shm_segment_allocate 7 = some "_16 = &(*_17).lock; _15 = acquire_with_retries<'135>(move _16, read MAX_TRYLOCK_ATTEMPTS) -> bb8 (unwind: bb123);" ∧
   ops shm_segment_allocate 17 = some "value = cast<usize>(move _34); _38 = copy value; _39 = ~(const 1usize); span = move _38 & move _39; _41 = copy span; _40 = move _41 < const 8usize; if move _40 -> bb18 else -> bb19;" ∧
   ops shm_segment_allocate 19 = some "_44 = copy span; _43 = move _44 & const 7usize; _42 = move _43 != const 0usize; if move _42 -> bb20 else -> bb21;" ∧
   ops shm_segment_allocate 21 = some "_46 = copy span; _48 = copy size; _49 = copy end; _50 = sub_with_overflow<usize>[{built_in impl Sized for usize}, impl_Copy_for_usize](copy _48, copy _49) -> bb22 (unwind: bb103);" ∧

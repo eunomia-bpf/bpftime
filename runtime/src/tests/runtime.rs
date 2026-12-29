@@ -290,7 +290,7 @@ fixture!(with_lock, bounded_retries_and_reacquire, |lock| {
             let busy = Some(-crate::sys::EBUSY as i32);
             assert_eq!(lock.acquire().err(), busy);
             assert_eq!(lock.acquire_with_retries(0).err(), busy);
-            assert_eq!(lock.acquire_with_retries(u8::MAX).err(), busy);
+            assert_eq!(lock.acquire_with_retries(u32::MAX).err(), busy);
             let _ = tx.send(bpftime_shm_lock_trylock_skips() - before);
         });
         let skips = rx.recv_timeout(Duration::from_millis(100));
@@ -355,7 +355,7 @@ fn missing_storage_fails_before_access() {
             0,
         )
         .unwrap_or_else(|| unreachable!());
-        let rc = empty.queue(Some(sys::Input::Local(&[1])), None, 5, 0);
+        let rc = empty.queue(Some(sys::Input::Local(&[1])), None, 5, 0, false);
         assert_eq!(rc, Err(-sys::EINVAL));
         assert!(map::with_slab(-1, |_| ()).is_none());
         let err = if option_env!("BPFTIME_CHECK_READ") == Some("0") {

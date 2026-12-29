@@ -7,17 +7,13 @@
 //! Byte positions in a power-of-two ring and BPF ring/queue/stack protocol
 //! over caller-owned preallocated shared memory. Callers publish only after writing.
 use super::handler_manager::{get, Handler};
-use super::lock::ShmLock;
-use super::perf::PerfData;
-use crate::sys::View;
-use crate::sys::{align_up, atom64, Input, ShmSlice};
-use crate::sys::{E2BIG, EBUSY, EINVAL, ENOENT, ENOSPC};
+use super::{lock::ShmLock, perf::PerfData};
+use crate::sys::{align_up, atom64, Input, ShmSlice, View, E2BIG, EBUSY, EINVAL, ENOENT, ENOSPC};
 use crate::{logger::MAX, map::Data, ring_view, LogRecord, Ptr, INVALID};
 use crate::{AsyncFrame, AsyncRing, AsyncSlot};
 use core::ops::Range;
-use core::sync::atomic::AtomicU8;
-use core::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, Ordering::*};
-use core::{cell::UnsafeCell, num::NonZeroUsize, slice::from_raw_parts_mut};
+use core::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering::*};
+use core::{cell::UnsafeCell, slice::from_raw_parts_mut};
 pub const BUSY: u32 = 1 << 31;
 pub(crate) const DISCARD: u32 = 1 << 30;
 pub(crate) const HEADER: usize = 8;
@@ -55,9 +51,7 @@ impl View<'_, AsyncRing> {
             let max = self.max_stack_bytes as usize;
             let off = AsyncRing::size(self.capacity as usize, 0) + saved as usize * max;
             // SAFETY: `tls.slot` proves exclusive lease ownership; `ready == 0` excludes readers.
-            let stack = NonZeroUsize::new(max).map_or(&mut [][..], |len| unsafe {
-                from_raw_parts_mut(self.offset(off), len.get())
-            });
+            let stack = unsafe { from_raw_parts_mut(self.offset(off), max) };
             let ok = fill(unsafe { &mut (*ptr.get()).frame }, stack);
             exec.store(0, Relaxed);
             ready.swap(1, AcqRel);
@@ -76,11 +70,9 @@ impl View<'_, AsyncRing> {
 pub(crate) fn leave(tls: &crate::sys::platform::Tls) {
     let slot = tls.slot.replace(-1) as u32;
     let cpu = tls.leased.replace(false).then(|| tls.cpu.get() as usize);
-    let slot_lk = super::async_ring::ring()
-        .and_then(|view| view.flags(slot))
-        .map(|(lk, ..)| lk);
+    let flags = super::async_ring::ring().and_then(|view| view.flags(slot));
     let cpu_lk = cpu.and_then(|num| super::segment::mapped()?.vcpus().get(num));
-    for lk in [slot_lk, cpu_lk].into_iter().flatten() {
+    for lk in [flags.map(|(lk, ..)| lk), cpu_lk].into_iter().flatten() {
         unsafe { lk.release() };
     }
     // enter overwrites the preference before a fresh claim.
@@ -228,6 +220,7 @@ impl RingView {
                 Some((index, c))
             })
             .ok_or(-EBUSY)?;
+        let cur = &claims.cursor;
         loop {
             let (cons, cursor) = (tail.load(Acquire), claims.confirm());
             let pos = position(cursor);
@@ -242,11 +235,8 @@ impl RingView {
             }
             claim.start.store(pos, Relaxed);
             let next = (end << SHIFT) | index as u64;
-            if claims
-                .cursor
-                .compare_exchange_weak(cursor, next, AcqRel, Acquire)
-                .is_ok()
-            {
+            let cas = cur.compare_exchange_weak(cursor, next, AcqRel, Acquire);
+            if cas.is_ok() {
                 // Helpers need an RMW only if we stop between the CAS and this store.
                 claim.end.store(end, Release);
                 return Ok((parts, pos + padding as u64..end, claim));
@@ -267,11 +257,10 @@ impl RingView {
         (start < slot.start).then(|| publish(first, (remaining - HEADER) as u32 | DISCARD));
         let off = ring.span(slot.start).0;
         #[cfg(target_os = "linux")]
-        if let Some(tag) = (size != 0)
-            .then(|| self.slot_ref::<AtomicU64>(off + HEADER, true))
-            .flatten()
-        {
-            tag.store(claim.owner.load(Acquire), Release);
+        if size != 0 {
+            if let Some(tag) = self.slot_ref::<AtomicU64>(off + HEADER, true) {
+                tag.store(claim.owner.load(Acquire), Release);
+            }
         }
         publish(off, size as u32 | BUSY);
         // Publish directly when there is no gap. Otherwise leave a ready end tag.
@@ -376,10 +365,11 @@ impl crate::sys::View<'_, crate::Slab> {
         dst: Option<ShmSlice<'_>>,
         op: u32,
         flags: u64,
+        sys: bool,
     ) -> Result<Data, i64> {
         let push = matches!(op, 1 | 5);
         return_if!(push && (src.is_none() || flags & !2 != 0), Err(-EINVAL));
-        let _guard = self.writer()?;
+        let _guard = self.writer(sys)?;
         let (plan, old) = (&self.plan, self.state.load(Acquire));
         let (head, count) = (old as u32, (old >> 32) as u32);
         let full = count == plan.entries;
@@ -470,7 +460,7 @@ static LOG_BOUND: AtomicBool = AtomicBool::new(false);
 // Pair unbind and the reader/writer check with active ring access in one total order.
 static DRAINS: AtomicU64 = AtomicU64::new(0);
 pub(crate) fn bind_log_ring(bound: bool) -> bool {
-    bpftime_vm::set_error_log(|msg| with_log_ring(|log| _ = log.push(4, msg)));
+    bpftime_vm::set_error_log(|msg| log_emit(4, msg));
     LOG_BOUND.store(bound, SeqCst);
     DRAINS.load(SeqCst) == 0
 }
