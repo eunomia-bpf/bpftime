@@ -88,26 +88,26 @@ structure sys.lock.RawLock where
     Std.U32)
 
 /-- [bpftime_runtime::shm::lock::try_lease_slot::{closure#1}]
-    Source: 'runtime/src/shm/lock.rs', lines 94:20-94:32 -/
+    Source: 'runtime/src/shm/lock.rs', lines 85:20-85:32 -/
 @[reducible]
 def shm.lock.try_lease_slot.closure_1 := Unit
 
 /-- [bpftime_runtime::shm::lock::try_lease_slot::{closure}]
-    Source: 'runtime/src/shm/lock.rs', lines 90:25-90:84 -/
+    Source: 'runtime/src/shm/lock.rs', lines 81:25-81:84 -/
 @[reducible]
 def shm.lock.try_lease_slot.closure := Slice sys.lock.RawLock
 
 /-- [bpftime_runtime::shm::ring::scan::{closure}]
-    Source: 'runtime/src/shm/ring.rs', lines 30:21-30:65 -/
+    Source: 'runtime/src/shm/ring.rs', lines 26:21-26:65 -/
 def shm.ring.scan.closure := Std.Usize × Std.Usize
 
 /-- [bpftime_runtime::shm::ring::Ring]
-    Source: 'runtime/src/shm/ring.rs', lines 89:0-89:30 -/
+    Source: 'runtime/src/shm/ring.rs', lines 81:0-81:30 -/
 @[reducible]
 def shm.ring.Ring := Std.Usize
 
 /-- [bpftime_runtime::shm::segment::Slab]
-    Source: 'runtime/src/lib.rs', lines 119:8-119:49; this code is generated from a macro invocation at: 'runtime/src/shm/segment.rs', lines 89:0-91:12
+    Source: 'runtime/src/lib.rs', lines 119:8-119:49; this code is generated from a macro invocation at: 'runtime/src/shm/segment.rs', lines 88:0-90:12
     Visibility: public -/
 structure shm.segment.Slab where
   refs : core.sync.atomic.Atomic Std.U32 (core.sync.atomic.private.Align4

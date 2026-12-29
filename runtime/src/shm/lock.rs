@@ -5,13 +5,8 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 
 pub const DEFAULT_TRYLOCK_ATTEMPTS: u32 = 16;
 pub const MAX_TRYLOCK_ATTEMPTS: u32 = 65_536;
-pub const SYSCALL_TRYLOCK_ATTEMPTS: u32 = 65_536;
 const fn call_attempts(from_syscall: bool) -> u32 {
-    if from_syscall {
-        SYSCALL_TRYLOCK_ATTEMPTS
-    } else {
-        DEFAULT_TRYLOCK_ATTEMPTS
-    }
+    [DEFAULT_TRYLOCK_ATTEMPTS, MAX_TRYLOCK_ATTEMPTS][from_syscall as usize]
 }
 static SHM_TRYLOCK_SKIPS: AtomicU64 = AtomicU64::new(0);
 pub fn skipped() {
@@ -39,12 +34,8 @@ impl ShmLock {
     pub fn acquire_for_call(&self, from_syscall: bool) -> Result<ShmLockGuard<'_>, i32> {
         self.acquire_with_retries(call_attempts(from_syscall))
     }
-    pub fn acquire_stripe(
-        &self,
-        generation: &AtomicU32,
-        from_syscall: bool,
-    ) -> Result<ShmLockGuard<'_>, i32> {
-        self.retry(call_attempts(from_syscall), Some(generation))
+    pub fn acquire_stripe(&self, stripe: &AtomicU32, sys: bool) -> Result<ShmLockGuard<'_>, i32> {
+        self.retry(call_attempts(sys), Some(stripe))
     }
     // Only changing buckets get another batch. The batch limit keeps the total
     // attempt count within MAX_TRYLOCK_ATTEMPTS; a stopped owner stops earlier.

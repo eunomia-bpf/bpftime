@@ -135,15 +135,20 @@ An interrupted record or a missed deallocation can still be lost.
 [shm/lock.rs](src/shm/lock.rs) owns the bounded retry policy.
 
 - `acquire()` defaults to **16 total attempts**, including the first try.
-  An explicit `u8` budget is always below 256. Zero means one attempt.
-  One-shot callers may use `take()` directly. Perf producers use 128 tries.
-- `acquire_stripe` stops after one batch of 16 misses if the bucket
-  generation is unchanged. Progress permits up to 16 batches of 16.
-  Each batch has a `u8` budget. The full operation can reach 256 tries.
+  Explicit `u32` budgets clamp to `1..=65,536` (`MAX_TRYLOCK_ATTEMPTS`).
+  Syscall-origin map mutations (`acquire_for_call(true)`) and segment control
+  paths use `65,536` attempts; probe-helper mutations keep `16`. One-shot
+  callers may use `take()` directly. Perf producers use 128 tries.
+- `acquire_stripe` selects `16` attempts for probe helpers and `65,536` for
+  syscall-origin callers, capping outer batches at
+  `min(65,536 / attempts, 16)` so total tries never exceed `65,536`. A
+  changing stripe may run up to 16 batches of 16 (`256` tries) on helper paths
+  or one batch of `65,536` on syscall paths, with `attempt * 3` spin hints for
+  the first 16 attempts and one `spin_loop()` hint thereafter.
 - Exhaustion increments `SHM_TRYLOCK_SKIPS` for the bounded acquisition.
-  `acquire()` and `acquire_stripe` return `-EBUSY`. Optional callers can
-  skip or return null. No clock, deadline, blocking `pthread_mutex_lock`
-  or `pthread_mutex_timedlock` belongs on this path.
+  `acquire()`, `acquire_for_call()`, and `acquire_stripe()` return `-EBUSY`.
+  Optional callers can skip or return null. No clock, deadline, blocking
+  `pthread_mutex_lock` or `pthread_mutex_timedlock` belongs on this path.
 
 ## Process and per-thread state
 

@@ -32,7 +32,7 @@ any certificates. Lake needs no network dependencies.
   The audit finds 23/23 emitted functions, including closure bodies, directly
   in theorem statements. All 46 named definitions, including constants,
   match helpers and dictionaries, are reachable from those statements.
-* **Control flow.** `flow.py` lowers all 2,350 local bodies (22,161 blocks)
+* **Control flow.** `flow.py` lowers all 2,343 local bodies (22,153 blocks)
   including closures, cleanup paths and initializers. Each successor set must
   match the targets in the printed terminator. The operation strings
   retain the disassembly apart from storage markers, fake reads,
@@ -42,13 +42,13 @@ any certificates. Lake needs no network dependencies.
   path and proves every walk to the target visits the guard first. A
   nonzero start selects a branch. `Excludes` checks the target event and
   rules out all walks from the selected start. The kernel checks the
-  regions without a trace-length cutoff. `RuntimeOrder.lean` has 240
-  ordering obligations, 98 exclusions and 512 operand equalities.
+  regions without a trace-length cutoff. `RuntimeOrder.lean` has 243
+  ordering obligations, 98 exclusions and 519 operand equalities.
   `Retry.lean` adds two ordering obligations and four operand equalities
   for owner death. `Exports.lean` checks 18 operand equalities, including
-  seven for link encoding. The totals are 242 ordering obligations,
-  98 exclusions and 534 operand equalities.
-* **Audit.** The build checks 5,872 declarations. It rejects axiom and
+  seven for link encoding. The totals are 245 ordering obligations,
+  98 exclusions and 541 operand equalities.
+* **Audit.** The build checks 5,863 declarations. It rejects axiom and
   opaque declarations in the imported proof modules and permits only
   `propext`, `Classical.choice` and `Quot.sound` as axiom dependencies.
   There are 64 named theorems in `Verification/` and five in `Flow.lean`.
@@ -57,12 +57,15 @@ any certificates. Lake needs no network dependencies.
 
 ## Contracts and limits
 
-**Locks.** A range resets its fuel at construction and consumes one unit per
-successful iteration. For `n` attempts per batch, the outer limit is
-`min(65536 / n, 16)`, so the inner iterator has at most 65,536 attempts in
-total. Helper and other non-syscall acquisitions use `n = 16`; syscall-origin
-hash, LRU, LPM, queue and segment control paths use `n = 65,536`, hence one
-outer batch. Stripe delays use `attempt × 3` only for the first 16 attempts
+**Locks.** `RuntimeOrder` binds `call_attempts` (`16` vs `65,536`),
+`acquire_for_call`, `acquire_stripe`, and `retry`'s `batch_limit` and `Range`
+construction in MIR. Under the `RangeSemantics` iterator contract (each range
+resets its fuel at construction and consumes one unit per iteration),
+`bounded_retry` proves that for any batch size `batch` in `1..=65,536`, the
+outer limit `min(65536 / batch, 16)` keeps total inner attempts within 65,536.
+Helper and other non-syscall acquisitions select `batch = 16`; syscall-origin
+hash, LRU, LPM, queue and segment control paths select `batch = 65,536`, hence
+one outer batch. Stripe delays use `attempt × 3` only for the first 16 attempts
 (at most 45 hints), then one `spin_loop()` per attempt; non-stripe delays are
 at most one hint throughout. The global proof uses 45 as a conservative
 per-delay bound and gives at most 165,806,964 block steps, assuming calls

@@ -82,9 +82,9 @@ theorem range_bound {init item limit fuel t} (h : Iterates init item limit fuel 
     simp [List.count_cons, neq, Nat.mul_add]
     omega
 
-structure RangeSemantics (n : Nat) (t : List Nat) : Prop where
-  batches : Iterates 2 4 (min (MAX_TRYLOCK_ATTEMPTS / n) DEFAULT_TRYLOCK_ATTEMPTS) 0 t
-  attempts : Iterates 7 9 n 0 t
+structure RangeSemantics (batch : Nat) (t : List Nat) : Prop where
+  batches : Iterates 2 4 (min (MAX_TRYLOCK_ATTEMPTS / batch) DEFAULT_TRYLOCK_ATTEMPTS) 0 t
+  attempts : Iterates 7 9 batch 0 t
   delay : Iterates 22 24 45 0 t
 
 theorem zero_entry_bound {t k} (p : Walk shm_lock_retry 0 t k) : t.count 0 ≤ 1 := by
@@ -99,10 +99,10 @@ theorem entry_bound {t k} (p : Walk shm_lock_retry 0 t k) :
   have first := zero_entry_bound p
   omega
 
-theorem bounded_retry {t k} (n : Nat) (_positive : 0 < n) (_atMost : n ≤ 65536)
-    (p : Walk shm_lock_retry 0 t k) (ranges : RangeSemantics n t) :
-    n * min (MAX_TRYLOCK_ATTEMPTS / n) DEFAULT_TRYLOCK_ATTEMPTS ≤ 65536 ∧
-    t.count 9 ≤ n * min (MAX_TRYLOCK_ATTEMPTS / n) DEFAULT_TRYLOCK_ATTEMPTS ∧
+theorem bounded_retry {t k} (batch : Nat) (_positive : 0 < batch) (_atMost : batch ≤ 65536)
+    (p : Walk shm_lock_retry 0 t k) (ranges : RangeSemantics batch t) :
+    batch * min (MAX_TRYLOCK_ATTEMPTS / batch) DEFAULT_TRYLOCK_ATTEMPTS ≤ 65536 ∧
+    t.count 9 ≤ batch * min (MAX_TRYLOCK_ATTEMPTS / batch) DEFAULT_TRYLOCK_ATTEMPTS ∧
     t.length ≤ 165806964 := by
   have outer := range_bound ranges.batches
   have inner := range_bound ranges.attempts
@@ -111,25 +111,28 @@ theorem bounded_retry {t k} (n : Nat) (_positive : 0 < n) (_atMost : n ≤ 65536
   have delays := charge (pc := 22) (init := 9) (List.range' 10 13)
     (by decide +kernel) p
   have entries := entry_bound p
-  have outerCount : t.count 4 ≤ min (MAX_TRYLOCK_ATTEMPTS / n) DEFAULT_TRYLOCK_ATTEMPTS := by
+  have outerCount :
+      t.count 4 ≤ min (MAX_TRYLOCK_ATTEMPTS / batch) DEFAULT_TRYLOCK_ATTEMPTS := by
     simp only [Nat.zero_add] at outer
     have product := Nat.mul_le_mul_left
-      (min (MAX_TRYLOCK_ATTEMPTS / n) DEFAULT_TRYLOCK_ATTEMPTS) entries.2
+      (min (MAX_TRYLOCK_ATTEMPTS / batch) DEFAULT_TRYLOCK_ATTEMPTS) entries.2
     simp only [Nat.mul_one] at product
     omega
   have setupCount : t.count 7 ≤ t.count 4 := setup
-  have attemptCount : t.count 9 ≤ n * min (MAX_TRYLOCK_ATTEMPTS / n) DEFAULT_TRYLOCK_ATTEMPTS := by
+  have attemptCount :
+      t.count 9 ≤ batch * min (MAX_TRYLOCK_ATTEMPTS / batch) DEFAULT_TRYLOCK_ATTEMPTS := by
     simp only [Nat.zero_add] at inner
     have batches := Nat.le_trans setupCount outerCount
-    have product := Nat.mul_le_mul_left n batches
+    have product := Nat.mul_le_mul_left batch batches
     exact Nat.le_trans inner product
   have delayCount : t.count 22 ≤ t.count 9 := delays
   have spinCount : t.count 24 ≤ 45 * t.count 9 := by
     simp only [Nat.zero_add] at spin
     omega
-  have product := Nat.mul_div_le MAX_TRYLOCK_ATTEMPTS n
-  have productBound : n * min (MAX_TRYLOCK_ATTEMPTS / n) DEFAULT_TRYLOCK_ATTEMPTS ≤ 65536 := by
-    exact Nat.le_trans (Nat.mul_le_mul_left n (Nat.min_le_left _ _)) product
+  have product := Nat.mul_div_le MAX_TRYLOCK_ATTEMPTS batch
+  have productBound :
+      batch * min (MAX_TRYLOCK_ATTEMPTS / batch) DEFAULT_TRYLOCK_ATTEMPTS ≤ 65536 := by
+    exact Nat.le_trans (Nat.mul_le_mul_left batch (Nat.min_le_left _ _)) product
   have length := progress p
   change t.length ≤ 4 + 55 * (t.count 4 + t.count 9 + t.count 24) at length
   have outerAtMostDefault := Nat.le_trans outerCount (Nat.min_le_right _ _)

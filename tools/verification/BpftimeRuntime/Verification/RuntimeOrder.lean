@@ -238,8 +238,16 @@ def RetryOrder : Prop :=
   Requires shm_lock_acquire_with_retries 0 1 "shm::lock::retry" 0 "core::cmp::impls::clamp" ∧
   ops shm_lock_acquire_with_retries 0 = some "_3 = &(*self); _5 = copy attempts; _4 = impl_Ord_for_u32::clamp(move _5, const 1u32, read MAX_TRYLOCK_ATTEMPTS) -> bb1 (unwind: bb3);" ∧
   ops shm_lock_acquire_with_retries 1 = some "_6 = Option::None {  }; _0 = retry<'40, '41>(move _3, move _4, move _6) -> bb2 (unwind: bb3);" ∧
+  ops shm_lock_call_attempts 0 = some "_2 = [read DEFAULT_TRYLOCK_ATTEMPTS, read MAX_TRYLOCK_ATTEMPTS]; _4 = copy from_syscall; _3 = cast<usize>(move _4); _5 = copy _3 < const 2usize; assert assert(move _5 == true) (bounds_check) -> bb1 (unwind: bb2);" ∧
+  ops shm_lock_call_attempts 1 = some "_0 = copy _2[copy _3]; return;" ∧
+  Requires shm_lock_acquire_for_call 0 1 "shm::lock::acquire_with_retries" 0 "shm::lock::call_attempts" ∧
+  Requires shm_lock_acquire_for_call 0 2 "Return" 1 "shm::lock::acquire_with_retries" ∧
+  ops shm_lock_acquire_for_call 0 = some "_3 = &(*self); _5 = copy from_syscall; _4 = call_attempts(move _5) -> bb1 (unwind: bb3);" ∧
+  ops shm_lock_acquire_for_call 1 = some "_0 = acquire_with_retries<'18>(move _3, move _4) -> bb2 (unwind: bb3);" ∧
+  Requires shm_lock_acquire_stripe 0 1 "shm::lock::retry" 0 "shm::lock::call_attempts" ∧
   Requires shm_lock_acquire_stripe 0 2 "Return" 1 "shm::lock::retry" ∧
-  ops shm_lock_acquire_stripe 1 = some "_8 = &(*generation); _7 = Option::Some { _0: move _8 }; _0 = retry<'42, '43>(move _4, move _5, move _7) -> bb2 (unwind: bb3);" ∧
+  ops shm_lock_acquire_stripe 0 = some "_4 = &(*self); _6 = copy sys; _5 = call_attempts(move _6) -> bb1 (unwind: bb3);" ∧
+  ops shm_lock_acquire_stripe 1 = some "_8 = &(*stripe); _7 = Option::Some { _0: move _8 }; _0 = retry<'42, '43>(move _4, move _5, move _7) -> bb2 (unwind: bb3);" ∧
   Requires shm_lock_retry 0 9 "core::iter::range::next" 4 "core::iter::range::next" ∧
   Requires shm_lock_retry 0 24 "core::iter::range::next" 9 "core::iter::range::next" ∧
   Requires shm_lock_retry 0 26 "sys::lock::take" 24 "core::iter::range::next" ∧
@@ -251,6 +259,8 @@ def RetryOrder : Prop :=
   ops shm_lock_retry 46 = some "goto bb47;" ∧
   ops shm_lock_retry 47 = some "_62 = skipped() -> bb48 (unwind: bb59);" ∧
   ops shm_lock_retry 0 = some "_5 = &stripe; generation = bpftime_runtime::shm::lock::{RawLock}::retry::{closure} { _0: move _5 }; _8 = copy attempts; _9 = copy _8 == const 0u32; assert assert(move _9 == false) (division_by_zero) -> bb1 (unwind: bb59);" ∧
+  ops shm_lock_retry 1 = some "_7 = read MAX_TRYLOCK_ATTEMPTS ub./ move _8; batch_limit = impl_Ord_for_u32::min(move _7, read DEFAULT_TRYLOCK_ATTEMPTS) -> bb2 (unwind: bb59);" ∧
+  ops shm_lock_retry 2 = some "_12 = copy batch_limit; _11 = Range { start: const 0u32, end: move _12 }; _10 = impl_IntoIterator_for_T::into_iter<Range<u32>[{built_in impl Sized for u32}]>[{built_in impl Sized for Range<u32>[{built_in impl Sized for u32}]}, impl_Iterator_for_Range<u32>[{built_in impl Sized for u32}, impl_Step_for_u32]](move _11) -> bb3 (unwind: bb59);" ∧
   ops shm_lock_retry 5 = some "_17 = @discriminant(_14); switch move _17 -> 0isize: bb47, 1isize: bb6, otherwise: bb58;" ∧
   ops shm_lock_retry 7 = some "_23 = copy attempts; _22 = Range { start: const 0u32, end: move _23 }; _21 = impl_IntoIterator_for_T::into_iter<Range<u32>[{built_in impl Sized for u32}]>[{built_in impl Sized for Range<u32>[{built_in impl Sized for u32}]}, impl_Iterator_for_Range<u32>[{built_in impl Sized for u32}, impl_Step_for_u32]](move _22) -> bb8 (unwind: bb59);" ∧
   ops shm_lock_retry 10 = some "_28 = @discriminant(_25); switch move _28 -> 0isize: bb43, 1isize: bb11, otherwise: bb57;" ∧
@@ -308,8 +318,13 @@ theorem retryOrder : RetryOrder :=
    rfl,
    requires_of_cut [0] [] (by decide +kernel),
    rfl, rfl,
+   rfl, rfl,
+   requires_of_cut [0] [] (by decide +kernel),
    requires_of_cut [0, 1, 3] [1] (by decide +kernel),
-   rfl,
+   rfl, rfl,
+   requires_of_cut [0] [] (by decide +kernel),
+   requires_of_cut [0, 1, 3] [1] (by decide +kernel),
+   rfl, rfl,
    requires_of_cut [0, 1, 2, 3, 4, 59] [1, 2, 3, 4, 5, 6, 7, 8] (by decide +kernel),
    requires_of_cut (List.range 10 ++ [47, 48, 49, 50, 58, 59])
      [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 19, 20, 21, 22, 23] (by decide +kernel),
@@ -324,7 +339,7 @@ theorem retryOrder : RetryOrder :=
    excludes_walk [47, 48, 49, 50, 59] (by decide +kernel),
    rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl,
    rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl,
-   rfl, rfl, rfl, rfl, rfl,
+   rfl, rfl, rfl, rfl, rfl, rfl, rfl,
    requires_of_cut [0] [] (by decide +kernel),
    rfl,
    requires_of_cut [0, 1, 2, 17] [1, 2, 3, 5, 6] (by decide +kernel),
@@ -797,7 +812,7 @@ def AllocationOrder : Prop :=
   ops shm_segment_allocate 1 = some "if move _5 -> bb2 else -> bb119;" ∧
   ops shm_segment_allocate 2 = some "_8 = copy align; _9 = copy size; _7 = move _8 > move _9; if move _7 -> bb3 else -> bb4;" ∧
   ops shm_segment_allocate 4 = some "_11 = copy bytes; _10 = move _11 == const 0usize; if move _10 -> bb5 else -> bb6;" ∧
-  ops shm_segment_allocate 7 = some "_16 = &(*_17).lock; _15 = acquire_with_retries<'135>(move _16, read SYSCALL_TRYLOCK_ATTEMPTS) -> bb8 (unwind: bb123);" ∧
+  ops shm_segment_allocate 7 = some "_16 = &(*_17).lock; _15 = acquire_with_retries<'135>(move _16, read MAX_TRYLOCK_ATTEMPTS) -> bb8 (unwind: bb123);" ∧
   ops shm_segment_allocate 17 = some "value = cast<usize>(move _34); _38 = copy value; _39 = ~(const 1usize); span = move _38 & move _39; _41 = copy span; _40 = move _41 < const 8usize; if move _40 -> bb18 else -> bb19;" ∧
   ops shm_segment_allocate 19 = some "_44 = copy span; _43 = move _44 & const 7usize; _42 = move _43 != const 0usize; if move _42 -> bb20 else -> bb21;" ∧
   ops shm_segment_allocate 21 = some "_46 = copy span; _48 = copy size; _49 = copy end; _50 = sub_with_overflow<usize>[{built_in impl Sized for usize}, impl_Copy_for_usize](copy _48, copy _49) -> bb22 (unwind: bb103);" ∧

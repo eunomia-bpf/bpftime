@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! Segment-relative addresses only. Publish magic after every fixed field is ready.
-use super::lock::{ShmLock, SYSCALL_TRYLOCK_ATTEMPTS};
+use super::lock::{ShmLock, MAX_TRYLOCK_ATTEMPTS};
 pub(crate) use super::lpm_trie::Trie;
 use super::session;
 use crate::map::Data;
@@ -34,13 +34,12 @@ fn create_async_ring(seg: &mut Mapped) -> Option<()> {
     let arena_len = (seg.arena.len() & !7) as u64;
     seg.word(seg.arena.start)?.store(arena_len, Release);
     let (cpus, cfg) = (seg.cpus, seg.config());
-    let qsz = cfg.async_tail_call_queue_size;
     let stack = cfg.async_tail_call_stack_size;
     let raw = cfg.async_tail_call_rules.map(|ch| ch as u8);
     let spec = raw.split(|&byte| byte == 0).next().unwrap_or_default();
     let mut rules = session::rules(spec).peekable();
     return_if!(rules.peek().is_none(), Some(()));
-    let cnt = 1usize << qsz.clamp(16, 512).ilog2();
+    let cnt = 1usize << cfg.async_tail_call_queue_size.clamp(16, 512).ilog2();
     let off = seg.allocate(AsyncRing::size(cnt, stack as usize), 8)?;
     let (hdr, slots) = unsafe { seg.init_queue::<AsyncSlot>(off, cnt)? };
     hdr.init((cpus, cnt as u32, stack), rules);
@@ -119,10 +118,7 @@ impl Mapped {
     pub fn allocate(&self, bytes: usize, align: usize) -> Option<usize> {
         let size = self.arena.end;
         return_if!(!align.is_power_of_two() || align > size || bytes == 0, None);
-        let guard = self
-            .lock
-            .acquire_with_retries(SYSCALL_TRYLOCK_ATTEMPTS)
-            .ok()?;
+        let guard = self.lock.acquire_with_retries(MAX_TRYLOCK_ATTEMPTS).ok()?;
         let (mut start, mut end) = (self.arena.start, self.arena.start);
         while let Some(word) = self.word(end) {
             let value = word.load(Acquire) as usize;
@@ -155,11 +151,8 @@ impl Mapped {
 #[allow(unsafe_code)]
 impl<'a> View<'a, Slab> {
     pub(crate) fn writer(&self, from_syscall: bool) -> Result<super::lock::ShmLockGuard<'_>, i64> {
-        Ok(self
-            .locks()
-            .first()
-            .ok_or(-EINVAL)?
-            .acquire_for_call(from_syscall)?)
+        let lock = self.locks().first().ok_or(-EINVAL)?;
+        Ok(lock.acquire_for_call(from_syscall)?)
     }
     #[inline(always)]
     pub(crate) fn data(&self) -> Data {
@@ -171,7 +164,7 @@ impl<'a> View<'a, Slab> {
     }
     pub(crate) fn bytes(&self) -> ShmSlice<'a> {
         // The published slab extent includes the plan's entire data region.
-        unsafe { ShmSlice::new(self.data(), self.plan.bytes) }
+        ShmSlice(unsafe { self.slice(self.offset, self.plan.bytes) }.unwrap_or_default())
     }
     /// The caller selects T from the backend that initialized this payload.
     #[inline(always)]
@@ -233,7 +226,7 @@ pub fn deallocate(ptr: *mut u8) {
     let Some(hdr) = mapped() else { return };
     let off = ptr.addr().wrapping_sub(hdr.offset(0).addr());
     return_if!(off < hdr.arena.start + 16 || off >= hdr.arena.end);
-    let _guard = some_or_return!(hdr.lock.acquire_with_retries(SYSCALL_TRYLOCK_ATTEMPTS).ok());
+    let _guard = some_or_return!(hdr.lock.acquire_with_retries(MAX_TRYLOCK_ATTEMPTS).ok());
     let owner = some_or_return!(hdr.word(off - 8)).load(Relaxed) as usize;
     let word = some_or_return!(hdr.word(owner));
     word.store(word.load(Acquire) & !1, Release);
