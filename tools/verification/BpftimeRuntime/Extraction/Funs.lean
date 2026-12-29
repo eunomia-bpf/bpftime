@@ -434,7 +434,7 @@ def shm.ring.query
   | _ => ok 0
 
 /-- [bpftime_runtime::shm::segment::{bpftime_runtime::shm::segment::Slab}::valid]:
-    Source: 'runtime/src/shm/segment.rs', lines 93:4-98:5 -/
+    Source: 'runtime/src/shm/segment.rs', lines 98:4-103:5 -/
 def shm.segment.Slab.valid
   (self : shm.segment.Slab) (len : Std.Usize) : RustM (Option Unit) := do
   let i ← lift (self.offset &&& 7)
