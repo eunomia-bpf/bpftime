@@ -314,7 +314,16 @@ mod window {
                 assert_eq!(preserves_errno(12345, || read(1, s, 16)), -EFAULT);
                 src.write([1, 2, 3, 4]);
                 check(&mut dst, 16, &[1, 2]);
-                assert_eq!(read(0, s, 16), -EFAULT);
+                // Cached window hits still reject invalid, read-only, and guard-page destinations.
+                for bad in [0, 0x10000, ZERO_STACK.as_ptr() as usize, s + 4096] {
+                    assert_eq!(read(bad, s, 16), -EFAULT);
+                }
+                check(&mut dst, 16, &[1, 2]);
+            });
+            // Straddling from a kernel-verified writable page into an adjacent guard page faults cleanly.
+            event(|| {
+                assert_eq!(read(s + 256, s, 8), 0);
+                assert_eq!(read(s + 4092, s, 8), -EFAULT);
             });
             for len in [16, 32] {
                 src.write([1, 2, 3, 4]);
