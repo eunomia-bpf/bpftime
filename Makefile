@@ -34,7 +34,7 @@ clean:
 deps:
 	@sh tools/build/frida.sh
 
-.PHONY: cuda cuda-libs benchmark inline-hook
+.PHONY: cuda cuda-libs benchmark inline-hook verify-runtime
 cuda:
 	$(MAKE) release FEATURES=cuda,llvm-aot
 cuda-libs:
@@ -51,3 +51,7 @@ inline-hook:
 		-p bpftime_agent $(transformer)
 	mkdir -p $(OUT)/inline-hook/$(profile_dir)
 	ln -sf $(OUT)/$(profile_dir)/libbpftime-agent* $(OUT)/inline-hook/$(profile_dir)/
+
+verify-runtime:
+	./tools/verification/extract.sh
+	cd tools/verification && lake build
