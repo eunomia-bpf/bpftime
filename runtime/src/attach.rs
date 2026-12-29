@@ -168,6 +168,9 @@ pub(crate) fn walk_stack(out: &mut [u64; 127]) -> i32 {
 // every inherited count without walking slots another thread was replacing.
 #[derive(Default)]
 pub(crate) struct ExecutionCount(pub(crate) AtomicU64);
+fn generation_busy(old: u64, gen: u64, exclusive: bool) -> bool {
+    old >> 32 == gen && (!exclusive || old as u32 != 0)
+}
 impl ExecutionCount {
     pub(crate) fn pin(&self) {
         return_if!(self.acquire(false));
@@ -177,7 +180,7 @@ impl ExecutionCount {
         return_if!(exclusive && CTX.frozen.load(Relaxed), false);
         let gen = u64::from(PROCESS.fork_gen.load(Relaxed));
         let old = self.0.load(Relaxed);
-        return_if!(old >> 32 == gen && (!exclusive || old as u32 != 0), false);
+        return_if!(generation_busy(old, gen, exclusive), false);
         let next = (gen << 32) | 1;
         self.0.compare_exchange(old, next, SeqCst, Relaxed).is_ok()
     }
