@@ -9,8 +9,7 @@
 //! RESERVED holds a complete payload that reset can reclaim before publish.
 
 use super::segment::{self, mapped, table, Mapped};
-use crate::helper::valid_buffer;
-use crate::map::{dispatch, Data, Key};
+use crate::map::{dispatch, Data};
 use crate::sys::{lock::Bss, os::local_pid, EBADF, EBUSY, ECANCELED, EEXIST};
 use crate::sys::{ENAMETOOLONG, ENOMEM, ENOSPC};
 use crate::{logger, with_log_ring, MapAttr, PerfData, Ptr, INVALID, MISSING, RINGBUF};
@@ -76,7 +75,7 @@ impl Mapped {
             1 => self.slab(ent).map_or((), dispatch::release_map),
             3 => {
                 segment::deallocate(ent.data());
-                _ = object(ent).map(|(ptr, _)| segment::deallocate(ptr));
+                _ = object_slice(ent).map(|slice| segment::deallocate(slice.ptr()));
             }
             4 => {
                 if let Some(ev) = ent.perf() {
@@ -247,7 +246,7 @@ impl Handler {
         // Fresh, aligned and private until the slot is published.
         let perf = unsafe { &mut *mem.cast::<PerfData>() };
         (perf.cpu, perf.config, perf.sample_type) = (self.id, self.value as i64, self.aux as i32);
-        (perf.target_pid, perf.pagesize) = ((-1).into(), view.page);
+        (perf.target_pid, perf.pagesize) = ((-1).into(), view.page.load(Relaxed));
         return_if!(unsafe { perf.write_lock.init() }, Ok(()));
         segment::deallocate(mem);
         Err(-ENOMEM as i32)
@@ -334,40 +333,12 @@ pub(crate) fn object_slice(handler: &Handler) -> Option<crate::sys::ShmSlice<'st
     let ptr = mapped()?.payload(handler.value as usize, len)?;
     Some(unsafe { crate::sys::ShmSlice::new(ptr.as_ptr(), len) })
 }
-pub(crate) fn object(ent: &Handler) -> Option<(Data, usize)> {
-    let len = ent.aot_len as usize;
-    Some((mapped()?.payload(ent.value as usize, len)?.as_ptr(), len))
-}
 fn store(view: &Mapped, src: &[u8]) -> Result<usize, i32> {
     let off = view.allocate(src.len(), 8).ok_or(-ENOMEM as i32)?;
     // The fresh reservation is private until the handler publishes its offset.
     let dst = view.arena_slice(off, src.len()).ok_or(-ENOMEM as i32)?;
     dst.store(src);
     Ok(off)
-}
-#[allow(unsafe_code)]
-pub unsafe fn aot(fd: i32, src: Key, len: usize) -> Data {
-    let view = some_or_return!(mapped(), Data::default());
-    let hit = some_or_return!(view.handler(fd, 3), Data::default());
-    return_if!(src.is_null(), object(hit).unwrap_or_default().0);
-    return_if!(!valid_buffer(src as u64, len as u64), Data::default());
-    let bytes = unsafe { from_raw_parts(src, len) };
-    let off = some_or_return!(store(view, bytes).ok(), Data::default());
-    let mut prev = Data::default();
-    // Claim BUSY via replace() so slot updates never alias concurrent LIVE readers.
-    let rc = replace(view.table, fd, |is_live| {
-        let cell = some_or_return!(is_live.then(|| view.slot(fd)).flatten(), INVALID);
-        let mut next = unsafe { &*cell.get() }.snapshot();
-        return_if!(next.kind != 3, INVALID);
-        prev = object(&next).unwrap_or_default().0;
-        (next.value, next.aot_len) = (off as u64, len as u64);
-        unsafe { cell.get().write(next) };
-        0
-    });
-    let fresh = view.offset(off);
-    segment::deallocate(if rc < 0 { fresh } else { prev });
-    return_if!(rc < 0, Data::default());
-    fresh
 }
 pub fn bpftime_unpublish(fd: i32) {
     unpublish(fd, false, None);

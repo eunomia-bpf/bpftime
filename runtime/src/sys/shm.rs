@@ -217,13 +217,10 @@ pub(crate) struct Mapping {
     pub(crate) identity: (u64, u64),
 }
 impl Mapping {
-    /// View the mapped header as `&mut H` (exclusive creator) or `&H` (opener).
+    /// View the mapped header as `&H`; openers may already read `magic`.
     /// # Safety: `H` is zero-valid on creation and fits within `self.len`.
-    pub(crate) unsafe fn header<H>(&mut self, created: bool) -> Result<&mut H, &H> {
-        let mut raw = self.ptr.cast::<H>();
-        // Openers may already read magic. Never borrow the whole header mutably.
-        return_if!(created, Ok(unsafe { raw.as_mut() }));
-        Err(unsafe { raw.as_ref() })
+    pub(crate) unsafe fn header<H>(&self) -> &H {
+        unsafe { self.ptr.cast::<H>().as_ref() }
     }
 }
 impl Drop for Mapping {
