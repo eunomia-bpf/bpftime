@@ -514,6 +514,31 @@ fn raw_tracepoint_names_are_checked() {
             &mut [c"sys_enter".as_ptr() as u64, p as u64],
         ));
         release(fd);
+        let page = linux::getpagesize() as usize;
+        let mem = linux::MappedRegion::writable(page * 2).unwrap();
+        let guard = mem.as_ptr().add(page);
+        assert_eq!(linux::mprotect(guard.cast(), page, 0), 0);
+        for name in [&b"sys_enter\0"[..], &b"s\0"[..]] {
+            let ptr = guard.sub(name.len());
+            core::ptr::copy_nonoverlapping(name.as_ptr(), ptr, name.len());
+            let mut request = [ptr as u64, p as u64];
+            if name == b"sys_enter\0" {
+                release(check(bpf(RAW_TRACE, &mut request)));
+            } else {
+                let rc = crate::sys::raw_syscall(
+                    BPF,
+                    RAW_TRACE.into(),
+                    request.as_ptr() as i64,
+                    16,
+                    0,
+                    0,
+                    0,
+                );
+                assert!(rc < 0);
+                fail(bpf(RAW_TRACE, &mut request), -rc as i32);
+            }
+        }
+        assert_eq!(linux::mprotect(guard.cast(), page, 3), 0);
         release(p);
     });
 }
