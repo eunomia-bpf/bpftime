@@ -20,20 +20,18 @@ pub(super) fn stack_bytes() -> u32 {
     nonzero(v.unwrap_or(0), 32768).clamp(1024, 65528) as u32 & !7
 }
 
-pub(super) fn task_stat(stat: &[u8]) -> Option<(u64, (u32, u32))> {
-    let tail = stat.get(stat.iter().rposition(|&byte| byte == b')')? + 1..)?;
+pub(super) fn task_stat(stat: &[u8]) -> Option<(u64, Meta)> {
+    let open = stat.iter().position(|&byte| byte == b'(')?;
+    let close = stat.iter().rposition(|&byte| byte == b')')?;
+    let (mut name, comm, tail) = ([0; 16], stat.get(open + 1..close)?, stat.get(close + 1..)?);
+    for (dst, &src) in name[..15].iter_mut().zip(comm) {
+        *dst = src as _;
+    }
     let mut cols = core::str::from_utf8(tail).ok()?.split_ascii_whitespace();
     let mut col = |skip| number(cols.nth(skip)?.as_bytes(), 10);
     let (flags, cpu) = (u32::try_from(col(6)?).ok()?, col(4)?.wrapping_add(col(0)?));
     let threads = u32::try_from(col(4)?).ok().filter(|&cnt| cnt != 0)?;
-    Some((cpu, (flags, threads)))
-}
-
-pub(super) fn comm(pid: i32, tid: i32) -> Comm {
-    let mut buf = [0; 16];
-    let name = read(pid, tid, c"comm", &mut buf[..15]);
-    buf[name.strip_suffix(b"\n").unwrap_or(name).len()] = 0;
-    buf.map(|byte| byte as c_char)
+    Some((cpu, (flags, threads, name)))
 }
 
 // glibc tcbhead_t has two self pointers. Verify the tid offset on
@@ -58,6 +56,29 @@ fn region(start: u64, end: u64, perms: [u8; 4], line: &[u8]) -> Option<(u64, usi
 }
 
 impl Tls {
+    pub(super) const EMPTY: Self = Self(Table::EMPTY, Table::EMPTY, Table::EMPTY);
+
+    pub(super) fn reconcile(&mut self, live: impl Fn(i32) -> bool, has_tid: impl Fn(i32) -> bool) {
+        self.0.retain(|row| live(row.0) && has_tid(row.1));
+        self.1.retain(|row| {
+            row.2 = !0;
+            live(row.0)
+        });
+        self.2.truncate(0);
+    }
+
+    pub(super) fn exec_contains(&mut self, pid: i32, ip: u64) -> bool {
+        let row = some_or_return!(self.1.insert(Pid(pid, 0, !0, 0), |row| row.0), false);
+        if row.2 == !0 {
+            let lo = self.2.len();
+            if let Some(file) = proc_file(pid, 0, c"maps") {
+                exec_ranges(|buf| file.read(buf), &mut self.2);
+            }
+            (row.2, row.3) = (lo, self.2.len());
+        }
+        in_exec_ranges(&self.2[row.2..row.3], ip)
+    }
+
     pub(crate) fn resolve(&mut self, pid: i32, tid: i32) -> u64 {
         return_if!(pid <= 0 || tid <= 0, 0);
         let key = |v: &&(i32, i32, u64)| (v.0, v.1) == (pid, tid);
@@ -65,10 +86,10 @@ impl Tls {
             return v.2;
         }
         let now = clock(1);
-        return_if!(self.1.iter().any(|&(p, t)| p == pid && now < t), 0);
+        return_if!(self.1.iter().any(|row| row.0 == pid && now < row.1), 0);
         let delay = if self.scan(pid) == Some(false) { 1 } else { 30 };
         let found = self.0.iter().find(key).map_or(0, |v| v.2);
-        some_or_return!(self.1.insert((pid, 0), |v| v.0), found).1 = now + delay * SECOND;
+        some_or_return!(self.1.insert(Pid(pid, 0, !0, 0), |v| v.0), found).1 = now + delay * SECOND;
         found
     }
 
@@ -192,20 +213,17 @@ fn leaf_lr(pc: u64, saved: u64, mut read: impl FnMut(u64, &mut [u8]) -> bool) ->
     None
 }
 
-// Collect strict r-xp ((prot & 7) == 5) ranges once per wall sample so candidate
-// return addresses are verified in O(log N) without reopening /proc/<pid>/maps.
+// Append strict r-xp ((prot & 7) == 5) ranges for one /proc/<pid>/maps read.
 fn exec_ranges(fill: impl FnMut(&mut [u8]) -> usize, out: &mut Table<(u64, u64)>) {
-    out.truncate(0);
-    maps::headers::<512>(fill, |lo, hi, perms, _| {
+    maps::headers::<8192>(fill, |lo, hi, perms, _| {
         (maps::prot(perms) & 7 == 5).then(|| out.push((lo, hi)));
         false
     });
 }
 
 fn in_exec_ranges(ranges: &[(u64, u64)], ip: u64) -> bool {
-    let i = ranges.partition_point(|&(_, hi)| hi <= ip);
-    return_if!(i >= ranges.len(), false);
-    (ranges[i].0..ranges[i].1).contains(&ip)
+    let idx = ranges.partition_point(|&(_, hi)| hi <= ip);
+    ranges.get(idx).is_some_and(|&(lo, hi)| ip >= lo && ip < hi)
 }
 
 pub(super) fn wall_registers(
@@ -249,12 +267,7 @@ pub(super) fn wall_registers(
     regs
 }
 
-pub(super) fn wall<'a>(
-    t: Task,
-    now: u64,
-    buf: &'a mut [u8],
-    maps: &mut Table<(u64, u64)>,
-) -> Option<Frame<'a>> {
+pub(super) fn wall<'a>(t: Task, now: u64, buf: &'a mut [u8], tls: &mut Tls) -> Option<Frame<'a>> {
     let mut line = [0; 256];
     let text = core::str::from_utf8(read(t.pid, t.tid, c"syscall", &mut line)).ok()?;
     let mut args = text.split_ascii_whitespace().skip(7);
@@ -267,15 +280,8 @@ pub(super) fn wall<'a>(
     let sizes = [buf.len(), buf.len().min(4096 - (sp as usize & 4095))];
     let read_stack = |&n: &usize| n >= 16 && copy(t.pid, sp, &mut buf[..n]);
     let n = sizes.into_iter().find(read_stack).unwrap_or(0);
-    let mut loaded = false;
     let regs = wall_registers(sp, pc, &buf[..n], |addr, out| {
-        return_if!(!copy(t.pid, addr, out), false);
-        return_if!(!X86, true);
-        if !core::mem::replace(&mut loaded, true) {
-            let file = proc_file(t.pid, 0, c"maps");
-            exec_ranges(|chunk| file.as_ref().map_or(0, |f| f.read(chunk)), maps);
-        }
-        in_exec_ranges(maps, addr)
+        (!X86 || tls.exec_contains(t.pid, addr)) && copy(t.pid, addr, out)
     });
     Some((t, regs, now, &buf[..n]))
 }
@@ -283,11 +289,13 @@ pub(super) fn wall<'a>(
 #[test]
 fn comm_and_cpu_ticks() {
     let line = b"4242 (worker (pool) 0:0) R 1 2 3 4 5 6 7 8 9 10 123 456 0 0 0 0 4";
-    assert_eq!(task_stat(line), Some((579, (6, 4))));
+    let (ticks, (flags, threads, name)) = task_stat(line).unwrap();
+    assert_eq!((ticks, flags, threads), (579, 6, 4));
+    assert_eq!(&name.map(|byte| byte as u8)[..16], b"worker (pool) 0\0");
     assert_eq!(task_stat(b"broken_stat_line"), None);
-    let (_, (flags, threads)) =
+    let (_, (flags, threads, self_name)) =
         task_stat(read(sys::pid(), sys::pid(), c"stat", &mut [0; 512])).unwrap();
-    assert!(flags & 0x00200000 == 0 && threads > 0); // PF_KTHREAD
+    assert!(flags & 0x00200000 == 0 && threads > 0 && self_name[0] != 0); // PF_KTHREAD
 }
 
 #[test]
@@ -374,4 +382,23 @@ fn wall_sample_uses_linked_frame_records() {
         sample(mixed.map(u64::to_ne_bytes).as_flattened())[4],
         sp + 72
     );
+}
+
+#[test]
+fn exec_ranges_reused_within_reconcile_epoch() {
+    let me = sys::pid();
+    let code_addr = exec_ranges_reused_within_reconcile_epoch as *const () as u64;
+    let stack_var = 0u64;
+    let stack_addr = (&raw const stack_var) as u64;
+    let mut tls = Tls::EMPTY;
+    for _ in 0..500 {
+        assert!(tls.exec_contains(me, code_addr));
+        assert!(!tls.exec_contains(me, stack_addr));
+    }
+    assert_eq!(tls.1.len(), 1);
+    assert!(!tls.2.is_empty());
+    tls.reconcile(|_| true, |_| true);
+    assert!(tls.2.is_empty() && tls.1[0].2 == !0);
+    assert!(tls.exec_contains(me, code_addr));
+    assert_eq!(tls.1.len(), 1);
 }
