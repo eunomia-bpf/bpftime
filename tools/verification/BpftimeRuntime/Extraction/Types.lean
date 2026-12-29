@@ -88,12 +88,12 @@ structure sys.lock.RawLock where
     Std.U32)
 
 /-- [bpftime_runtime::shm::lock::try_lease_slot::{closure#1}]
-    Source: 'runtime/src/shm/lock.rs', lines 73:20-73:32 -/
+    Source: 'runtime/src/shm/lock.rs', lines 94:20-94:32 -/
 @[reducible]
 def shm.lock.try_lease_slot.closure_1 := Unit
 
 /-- [bpftime_runtime::shm::lock::try_lease_slot::{closure}]
-    Source: 'runtime/src/shm/lock.rs', lines 69:25-69:84 -/
+    Source: 'runtime/src/shm/lock.rs', lines 90:25-90:84 -/
 @[reducible]
 def shm.lock.try_lease_slot.closure := Slice sys.lock.RawLock
 
@@ -107,7 +107,7 @@ def shm.ring.scan.closure := Std.Usize × Std.Usize
 def shm.ring.Ring := Std.Usize
 
 /-- [bpftime_runtime::shm::segment::Slab]
-    Source: 'runtime/src/lib.rs', lines 119:8-119:49; this code is generated from a macro invocation at: 'runtime/src/shm/segment.rs', lines 88:0-90:12
+    Source: 'runtime/src/lib.rs', lines 119:8-119:49; this code is generated from a macro invocation at: 'runtime/src/shm/segment.rs', lines 89:0-91:12
     Visibility: public -/
 structure shm.segment.Slab where
   refs : core.sync.atomic.Atomic Std.U32 (core.sync.atomic.private.Align4

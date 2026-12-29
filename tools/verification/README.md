@@ -30,9 +30,9 @@ any certificates. Lake needs no network dependencies.
   source paths, and reads the sizes of `Slab`, `RawLock` and `Insn` from
   the compiler layouts.
   The audit finds 23/23 emitted functions, including closure bodies, directly
-  in theorem statements. All 45 named definitions, including constants,
+  in theorem statements. All 46 named definitions, including constants,
   match helpers and dictionaries, are reachable from those statements.
-* **Control flow.** `flow.py` lowers all 2,346 local bodies (22,145 blocks)
+* **Control flow.** `flow.py` lowers all 2,350 local bodies (22,161 blocks)
   including closures, cleanup paths and initializers. Each successor set must
   match the targets in the printed terminator. The operation strings
   retain the disassembly apart from storage markers, fake reads,
@@ -48,23 +48,26 @@ any certificates. Lake needs no network dependencies.
   for owner death. `Exports.lean` checks 18 operand equalities, including
   seven for link encoding. The totals are 242 ordering obligations,
   98 exclusions and 534 operand equalities.
-* **Audit.** The build checks 5,864 declarations. It rejects axiom and
+* **Audit.** The build checks 5,872 declarations. It rejects axiom and
   opaque declarations in the imported proof modules and permits only
   `propext`, `Classical.choice` and `Quot.sound` as axiom dependencies.
-  There are 62 named theorems in `Verification/` and five in `Flow.lean`.
+  There are 64 named theorems in `Verification/` and five in `Flow.lean`.
   Generated equation lemmas and structure projections do not count
   toward function coverage.
 
 ## Contracts and limits
 
 **Locks.** A range resets its fuel at construction and consumes one unit per
-successful iteration. Under this iterator contract and equal generation
-reads without a stripe, every retry prefix has at most 648,567 block steps.
-Ordinary acquisitions make at most `max(attempts, 1)` tries (1–255, default
-16). A changing stripe can use 16 batches of 16, up to 256 tries with at
-most 45 spin hints per delay. The bounds count work within the function,
-assuming calls return. Exhaustion reaches the skip increment and returns
-`-EBUSY`. These bounds apply to cross-process SHM `retry` only.
+successful iteration. For `n` attempts per batch, the outer limit is
+`min(65536 / n, 16)`, so the inner iterator has at most 65,536 attempts in
+total. Helper and other non-syscall acquisitions use `n = 16`; syscall-origin
+hash, LRU, LPM, queue and segment control paths use `n = 65,536`, hence one
+outer batch. Stripe delays use `attempt × 3` only for the first 16 attempts
+(at most 45 hints), then one `spin_loop()` per attempt; non-stripe delays are
+at most one hint throughout. The global proof uses 45 as a conservative
+per-delay bound and gives at most 165,806,964 block steps, assuming calls
+return. Exhaustion reaches the skip increment and returns `-EBUSY`. These
+bounds apply to cross-process SHM `retry` only.
 
 During initialization, a failed process-sharing request leaves `ok` false
 on the direct edge from block 7 to 10. Excluding the inconsistent next

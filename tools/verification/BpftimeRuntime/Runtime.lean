@@ -3505,7 +3505,7 @@ def «sys_os_local_pid» : Body := ⟨[
   ⟨"Return", [], "_0 = cast<i32>(move _1); return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/ring.rs:472
+-- runtime/src/shm/ring.rs:473
 def «shm_ring_bind_log_ring» : Body := ⟨[
   ⟨"bpftime_vm::ubpf::set_error_log", [1, 4], "_4 = bpftime_runtime::shm::ring::bind_log_ring::{closure} {  }; _3 = fn_def_to_fn_ptr(const bpftime_runtime::shm::ring::bind_log_ring::{closure}::{as_fn}<'7>); _2 = set_error_log(move _3) -> bb1 (unwind: bb4);"⟩,
   ⟨"core::sync::atomic::store", [2, 4], "_7 = &LOG_BOUND; _6 = &(*_7); _8 = copy bound; _9 = core::sync::atomic::Ordering::SeqCst {  }; _5 = core::sync::atomic::{Atomic<bool>[{built_in impl Sized for bool}, impl_AtomicPrimitive_for_bool]}::store<'12>(move _6, move _8, move _9) -> bb2 (unwind: bb4);"⟩,
@@ -3520,7 +3520,7 @@ def «shm_session_bpftime_agent_pid» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/segment.rs:20
+-- runtime/src/shm/segment.rs:21
 def «shm_segment_close_session» : Body := ⟨[
   ⟨"sys::shm::close", [1, 2], "_3 = &SESSION; _2 = &(*_3); _1 = bpftime_runtime::sys::shm::{LiveSlot<H, S, Q>[TraitClause0, TraitClause1, TraitClause2]}::close<'7, Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}](move _2) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "_0 = (); return;"⟩,
@@ -6544,7 +6544,7 @@ def «logger_MAX» : Body := ⟨[
 def «logger_LOG_LEVELS» : Body := ⟨[
   ⟨"Return", [], "_1 = &bpftime_runtime::logger::LOG_LEVELS::{promoted_const} with_metadata(const 5usize); _2 = &bpftime_runtime::logger::LOG_LEVELS::{promoted_const#1} with_metadata(const 5usize); _3 = &bpftime_runtime::logger::LOG_LEVELS::{promoted_const#2} with_metadata(const 4usize); _4 = &bpftime_runtime::logger::LOG_LEVELS::{promoted_const#3} with_metadata(const 7usize); _5 = &bpftime_runtime::logger::LOG_LEVELS::{promoted_const#4} with_metadata(const 5usize); _6 = &bpftime_runtime::logger::LOG_LEVELS::{promoted_const#5} with_metadata(const 8usize); _0 = [move _1, move _2, move _3, move _4, move _5, move _6]; return;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/ring.rs:425
+-- runtime/src/shm/ring.rs:426
 def «shm_ring_push» : Body := ⟨[
   ⟨"core::sync::atomic::load", [1, 60], "_5 = &(*self).head; _6 = core::sync::atomic::Ordering::Acquire {  }; pos = core::sync::atomic::{Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]}::load<'431>(move _5, move _6) -> bb1 (unwind: bb60);"⟩,
   ⟨"core::num::is_multiple_of", [2, 60], "_8 = copy pos; _9 = cast<u64>(read STRIDE); _7 = core::num::{u64}::is_multiple_of(move _8, move _9) -> bb2 (unwind: bb60);"⟩,
@@ -9604,7 +9604,7 @@ def «shm_hash_create» : Body := ⟨[
   ⟨"UnwindResume", [], "unwind_continue;"⟩,
   ⟨"UnwindTerminate", [], "unwind_terminate(in_cleanup);"⟩], by decide +kernel⟩
 
--- runtime/src/shm/hash.rs:563
+-- runtime/src/shm/hash.rs:567
 def «shm_hash_next_prime» : Body := ⟨[
   ⟨"core::cmp::impls::max", [1, 5], "prime = bpftime_runtime::shm::hash::next_prime::{closure} {  }; _7 = copy n; _6 = impl_Ord_for_usize::max(move _7, const 2usize) -> bb1 (unwind: bb5);"⟩,
   ⟨"core::ops::range::new", [2, 5], "_5 = core::ops::range::{RangeInclusive<Idx>[TraitClause0]}::new<usize>[{built_in impl Sized for usize}](move _6, read core::num::{usize}::MAX) -> bb2 (unwind: bb5);"⟩,
@@ -9613,7 +9613,7 @@ def «shm_hash_next_prime» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/hash.rs:588
+-- runtime/src/shm/hash.rs:592
 def «shm_hash_claim» : Body := ⟨[
   ⟨"Switch", [1, 5], "_4 = copy cur; _3 = move _4 != read WRITING; if move _3 -> bb1 else -> bb5;"⟩,
   ⟨"core::sync::atomic::compare_exchange", [2, 4], "_7 = &(*state); _8 = copy cur; _9 = core::sync::atomic::Ordering::AcqRel {  }; _10 = core::sync::atomic::Ordering::Acquire {  }; _6 = core::sync::atomic::{Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]}::compare_exchange<'8>(move _7, move _8, read WRITING, move _9, move _10) -> bb2 (unwind: bb4);"⟩,
@@ -9623,7 +9623,7 @@ def «shm_hash_claim» : Body := ⟨[
   ⟨"Goto", [6], "_0 = const false; goto bb6;"⟩,
   ⟨"Return", [], "return;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/hash.rs:623
+-- runtime/src/shm/hash.rs:627
 def «shm_hash_lookup_row» : Body := ⟨[
   ⟨"shm::hash::row", [1, 17], "_7 = &(*m); _8 = copy key; _6 = row<'104, '108>(move _7, move _8) -> bb1 (unwind: bb17);"⟩,
   ⟨"Switch", [2, 4, 16], "_9 = @discriminant(_6); switch move _9 -> 0isize: bb2, 1isize: bb4, otherwise: bb16;"⟩,
@@ -9644,7 +9644,7 @@ def «shm_hash_lookup_row» : Body := ⟨[
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/hash.rs:629
+-- runtime/src/shm/hash.rs:633
 def «shm_hash_remove_row» : Body := ⟨[
   ⟨"shm::hash::row", [1, 34], "_8 = &(*m); _9 = copy key; _7 = row<'179, '183>(move _8, move _9) -> bb1 (unwind: bb34);"⟩,
   ⟨"Switch", [2, 4, 33], "_10 = @discriminant(_7); switch move _10 -> 0isize: bb2, 1isize: bb4, otherwise: bb33;"⟩,
@@ -9682,13 +9682,20 @@ def «shm_hash_remove_row» : Body := ⟨[
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/lock.rs:8
+-- runtime/src/shm/lock.rs:9
+def «shm_lock_call_attempts» : Body := ⟨[
+  ⟨"Switch", [1, 2], "_2 = copy from_syscall; if move _2 -> bb1 else -> bb2;"⟩,
+  ⟨"Goto", [3], "_0 = read SYSCALL_TRYLOCK_ATTEMPTS; goto bb3;"⟩,
+  ⟨"Goto", [3], "_0 = read DEFAULT_TRYLOCK_ATTEMPTS; goto bb3;"⟩,
+  ⟨"Return", [], "return;"⟩], by decide +kernel⟩
+
+-- runtime/src/shm/lock.rs:17
 def «shm_lock_skipped» : Body := ⟨[
   ⟨"core::sync::atomic::fetch_add", [1, 2], "_3 = &SHM_TRYLOCK_SKIPS; _2 = &(*_3); _4 = core::sync::atomic::Ordering::Relaxed {  }; _1 = core::sync::atomic::{Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]}::fetch_add<'7>(move _2, const 1u64, move _4) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "_0 = (); return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/lock.rs:11
+-- runtime/src/shm/lock.rs:20
 def «shm_lock_bpftime_shm_lock_try_acquire» : Body := ⟨[
   ⟨"sys::lock::take", [1, 6], "_5 = &(*m); _4 = bpftime_runtime::sys::lock::{RawLock}::take<'20>(move _5) -> bb1 (unwind: bb6);"⟩,
   ⟨"core::option::map", [2, 4], "_3 = core::option::{Option<T>[TraitClause0]}::map<ShmLockGuard<'111>, (), forget<ShmLockGuard<'112>>[{built_in impl Sized for ShmLockGuard<'112>}]>[{built_in impl Sized for ShmLockGuard<'111>}, {built_in impl Sized for ()}, {built_in impl Sized for forget<ShmLockGuard<'127>>[{built_in impl Sized for ShmLockGuard<'127>}]}, {impl FnOnce<(T,)> for forget<T>[TraitClause0]}<ShmLockGuard<'111>>[{built_in impl Sized for ShmLockGuard<'111>}], {built_in impl Destruct for forget<ShmLockGuard<'140>>[{built_in impl Sized for ShmLockGuard<'140>}]}](move _4, const forget<ShmLockGuard<'247>>[{built_in impl Sized for ShmLockGuard<'247>}]) -> bb2 (unwind: bb4);"⟩,
@@ -9698,13 +9705,13 @@ def «shm_lock_bpftime_shm_lock_try_acquire» : Body := ⟨[
   ⟨"UnwindTerminate", [], "unwind_terminate(in_cleanup);"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/lock.rs:14
+-- runtime/src/shm/lock.rs:23
 def «shm_lock_bpftime_shm_lock_trylock_skips» : Body := ⟨[
   ⟨"core::sync::atomic::load", [1, 2], "_2 = &SHM_TRYLOCK_SKIPS; _1 = &(*_2); _3 = core::sync::atomic::Ordering::Relaxed {  }; _0 = core::sync::atomic::{Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]}::load<'7>(move _1, move _3) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/lock.rs:66
+-- runtime/src/shm/lock.rs:87
 def «shm_lock_try_lease_slot» : Body := ⟨[
   ⟨"core::cmp::impls::max", [1, 17], "_7 = copy preferred; _6 = impl_Ord_for_i32::max(move _7, const 0i32) -> bb1 (unwind: bb17);"⟩,
   ⟨"core::slice::len", [2, 17], "_5 = cast<usize>(move _6); _9 = &(*slots) with_metadata(read slots.metadata); _8 = core::slice::{[T]}::len<'18, RawLock>[{built_in impl Sized for RawLock}](move _9) -> bb2 (unwind: bb17);"⟩,
@@ -9884,7 +9891,7 @@ def «shm_perf_perf_output» : Body := ⟨[
   ⟨"shm::perf::ring", [9, 31], "_20 = &(*perf); _19 = bpftime_runtime::shm::perf::{PerfData}::ring<'115>(move _20) -> bb9 (unwind: bb31);"⟩,
   ⟨"shm_perf_admit", [10, 31], "_16 = shm_perf_admit<PerfRing<'124>>[{built_in impl Sized for PerfRing<'124>}](move _17, move _19) -> bb10 (unwind: bb31);"⟩,
   ⟨"Switch", [11, 23, 28], "_21 = @discriminant(_16); switch move _21 -> 0isize: bb11, 1isize: bb23, otherwise: bb28;"⟩,
-  ⟨"shm::lock::acquire_with_retries", [12, 31], "v_22 = move (_16 as variant Result::Ok)._0; ring = move v_22; _32 = &(*perf).write_lock; _31 = acquire_with_retries<'148>(move _32, const 128u8) -> bb12 (unwind: bb31);"⟩,
+  ⟨"shm::lock::acquire_with_retries", [12, 31], "v_22 = move (_16 as variant Result::Ok)._0; ring = move v_22; _32 = &(*perf).write_lock; _31 = acquire_with_retries<'148>(move _32, const 128u32) -> bb12 (unwind: bb31);"⟩,
   ⟨"Switch", [13, 19], "_33 = @discriminant(_31); switch move _33 -> 0isize: bb13, otherwise: bb19;"⟩,
   ⟨"Drop", [14, 17], "_guard = move (_31 as variant Result::Ok)._0; conditional_drop[impl_Destruct_for_Result::drop_glue<'193, ShmLockGuard<'186>, i32>[{built_in impl Sized for ShmLockGuard<'186>}, {built_in impl Sized for i32}]] _31 -> bb14 (unwind: bb17);"⟩,
   ⟨"shm::perf::output", [15, 17], "_34 = &ring; _36 = &(*perf).lost_records; _35 = &(*_36); _37 = &(*payload) with_metadata(read payload.metadata); _0 = bpftime_runtime::shm::perf::{PerfRing<'_0>}::output<'202, '210, '211, '212>(move _34, move _35, move _37) -> bb15 (unwind: bb17);"⟩,
@@ -10035,7 +10042,7 @@ def «shm_ring_bpftime_ready» : Body := ⟨[
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/ring.rs:477
+-- runtime/src/shm/ring.rs:478
 def «shm_ring_with_log_ring» : Body := ⟨[
   ⟨"core::sync::atomic::fetch_add", [1, 13], "_4 = &DRAINS; _3 = &(*_4); _5 = core::sync::atomic::Ordering::SeqCst {  }; _2 = core::sync::atomic::{Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]}::fetch_add<'88>(move _3, const 1u64, move _5) -> bb1 (unwind: bb13);"⟩,
   ⟨"core::sync::atomic::load", [2, 13], "// Unbinding clears the gate and waits for DRAINS == 0 before unmapping. _8 = &LOG_BOUND; _7 = &(*_8); _9 = core::sync::atomic::Ordering::SeqCst {  }; on = core::sync::atomic::{Atomic<bool>[{built_in impl Sized for bool}, impl_AtomicPrimitive_for_bool]}::load<'94>(move _7, move _9) -> bb2 (unwind: bb13);"⟩,
@@ -10054,13 +10061,13 @@ def «shm_ring_with_log_ring» : Body := ⟨[
   ⟨"UnwindResume", [], "unwind_continue;"⟩,
   ⟨"UnwindTerminate", [], "unwind_terminate(in_cleanup);"⟩], by decide +kernel⟩
 
--- runtime/src/shm/ring.rs:486
+-- runtime/src/shm/ring.rs:487
 def «shm_ring_log_emit» : Body := ⟨[
   ⟨"shm::ring::with_log_ring", [1, 2], "_5 = &level; _6 = &(*data) with_metadata(read data.metadata); _4 = bpftime_runtime::shm::ring::log_emit::{closure} { _0: move _5, _1: move _6 }; _3 = with_log_ring<(), bpftime_runtime::shm::ring::log_emit::{closure}<'48, '49, '50>>[{built_in impl Sized for ()}, {built_in impl Sized for bpftime_runtime::shm::ring::log_emit::{closure}<'48, '49, '50>}, impl_Default_for_unit, for<'_0_1> {impl FnOnce<(&'_3 LogRing,)> for bpftime_runtime::shm::ring::log_emit::{closure}<'_0, '_1, '_2>}<'48, '49, '50, '63>](move _4) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "_0 = (); return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/ring.rs:489
+-- runtime/src/shm/ring.rs:490
 def «shm_ring_drain_logs» : Body := ⟨[
   ⟨"core::slice::is_empty", [1, 6], "_3 = &(*out) with_metadata(read out.metadata); _2 = core::slice::{[T]}::is_empty<'12, LogRecord>[{built_in impl Sized for LogRecord}](move _3) -> bb1 (unwind: bb6);"⟩,
   ⟨"Switch", [2, 3], "if move _2 -> bb2 else -> bb3;"⟩,
@@ -10070,27 +10077,27 @@ def «shm_ring_drain_logs» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/segment.rs:15
+-- runtime/src/shm/segment.rs:16
 def «shm_segment_mapped» : Body := ⟨[
   ⟨"sys::shm::get", [1, 2], "_2 = &SESSION; _1 = &(*_2); _0 = bpftime_runtime::sys::shm::{LiveSlot<H, S, Q>[TraitClause0, TraitClause1, TraitClause2]}::get<'19, Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}](move _1) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/segment.rs:23
+-- runtime/src/shm/segment.rs:24
 def «shm_segment_created» : Body := ⟨[
   ⟨"shm::segment::mapped", [1, 3], "_1 = mapped() -> bb1 (unwind: bb3);"⟩,
   ⟨"core::option::is_some_and", [2, 3], "_2 = bpftime_runtime::shm::segment::created::{closure} {  }; _0 = is_some_and<&'39 Region<Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}], bpftime_runtime::shm::segment::created::{closure}<'39>>[{built_in impl Sized for &'39 Region<Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}]}, {built_in impl Sized for bpftime_runtime::shm::segment::created::{closure}<'39>}, {impl FnOnce<(&'_0 Region<Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}],)> for bpftime_runtime::shm::segment::created::{closure}<'_0>}<'39>, {built_in impl Destruct for bpftime_runtime::shm::segment::created::{closure}<'39>}](move _1, move _2) -> bb2 (unwind: bb3);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/segment.rs:26
+-- runtime/src/shm/segment.rs:27
 def «shm_segment_table» : Body := ⟨[
   ⟨"shm::segment::mapped", [1, 3], "_2 = mapped() -> bb1 (unwind: bb3);"⟩,
   ⟨"core::option::map_or", [2, 3], "_7 = read bpftime_runtime::shm::segment::table::{promoted_const}; _5 = &(*_7); _4 = &(*_5); _3 = unsize_cast<&'25 [Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]], 0usize>(move _4); _6 = bpftime_runtime::shm::segment::table::{closure} {  }; _1 = map_or<&'75 Region<Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}], &'76 [Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]], bpftime_runtime::shm::segment::table::{closure}<'75, '78>>[{built_in impl Sized for &'75 Region<Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}]}, {built_in impl Sized for &'76 [Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]]}, {built_in impl Sized for bpftime_runtime::shm::segment::table::{closure}<'75, '78>}, {impl FnOnce<(&'_0 Region<Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}],)> for bpftime_runtime::shm::segment::table::{closure}<'_0, '_1>}<'75, '78>, {built_in impl Destruct for bpftime_runtime::shm::segment::table::{closure}<'75, '78>}, {built_in impl Destruct for &'76 [Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]]}](move _2, move _3, move _6) -> bb2 (unwind: bb3);"⟩,
   ⟨"Return", [], "_0 = &(*_1) with_metadata(read _1.metadata); return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/segment.rs:30
+-- runtime/src/shm/segment.rs:31
 def «shm_segment_create_async_ring» : Body := ⟨[
   ⟨"sys::shm::deref", [1, 64], "_6 = &(*seg); _5 = impl_Deref_for_Region::deref<'9061, Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}](move _6) -> bb1 (unwind: bb64);"⟩,
   ⟨"sys::lock::init", [2, 64], "_4 = &(*_5).lock; _3 = bpftime_runtime::sys::lock::{RawLock}::init<'9065>(move _4) -> bb2 (unwind: bb64);"⟩,
@@ -10158,7 +10165,7 @@ def «shm_segment_create_async_ring» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/segment.rs:50
+-- runtime/src/shm/segment.rs:51
 def «shm_segment_valid_queue» : Body := ⟨[
   ⟨"sys::shm::deref", [1, 18], "_4 = &(*view); _3 = impl_Deref_for_View::deref<'20, '24, AsyncRing>[{built_in impl Sized for AsyncRing}](move _4) -> bb1 (unwind: bb18);"⟩,
   ⟨"sys::shm::deref", [2, 18], "cap = copy (*_3).capacity; _7 = copy cap; _6 = cast<usize>(move _7); _11 = &(*view); _10 = impl_Deref_for_View::deref<'26, '30, AsyncRing>[{built_in impl Sized for AsyncRing}](move _11) -> bb2 (unwind: bb18);"⟩,
@@ -10180,7 +10187,7 @@ def «shm_segment_valid_queue» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/segment.rs:56
+-- runtime/src/shm/segment.rs:57
 def «shm_segment_open_mapped» : Body := ⟨[
   ⟨"shm::session::path", [1, 43], "buf = [const 0u8; 265usize]; _9 = &mut buf; _8 = &two-phase-mut (*_9); _10 = &(*name) with_metadata(read name.metadata); _7 = path<'61, '62>(move _8, move _10) -> bb1 (unwind: bb43);"⟩,
   ⟨"core::result::branch", [2, 43], "_6 = impl_Try_for_Result::branch<&'71 CStr, i32>[{built_in impl Sized for &'71 CStr}, {built_in impl Sized for i32}](move _7) -> bb2 (unwind: bb43);"⟩,
@@ -10227,7 +10234,7 @@ def «shm_segment_open_mapped» : Body := ⟨[
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/segment.rs:206
+-- runtime/src/shm/segment.rs:214
 def «shm_segment_layout» : Body := ⟨[
   ⟨"core::mem::size_of", [1, 13], "_2 = size_of<Header>[{built_in impl Sized for Header}]() -> bb1 (unwind: bb13);"⟩,
   ⟨"core::mem::size_of", [2, 13], "_4 = copy count; _6 = size_of<Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]>[{built_in impl Sized for Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]}]() -> bb2 (unwind: bb13);"⟩,
@@ -10244,7 +10251,7 @@ def «shm_segment_layout» : Body := ⟨[
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/segment.rs:224
+-- runtime/src/shm/segment.rs:232
 def «shm_segment_deallocate» : Body := ⟨[
   ⟨"shm::segment::mapped", [1, 50], "_3 = mapped() -> bb1 (unwind: bb50);"⟩,
   ⟨"Switch", [2, 48], "_4 = @discriminant(_3); switch move _4 -> 1isize: bb2, otherwise: bb48;"⟩,
@@ -10260,7 +10267,7 @@ def «shm_segment_deallocate» : Body := ⟨[
   ⟨"Goto", [12], "goto bb12;"⟩,
   ⟨"Goto", [32], "_0 = (); goto bb32;"⟩,
   ⟨"sys::shm::deref", [14, 50], "_24 = &(*hdr); _23 = impl_Deref_for_Region::deref<'84, Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}](move _24) -> bb14 (unwind: bb50);"⟩,
-  ⟨"shm::lock::acquire_with_retries", [15, 50], "_22 = &(*_23).lock; _21 = acquire_with_retries<'88>(move _22, const 255u8) -> bb15 (unwind: bb50);"⟩,
+  ⟨"shm::lock::acquire_with_retries", [15, 50], "_22 = &(*_23).lock; _21 = acquire_with_retries<'88>(move _22, read SYSCALL_TRYLOCK_ATTEMPTS) -> bb15 (unwind: bb50);"⟩,
   ⟨"core::result::ok", [16, 45], "_20 = core::result::{Result<T, E>[TraitClause0, TraitClause1]}::ok<ShmLockGuard<'100>, i32>[{built_in impl Sized for ShmLockGuard<'100>}, {built_in impl Sized for i32}, impl_Destruct_for_ShmLockGuard<'100>, {built_in impl Destruct for i32}](move _21) -> bb16 (unwind: bb45);"⟩,
   ⟨"Switch", [17, 19, 44], "_25 = @discriminant(_20); switch move _25 -> 0isize: bb17, 1isize: bb19, otherwise: bb44;"⟩,
   ⟨"Drop", [18, 50], "_0 = (); conditional_drop[impl_Destruct_for_Option::drop_glue<'156, ShmLockGuard<'149>>[{built_in impl Sized for ShmLockGuard<'149>}]] _20 -> bb18 (unwind: bb50);"⟩,
@@ -13012,7 +13019,7 @@ def «attach_after_fork_call_once_3» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/ring.rs:473
+-- runtime/src/shm/ring.rs:474
 def «shm_ring_bind_log_ring_Closure_ClosureAsFn» : Body := ⟨[
   ⟨"shm::ring::bind_log_ring::call_once", [1, 2], "args = (move arg1,); state = bpftime_runtime::shm::ring::bind_log_ring::{closure} {  }; _0 = {impl FnOnce<(&'_0 [u8],)> for bpftime_runtime::shm::ring::bind_log_ring::{closure}}::call_once<'_0>(move state, move args) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
@@ -13543,7 +13550,7 @@ def «ffi_bpftime_get_array_map_raw_data_call_once» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/segment.rs:103
+-- runtime/src/shm/segment.rs:104
 def «shm_segment_entry» : Body := ⟨[
   ⟨"shm::handler_manager::handler", [1, 3], "_4 = &(*self); _5 = copy fd; _3 = bpftime_runtime::shm::handler_manager::{Region<Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}]}::handler<'108>(move _4, move _5, const 1i32) -> bb1 (unwind: bb3);"⟩,
   ⟨"core::option::and_then", [2, 3], "_7 = &(*self); _6 = bpftime_runtime::shm::segment::{Region<Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}]}::entry::{closure} { _0: move _7 }; _0 = core::option::{Option<T>[TraitClause0]}::and_then<&'249 Handler, (&'250 Handler, View<'251, Slab>[{built_in impl Sized for Slab}]), bpftime_runtime::shm::segment::{Region<Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}]}::entry::{closure}<'255, '249, '257, '258, '259>>[{built_in impl Sized for &'249 Handler}, {built_in impl Sized for (&'250 Handler, View<'251, Slab>[{built_in impl Sized for Slab}])}, {built_in impl Sized for bpftime_runtime::shm::segment::{Region<Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}]}::entry::{closure}<'255, '249, '257, '258, '259>}, {impl FnOnce<(&'_1 Handler,)> for bpftime_runtime::shm::segment::{Region<Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}]}::entry::{closure}<'_0, '_1, '_2, '_3, '_4>}<'255, '249, '257, '258, '259>, {built_in impl Destruct for bpftime_runtime::shm::segment::{Region<Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}]}::entry::{closure}<'255, '249, '257, '258, '259>}](move _3, move _6) -> bb2 (unwind: bb3);"⟩,
@@ -13973,7 +13980,7 @@ def «shm_ring_end» : Body := ⟨[
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/ring.rs:421
+-- runtime/src/shm/ring.rs:422
 def «shm_ring_slot» : Body := ⟨[
   ⟨"core::slice::as_chunks", [1, 6], "_6 = &(*self).data; _5 = unsize_cast<&'26 [Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]], 8192usize>(move _6); _4 = as_chunks<'30, Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64], 128usize>[{built_in impl Sized for Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]}](move _5) -> bb1 (unwind: bb6);"⟩,
   ⟨"Assert", [2, 6], "slots = copy _4._0; _11 = copy pos; _10 = cast<usize>(move _11); _12 = read STRIDE == const 0usize; assert assert(move _12 == false) (division_by_zero) -> bb2 (unwind: bb6);"⟩,
@@ -14527,7 +14534,7 @@ def «shm_lpm_trie_create» : Body := ⟨[
   ⟨"UnwindResume", [], "unwind_continue;"⟩,
   ⟨"UnwindTerminate", [], "unwind_terminate(in_cleanup);"⟩], by decide +kernel⟩
 
--- runtime/src/shm/segment.rs:211
+-- runtime/src/shm/segment.rs:219
 def «shm_segment_config» : Body := ⟨[
   ⟨"core::cell::get", [1, 2], "// Only the creator writes config, before release-publishing magic. _4 = &(*self).config; _3 = core::cell::{UnsafeCell<T>[TraitClause0]}::get<'10, RuntimeConfig>[{built_in impl MetaSized for RuntimeConfig}](move _4) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "_2 = &(*_3); _0 = &(*_2); return;"⟩,
@@ -14664,9 +14671,9 @@ def «map_dispatch_apply_safe» : Body := ⟨[
   ⟨"map::dispatch::apply_safe::call", [22, 158], "_19 = &(*self); _21 = &id; _23 = copy key_in; _22 = (move _23,); _20 = {impl Fn<(Option<Input<'_5>>[{built_in impl Sized for Input<'_5>}],)> for bpftime_runtime::map::dispatch::{View<'a, Slab>[{built_in impl Sized for Slab}]}::apply_safe::{closure}<'a, '_1, '_2, '_3, '_4>}::call<'710, '711, '712, '713, '714, '715, '758>(move _21, move _22) -> bb22 (unwind: bb158);"⟩,
   ⟨"map::array::next_key", [23, 158], "_24 = copy out; _0 = bpftime_runtime::map::array::next_key<'809, '810, '811>(move _19, move _20, move _24) -> bb23 (unwind: bb158);"⟩,
   ⟨"Goto", [156], "goto bb156;"⟩,
-  ⟨"map::dispatch::apply_safe::call", [25, 158], "// Private vCPU slots never cross the syscall boundary. _181 = &id; _183 = copy key_in; _182 = (move _183,); _180 = {impl Fn<(Option<Input<'_5>>[{built_in impl Sized for Input<'_5>}],)> for bpftime_runtime::map::dispatch::{View<'a, Slab>[{built_in impl Sized for Slab}]}::apply_safe::{closure}<'a, '_1, '_2, '_3, '_4>}::call<'838, '839, '840, '841, '842, '843, '886>(move _181, move _182) -> bb25 (unwind: bb158);"⟩,
-  ⟨"Assert", [26, 158], "_185 = read bpftime_runtime::sys::abi::EINVAL == const -9223372036854775808i64; assert assert(move _185 == false) (overflow_neg) -> bb26 (unwind: bb158);"⟩,
-  ⟨"core::option::map_or", [27, 158], "_184 = wrap.-(read bpftime_runtime::sys::abi::EINVAL); _187 = &(*self); _188 = &out; _186 = bpftime_runtime::map::dispatch::{View<'a, Slab>[{built_in impl Sized for Slab}]}::apply_safe::{closure#3} { _0: move _187, _1: move _188 }; _0 = map_or<u32, i64, bpftime_runtime::map::dispatch::{View<'a, Slab>[{built_in impl Sized for Slab}]}::apply_safe::{closure#3}<'1084, '1085, '1086, '1087, '1088, '1089, '1090, '1091, '1092>>[{built_in impl Sized for u32}, {built_in impl Sized for i64}, {built_in impl Sized for bpftime_runtime::map::dispatch::{View<'a, Slab>[{built_in impl Sized for Slab}]}::apply_safe::{closure#3}<'1084, '1085, '1086, '1087, '1088, '1089, '1090, '1091, '1092>}, {impl FnOnce<(u32,)> for bpftime_runtime::map::dispatch::{View<'a, Slab>[{built_in impl Sized for Slab}]}::apply_safe::{closure#3}<'a, '_1, '_2, '_3, '_4, '_5, '_6, '_7, '_8>}<'1084, '1085, '1086, '1087, '1088, '1089, '1090, '1091, '1092>, {built_in impl Destruct for bpftime_runtime::map::dispatch::{View<'a, Slab>[{built_in impl Sized for Slab}]}::apply_safe::{closure#3}<'1084, '1085, '1086, '1087, '1088, '1089, '1090, '1091, '1092>}, {built_in impl Destruct for i64}](move _180, move _184, move _186) -> bb27 (unwind: bb158);"⟩,
+  ⟨"map::dispatch::apply_safe::call", [25, 158], "// Private vCPU slots never cross the syscall boundary. _183 = &id; _185 = copy key_in; _184 = (move _185,); _182 = {impl Fn<(Option<Input<'_5>>[{built_in impl Sized for Input<'_5>}],)> for bpftime_runtime::map::dispatch::{View<'a, Slab>[{built_in impl Sized for Slab}]}::apply_safe::{closure}<'a, '_1, '_2, '_3, '_4>}::call<'838, '839, '840, '841, '842, '843, '886>(move _183, move _184) -> bb25 (unwind: bb158);"⟩,
+  ⟨"Assert", [26, 158], "_187 = read bpftime_runtime::sys::abi::EINVAL == const -9223372036854775808i64; assert assert(move _187 == false) (overflow_neg) -> bb26 (unwind: bb158);"⟩,
+  ⟨"core::option::map_or", [27, 158], "_186 = wrap.-(read bpftime_runtime::sys::abi::EINVAL); _189 = &(*self); _190 = &out; _188 = bpftime_runtime::map::dispatch::{View<'a, Slab>[{built_in impl Sized for Slab}]}::apply_safe::{closure#3} { _0: move _189, _1: move _190 }; _0 = map_or<u32, i64, bpftime_runtime::map::dispatch::{View<'a, Slab>[{built_in impl Sized for Slab}]}::apply_safe::{closure#3}<'1084, '1085, '1086, '1087, '1088, '1089, '1090, '1091, '1092>>[{built_in impl Sized for u32}, {built_in impl Sized for i64}, {built_in impl Sized for bpftime_runtime::map::dispatch::{View<'a, Slab>[{built_in impl Sized for Slab}]}::apply_safe::{closure#3}<'1084, '1085, '1086, '1087, '1088, '1089, '1090, '1091, '1092>}, {impl FnOnce<(u32,)> for bpftime_runtime::map::dispatch::{View<'a, Slab>[{built_in impl Sized for Slab}]}::apply_safe::{closure#3}<'a, '_1, '_2, '_3, '_4, '_5, '_6, '_7, '_8>}<'1084, '1085, '1086, '1087, '1088, '1089, '1090, '1091, '1092>, {built_in impl Destruct for bpftime_runtime::map::dispatch::{View<'a, Slab>[{built_in impl Sized for Slab}]}::apply_safe::{closure#3}<'1084, '1085, '1086, '1087, '1088, '1089, '1090, '1091, '1092>}, {built_in impl Destruct for i64}](move _182, move _186, move _188) -> bb27 (unwind: bb158);"⟩,
   ⟨"Goto", [156], "goto bb156;"⟩,
   ⟨"map::dispatch::hash_map", [29, 158], "_52 = &(*self); _51 = hash_map<'577, '581>(move _52) -> bb29 (unwind: bb158);"⟩,
   ⟨"Switch", [30, 32, 91], "_53 = @discriminant(_51); switch move _53 -> 0isize: bb30, 1isize: bb32, otherwise: bb91;"⟩,
@@ -14748,24 +14755,24 @@ def «map_dispatch_apply_safe» : Body := ⟨[
   ⟨"Goto", [106], "_0 = cast<i64>(move _142); goto bb106;"⟩,
   ⟨"Goto", [136], "goto bb136;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
-  ⟨"shm::segment::writer", [109, 158], "_150 = &(*self); _149 = writer<'946, '950>(move _150) -> bb109 (unwind: bb158);"⟩,
-  ⟨"Switch", [110, 133, 137], "_151 = @discriminant(_149); switch move _151 -> 0isize: bb110, 1isize: bb133, otherwise: bb137;"⟩,
-  ⟨"Drop", [111, 131], "v_152 = move (_149 as variant Result::Ok)._0; _guard = move v_152; conditional_drop[impl_Destruct_for_ShmLockGuard::drop_glue<'1487, '1488>] v_152 -> bb111 (unwind: bb131);"⟩,
+  ⟨"shm::segment::writer", [109, 158], "_150 = &(*self); _151 = copy sys; _149 = writer<'946, '950>(move _150, move _151) -> bb109 (unwind: bb158);"⟩,
+  ⟨"Switch", [110, 133, 137], "_152 = @discriminant(_149); switch move _152 -> 0isize: bb110, 1isize: bb133, otherwise: bb137;"⟩,
+  ⟨"Drop", [111, 131], "v_153 = move (_149 as variant Result::Ok)._0; _guard = move v_153; conditional_drop[impl_Destruct_for_ShmLockGuard::drop_glue<'1487, '1488>] v_153 -> bb111 (unwind: bb131);"⟩,
   ⟨"Drop", [112, 129], "conditional_drop[impl_Destruct_for_Result::drop_glue<'1538, ShmLockGuard<'1531>, i64>[{built_in impl Sized for ShmLockGuard<'1531>}, {built_in impl Sized for i64}]] _149 -> bb112 (unwind: bb129);"⟩,
-  ⟨"Switch", [113, 115, 128], "_156 = @discriminant(key_in); switch move _156 -> 0isize: bb113, 1isize: bb115, otherwise: bb128;"⟩,
-  ⟨"Assert", [114, 129], "_158 = read bpftime_runtime::sys::abi::EINVAL == const -9223372036854775808i64; assert assert(move _158 == false) (overflow_neg) -> bb114 (unwind: bb129);"⟩,
+  ⟨"Switch", [113, 115, 128], "_157 = @discriminant(key_in); switch move _157 -> 0isize: bb113, 1isize: bb115, otherwise: bb128;"⟩,
+  ⟨"Assert", [114, 129], "_159 = read bpftime_runtime::sys::abi::EINVAL == const -9223372036854775808i64; assert assert(move _159 == false) (overflow_neg) -> bb114 (unwind: bb129);"⟩,
   ⟨"Goto", [120], "_0 = wrap.-(read bpftime_runtime::sys::abi::EINVAL); goto bb120;"⟩,
-  ⟨"Switch", [116, 122], "v_157 = copy (key_in as variant Option::Some)._0; key_155 = copy v_157; _160 = copy op; _159 = move _160 == const 1u32; if move _159 -> bb116 else -> bb122;"⟩,
-  ⟨"core::option::is_none", [117, 129], "_162 = &val_in; _161 = is_none<'1720, Input<'1706>>[{built_in impl Sized for Input<'1706>}](move _162) -> bb117 (unwind: bb129);"⟩,
-  ⟨"Switch", [118, 121], "if move _161 -> bb118 else -> bb121;"⟩,
-  ⟨"Assert", [119, 129], "_163 = read bpftime_runtime::sys::abi::EINVAL == const -9223372036854775808i64; assert assert(move _163 == false) (overflow_neg) -> bb119 (unwind: bb129);"⟩,
+  ⟨"Switch", [116, 122], "v_158 = copy (key_in as variant Option::Some)._0; key_156 = copy v_158; _161 = copy op; _160 = move _161 == const 1u32; if move _160 -> bb116 else -> bb122;"⟩,
+  ⟨"core::option::is_none", [117, 129], "_163 = &val_in; _162 = is_none<'1720, Input<'1706>>[{built_in impl Sized for Input<'1706>}](move _163) -> bb117 (unwind: bb129);"⟩,
+  ⟨"Switch", [118, 121], "if move _162 -> bb118 else -> bb121;"⟩,
+  ⟨"Assert", [119, 129], "_164 = read bpftime_runtime::sys::abi::EINVAL == const -9223372036854775808i64; assert assert(move _164 == false) (overflow_neg) -> bb119 (unwind: bb129);"⟩,
   ⟨"Goto", [120], "_0 = wrap.-(read bpftime_runtime::sys::abi::EINVAL); goto bb120;"⟩,
   ⟨"Drop", [135, 158], "conditional_drop[impl_Destruct_for_ShmLockGuard::drop_glue<'1695, '1696>] _guard -> bb135 (unwind: bb158);"⟩,
   ⟨"Goto", [123], "goto bb123;"⟩,
   ⟨"Goto", [123], "goto bb123;"⟩,
-  ⟨"core::option::filter", [124, 129], "_164 = &trie; _165 = copy key_155; _168 = copy val_in; _170 = &op; _169 = bpftime_runtime::map::dispatch::{View<'a, Slab>[{built_in impl Sized for Slab}]}::apply_safe::{closure#1} { _0: move _170 }; _167 = core::option::{Option<T>[TraitClause0]}::filter<Input<'1859>, bpftime_runtime::map::dispatch::{View<'a, Slab>[{built_in impl Sized for Slab}]}::apply_safe::{closure#1}<'1860, '1861, '1862, '1863, '1864, '1859, '1866>>[{built_in impl Sized for Input<'1859>}, {built_in impl Sized for bpftime_runtime::map::dispatch::{View<'a, Slab>[{built_in impl Sized for Slab}]}::apply_safe::{closure#1}<'1860, '1861, '1862, '1863, '1864, '1859, '1866>}, for<'_0_1> {impl FnOnce<(&'_7 Input<'_5>,)> for bpftime_runtime::map::dispatch::{View<'a, Slab>[{built_in impl Sized for Slab}]}::apply_safe::{closure#1}<'a, '_1, '_2, '_3, '_4, '_5, '_6>}<'1860, '1861, '1862, '1863, '1864, '1859, '1866, '1898>, {built_in impl Destruct for bpftime_runtime::map::dispatch::{View<'a, Slab>[{built_in impl Sized for Slab}]}::apply_safe::{closure#1}<'1860, '1861, '1862, '1863, '1864, '1859, '1866>}, {built_in impl Destruct for Input<'1859>}](move _168, move _169) -> bb124 (unwind: bb129);"⟩,
-  ⟨"core::option::map", [125, 129], "_172 = &fl; _171 = bpftime_runtime::map::dispatch::{View<'a, Slab>[{built_in impl Sized for Slab}]}::apply_safe::{closure#2} { _0: move _172 }; _166 = core::option::{Option<T>[TraitClause0]}::map<Input<'2191>, (Input<'2192>, u64), bpftime_runtime::map::dispatch::{View<'a, Slab>[{built_in impl Sized for Slab}]}::apply_safe::{closure#2}<'2196, '2197, '2198, '2199, '2200, '2191, '2202, '2203>>[{built_in impl Sized for Input<'2191>}, {built_in impl Sized for (Input<'2192>, u64)}, {built_in impl Sized for bpftime_runtime::map::dispatch::{View<'a, Slab>[{built_in impl Sized for Slab}]}::apply_safe::{closure#2}<'2196, '2197, '2198, '2199, '2200, '2191, '2202, '2203>}, {impl FnOnce<(Input<'_5>,)> for bpftime_runtime::map::dispatch::{View<'a, Slab>[{built_in impl Sized for Slab}]}::apply_safe::{closure#2}<'a, '_1, '_2, '_3, '_4, '_5, '_6, '_7>}<'2196, '2197, '2198, '2199, '2200, '2191, '2202, '2203>, {built_in impl Destruct for bpftime_runtime::map::dispatch::{View<'a, Slab>[{built_in impl Sized for Slab}]}::apply_safe::{closure#2}<'2196, '2197, '2198, '2199, '2200, '2191, '2202, '2203>}](move _167, move _171) -> bb125 (unwind: bb129);"⟩,
-  ⟨"shm::lpm_trie::modify", [126, 129], "_0 = modify<'2438, '2446, '2447, '2448>(move _164, move _165, move _166) -> bb126 (unwind: bb129);"⟩,
+  ⟨"core::option::filter", [124, 129], "_165 = &trie; _166 = copy key_156; _169 = copy val_in; _171 = &op; _170 = bpftime_runtime::map::dispatch::{View<'a, Slab>[{built_in impl Sized for Slab}]}::apply_safe::{closure#1} { _0: move _171 }; _168 = core::option::{Option<T>[TraitClause0]}::filter<Input<'1859>, bpftime_runtime::map::dispatch::{View<'a, Slab>[{built_in impl Sized for Slab}]}::apply_safe::{closure#1}<'1860, '1861, '1862, '1863, '1864, '1859, '1866>>[{built_in impl Sized for Input<'1859>}, {built_in impl Sized for bpftime_runtime::map::dispatch::{View<'a, Slab>[{built_in impl Sized for Slab}]}::apply_safe::{closure#1}<'1860, '1861, '1862, '1863, '1864, '1859, '1866>}, for<'_0_1> {impl FnOnce<(&'_7 Input<'_5>,)> for bpftime_runtime::map::dispatch::{View<'a, Slab>[{built_in impl Sized for Slab}]}::apply_safe::{closure#1}<'a, '_1, '_2, '_3, '_4, '_5, '_6>}<'1860, '1861, '1862, '1863, '1864, '1859, '1866, '1898>, {built_in impl Destruct for bpftime_runtime::map::dispatch::{View<'a, Slab>[{built_in impl Sized for Slab}]}::apply_safe::{closure#1}<'1860, '1861, '1862, '1863, '1864, '1859, '1866>}, {built_in impl Destruct for Input<'1859>}](move _169, move _170) -> bb124 (unwind: bb129);"⟩,
+  ⟨"core::option::map", [125, 129], "_173 = &fl; _172 = bpftime_runtime::map::dispatch::{View<'a, Slab>[{built_in impl Sized for Slab}]}::apply_safe::{closure#2} { _0: move _173 }; _167 = core::option::{Option<T>[TraitClause0]}::map<Input<'2191>, (Input<'2192>, u64), bpftime_runtime::map::dispatch::{View<'a, Slab>[{built_in impl Sized for Slab}]}::apply_safe::{closure#2}<'2196, '2197, '2198, '2199, '2200, '2191, '2202, '2203>>[{built_in impl Sized for Input<'2191>}, {built_in impl Sized for (Input<'2192>, u64)}, {built_in impl Sized for bpftime_runtime::map::dispatch::{View<'a, Slab>[{built_in impl Sized for Slab}]}::apply_safe::{closure#2}<'2196, '2197, '2198, '2199, '2200, '2191, '2202, '2203>}, {impl FnOnce<(Input<'_5>,)> for bpftime_runtime::map::dispatch::{View<'a, Slab>[{built_in impl Sized for Slab}]}::apply_safe::{closure#2}<'a, '_1, '_2, '_3, '_4, '_5, '_6, '_7>}<'2196, '2197, '2198, '2199, '2200, '2191, '2202, '2203>, {built_in impl Destruct for bpftime_runtime::map::dispatch::{View<'a, Slab>[{built_in impl Sized for Slab}]}::apply_safe::{closure#2}<'2196, '2197, '2198, '2199, '2200, '2191, '2202, '2203>}](move _168, move _172) -> bb125 (unwind: bb129);"⟩,
+  ⟨"shm::lpm_trie::modify", [126, 129], "_0 = modify<'2438, '2446, '2447, '2448>(move _165, move _166, move _167) -> bb126 (unwind: bb129);"⟩,
   ⟨"Drop", [127, 158], "conditional_drop[impl_Destruct_for_ShmLockGuard::drop_glue<'2451, '2452>] _guard -> bb127 (unwind: bb158);"⟩,
   ⟨"Goto", [156], "goto bb156;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
@@ -14773,28 +14780,28 @@ def «map_dispatch_apply_safe» : Body := ⟨[
   ⟨"UnwindTerminate", [], "unwind_terminate(in_cleanup);"⟩,
   ⟨"Drop", [158, 132], "conditional_drop[impl_Destruct_for_Result::drop_glue<'1558, ShmLockGuard<'1551>, i64>[{built_in impl Sized for ShmLockGuard<'1551>}, {built_in impl Sized for i64}]] _149 -> bb158 (unwind: bb132);"⟩,
   ⟨"UnwindTerminate", [], "unwind_terminate(in_cleanup);"⟩,
-  ⟨"Drop", [134, 158], "code_153 = copy (_149 as variant Result::Err)._0; _154 = copy code_153; _0 = copy _154; conditional_drop[impl_Destruct_for_Result::drop_glue<'1393, ShmLockGuard<'1386>, i64>[{built_in impl Sized for ShmLockGuard<'1386>}, {built_in impl Sized for i64}]] _149 -> bb134 (unwind: bb158);"⟩,
+  ⟨"Drop", [134, 158], "code_154 = copy (_149 as variant Result::Err)._0; _155 = copy code_154; _0 = copy _155; conditional_drop[impl_Destruct_for_Result::drop_glue<'1393, ShmLockGuard<'1386>, i64>[{built_in impl Sized for ShmLockGuard<'1386>}, {built_in impl Sized for i64}]] _149 -> bb134 (unwind: bb158);"⟩,
   ⟨"Goto", [135], "goto bb135;"⟩,
   ⟨"Goto", [136], "goto bb136;"⟩,
   ⟨"Goto", [146], "goto bb146;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
-  ⟨"shm::ring::queue", [140, 158], "_175 = &(*self); _176 = copy val_in; _177 = copy out; _178 = copy op; _179 = copy fl; _174 = queue<'640, '648, '649, '650>(move _175, move _176, move _177, move _178, move _179) -> bb140 (unwind: bb158);"⟩,
-  ⟨"core::result::err", [141, 158], "_173 = err<*mut u8, i64>[{built_in impl Sized for *mut u8}, {built_in impl Sized for i64}, {built_in impl Destruct for *mut u8}, {built_in impl Destruct for i64}](move _174) -> bb141 (unwind: bb158);"⟩,
-  ⟨"core::option::unwrap_or", [142, 158], "_0 = core::option::{Option<T>[TraitClause0]}::unwrap_or<i64>[{built_in impl Sized for i64}, {built_in impl Destruct for i64}](move _173, const 0i64) -> bb142 (unwind: bb158);"⟩,
+  ⟨"shm::ring::queue", [140, 158], "_176 = &(*self); _177 = copy val_in; _178 = copy out; _179 = copy op; _180 = copy fl; _181 = copy sys; _175 = queue<'640, '648, '649, '650>(move _176, move _177, move _178, move _179, move _180, move _181) -> bb140 (unwind: bb158);"⟩,
+  ⟨"core::result::err", [141, 158], "_174 = err<*mut u8, i64>[{built_in impl Sized for *mut u8}, {built_in impl Sized for i64}, {built_in impl Destruct for *mut u8}, {built_in impl Destruct for i64}](move _175) -> bb141 (unwind: bb158);"⟩,
+  ⟨"core::option::unwrap_or", [142, 158], "_0 = core::option::{Option<T>[TraitClause0]}::unwrap_or<i64>[{built_in impl Sized for i64}, {built_in impl Destruct for i64}](move _174, const 0i64) -> bb142 (unwind: bb158);"⟩,
   ⟨"Goto", [156], "goto bb156;"⟩,
-  ⟨"Switch", [144, 147, 153], "_190 = @discriminant(val_in); switch move _190 -> 0isize: bb144, 1isize: bb147, otherwise: bb153;"⟩,
-  ⟨"Assert", [145, 158], "_192 = read bpftime_runtime::sys::abi::EINVAL == const -9223372036854775808i64; assert assert(move _192 == false) (overflow_neg) -> bb145 (unwind: bb158);"⟩,
+  ⟨"Switch", [144, 147, 153], "_192 = @discriminant(val_in); switch move _192 -> 0isize: bb144, 1isize: bb147, otherwise: bb153;"⟩,
+  ⟨"Assert", [145, 158], "_194 = read bpftime_runtime::sys::abi::EINVAL == const -9223372036854775808i64; assert assert(move _194 == false) (overflow_neg) -> bb145 (unwind: bb158);"⟩,
   ⟨"Goto", [146], "_0 = wrap.-(read bpftime_runtime::sys::abi::EINVAL); goto bb146;"⟩,
   ⟨"Goto", [157], "goto bb157;"⟩,
-  ⟨"shm::segment::bytes", [148, 158], "v_191 = copy (val_in as variant Option::Some)._0; val = copy v_191; _196 = &(*self); _195 = bpftime_runtime::shm::segment::{View<'a, Slab>[{built_in impl Sized for Slab}]}::bytes<'773, '777>(move _196) -> bb148 (unwind: bb158);"⟩,
-  ⟨"core::convert::into", [149, 158], "_198 = copy (*plan).hashes; _197 = into<u8, u32>[{built_in impl Sized for u8}, {built_in impl Sized for u32}, impl_From_u8_for_u32](move _198) -> bb149 (unwind: bb158);"⟩,
-  ⟨"sys::shm::deref", [150, 158], "_201 = &(*self); _200 = impl_Deref_for_View::deref<'952, '956, Slab>[{built_in impl Sized for Slab}](move _201) -> bb150 (unwind: bb158);"⟩,
-  ⟨"core::bool::then_some", [151, 158], "_199 = copy (*_200).seed; _194 = BloomFilter { bits: move _195, seed: move _199, nr_hashes: move _197, algo: const 1u8 }; _193 = &_194; _202 = copy val; _205 = copy op; _204 = move _205 != const 6u32; _206 = copy fl; _203 = then_some<u64>[{built_in impl Sized for u64}, {built_in impl Destruct for u64}](move _204, move _206) -> bb151 (unwind: bb158);"⟩,
-  ⟨"map::bloom_filter::apply", [152, 158], "_0 = bpftime_runtime::map::bloom_filter::{BloomFilter<'_0>}::apply<'1397, '1403, '1404>(move _193, move _202, move _203) -> bb152 (unwind: bb158);"⟩,
+  ⟨"shm::segment::bytes", [148, 158], "v_193 = copy (val_in as variant Option::Some)._0; val = copy v_193; _198 = &(*self); _197 = bpftime_runtime::shm::segment::{View<'a, Slab>[{built_in impl Sized for Slab}]}::bytes<'773, '777>(move _198) -> bb148 (unwind: bb158);"⟩,
+  ⟨"core::convert::into", [149, 158], "_200 = copy (*plan).hashes; _199 = into<u8, u32>[{built_in impl Sized for u8}, {built_in impl Sized for u32}, impl_From_u8_for_u32](move _200) -> bb149 (unwind: bb158);"⟩,
+  ⟨"sys::shm::deref", [150, 158], "_203 = &(*self); _202 = impl_Deref_for_View::deref<'952, '956, Slab>[{built_in impl Sized for Slab}](move _203) -> bb150 (unwind: bb158);"⟩,
+  ⟨"core::bool::then_some", [151, 158], "_201 = copy (*_202).seed; _196 = BloomFilter { bits: move _197, seed: move _201, nr_hashes: move _199, algo: const 1u8 }; _195 = &_196; _204 = copy val; _207 = copy op; _206 = move _207 != const 6u32; _208 = copy fl; _205 = then_some<u64>[{built_in impl Sized for u64}, {built_in impl Destruct for u64}](move _206, move _208) -> bb151 (unwind: bb158);"⟩,
+  ⟨"map::bloom_filter::apply", [152, 158], "_0 = bpftime_runtime::map::bloom_filter::{BloomFilter<'_0>}::apply<'1397, '1403, '1404>(move _195, move _204, move _205) -> bb152 (unwind: bb158);"⟩,
   ⟨"Goto", [156], "goto bb156;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
-  ⟨"Assert", [155, 158], "_207 = read bpftime_runtime::sys::abi::EOPNOTSUPP == const -9223372036854775808i64; assert assert(move _207 == false) (overflow_neg) -> bb155 (unwind: bb158);"⟩,
+  ⟨"Assert", [155, 158], "_209 = read bpftime_runtime::sys::abi::EOPNOTSUPP == const -9223372036854775808i64; assert assert(move _209 == false) (overflow_neg) -> bb155 (unwind: bb158);"⟩,
   ⟨"Goto", [156], "_0 = wrap.-(read bpftime_runtime::sys::abi::EOPNOTSUPP); goto bb156;"⟩,
   ⟨"Goto", [157], "goto bb157;"⟩,
   ⟨"Return", [], "return;"⟩,
@@ -14892,15 +14899,15 @@ def «map_dispatch_lookup_in» : Body := ⟨[
   ⟨"Goto", [100], "goto bb100;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
-  ⟨"shm::ring::queue", [91, 102], "_120 = &(*self); _121 = Option::None {  }; _122 = Option::None {  }; _119 = queue<'327, '335, '336, '337>(move _120, move _121, move _122, const 0u32, const 0u64) -> bb91 (unwind: bb102);"⟩,
+  ⟨"shm::ring::queue", [91, 102], "_120 = &(*self); _121 = Option::None {  }; _122 = Option::None {  }; _123 = copy sys; _119 = queue<'327, '335, '336, '337>(move _120, move _121, move _122, const 0u32, const 0u64, move _123) -> bb91 (unwind: bb102);"⟩,
   ⟨"core::result::unwrap_or_default", [92, 102], "_0 = core::result::{Result<T, E>[TraitClause0, TraitClause1]}::unwrap_or_default<*mut u8, i64>[{built_in impl Sized for *mut u8}, {built_in impl Sized for i64}, {impl Default for *mut T}<u8>[{built_in impl MetaSized for u8}, impl_Thin_for_T<u8>[{built_in impl Pointee for u8 where Metadata  = ()}]], {built_in impl Destruct for *mut u8}, {built_in impl Destruct for i64}](move _119) -> bb92 (unwind: bb102);"⟩,
   ⟨"Goto", [100], "goto bb100;"⟩,
-  ⟨"map::dispatch::lookup_in::call", [94, 102], "_124 = &read_id; _125 = (); _123 = {impl Fn<()> for bpftime_runtime::map::dispatch::{View<'a, Slab>[{built_in impl Sized for Slab}]}::lookup_in::{closure}<'a, '_1, '_2, '_3, '_4, '_5>}::call<'338, '339, '340, '341, '342, '343, '369>(move _124, move _125) -> bb94 (unwind: bb102);"⟩,
-  ⟨"core::ptr::mut_ptr::default", [95, 102], "_126 = {impl Default for *mut T}::default<u8>[{built_in impl MetaSized for u8}, impl_Thin_for_T<u8>[{built_in impl Pointee for u8 where Metadata  = ()}]]() -> bb95 (unwind: bb102);"⟩,
-  ⟨"core::option::map_or", [96, 102], "_128 = &(*self); _127 = bpftime_runtime::map::dispatch::{View<'a, Slab>[{built_in impl Sized for Slab}]}::lookup_in::{closure#1} { _0: move _128 }; _0 = map_or<u32, *mut u8, bpftime_runtime::map::dispatch::{View<'a, Slab>[{built_in impl Sized for Slab}]}::lookup_in::{closure#1}<'467, '468, '469, '470, '471, '472>>[{built_in impl Sized for u32}, {built_in impl Sized for *mut u8}, {built_in impl Sized for bpftime_runtime::map::dispatch::{View<'a, Slab>[{built_in impl Sized for Slab}]}::lookup_in::{closure#1}<'467, '468, '469, '470, '471, '472>}, {impl FnOnce<(u32,)> for bpftime_runtime::map::dispatch::{View<'a, Slab>[{built_in impl Sized for Slab}]}::lookup_in::{closure#1}<'a, '_1, '_2, '_3, '_4, '_5>}<'467, '468, '469, '470, '471, '472>, {built_in impl Destruct for bpftime_runtime::map::dispatch::{View<'a, Slab>[{built_in impl Sized for Slab}]}::lookup_in::{closure#1}<'467, '468, '469, '470, '471, '472>}, {built_in impl Destruct for *mut u8}](move _123, move _126, move _127) -> bb96 (unwind: bb102);"⟩,
+  ⟨"map::dispatch::lookup_in::call", [94, 102], "_125 = &read_id; _126 = (); _124 = {impl Fn<()> for bpftime_runtime::map::dispatch::{View<'a, Slab>[{built_in impl Sized for Slab}]}::lookup_in::{closure}<'a, '_1, '_2, '_3, '_4, '_5>}::call<'338, '339, '340, '341, '342, '343, '369>(move _125, move _126) -> bb94 (unwind: bb102);"⟩,
+  ⟨"core::ptr::mut_ptr::default", [95, 102], "_127 = {impl Default for *mut T}::default<u8>[{built_in impl MetaSized for u8}, impl_Thin_for_T<u8>[{built_in impl Pointee for u8 where Metadata  = ()}]]() -> bb95 (unwind: bb102);"⟩,
+  ⟨"core::option::map_or", [96, 102], "_129 = &(*self); _128 = bpftime_runtime::map::dispatch::{View<'a, Slab>[{built_in impl Sized for Slab}]}::lookup_in::{closure#1} { _0: move _129 }; _0 = map_or<u32, *mut u8, bpftime_runtime::map::dispatch::{View<'a, Slab>[{built_in impl Sized for Slab}]}::lookup_in::{closure#1}<'467, '468, '469, '470, '471, '472>>[{built_in impl Sized for u32}, {built_in impl Sized for *mut u8}, {built_in impl Sized for bpftime_runtime::map::dispatch::{View<'a, Slab>[{built_in impl Sized for Slab}]}::lookup_in::{closure#1}<'467, '468, '469, '470, '471, '472>}, {impl FnOnce<(u32,)> for bpftime_runtime::map::dispatch::{View<'a, Slab>[{built_in impl Sized for Slab}]}::lookup_in::{closure#1}<'a, '_1, '_2, '_3, '_4, '_5>}<'467, '468, '469, '470, '471, '472>, {built_in impl Destruct for bpftime_runtime::map::dispatch::{View<'a, Slab>[{built_in impl Sized for Slab}]}::lookup_in::{closure#1}<'467, '468, '469, '470, '471, '472>}, {built_in impl Destruct for *mut u8}](move _124, move _127, move _128) -> bb96 (unwind: bb102);"⟩,
   ⟨"Goto", [100], "goto bb100;"⟩,
-  ⟨"Assert", [98, 102], "_129 = &two-phase-mut (*err); _131 = read bpftime_runtime::sys::abi::EOPNOTSUPP == const -9223372036854775808i64; assert assert(move _131 == false) (overflow_neg) -> bb98 (unwind: bb102);"⟩,
-  ⟨"sys::atomic::fail", [99, 102], "_130 = wrap.-(read bpftime_runtime::sys::abi::EOPNOTSUPP); _0 = fail<'373>(move _129, move _130) -> bb99 (unwind: bb102);"⟩,
+  ⟨"Assert", [98, 102], "_130 = &two-phase-mut (*err); _132 = read bpftime_runtime::sys::abi::EOPNOTSUPP == const -9223372036854775808i64; assert assert(move _132 == false) (overflow_neg) -> bb98 (unwind: bb102);"⟩,
+  ⟨"sys::atomic::fail", [99, 102], "_131 = wrap.-(read bpftime_runtime::sys::abi::EOPNOTSUPP); _0 = fail<'373>(move _130, move _131) -> bb99 (unwind: bb102);"⟩,
   ⟨"Goto", [100], "goto bb100;"⟩,
   ⟨"Goto", [101], "goto bb101;"⟩,
   ⟨"Return", [], "return;"⟩,
@@ -14938,7 +14945,7 @@ def «map_dispatch_copy_lookup» : Body := ⟨[
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/hash.rs:605
+-- runtime/src/shm/hash.rs:609
 def «shm_hash_fill_row» : Body := ⟨[
   ⟨"shm::hash::row", [1, 54], "_10 = &(*self); _11 = copy id; _9 = row<'207, '211>(move _10, move _11) -> bb1 (unwind: bb54);"⟩,
   ⟨"Switch", [2, 4, 53], "_12 = @discriminant(_9); switch move _12 -> 0isize: bb2, 1isize: bb4, otherwise: bb53;"⟩,
@@ -16060,7 +16067,7 @@ def «sys_shm_payload» : Body := ⟨[
   ⟨"UnwindResume", [], "unwind_continue;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/segment.rs:118
+-- runtime/src/shm/segment.rs:119
 def «shm_segment_allocate» : Body := ⟨[
   ⟨"core::num::is_power_of_two", [1, 123], "size = copy (*self).arena.end; _6 = copy align; _5 = core::num::{usize}::is_power_of_two(move _6) -> bb1 (unwind: bb123);"⟩,
   ⟨"Switch", [2, 119], "if move _5 -> bb2 else -> bb119;"⟩,
@@ -16069,7 +16076,7 @@ def «shm_segment_allocate» : Body := ⟨[
   ⟨"Switch", [5, 6], "_11 = copy bytes; _10 = move _11 == const 0usize; if move _10 -> bb5 else -> bb6;"⟩,
   ⟨"Goto", [120], "goto bb120;"⟩,
   ⟨"sys::shm::deref", [7, 123], "_18 = &(*self); _17 = impl_Deref_for_Region::deref<'131, Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}](move _18) -> bb7 (unwind: bb123);"⟩,
-  ⟨"shm::lock::acquire_with_retries", [8, 123], "_16 = &(*_17).lock; _15 = acquire_with_retries<'135>(move _16, const 255u8) -> bb8 (unwind: bb123);"⟩,
+  ⟨"shm::lock::acquire_with_retries", [8, 123], "_16 = &(*_17).lock; _15 = acquire_with_retries<'135>(move _16, read SYSCALL_TRYLOCK_ATTEMPTS) -> bb8 (unwind: bb123);"⟩,
   ⟨"core::result::ok", [9, 117], "_14 = core::result::{Result<T, E>[TraitClause0, TraitClause1]}::ok<ShmLockGuard<'147>, i32>[{built_in impl Sized for ShmLockGuard<'147>}, {built_in impl Sized for i32}, impl_Destruct_for_ShmLockGuard<'147>, {built_in impl Destruct for i32}](move _15) -> bb9 (unwind: bb117);"⟩,
   ⟨"core::option::branch", [10, 115], "_13 = impl_Try_for_Option::branch<ShmLockGuard<'192>>[{built_in impl Sized for ShmLockGuard<'192>}](move _14) -> bb10 (unwind: bb115);"⟩,
   ⟨"Switch", [11, 108, 114], "_19 = @discriminant(_13); switch move _19 -> 0isize: bb11, 1isize: bb108, otherwise: bb114;"⟩,
@@ -16918,228 +16925,228 @@ def «shm_hash_lookup_entry» : Body := ⟨[
 
 -- runtime/src/shm/hash.rs:386
 def «shm_hash_mutate» : Body := ⟨[
-  ⟨"sys::shm::deref", [1, 258], "offset = copy _5._0; size = copy _5._1; _12 = &(*self); _11 = impl_Deref_for_View::deref<'1062, '1066, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}](move _12) -> bb1 (unwind: bb258);"⟩,
+  ⟨"sys::shm::deref", [1, 258], "offset = copy _5._0; size = copy _5._1; _12 = &(*self); _11 = impl_Deref_for_View::deref<'1071, '1075, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}](move _12) -> bb1 (unwind: bb258);"⟩,
   ⟨"shm::hash::new", [2, 258], "_10 = copy (*_11).value_size; value_size = cast<usize>(move _10); _16 = copy key; _15 = bpftime_runtime::shm::hash::{Probe<'a>}::new<'0>(move _16) -> bb2 (unwind: bb258);"⟩,
-  ⟨"shm::hash::bucket_index", [3, 258], "hash = copy _15._0; probe = move _15._1; _18 = &(*self); _19 = copy hash; b = bucket_index<'1077, '1081>(move _18, move _19) -> bb3 (unwind: bb258);"⟩,
-  ⟨"shm::hash::journal", [4, 258], "// A caller may change a wide key after we select the stripe. Check the // exact words published before linking the slot into the bucket. _21 = &key; _22 = &probe._1; _23 = &hash; store_key = bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::mutate::{closure} { _0: move _21, _1: move _22, _2: move _23 }; _25 = &(*self); _26 = copy b; log = journal<'1095, '1099>(move _25, move _26) -> bb4 (unwind: bb258);"⟩,
+  ⟨"shm::hash::bucket_index", [3, 258], "hash = copy _15._0; probe = move _15._1; _18 = &(*self); _19 = copy hash; b = bucket_index<'1086, '1090>(move _18, move _19) -> bb3 (unwind: bb258);"⟩,
+  ⟨"shm::hash::journal", [4, 258], "// A caller may change a wide key after we select the stripe. Check the // exact words published before linking the slot into the bucket. _21 = &key; _22 = &probe._1; _23 = &hash; store_key = bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::mutate::{closure} { _0: move _21, _1: move _22, _2: move _23 }; _25 = &(*self); _26 = copy b; log = journal<'1104, '1108>(move _25, move _26) -> bb4 (unwind: bb258);"⟩,
   ⟨"Assert", [5, 258], "_29 = &(*locks) with_metadata(read locks.metadata); _31 = copy b; _32 = read STRIPES == const 0usize; assert assert(move _32 == false) (remainder_by_zero) -> bb5 (unwind: bb258);"⟩,
-  ⟨"core::slice::get", [6, 258], "_30 = move _31 ub.% read STRIPES; _28 = core::slice::{[T]}::get<'1103, RawLock, usize>[{built_in impl Sized for RawLock}, {built_in impl Sized for usize}, impl_SliceIndex_slice_for_usize<RawLock>[{built_in impl Sized for RawLock}]](move _29, move _30) -> bb6 (unwind: bb258);"⟩,
+  ⟨"core::slice::get", [6, 258], "_30 = move _31 ub.% read STRIPES; _28 = core::slice::{[T]}::get<'1112, RawLock, usize>[{built_in impl Sized for RawLock}, {built_in impl Sized for usize}, impl_SliceIndex_slice_for_usize<RawLock>[{built_in impl Sized for RawLock}]](move _29, move _30) -> bb6 (unwind: bb258);"⟩,
   ⟨"Switch", [7, 9, 257], "_33 = @discriminant(_28); switch move _33 -> 0isize: bb7, 1isize: bb9, otherwise: bb257;"⟩,
   ⟨"Assert", [8, 258], "_35 = read bpftime_runtime::sys::abi::EINVAL == const -9223372036854775808i64; assert assert(move _35 == false) (overflow_neg) -> bb8 (unwind: bb258);"⟩,
   ⟨"Goto", [254], "_0 = wrap.-(read bpftime_runtime::sys::abi::EINVAL); goto bb254;"⟩,
-  ⟨"shm::hash::buckets", [10, 258], "v_34 = copy (_28 as variant Option::Some)._0; lock = copy v_34; _40 = &(*self); _39 = buckets<'1118, '1122>(move _40) -> bb10 (unwind: bb258);"⟩,
-  ⟨"core::slice::get", [11, 258], "_38 = &(*_39) with_metadata(read _39.metadata); _41 = copy b; _37 = core::slice::{[T]}::get<'1126, Bucket, usize>[{built_in impl Sized for Bucket}, {built_in impl Sized for usize}, impl_SliceIndex_slice_for_usize<Bucket>[{built_in impl Sized for Bucket}]](move _38, move _41) -> bb11 (unwind: bb258);"⟩,
+  ⟨"shm::hash::buckets", [10, 258], "v_34 = copy (_28 as variant Option::Some)._0; lock = copy v_34; _40 = &(*self); _39 = buckets<'1127, '1131>(move _40) -> bb10 (unwind: bb258);"⟩,
+  ⟨"core::slice::get", [11, 258], "_38 = &(*_39) with_metadata(read _39.metadata); _41 = copy b; _37 = core::slice::{[T]}::get<'1135, Bucket, usize>[{built_in impl Sized for Bucket}, {built_in impl Sized for usize}, impl_SliceIndex_slice_for_usize<Bucket>[{built_in impl Sized for Bucket}]](move _38, move _41) -> bb11 (unwind: bb258);"⟩,
   ⟨"Switch", [12, 14, 256], "_42 = @discriminant(_37); switch move _42 -> 0isize: bb12, 1isize: bb14, otherwise: bb256;"⟩,
   ⟨"Assert", [13, 258], "_44 = read bpftime_runtime::sys::abi::EINVAL == const -9223372036854775808i64; assert assert(move _44 == false) (overflow_neg) -> bb13 (unwind: bb258);"⟩,
   ⟨"Goto", [253], "_0 = wrap.-(read bpftime_runtime::sys::abi::EINVAL); goto bb253;"⟩,
   ⟨"Goto", [15], "v_43 = copy (_37 as variant Option::Some)._0; bucket = copy v_43; _46 = &(*self); _47 = &(*bucket); _48 = &probe; find = bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::mutate::{closure#1} { _0: move _46, _1: move _47, _2: move _48 }; retries = const 3u8; goto bb15;"⟩,
-  ⟨"shm::lock::acquire_stripe", [16, 258], "_52 = &(*lock); _54 = &(*bucket).del_gen; _53 = &(*_54); _51 = acquire_stripe<'1158, '1159>(move _52, move _53) -> bb16 (unwind: bb258);"⟩,
-  ⟨"Switch", [17, 250, 255], "_55 = @discriminant(_51); switch move _55 -> 0isize: bb17, 1isize: bb250, otherwise: bb255;"⟩,
-  ⟨"Drop", [18, 248], "v_56 = move (_51 as variant Result::Ok)._0; guard = move v_56; conditional_drop[impl_Destruct_for_ShmLockGuard::drop_glue<'1191, '1192>] v_56 -> bb18 (unwind: bb248);"⟩,
-  ⟨"Drop", [19, 246], "conditional_drop[impl_Destruct_for_Result::drop_glue<'1212, ShmLockGuard<'1205>, i32>[{built_in impl Sized for ShmLockGuard<'1205>}, {built_in impl Sized for i32}]] _51 -> bb19 (unwind: bb246);"⟩,
-  ⟨"core::sync::atomic::load", [20, 246], "_62 = &(*log); _63 = core::sync::atomic::Ordering::Acquire {  }; _61 = core::sync::atomic::{Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]}::load<'1236>(move _62, move _63) -> bb20 (unwind: bb246);"⟩,
-  ⟨"Switch", [21, 26], "_60 = move _61 != const 0u64; if move _60 -> bb21 else -> bb26;"⟩,
-  ⟨"shm::hash::recover", [22, 246], "_66 = &(*self); _67 = &(*locks) with_metadata(read locks.metadata); _68 = copy b; _65 = recover<'1245, '1251, '1252>(move _66, move _67, move _68) -> bb22 (unwind: bb246);"⟩,
-  ⟨"Switch", [23, 24, 25], "_69 = @discriminant(_65); switch move _69 -> 0isize: bb23, 1isize: bb24, otherwise: bb25;"⟩,
-  ⟨"Goto", [27], "v_70 = copy (_65 as variant Result::Ok)._0; _64 = copy v_70; goto bb27;"⟩,
-  ⟨"Goto", [243], "code_71 = copy (_65 as variant Result::Err)._0; _72 = copy code_71; _0 = copy _72; goto bb243;"⟩,
+  ⟨"shm::lock::acquire_stripe", [16, 258], "_52 = &(*lock); _54 = &(*bucket).del_gen; _53 = &(*_54); _55 = copy sys; _51 = acquire_stripe<'1167, '1168>(move _52, move _53, move _55) -> bb16 (unwind: bb258);"⟩,
+  ⟨"Switch", [17, 250, 255], "_56 = @discriminant(_51); switch move _56 -> 0isize: bb17, 1isize: bb250, otherwise: bb255;"⟩,
+  ⟨"Drop", [18, 248], "v_57 = move (_51 as variant Result::Ok)._0; guard = move v_57; conditional_drop[impl_Destruct_for_ShmLockGuard::drop_glue<'1200, '1201>] v_57 -> bb18 (unwind: bb248);"⟩,
+  ⟨"Drop", [19, 246], "conditional_drop[impl_Destruct_for_Result::drop_glue<'1221, ShmLockGuard<'1214>, i32>[{built_in impl Sized for ShmLockGuard<'1214>}, {built_in impl Sized for i32}]] _51 -> bb19 (unwind: bb246);"⟩,
+  ⟨"core::sync::atomic::load", [20, 246], "_63 = &(*log); _64 = core::sync::atomic::Ordering::Acquire {  }; _62 = core::sync::atomic::{Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]}::load<'1245>(move _63, move _64) -> bb20 (unwind: bb246);"⟩,
+  ⟨"Switch", [21, 26], "_61 = move _62 != const 0u64; if move _61 -> bb21 else -> bb26;"⟩,
+  ⟨"shm::hash::recover", [22, 246], "_67 = &(*self); _68 = &(*locks) with_metadata(read locks.metadata); _69 = copy b; _66 = recover<'1254, '1260, '1261>(move _67, move _68, move _69) -> bb22 (unwind: bb246);"⟩,
+  ⟨"Switch", [23, 24, 25], "_70 = @discriminant(_66); switch move _70 -> 0isize: bb23, 1isize: bb24, otherwise: bb25;"⟩,
+  ⟨"Goto", [27], "v_71 = copy (_66 as variant Result::Ok)._0; _65 = copy v_71; goto bb27;"⟩,
+  ⟨"Goto", [243], "code_72 = copy (_66 as variant Result::Err)._0; _73 = copy code_72; _0 = copy _73; goto bb243;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
   ⟨"Goto", [27], "goto bb27;"⟩,
-  ⟨"shm::hash::mutate::call", [28, 246], "_74 = &find; _75 = (); hit = {impl Fn<()> for bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::mutate::{closure#1}<'_0, '_1, '_2, '_3, '_4, '_5, '_6, '_7, '_8, '_9, '_10, '_11, '_12>}::call<'1292, '1293, '1294, '1295, '1296, '1297, '1298, '1299, '1300, '1301, '1302, '1303, '1304, '1358>(move _74, move _75) -> bb28 (unwind: bb246);"⟩,
-  ⟨"Switch", [29, 231, 245], "_79 = @discriminant(change); switch move _79 -> 0isize: bb29, 1isize: bb231, otherwise: bb245;"⟩,
-  ⟨"Switch", [30, 73], "pair = copy (change as variant Result::Ok)._0; _78 = copy pair; value = copy _78._0; flags = copy _78._1; _112 = @discriminant(hit); switch move _112 -> 1isize: bb30, otherwise: bb73;"⟩,
-  ⟨"Switch", [31, 33], "idx_113 = copy (hit as variant Option::Some)._0._1; slot_114 = copy (hit as variant Option::Some)._0._2; _116 = copy flags; _115 = move _116 == const 1u64; if move _115 -> bb31 else -> bb33;"⟩,
-  ⟨"Assert", [32, 246], "_117 = read bpftime_runtime::sys::abi::EEXIST == const -9223372036854775808i64; assert assert(move _117 == false) (overflow_neg) -> bb32 (unwind: bb246);"⟩,
+  ⟨"shm::hash::mutate::call", [28, 246], "_75 = &find; _76 = (); hit = {impl Fn<()> for bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::mutate::{closure#1}<'_0, '_1, '_2, '_3, '_4, '_5, '_6, '_7, '_8, '_9, '_10, '_11, '_12>}::call<'1301, '1302, '1303, '1304, '1305, '1306, '1307, '1308, '1309, '1310, '1311, '1312, '1313, '1367>(move _75, move _76) -> bb28 (unwind: bb246);"⟩,
+  ⟨"Switch", [29, 231, 245], "_80 = @discriminant(change); switch move _80 -> 0isize: bb29, 1isize: bb231, otherwise: bb245;"⟩,
+  ⟨"Switch", [30, 73], "pair = copy (change as variant Result::Ok)._0; _79 = copy pair; value = copy _79._0; flags = copy _79._1; _113 = @discriminant(hit); switch move _113 -> 1isize: bb30, otherwise: bb73;"⟩,
+  ⟨"Switch", [31, 33], "idx_114 = copy (hit as variant Option::Some)._0._1; slot_115 = copy (hit as variant Option::Some)._0._2; _117 = copy flags; _116 = move _117 == const 1u64; if move _116 -> bb31 else -> bb33;"⟩,
+  ⟨"Assert", [32, 246], "_118 = read bpftime_runtime::sys::abi::EEXIST == const -9223372036854775808i64; assert assert(move _118 == false) (overflow_neg) -> bb32 (unwind: bb246);"⟩,
   ⟨"Goto", [72], "_0 = wrap.-(read bpftime_runtime::sys::abi::EEXIST); goto bb72;"⟩,
-  ⟨"shm::hash::load", [34, 246], "_119 = &(*slot_114); state_118 = bpftime_runtime::shm::hash::{bpftime_runtime::shm::hash::Slot}::load<'1705>(move _119) -> bb34 (unwind: bb246);"⟩,
+  ⟨"shm::hash::load", [34, 246], "_120 = &(*slot_115); state_119 = bpftime_runtime::shm::hash::{bpftime_runtime::shm::hash::Slot}::load<'1714>(move _120) -> bb34 (unwind: bb246);"⟩,
   ⟨"Switch", [35, 36], "switch copy size -> 1usize: bb35, 2usize: bb35, 4usize: bb35, 8usize: bb35, otherwise: bb36;"⟩,
-  ⟨"Goto", [37], "_120 = const true; goto bb37;"⟩,
-  ⟨"Goto", [37], "_120 = const false; goto bb37;"⟩,
-  ⟨"Switch", [41, 38], "if move _120 -> bb41 else -> bb38;"⟩,
-  ⟨"Switch", [39, 51], "_122 = copy size; _123 = copy value_size; _121 = move _122 < move _123; if move _121 -> bb39 else -> bb51;"⟩,
-  ⟨"Switch", [40, 50], "_125 = copy size; _124 = move _125 < const 8usize; if move _124 -> bb40 else -> bb50;"⟩,
+  ⟨"Goto", [37], "_121 = const true; goto bb37;"⟩,
+  ⟨"Goto", [37], "_121 = const false; goto bb37;"⟩,
+  ⟨"Switch", [41, 38], "if move _121 -> bb41 else -> bb38;"⟩,
+  ⟨"Switch", [39, 51], "_123 = copy size; _124 = copy value_size; _122 = move _123 < move _124; if move _122 -> bb39 else -> bb51;"⟩,
+  ⟨"Switch", [40, 50], "_126 = copy size; _125 = move _126 < const 8usize; if move _125 -> bb40 else -> bb50;"⟩,
   ⟨"Goto", [41], "goto bb41;"⟩,
-  ⟨"core::num::is_power_of_two", [42, 246], "// Publish an odd-sized CPU slice as one zero-padded stride. _128 = copy size; _127 = core::num::{usize}::is_power_of_two(move _128) -> bb42 (unwind: bb246);"⟩,
-  ⟨"Switch", [43, 44], "if move _127 -> bb43 else -> bb44;"⟩,
+  ⟨"core::num::is_power_of_two", [42, 246], "// Publish an odd-sized CPU slice as one zero-padded stride. _129 = copy size; _128 = core::num::{usize}::is_power_of_two(move _129) -> bb42 (unwind: bb246);"⟩,
+  ⟨"Switch", [43, 44], "if move _128 -> bb43 else -> bb44;"⟩,
   ⟨"Goto", [45], "width = copy size; goto bb45;"⟩,
   ⟨"Goto", [45], "width = const 8usize; goto bb45;"⟩,
-  ⟨"shm::hash::value_of", [46, 246], "_131 = &(*self); _132 = copy idx_113; _133 = copy state_118; _130 = value_of<'3174, '3178>(move _131, move _132, move _133) -> bb46 (unwind: bb246);"⟩,
-  ⟨"sys::atomic::range", [47, 246], "_134 = copy offset; _135 = copy width; dst = bpftime_runtime::sys::atomic::{ShmSlice<'a>}::range<'3207>(move _130, move _134, move _135) -> bb47 (unwind: bb246);"⟩,
-  ⟨"sys::atomic::word", [48, 246], "_137 = copy dst; _142 = copy value; _141 = bpftime_runtime::sys::atomic::{Input<'a>}::word<'3218>(move _142) -> bb48 (unwind: bb246);"⟩,
-  ⟨"sys::atomic::store", [49, 246], "_140 = &_141; _139 = &(*_140); _138 = unsize_cast<&'3233 [u8], 8usize>(move _139); _136 = bpftime_runtime::sys::atomic::{ShmSlice<'a>}::store<'3236, '3240>(move _137, move _138) -> bb49 (unwind: bb246);"⟩,
+  ⟨"shm::hash::value_of", [46, 246], "_132 = &(*self); _133 = copy idx_114; _134 = copy state_119; _131 = value_of<'3183, '3187>(move _132, move _133, move _134) -> bb46 (unwind: bb246);"⟩,
+  ⟨"sys::atomic::range", [47, 246], "_135 = copy offset; _136 = copy width; dst = bpftime_runtime::sys::atomic::{ShmSlice<'a>}::range<'3216>(move _131, move _135, move _136) -> bb47 (unwind: bb246);"⟩,
+  ⟨"sys::atomic::word", [48, 246], "_138 = copy dst; _143 = copy value; _142 = bpftime_runtime::sys::atomic::{Input<'a>}::word<'3227>(move _143) -> bb48 (unwind: bb246);"⟩,
+  ⟨"sys::atomic::store", [49, 246], "_141 = &_142; _140 = &(*_141); _139 = unsize_cast<&'3242 [u8], 8usize>(move _140); _137 = bpftime_runtime::sys::atomic::{ShmSlice<'a>}::store<'3245, '3249>(move _138, move _139) -> bb49 (unwind: bb246);"⟩,
   ⟨"Goto", [69], "goto bb69;"⟩,
   ⟨"Goto", [52], "goto bb52;"⟩,
   ⟨"Goto", [52], "goto bb52;"⟩,
-  ⟨"core::num::wrapping_add", [53, 246], "_145 = copy state_118; _144 = core::num::{u32}::wrapping_add(move _145, read bpftime_runtime::shm::hash::GENERATION) -> bb53 (unwind: bb246);"⟩,
-  ⟨"shm::hash::value_of", [54, 246], "next = move _144 ^ read BANK; _149 = &(*self); _150 = copy idx_113; _151 = copy next; _148 = value_of<'3180, '3184>(move _149, move _150, move _151) -> bb54 (unwind: bb246);"⟩,
-  ⟨"sys::atomic::range", [55, 246], "_152 = copy size; _147 = bpftime_runtime::sys::atomic::{ShmSlice<'a>}::range<'3209>(move _148, const 0usize, move _152) -> bb55 (unwind: bb246);"⟩,
-  ⟨"sys::atomic::copy", [56, 246], "_153 = copy value; _146 = bpftime_runtime::sys::atomic::{ShmSlice<'a>}::copy<'3225, '3229>(move _147, move _153) -> bb56 (unwind: bb246);"⟩,
-  ⟨"Switch", [57, 59], "_155 = copy size; _156 = copy value_size; _154 = move _155 == move _156; if move _154 -> bb57 else -> bb59;"⟩,
-  ⟨"shm::hash::store", [58, 246], "_158 = &(*slot_114); _159 = copy next; _157 = bpftime_runtime::shm::hash::{bpftime_runtime::shm::hash::Slot}::store<'3250>(move _158, move _159) -> bb58 (unwind: bb246);"⟩,
+  ⟨"core::num::wrapping_add", [53, 246], "_146 = copy state_119; _145 = core::num::{u32}::wrapping_add(move _146, read bpftime_runtime::shm::hash::GENERATION) -> bb53 (unwind: bb246);"⟩,
+  ⟨"shm::hash::value_of", [54, 246], "next = move _145 ^ read BANK; _150 = &(*self); _151 = copy idx_114; _152 = copy next; _149 = value_of<'3189, '3193>(move _150, move _151, move _152) -> bb54 (unwind: bb246);"⟩,
+  ⟨"sys::atomic::range", [55, 246], "_153 = copy size; _148 = bpftime_runtime::sys::atomic::{ShmSlice<'a>}::range<'3218>(move _149, const 0usize, move _153) -> bb55 (unwind: bb246);"⟩,
+  ⟨"sys::atomic::copy", [56, 246], "_154 = copy value; _147 = bpftime_runtime::sys::atomic::{ShmSlice<'a>}::copy<'3234, '3238>(move _148, move _154) -> bb56 (unwind: bb246);"⟩,
+  ⟨"Switch", [57, 59], "_156 = copy size; _157 = copy value_size; _155 = move _156 == move _157; if move _155 -> bb57 else -> bb59;"⟩,
+  ⟨"shm::hash::store", [58, 246], "_159 = &(*slot_115); _160 = copy next; _158 = bpftime_runtime::shm::hash::{bpftime_runtime::shm::hash::Slot}::store<'3259>(move _159, move _160) -> bb58 (unwind: bb246);"⟩,
   ⟨"Goto", [68], "goto bb68;"⟩,
-  ⟨"sys::shm::deref", [60, 246], "// Recovery metadata must never alias a previously returned value. _163 = &(*self); _162 = impl_Deref_for_View::deref<'3252, '3256, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}](move _163) -> bb60 (unwind: bb246);"⟩,
-  ⟨"Assert", [61, 246], "_165 = copy b; _166 = read STRIPES == const 0usize; assert assert(move _166 == false) (remainder_by_zero) -> bb61 (unwind: bb246);"⟩,
-  ⟨"Assert", [62, 246], "_164 = move _165 ub.% read STRIPES; _167 = copy _164 < const 64usize; assert assert(move _167 == true) (bounds_check) -> bb62 (unwind: bb246);"⟩,
-  ⟨"core::sync::atomic::store", [63, 246], "_161 = &(*_162).slice_size[copy _164]; _169 = copy size; _168 = cast<u32>(move _169); _170 = core::sync::atomic::Ordering::Relaxed {  }; _160 = core::sync::atomic::{Atomic<u32>[{built_in impl Sized for u32}, impl_AtomicPrimitive_for_u32]}::store<'3280>(move _161, move _168, move _170) -> bb63 (unwind: bb246);"⟩,
-  ⟨"shm::hash::record", [64, 246], "_172 = &(*log); _175 = copy idx_113; _176 = copy offset; _174 = record(move _175, move _176) -> bb64 (unwind: bb246);"⟩,
-  ⟨"core::sync::atomic::store", [65, 246], "_173 = read SLICE | move _174; _177 = core::sync::atomic::Ordering::Release {  }; _171 = core::sync::atomic::{Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]}::store<'3283>(move _172, move _173, move _177) -> bb65 (unwind: bb246);"⟩,
-  ⟨"shm::hash::finish_slice", [66, 246], "_179 = &(*self); _180 = copy idx_113; _181 = copy state_118; _182 = copy offset; _183 = copy size; _178 = finish_slice<'3287, '3291>(move _179, move _180, move _181, move _182, move _183) -> bb66 (unwind: bb246);"⟩,
-  ⟨"core::sync::atomic::store", [67, 246], "_185 = &(*log); _186 = core::sync::atomic::Ordering::Release {  }; _184 = core::sync::atomic::{Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]}::store<'3298>(move _185, const 0u64, move _186) -> bb67 (unwind: bb246);"⟩,
+  ⟨"sys::shm::deref", [60, 246], "// Recovery metadata must never alias a previously returned value. _164 = &(*self); _163 = impl_Deref_for_View::deref<'3261, '3265, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}](move _164) -> bb60 (unwind: bb246);"⟩,
+  ⟨"Assert", [61, 246], "_166 = copy b; _167 = read STRIPES == const 0usize; assert assert(move _167 == false) (remainder_by_zero) -> bb61 (unwind: bb246);"⟩,
+  ⟨"Assert", [62, 246], "_165 = move _166 ub.% read STRIPES; _168 = copy _165 < const 64usize; assert assert(move _168 == true) (bounds_check) -> bb62 (unwind: bb246);"⟩,
+  ⟨"core::sync::atomic::store", [63, 246], "_162 = &(*_163).slice_size[copy _165]; _170 = copy size; _169 = cast<u32>(move _170); _171 = core::sync::atomic::Ordering::Relaxed {  }; _161 = core::sync::atomic::{Atomic<u32>[{built_in impl Sized for u32}, impl_AtomicPrimitive_for_u32]}::store<'3289>(move _162, move _169, move _171) -> bb63 (unwind: bb246);"⟩,
+  ⟨"shm::hash::record", [64, 246], "_173 = &(*log); _176 = copy idx_114; _177 = copy offset; _175 = record(move _176, move _177) -> bb64 (unwind: bb246);"⟩,
+  ⟨"core::sync::atomic::store", [65, 246], "_174 = read SLICE | move _175; _178 = core::sync::atomic::Ordering::Release {  }; _172 = core::sync::atomic::{Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]}::store<'3292>(move _173, move _174, move _178) -> bb65 (unwind: bb246);"⟩,
+  ⟨"shm::hash::finish_slice", [66, 246], "_180 = &(*self); _181 = copy idx_114; _182 = copy state_119; _183 = copy offset; _184 = copy size; _179 = finish_slice<'3296, '3300>(move _180, move _181, move _182, move _183, move _184) -> bb66 (unwind: bb246);"⟩,
+  ⟨"core::sync::atomic::store", [67, 246], "_186 = &(*log); _187 = core::sync::atomic::Ordering::Release {  }; _185 = core::sync::atomic::{Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]}::store<'3307>(move _186, const 0u64, move _187) -> bb67 (unwind: bb246);"⟩,
   ⟨"Goto", [68], "goto bb68;"⟩,
   ⟨"Goto", [69], "goto bb69;"⟩,
-  ⟨"sys::shm::deref", [70, 246], "_188 = &(*slot_114); _192 = &(*self); _191 = impl_Deref_for_View::deref<'3264, '3268, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}](move _192) -> bb70 (unwind: bb246);"⟩,
-  ⟨"shm::hash::touch", [71, 246], "_190 = copy (*_191).lru; _189 = move _190 != const 0u32; _187 = touch<'3276>(move _188, move _189) -> bb71 (unwind: bb246);"⟩,
+  ⟨"sys::shm::deref", [70, 246], "_189 = &(*slot_115); _193 = &(*self); _192 = impl_Deref_for_View::deref<'3273, '3277, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}](move _193) -> bb70 (unwind: bb246);"⟩,
+  ⟨"shm::hash::touch", [71, 246], "_191 = copy (*_192).lru; _190 = move _191 != const 0u32; _188 = touch<'3285>(move _189, move _190) -> bb71 (unwind: bb246);"⟩,
   ⟨"Goto", [72], "_0 = const 0i64; goto bb72;"⟩,
   ⟨"Goto", [211], "goto bb211;"⟩,
-  ⟨"Switch", [74, 76], "_194 = copy flags; _193 = move _194 == const 2u64; if move _193 -> bb74 else -> bb76;"⟩,
-  ⟨"Assert", [75, 246], "_195 = read bpftime_runtime::sys::abi::ENOENT == const -9223372036854775808i64; assert assert(move _195 == false) (overflow_neg) -> bb75 (unwind: bb246);"⟩,
+  ⟨"Switch", [74, 76], "_195 = copy flags; _194 = move _195 == const 2u64; if move _194 -> bb74 else -> bb76;"⟩,
+  ⟨"Assert", [75, 246], "_196 = read bpftime_runtime::sys::abi::ENOENT == const -9223372036854775808i64; assert assert(move _196 == false) (overflow_neg) -> bb75 (unwind: bb246);"⟩,
   ⟨"Goto", [211], "_0 = wrap.-(read bpftime_runtime::sys::abi::ENOENT); goto bb211;"⟩,
-  ⟨"shm::hash::alloc_slot", [77, 246], "_197 = &size; _198 = &value_size; _199 = &offset; _200 = &value; fill = bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::mutate::{closure#3} { _0: move _197, _1: move _198, _2: move _199, _3: move _200 }; _202 = &(*self); _203 = copy b; _201 = alloc_slot<'1697, '1701>(move _202, move _203) -> bb77 (unwind: bb246);"⟩,
-  ⟨"Switch", [78, 93], "_204 = @discriminant(_201); switch move _204 -> 1isize: bb78, otherwise: bb93;"⟩,
-  ⟨"shm::hash::value_of", [79, 246], "claim = copy (_201 as variant Option::Some)._0._0; tag_206 = copy (_201 as variant Option::Some)._0._1; slot_207 = copy (_201 as variant Option::Some)._0._2; _209 = &fill; _212 = &(*self); _213 = copy claim; _214 = copy tag_206; _211 = value_of<'2423, '2427>(move _212, move _213, move _214) -> bb79 (unwind: bb246);"⟩,
-  ⟨"shm::hash::mutate::call", [80, 246], "_210 = (move _211,); _208 = {impl Fn<(ShmSlice<'_11>,)> for bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::mutate::{closure#3}<'_0, '_1, '_2, '_3, '_4, '_5, '_6, '_7, '_8, '_9, '_10>}::call<'2478, '2479, '2480, '2481, '2482, '2483, '2484, '2485, '2486, '2487, '2488, '2489, '2540>(move _209, move _210) -> bb80 (unwind: bb246);"⟩,
-  ⟨"shm::hash::key_of", [81, 246], "_216 = &store_key; _219 = &(*self); _220 = copy claim; _218 = key_of<'2584, '2588>(move _219, move _220) -> bb81 (unwind: bb246);"⟩,
-  ⟨"shm::hash::mutate::call", [82, 246], "_217 = (move _218,); ok = {impl Fn<(ShmSlice<'_10>,)> for bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::mutate::{closure}<'_0, '_1, '_2, '_3, '_4, '_5, '_6, '_7, '_8, '_9>}::call<'3106, '3107, '3108, '3109, '3110, '3111, '3112, '3113, '3114, '3115, '3116, '3163>(move _216, move _217) -> bb82 (unwind: bb246);"⟩,
-  ⟨"Switch", [83, 85], "_222 = copy ok; if move _222 -> bb83 else -> bb85;"⟩,
-  ⟨"shm::hash::publish", [84, 246], "_223 = &(*slot_207); _224 = &(*bucket); _225 = copy claim; _226 = copy tag_206; _221 = bpftime_runtime::shm::hash::{bpftime_runtime::shm::hash::Slot}::publish<'3191, '3192>(move _223, move _224, move _225, move _226) -> bb84 (unwind: bb246);"⟩,
+  ⟨"shm::hash::alloc_slot", [77, 246], "_198 = &size; _199 = &value_size; _200 = &offset; _201 = &value; fill = bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::mutate::{closure#3} { _0: move _198, _1: move _199, _2: move _200, _3: move _201 }; _203 = &(*self); _204 = copy b; _202 = alloc_slot<'1706, '1710>(move _203, move _204) -> bb77 (unwind: bb246);"⟩,
+  ⟨"Switch", [78, 93], "_205 = @discriminant(_202); switch move _205 -> 1isize: bb78, otherwise: bb93;"⟩,
+  ⟨"shm::hash::value_of", [79, 246], "claim = copy (_202 as variant Option::Some)._0._0; tag_207 = copy (_202 as variant Option::Some)._0._1; slot_208 = copy (_202 as variant Option::Some)._0._2; _210 = &fill; _213 = &(*self); _214 = copy claim; _215 = copy tag_207; _212 = value_of<'2432, '2436>(move _213, move _214, move _215) -> bb79 (unwind: bb246);"⟩,
+  ⟨"shm::hash::mutate::call", [80, 246], "_211 = (move _212,); _209 = {impl Fn<(ShmSlice<'_11>,)> for bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::mutate::{closure#3}<'_0, '_1, '_2, '_3, '_4, '_5, '_6, '_7, '_8, '_9, '_10>}::call<'2487, '2488, '2489, '2490, '2491, '2492, '2493, '2494, '2495, '2496, '2497, '2498, '2549>(move _210, move _211) -> bb80 (unwind: bb246);"⟩,
+  ⟨"shm::hash::key_of", [81, 246], "_217 = &store_key; _220 = &(*self); _221 = copy claim; _219 = key_of<'2593, '2597>(move _220, move _221) -> bb81 (unwind: bb246);"⟩,
+  ⟨"shm::hash::mutate::call", [82, 246], "_218 = (move _219,); ok = {impl Fn<(ShmSlice<'_10>,)> for bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::mutate::{closure}<'_0, '_1, '_2, '_3, '_4, '_5, '_6, '_7, '_8, '_9>}::call<'3115, '3116, '3117, '3118, '3119, '3120, '3121, '3122, '3123, '3124, '3125, '3172>(move _217, move _218) -> bb82 (unwind: bb246);"⟩,
+  ⟨"Switch", [83, 85], "_223 = copy ok; if move _223 -> bb83 else -> bb85;"⟩,
+  ⟨"shm::hash::publish", [84, 246], "_224 = &(*slot_208); _225 = &(*bucket); _226 = copy claim; _227 = copy tag_207; _222 = bpftime_runtime::shm::hash::{bpftime_runtime::shm::hash::Slot}::publish<'3200, '3201>(move _224, move _225, move _226, move _227) -> bb84 (unwind: bb246);"⟩,
   ⟨"Goto", [87], "goto bb87;"⟩,
-  ⟨"shm::hash::free_slot", [86, 246], "_227 = &(*self); _228 = copy claim; _229 = &(*slot_207); _221 = free_slot<'3194, '3200, '3201>(move _227, move _228, move _229) -> bb86 (unwind: bb246);"⟩,
+  ⟨"shm::hash::free_slot", [86, 246], "_228 = &(*self); _229 = copy claim; _230 = &(*slot_208); _222 = free_slot<'3203, '3209, '3210>(move _228, move _229, move _230) -> bb86 (unwind: bb246);"⟩,
   ⟨"Goto", [87], "goto bb87;"⟩,
-  ⟨"core::sync::atomic::store", [88, 246], "_231 = &(*log); _232 = core::sync::atomic::Ordering::Release {  }; _230 = core::sync::atomic::{Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]}::store<'3232>(move _231, const 0u64, move _232) -> bb88 (unwind: bb246);"⟩,
-  ⟨"Switch", [89, 90], "_233 = copy ok; if move _233 -> bb89 else -> bb90;"⟩,
+  ⟨"core::sync::atomic::store", [88, 246], "_232 = &(*log); _233 = core::sync::atomic::Ordering::Release {  }; _231 = core::sync::atomic::{Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]}::store<'3241>(move _232, const 0u64, move _233) -> bb88 (unwind: bb246);"⟩,
+  ⟨"Switch", [89, 90], "_234 = copy ok; if move _234 -> bb89 else -> bb90;"⟩,
   ⟨"Goto", [92], "_0 = const 0i64; goto bb92;"⟩,
-  ⟨"Assert", [91, 246], "_234 = read bpftime_runtime::sys::abi::EBUSY == const -9223372036854775808i64; assert assert(move _234 == false) (overflow_neg) -> bb91 (unwind: bb246);"⟩,
+  ⟨"Assert", [91, 246], "_235 = read bpftime_runtime::sys::abi::EBUSY == const -9223372036854775808i64; assert assert(move _235 == false) (overflow_neg) -> bb91 (unwind: bb246);"⟩,
   ⟨"Goto", [92], "_0 = wrap.-(read bpftime_runtime::sys::abi::EBUSY); goto bb92;"⟩,
   ⟨"Goto", [210], "goto bb210;"⟩,
-  ⟨"core::mem::drop", [94, 229], "// Drop the insertion guard before selecting the LRU victim stripe. _236 = move guard; _235 = core::mem::drop<ShmLockGuard<'2384>>[{built_in impl Sized for ShmLockGuard<'2384>}, impl_Destruct_for_ShmLockGuard<'2384>](move _236) -> bb94 (unwind: bb229);"⟩,
-  ⟨"core::slice::iter", [95, 246], "// A different stripe can be the first writer to need the orphan. // Never wait for an unrelated live owner. _241 = &(*locks) with_metadata(read locks.metadata); _240 = iter<'2435, RawLock>[{built_in impl Sized for RawLock}](move _241) -> bb95 (unwind: bb246);"⟩,
-  ⟨"core::iter::traits::iterator::Iterator::enumerate", [96, 246], "_239 = enumerate<Iter<'2552, RawLock>[{built_in impl Sized for RawLock}]>[impl_Iterator_for_Iter<'2552, RawLock>[{built_in impl Sized for RawLock}], {built_in impl Sized for Iter<'2552, RawLock>[{built_in impl Sized for RawLock}]}](move _240) -> bb96 (unwind: bb246);"⟩,
-  ⟨"core::iter::traits::iterator::Iterator::any", [97, 246], "_238 = &two-phase-mut _239; _243 = &(*self); _244 = &(*locks) with_metadata(read locks.metadata); _242 = bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::mutate::{closure#4} { _0: move _243, _1: move _244 }; _237 = core::iter::traits::iterator::Iterator::any<'3058, Enumerate<Iter<'2788, RawLock>[{built_in impl Sized for RawLock}]>[{built_in impl Sized for Iter<'2788, RawLock>[{built_in impl Sized for RawLock}]}], bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::mutate::{closure#4}<'2789, '2790, '2791, '2792, '2793, '2794, '2788, '2796, '2797, '2798>>[impl_Iterator_for_Enumerate<Iter<'2788, RawLock>[{built_in impl Sized for RawLock}]>[{built_in impl Sized for Iter<'2788, RawLock>[{built_in impl Sized for RawLock}]}, impl_Iterator_for_Iter<'2788, RawLock>[{built_in impl Sized for RawLock}]], {built_in impl Sized for bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::mutate::{closure#4}<'2789, '2790, '2791, '2792, '2793, '2794, '2788, '2796, '2797, '2798>}, {built_in impl Sized for Enumerate<Iter<'2788, RawLock>[{built_in impl Sized for RawLock}]>[{built_in impl Sized for Iter<'2788, RawLock>[{built_in impl Sized for RawLock}]}]}, {impl FnMut<((usize, &'_6 RawLock),)> for bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::mutate::{closure#4}<'_0, '_1, '_2, '_3, '_4, '_5, '_6, '_7, '_8, '_9>}<'2789, '2790, '2791, '2792, '2793, '2794, '2788, '2796, '2797, '2798>](move _238, move _242) -> bb97 (unwind: bb246);"⟩,
-  ⟨"Switch", [98, 99], "if move _237 -> bb98 else -> bb99;"⟩,
+  ⟨"core::mem::drop", [94, 229], "// Drop the insertion guard before selecting the LRU victim stripe. _237 = move guard; _236 = core::mem::drop<ShmLockGuard<'2393>>[{built_in impl Sized for ShmLockGuard<'2393>}, impl_Destruct_for_ShmLockGuard<'2393>](move _237) -> bb94 (unwind: bb229);"⟩,
+  ⟨"core::slice::iter", [95, 246], "// A different stripe can be the first writer to need the orphan. // Never wait for an unrelated live owner. _242 = &(*locks) with_metadata(read locks.metadata); _241 = iter<'2444, RawLock>[{built_in impl Sized for RawLock}](move _242) -> bb95 (unwind: bb246);"⟩,
+  ⟨"core::iter::traits::iterator::Iterator::enumerate", [96, 246], "_240 = enumerate<Iter<'2561, RawLock>[{built_in impl Sized for RawLock}]>[impl_Iterator_for_Iter<'2561, RawLock>[{built_in impl Sized for RawLock}], {built_in impl Sized for Iter<'2561, RawLock>[{built_in impl Sized for RawLock}]}](move _241) -> bb96 (unwind: bb246);"⟩,
+  ⟨"core::iter::traits::iterator::Iterator::any", [97, 246], "_239 = &two-phase-mut _240; _244 = &(*self); _245 = &(*locks) with_metadata(read locks.metadata); _243 = bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::mutate::{closure#4} { _0: move _244, _1: move _245 }; _238 = core::iter::traits::iterator::Iterator::any<'3067, Enumerate<Iter<'2797, RawLock>[{built_in impl Sized for RawLock}]>[{built_in impl Sized for Iter<'2797, RawLock>[{built_in impl Sized for RawLock}]}], bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::mutate::{closure#4}<'2798, '2799, '2800, '2801, '2802, '2803, '2797, '2805, '2806, '2807>>[impl_Iterator_for_Enumerate<Iter<'2797, RawLock>[{built_in impl Sized for RawLock}]>[{built_in impl Sized for Iter<'2797, RawLock>[{built_in impl Sized for RawLock}]}, impl_Iterator_for_Iter<'2797, RawLock>[{built_in impl Sized for RawLock}]], {built_in impl Sized for bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::mutate::{closure#4}<'2798, '2799, '2800, '2801, '2802, '2803, '2797, '2805, '2806, '2807>}, {built_in impl Sized for Enumerate<Iter<'2797, RawLock>[{built_in impl Sized for RawLock}]>[{built_in impl Sized for Iter<'2797, RawLock>[{built_in impl Sized for RawLock}]}]}, {impl FnMut<((usize, &'_6 RawLock),)> for bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::mutate::{closure#4}<'_0, '_1, '_2, '_3, '_4, '_5, '_6, '_7, '_8, '_9>}<'2798, '2799, '2800, '2801, '2802, '2803, '2797, '2805, '2806, '2807>](move _239, move _243) -> bb97 (unwind: bb246);"⟩,
+  ⟨"Switch", [98, 99], "if move _238 -> bb98 else -> bb99;"⟩,
   ⟨"Goto", [215], "goto bb215;"⟩,
-  ⟨"sys::shm::deref", [100, 246], "_248 = &(*self); _247 = impl_Deref_for_View::deref<'3168, '3172, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}](move _248) -> bb100 (unwind: bb246);"⟩,
-  ⟨"Switch", [101, 103], "_246 = copy (*_247).lru; _245 = move _246 == const 0u32; if move _245 -> bb101 else -> bb103;"⟩,
-  ⟨"Assert", [102, 246], "_249 = read E2BIG == const -9223372036854775808i64; assert assert(move _249 == false) (overflow_neg) -> bb102 (unwind: bb246);"⟩,
+  ⟨"sys::shm::deref", [100, 246], "_249 = &(*self); _248 = impl_Deref_for_View::deref<'3177, '3181, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}](move _249) -> bb100 (unwind: bb246);"⟩,
+  ⟨"Switch", [101, 103], "_247 = copy (*_248).lru; _246 = move _247 == const 0u32; if move _246 -> bb101 else -> bb103;"⟩,
+  ⟨"Assert", [102, 246], "_250 = read E2BIG == const -9223372036854775808i64; assert assert(move _250 == false) (overflow_neg) -> bb102 (unwind: bb246);"⟩,
   ⟨"Goto", [210], "_0 = wrap.-(read E2BIG); goto bb210;"⟩,
-  ⟨"Switch", [108, 104], "_250 = copy sys; if move _250 -> bb108 else -> bb104;"⟩,
-  ⟨"Switch", [105, 107], "_252 = copy retries; _251 = move _252 == const 0u8; if move _251 -> bb105 else -> bb107;"⟩,
-  ⟨"Assert", [106, 246], "_253 = read bpftime_runtime::sys::abi::ENOMEM == const -9223372036854775808i64; assert assert(move _253 == false) (overflow_neg) -> bb106 (unwind: bb246);"⟩,
+  ⟨"Switch", [108, 104], "_251 = copy sys; if move _251 -> bb108 else -> bb104;"⟩,
+  ⟨"Switch", [105, 107], "_253 = copy retries; _252 = move _253 == const 0u8; if move _252 -> bb105 else -> bb107;"⟩,
+  ⟨"Assert", [106, 246], "_254 = read bpftime_runtime::sys::abi::ENOMEM == const -9223372036854775808i64; assert assert(move _254 == false) (overflow_neg) -> bb106 (unwind: bb246);"⟩,
   ⟨"Goto", [210], "_0 = wrap.-(read bpftime_runtime::sys::abi::ENOMEM); goto bb210;"⟩,
   ⟨"Goto", [108], "goto bb108;"⟩,
-  ⟨"core::num::saturating_sub", [109, 246], "_255 = copy retries; _254 = core::num::{u8}::saturating_sub(move _255, const 1u8) -> bb109 (unwind: bb246);"⟩,
-  ⟨"sys::shm::deref", [110, 246], "retries = move _254; _259 = &(*self); _258 = impl_Deref_for_View::deref<'3242, '3246, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}](move _259) -> bb110 (unwind: bb246);"⟩,
-  ⟨"sys::shm::deref", [111, 246], "_257 = copy (*_258).max_elements; n = cast<usize>(move _257); _263 = &(*self); _262 = impl_Deref_for_View::deref<'3258, '3262, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}](move _263) -> bb111 (unwind: bb246);"⟩,
-  ⟨"core::sync::atomic::fetch_add", [112, 246], "_261 = &(*_262).clock; _264 = core::sync::atomic::Ordering::Relaxed {  }; start = core::sync::atomic::{Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]}::fetch_add<'3272>(move _261, const 1u64, move _264) -> bb112 (unwind: bb246);"⟩,
-  ⟨"core::intrinsics::mul_with_overflow", [113, 228], "_268 = copy n; _269 = mul_with_overflow<usize>[{built_in impl Sized for usize}, impl_Copy_for_usize](const 2usize, copy _268) -> bb113 (unwind: bb228);"⟩,
-  ⟨"Assert", [114, 246], "assert assert(move _269._1 == false) (overflow) -> bb114 (unwind: bb246);"⟩,
-  ⟨"core::iter::traits::collect::into_iter", [115, 246], "_267 = move _269._0; _266 = Range { start: const 0usize, end: move _267 }; _265 = impl_IntoIterator_for_T::into_iter<Range<usize>[{built_in impl Sized for usize}]>[{built_in impl Sized for Range<usize>[{built_in impl Sized for usize}]}, impl_Iterator_for_Range<usize>[{built_in impl Sized for usize}, impl_Step_for_usize]](move _266) -> bb115 (unwind: bb246);"⟩,
-  ⟨"Goto", [116], "iter = move _265; goto bb116;"⟩,
-  ⟨"core::iter::range::next", [117, 246], "_273 = &mut iter; _272 = &two-phase-mut (*_273); _271 = impl_Iterator_for_Range::next<'3295, usize>[{built_in impl Sized for usize}, impl_Step_for_usize](move _272) -> bb117 (unwind: bb246);"⟩,
-  ⟨"Switch", [118, 120, 227], "_274 = @discriminant(_271); switch move _274 -> 0isize: bb118, 1isize: bb120, otherwise: bb227;"⟩,
-  ⟨"Assert", [119, 246], "_454 = read bpftime_runtime::sys::abi::ENOMEM == const -9223372036854775808i64; assert assert(move _454 == false) (overflow_neg) -> bb119 (unwind: bb246);"⟩,
+  ⟨"core::num::saturating_sub", [109, 246], "_256 = copy retries; _255 = core::num::{u8}::saturating_sub(move _256, const 1u8) -> bb109 (unwind: bb246);"⟩,
+  ⟨"sys::shm::deref", [110, 246], "retries = move _255; _260 = &(*self); _259 = impl_Deref_for_View::deref<'3251, '3255, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}](move _260) -> bb110 (unwind: bb246);"⟩,
+  ⟨"sys::shm::deref", [111, 246], "_258 = copy (*_259).max_elements; n = cast<usize>(move _258); _264 = &(*self); _263 = impl_Deref_for_View::deref<'3267, '3271, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}](move _264) -> bb111 (unwind: bb246);"⟩,
+  ⟨"core::sync::atomic::fetch_add", [112, 246], "_262 = &(*_263).clock; _265 = core::sync::atomic::Ordering::Relaxed {  }; start = core::sync::atomic::{Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]}::fetch_add<'3281>(move _262, const 1u64, move _265) -> bb112 (unwind: bb246);"⟩,
+  ⟨"core::intrinsics::mul_with_overflow", [113, 228], "_269 = copy n; _270 = mul_with_overflow<usize>[{built_in impl Sized for usize}, impl_Copy_for_usize](const 2usize, copy _269) -> bb113 (unwind: bb228);"⟩,
+  ⟨"Assert", [114, 246], "assert assert(move _270._1 == false) (overflow) -> bb114 (unwind: bb246);"⟩,
+  ⟨"core::iter::traits::collect::into_iter", [115, 246], "_268 = move _270._0; _267 = Range { start: const 0usize, end: move _268 }; _266 = impl_IntoIterator_for_T::into_iter<Range<usize>[{built_in impl Sized for usize}]>[{built_in impl Sized for Range<usize>[{built_in impl Sized for usize}]}, impl_Iterator_for_Range<usize>[{built_in impl Sized for usize}, impl_Step_for_usize]](move _267) -> bb115 (unwind: bb246);"⟩,
+  ⟨"Goto", [116], "iter = move _266; goto bb116;"⟩,
+  ⟨"core::iter::range::next", [117, 246], "_274 = &mut iter; _273 = &two-phase-mut (*_274); _272 = impl_Iterator_for_Range::next<'3304, usize>[{built_in impl Sized for usize}, impl_Step_for_usize](move _273) -> bb117 (unwind: bb246);"⟩,
+  ⟨"Switch", [118, 120, 227], "_275 = @discriminant(_272); switch move _275 -> 0isize: bb118, 1isize: bb120, otherwise: bb227;"⟩,
+  ⟨"Assert", [119, 246], "_456 = read bpftime_runtime::sys::abi::ENOMEM == const -9223372036854775808i64; assert assert(move _456 == false) (overflow_neg) -> bb119 (unwind: bb246);"⟩,
   ⟨"Goto", [209], "_0 = wrap.-(read bpftime_runtime::sys::abi::ENOMEM); goto bb209;"⟩,
-  ⟨"core::num::wrapping_add", [121, 246], "scanned = copy (_271 as variant Option::Some)._0; _280 = copy start; _279 = cast<usize>(move _280); _281 = copy scanned; _278 = core::num::{usize}::wrapping_add(move _279, move _281) -> bb121 (unwind: bb246);"⟩,
-  ⟨"Assert", [122, 246], "_282 = copy n; _283 = copy _282 == const 0usize; assert assert(move _283 == false) (remainder_by_zero) -> bb122 (unwind: bb246);"⟩,
-  ⟨"shm::hash::slot", [123, 246], "_277 = move _278 ub.% move _282; i = cast<u32>(move _277); _286 = &(*self); _287 = copy i; _285 = bpftime_runtime::shm::hash::{View<'a, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::slot<'3302, '3306>(move _286, move _287) -> bb123 (unwind: bb246);"⟩,
-  ⟨"Switch", [124, 126, 226], "_288 = @discriminant(_285); switch move _288 -> 0isize: bb124, 1isize: bb126, otherwise: bb226;"⟩,
-  ⟨"Assert", [125, 246], "_290 = read bpftime_runtime::sys::abi::EINVAL == const -9223372036854775808i64; assert assert(move _290 == false) (overflow_neg) -> bb125 (unwind: bb246);"⟩,
+  ⟨"core::num::wrapping_add", [121, 246], "scanned = copy (_272 as variant Option::Some)._0; _281 = copy start; _280 = cast<usize>(move _281); _282 = copy scanned; _279 = core::num::{usize}::wrapping_add(move _280, move _282) -> bb121 (unwind: bb246);"⟩,
+  ⟨"Assert", [122, 246], "_283 = copy n; _284 = copy _283 == const 0usize; assert assert(move _284 == false) (remainder_by_zero) -> bb122 (unwind: bb246);"⟩,
+  ⟨"shm::hash::slot", [123, 246], "_278 = move _279 ub.% move _283; i = cast<u32>(move _278); _287 = &(*self); _288 = copy i; _286 = bpftime_runtime::shm::hash::{View<'a, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::slot<'3311, '3315>(move _287, move _288) -> bb123 (unwind: bb246);"⟩,
+  ⟨"Switch", [124, 126, 226], "_289 = @discriminant(_286); switch move _289 -> 0isize: bb124, 1isize: bb126, otherwise: bb226;"⟩,
+  ⟨"Assert", [125, 246], "_291 = read bpftime_runtime::sys::abi::EINVAL == const -9223372036854775808i64; assert assert(move _291 == false) (overflow_neg) -> bb125 (unwind: bb246);"⟩,
   ⟨"Goto", [208], "_0 = wrap.-(read bpftime_runtime::sys::abi::EINVAL); goto bb208;"⟩,
-  ⟨"shm::hash::load", [127, 246], "v_289 = copy (_285 as variant Option::Some)._0; slot_284 = copy v_289; _292 = &(*slot_284); state_291 = bpftime_runtime::shm::hash::{bpftime_runtime::shm::hash::Slot}::load<'3320>(move _292) -> bb127 (unwind: bb246);"⟩,
-  ⟨"Switch", [128, 130], "_295 = copy scanned; _296 = copy n; _294 = move _295 < move _296; if move _294 -> bb128 else -> bb130;"⟩,
-  ⟨"core::sync::atomic::fetch_and", [129, 246], "_299 = &(*slot_284).state; _300 = ~(read TOUCHED); _301 = core::sync::atomic::Ordering::Relaxed {  }; _298 = core::sync::atomic::{Atomic<u32>[{built_in impl Sized for u32}, impl_AtomicPrimitive_for_u32]}::fetch_and<'3324>(move _299, move _300, move _301) -> bb129 (unwind: bb246);"⟩,
-  ⟨"Goto", [131], "_297 = move _298 & read TOUCHED; recent = move _297 != const 0u32; goto bb131;"⟩,
+  ⟨"shm::hash::load", [127, 246], "v_290 = copy (_286 as variant Option::Some)._0; slot_285 = copy v_290; _293 = &(*slot_285); state_292 = bpftime_runtime::shm::hash::{bpftime_runtime::shm::hash::Slot}::load<'3329>(move _293) -> bb127 (unwind: bb246);"⟩,
+  ⟨"Switch", [128, 130], "_296 = copy scanned; _297 = copy n; _295 = move _296 < move _297; if move _295 -> bb128 else -> bb130;"⟩,
+  ⟨"core::sync::atomic::fetch_and", [129, 246], "_300 = &(*slot_285).state; _301 = ~(read TOUCHED); _302 = core::sync::atomic::Ordering::Relaxed {  }; _299 = core::sync::atomic::{Atomic<u32>[{built_in impl Sized for u32}, impl_AtomicPrimitive_for_u32]}::fetch_and<'3333>(move _300, move _301, move _302) -> bb129 (unwind: bb246);"⟩,
+  ⟨"Goto", [131], "_298 = move _299 & read TOUCHED; recent = move _298 != const 0u32; goto bb131;"⟩,
   ⟨"Goto", [131], "recent = const false; goto bb131;"⟩,
-  ⟨"Switch", [132, 133], "_304 = copy state_291; _303 = move _304 & const 3u32; _302 = move _303 != read SLOT_FILLED; if move _302 -> bb132 else -> bb133;"⟩,
+  ⟨"Switch", [132, 133], "_305 = copy state_292; _304 = move _305 & const 3u32; _303 = move _304 != read SLOT_FILLED; if move _303 -> bb132 else -> bb133;"⟩,
   ⟨"Goto", [134], "goto bb134;"⟩,
-  ⟨"Switch", [134, 135], "_305 = copy recent; if move _305 -> bb134 else -> bb135;"⟩,
+  ⟨"Switch", [134, 135], "_306 = copy recent; if move _306 -> bb134 else -> bb135;"⟩,
   ⟨"Goto", [116], "goto bb116;"⟩,
-  ⟨"shm::hash::key_of", [136, 246], "_307 = &(*self); _309 = &(*self); _310 = copy i; _308 = key_of<'3327, '3331>(move _309, move _310) -> bb136 (unwind: bb246);"⟩,
-  ⟨"shm::hash::shared_bucket", [137, 246], "src = shared_bucket<'3335, '3341, '3342>(move _307, move _308) -> bb137 (unwind: bb246);"⟩,
-  ⟨"core::intrinsics::add_with_overflow", [138, 225], "_312 = copy start; _315 = copy scanned; _314 = cast<u64>(move _315); _316 = add_with_overflow<u64>[{built_in impl Sized for u64}, impl_Copy_for_u64](copy _314, const 1u64) -> bb138 (unwind: bb225);"⟩,
-  ⟨"Assert", [139, 246], "assert assert(move _316._1 == false) (overflow) -> bb139 (unwind: bb246);"⟩,
-  ⟨"core::num::wrapping_add", [140, 246], "_313 = move _316._0; next_clk = core::num::{u64}::wrapping_add(move _312, move _313) -> bb140 (unwind: bb246);"⟩,
-  ⟨"core::bool::then", [141, 246], "_319 = copy scanned; _318 = move _319 > const 0usize; _321 = &(*self); _322 = &next_clk; _320 = bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::mutate::{closure#5} { _0: move _321, _1: move _322 }; _317 = then<(), bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::mutate::{closure#5}<'3470, '3471, '3472, '3473, '3474, '3475, '3476, '3477, '3478>>[{built_in impl Sized for ()}, {built_in impl Sized for bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::mutate::{closure#5}<'3470, '3471, '3472, '3473, '3474, '3475, '3476, '3477, '3478>}, {impl FnOnce<()> for bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::mutate::{closure#5}<'_0, '_1, '_2, '_3, '_4, '_5, '_6, '_7, '_8>}<'3470, '3471, '3472, '3473, '3474, '3475, '3476, '3477, '3478>, {built_in impl Destruct for bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::mutate::{closure#5}<'3470, '3471, '3472, '3473, '3474, '3475, '3476, '3477, '3478>}](move _318, move _320) -> bb141 (unwind: bb246);"⟩,
-  ⟨"shm::hash::buckets", [142, 246], "_327 = &(*self); _326 = buckets<'3651, '3655>(move _327) -> bb142 (unwind: bb246);"⟩,
-  ⟨"core::slice::get", [143, 246], "_325 = &(*_326) with_metadata(read _326.metadata); _328 = copy src; _324 = core::slice::{[T]}::get<'3658, Bucket, usize>[{built_in impl Sized for Bucket}, {built_in impl Sized for usize}, impl_SliceIndex_slice_for_usize<Bucket>[{built_in impl Sized for Bucket}]](move _325, move _328) -> bb143 (unwind: bb246);"⟩,
-  ⟨"Switch", [144, 146, 224], "_329 = @discriminant(_324); switch move _329 -> 0isize: bb144, 1isize: bb146, otherwise: bb224;"⟩,
-  ⟨"Assert", [145, 246], "_331 = read bpftime_runtime::sys::abi::EINVAL == const -9223372036854775808i64; assert assert(move _331 == false) (overflow_neg) -> bb145 (unwind: bb246);"⟩,
+  ⟨"shm::hash::key_of", [136, 246], "_308 = &(*self); _310 = &(*self); _311 = copy i; _309 = key_of<'3336, '3340>(move _310, move _311) -> bb136 (unwind: bb246);"⟩,
+  ⟨"shm::hash::shared_bucket", [137, 246], "src = shared_bucket<'3344, '3350, '3351>(move _308, move _309) -> bb137 (unwind: bb246);"⟩,
+  ⟨"core::intrinsics::add_with_overflow", [138, 225], "_313 = copy start; _316 = copy scanned; _315 = cast<u64>(move _316); _317 = add_with_overflow<u64>[{built_in impl Sized for u64}, impl_Copy_for_u64](copy _315, const 1u64) -> bb138 (unwind: bb225);"⟩,
+  ⟨"Assert", [139, 246], "assert assert(move _317._1 == false) (overflow) -> bb139 (unwind: bb246);"⟩,
+  ⟨"core::num::wrapping_add", [140, 246], "_314 = move _317._0; next_clk = core::num::{u64}::wrapping_add(move _313, move _314) -> bb140 (unwind: bb246);"⟩,
+  ⟨"core::bool::then", [141, 246], "_320 = copy scanned; _319 = move _320 > const 0usize; _322 = &(*self); _323 = &next_clk; _321 = bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::mutate::{closure#5} { _0: move _322, _1: move _323 }; _318 = then<(), bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::mutate::{closure#5}<'3479, '3480, '3481, '3482, '3483, '3484, '3485, '3486, '3487>>[{built_in impl Sized for ()}, {built_in impl Sized for bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::mutate::{closure#5}<'3479, '3480, '3481, '3482, '3483, '3484, '3485, '3486, '3487>}, {impl FnOnce<()> for bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::mutate::{closure#5}<'_0, '_1, '_2, '_3, '_4, '_5, '_6, '_7, '_8>}<'3479, '3480, '3481, '3482, '3483, '3484, '3485, '3486, '3487>, {built_in impl Destruct for bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::mutate::{closure#5}<'3479, '3480, '3481, '3482, '3483, '3484, '3485, '3486, '3487>}](move _319, move _321) -> bb141 (unwind: bb246);"⟩,
+  ⟨"shm::hash::buckets", [142, 246], "_328 = &(*self); _327 = buckets<'3660, '3664>(move _328) -> bb142 (unwind: bb246);"⟩,
+  ⟨"core::slice::get", [143, 246], "_326 = &(*_327) with_metadata(read _327.metadata); _329 = copy src; _325 = core::slice::{[T]}::get<'3667, Bucket, usize>[{built_in impl Sized for Bucket}, {built_in impl Sized for usize}, impl_SliceIndex_slice_for_usize<Bucket>[{built_in impl Sized for Bucket}]](move _326, move _329) -> bb143 (unwind: bb246);"⟩,
+  ⟨"Switch", [144, 146, 224], "_330 = @discriminant(_325); switch move _330 -> 0isize: bb144, 1isize: bb146, otherwise: bb224;"⟩,
+  ⟨"Assert", [145, 246], "_332 = read bpftime_runtime::sys::abi::EINVAL == const -9223372036854775808i64; assert assert(move _332 == false) (overflow_neg) -> bb145 (unwind: bb246);"⟩,
   ⟨"Goto", [207], "_0 = wrap.-(read bpftime_runtime::sys::abi::EINVAL); goto bb207;"⟩,
-  ⟨"Assert", [147, 246], "v_330 = copy (_324 as variant Option::Some)._0; from = copy v_330; _336 = copy src; _337 = read STRIPES == const 0usize; assert assert(move _337 == false) (remainder_by_zero) -> bb147 (unwind: bb246);"⟩,
-  ⟨"Assert", [148, 246], "_335 = move _336 ub.% read STRIPES; _339 = copy b; _340 = read STRIPES == const 0usize; assert assert(move _340 == false) (remainder_by_zero) -> bb148 (unwind: bb246);"⟩,
-  ⟨"core::cmp::impls::min", [149, 246], "_338 = move _339 ub.% read STRIPES; _334 = (move _335, move _338); a = copy _334._0; z = copy _334._1; _342 = &(*locks) with_metadata(read locks.metadata); acquire = bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::mutate::{closure#6} { _0: move _342 }; _345 = &acquire; _348 = copy a; _349 = copy z; _347 = impl_Ord_for_usize::min(move _348, move _349) -> bb149 (unwind: bb246);"⟩,
-  ⟨"shm::hash::mutate::call", [150, 246], "_346 = (move _347,); _344 = {impl Fn<(usize,)> for bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::mutate::{closure#6}<'_0, '_1, '_2, '_3, '_4, '_5, '_6, '_7>}::call<'3702, '3703, '3704, '3705, '3706, '3707, '3708, '3709, '3743>(move _345, move _346) -> bb150 (unwind: bb246);"⟩,
-  ⟨"Switch", [151, 154, 223], "_350 = @discriminant(_344); switch move _350 -> 0isize: bb151, 1isize: bb154, otherwise: bb223;"⟩,
-  ⟨"Assert", [152, 221], "_352 = read bpftime_runtime::sys::abi::EBUSY == const -9223372036854775808i64; assert assert(move _352 == false) (overflow_neg) -> bb152 (unwind: bb221);"⟩,
-  ⟨"Drop", [153, 246], "_0 = wrap.-(read bpftime_runtime::sys::abi::EBUSY); conditional_drop[impl_Destruct_for_Option::drop_glue<'3783, ShmLockGuard<'3776>>[{built_in impl Sized for ShmLockGuard<'3776>}]] _344 -> bb153 (unwind: bb246);"⟩,
+  ⟨"Assert", [147, 246], "v_331 = copy (_325 as variant Option::Some)._0; from = copy v_331; _337 = copy src; _338 = read STRIPES == const 0usize; assert assert(move _338 == false) (remainder_by_zero) -> bb147 (unwind: bb246);"⟩,
+  ⟨"Assert", [148, 246], "_336 = move _337 ub.% read STRIPES; _340 = copy b; _341 = read STRIPES == const 0usize; assert assert(move _341 == false) (remainder_by_zero) -> bb148 (unwind: bb246);"⟩,
+  ⟨"core::cmp::impls::min", [149, 246], "_339 = move _340 ub.% read STRIPES; _335 = (move _336, move _339); a = copy _335._0; z = copy _335._1; _343 = &(*locks) with_metadata(read locks.metadata); _344 = &sys; acquire = bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::mutate::{closure#6} { _0: move _343, _1: move _344 }; _347 = &acquire; _350 = copy a; _351 = copy z; _349 = impl_Ord_for_usize::min(move _350, move _351) -> bb149 (unwind: bb246);"⟩,
+  ⟨"shm::hash::mutate::call", [150, 246], "_348 = (move _349,); _346 = {impl Fn<(usize,)> for bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::mutate::{closure#6}<'_0, '_1, '_2, '_3, '_4, '_5, '_6, '_7, '_8>}::call<'3715, '3716, '3717, '3718, '3719, '3720, '3721, '3722, '3723, '3761>(move _347, move _348) -> bb150 (unwind: bb246);"⟩,
+  ⟨"Switch", [151, 154, 223], "_352 = @discriminant(_346); switch move _352 -> 0isize: bb151, 1isize: bb154, otherwise: bb223;"⟩,
+  ⟨"Assert", [152, 221], "_354 = read bpftime_runtime::sys::abi::EBUSY == const -9223372036854775808i64; assert assert(move _354 == false) (overflow_neg) -> bb152 (unwind: bb221);"⟩,
+  ⟨"Drop", [153, 246], "_0 = wrap.-(read bpftime_runtime::sys::abi::EBUSY); conditional_drop[impl_Destruct_for_Option::drop_glue<'3801, ShmLockGuard<'3794>>[{built_in impl Sized for ShmLockGuard<'3794>}]] _346 -> bb153 (unwind: bb246);"⟩,
   ⟨"Goto", [206], "goto bb206;"⟩,
-  ⟨"Drop", [155, 221], "v_351 = move (_344 as variant Option::Some)._0; _first = move v_351; conditional_drop[impl_Destruct_for_ShmLockGuard::drop_glue<'3791, '3792>] v_351 -> bb155 (unwind: bb221);"⟩,
-  ⟨"Drop", [156, 219], "conditional_drop[impl_Destruct_for_Option::drop_glue<'3812, ShmLockGuard<'3805>>[{built_in impl Sized for ShmLockGuard<'3805>}]] _344 -> bb156 (unwind: bb219);"⟩,
-  ⟨"core::bool::then", [157, 219], "_355 = copy a; _356 = copy z; _354 = move _355 != move _356; _358 = &acquire; _359 = &a; _360 = &z; _357 = bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::mutate::{closure#7} { _0: move _358, _1: move _359, _2: move _360 }; _second = then<Option<ShmLockGuard<'4043>>[{built_in impl Sized for ShmLockGuard<'4043>}], bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::mutate::{closure#7}<'4047, '4048, '4049, '4050, '4051, '4052, '4053, '4054, '4055, '4056, '4057, '4058, '4059>>[{built_in impl Sized for Option<ShmLockGuard<'4043>>[{built_in impl Sized for ShmLockGuard<'4043>}]}, {built_in impl Sized for bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::mutate::{closure#7}<'4047, '4048, '4049, '4050, '4051, '4052, '4053, '4054, '4055, '4056, '4057, '4058, '4059>}, {impl FnOnce<()> for bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::mutate::{closure#7}<'_0, '_1, '_2, '_3, '_4, '_5, '_6, '_7, '_8, '_9, '_10, '_11, '_12>}<'4047, '4048, '4049, '4050, '4051, '4052, '4053, '4054, '4055, '4056, '4057, '4058, '4059>, {built_in impl Destruct for bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::mutate::{closure#7}<'4047, '4048, '4049, '4050, '4051, '4052, '4053, '4054, '4055, '4056, '4057, '4058, '4059>}](move _354, move _357) -> bb157 (unwind: bb219);"⟩,
-  ⟨"Switch", [158, 160], "_363 = @discriminant(_second); switch move _363 -> 1isize: bb158, otherwise: bb160;"⟩,
-  ⟨"Switch", [159, 160], "_362 = @discriminant((_second as variant Option::Some)._0); switch move _362 -> 0isize: bb159, otherwise: bb160;"⟩,
-  ⟨"Goto", [161], "_361 = const true; goto bb161;"⟩,
-  ⟨"Goto", [161], "_361 = const false; goto bb161;"⟩,
-  ⟨"Switch", [162, 164], "if move _361 -> bb162 else -> bb164;"⟩,
-  ⟨"Assert", [163, 217], "_364 = read bpftime_runtime::sys::abi::EBUSY == const -9223372036854775808i64; assert assert(move _364 == false) (overflow_neg) -> bb163 (unwind: bb217);"⟩,
+  ⟨"Drop", [155, 221], "v_353 = move (_346 as variant Option::Some)._0; _first = move v_353; conditional_drop[impl_Destruct_for_ShmLockGuard::drop_glue<'3809, '3810>] v_353 -> bb155 (unwind: bb221);"⟩,
+  ⟨"Drop", [156, 219], "conditional_drop[impl_Destruct_for_Option::drop_glue<'3830, ShmLockGuard<'3823>>[{built_in impl Sized for ShmLockGuard<'3823>}]] _346 -> bb156 (unwind: bb219);"⟩,
+  ⟨"core::bool::then", [157, 219], "_357 = copy a; _358 = copy z; _356 = move _357 != move _358; _360 = &acquire; _361 = &a; _362 = &z; _359 = bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::mutate::{closure#7} { _0: move _360, _1: move _361, _2: move _362 }; _second = then<Option<ShmLockGuard<'4075>>[{built_in impl Sized for ShmLockGuard<'4075>}], bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::mutate::{closure#7}<'4079, '4080, '4081, '4082, '4083, '4084, '4085, '4086, '4087, '4088, '4089, '4090, '4091, '4092>>[{built_in impl Sized for Option<ShmLockGuard<'4075>>[{built_in impl Sized for ShmLockGuard<'4075>}]}, {built_in impl Sized for bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::mutate::{closure#7}<'4079, '4080, '4081, '4082, '4083, '4084, '4085, '4086, '4087, '4088, '4089, '4090, '4091, '4092>}, {impl FnOnce<()> for bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::mutate::{closure#7}<'_0, '_1, '_2, '_3, '_4, '_5, '_6, '_7, '_8, '_9, '_10, '_11, '_12, '_13>}<'4079, '4080, '4081, '4082, '4083, '4084, '4085, '4086, '4087, '4088, '4089, '4090, '4091, '4092>, {built_in impl Destruct for bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::mutate::{closure#7}<'4079, '4080, '4081, '4082, '4083, '4084, '4085, '4086, '4087, '4088, '4089, '4090, '4091, '4092>}](move _356, move _359) -> bb157 (unwind: bb219);"⟩,
+  ⟨"Switch", [158, 160], "_365 = @discriminant(_second); switch move _365 -> 1isize: bb158, otherwise: bb160;"⟩,
+  ⟨"Switch", [159, 160], "_364 = @discriminant((_second as variant Option::Some)._0); switch move _364 -> 0isize: bb159, otherwise: bb160;"⟩,
+  ⟨"Goto", [161], "_363 = const true; goto bb161;"⟩,
+  ⟨"Goto", [161], "_363 = const false; goto bb161;"⟩,
+  ⟨"Switch", [162, 164], "if move _363 -> bb162 else -> bb164;"⟩,
+  ⟨"Assert", [163, 217], "_366 = read bpftime_runtime::sys::abi::EBUSY == const -9223372036854775808i64; assert assert(move _366 == false) (overflow_neg) -> bb163 (unwind: bb217);"⟩,
   ⟨"Goto", [204], "_0 = wrap.-(read bpftime_runtime::sys::abi::EBUSY); goto bb204;"⟩,
-  ⟨"shm::hash::journal", [165, 217], "_366 = &(*self); _367 = copy src; source = journal<'4392, '4396>(move _366, move _367) -> bb165 (unwind: bb217);"⟩,
-  ⟨"core::sync::atomic::load", [166, 217], "_371 = &(*source); _372 = core::sync::atomic::Ordering::Acquire {  }; _370 = core::sync::atomic::{Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]}::load<'4504>(move _371, move _372) -> bb166 (unwind: bb217);"⟩,
-  ⟨"Switch", [167, 168], "_369 = move _370 != const 0u64; if move _369 -> bb167 else -> bb168;"⟩,
+  ⟨"shm::hash::journal", [165, 217], "_368 = &(*self); _369 = copy src; source = journal<'4444, '4448>(move _368, move _369) -> bb165 (unwind: bb217);"⟩,
+  ⟨"core::sync::atomic::load", [166, 217], "_373 = &(*source); _374 = core::sync::atomic::Ordering::Acquire {  }; _372 = core::sync::atomic::{Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]}::load<'4556>(move _373, move _374) -> bb166 (unwind: bb217);"⟩,
+  ⟨"Switch", [167, 168], "_371 = move _372 != const 0u64; if move _371 -> bb167 else -> bb168;"⟩,
   ⟨"Goto", [170], "pending = const true; goto bb170;"⟩,
-  ⟨"core::sync::atomic::load", [169, 217], "_374 = &(*log); _375 = core::sync::atomic::Ordering::Acquire {  }; _373 = core::sync::atomic::{Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]}::load<'4616>(move _374, move _375) -> bb169 (unwind: bb217);"⟩,
-  ⟨"Goto", [170], "pending = move _373 != const 0u64; goto bb170;"⟩,
-  ⟨"Switch", [177, 171], "_377 = copy pending; if move _377 -> bb177 else -> bb171;"⟩,
-  ⟨"shm::hash::load", [172, 217], "_380 = &(*slot_284); _379 = bpftime_runtime::shm::hash::{bpftime_runtime::shm::hash::Slot}::load<'4619>(move _380) -> bb172 (unwind: bb217);"⟩,
-  ⟨"Switch", [173, 176], "_381 = copy state_291; _378 = move _379 == move _381; if move _378 -> bb173 else -> bb176;"⟩,
-  ⟨"shm::hash::mutate::call", [174, 217], "_384 = &find; _385 = (); _383 = {impl Fn<()> for bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::mutate::{closure#1}<'_0, '_1, '_2, '_3, '_4, '_5, '_6, '_7, '_8, '_9, '_10, '_11, '_12>}::call<'5127, '5128, '5129, '5130, '5131, '5132, '5133, '5134, '5135, '5136, '5137, '5138, '5139, '5193>(move _384, move _385) -> bb174 (unwind: bb217);"⟩,
-  ⟨"core::option::is_none", [175, 217], "_382 = &_383; valid = is_none<'5337, (&'5255 Atomic<u32>[{built_in impl Sized for u32}, impl_AtomicPrimitive_for_u32], u32, &'5256 bpftime_runtime::shm::hash::Slot)>[{built_in impl Sized for (&'5255 Atomic<u32>[{built_in impl Sized for u32}, impl_AtomicPrimitive_for_u32], u32, &'5256 bpftime_runtime::shm::hash::Slot)}](move _382) -> bb175 (unwind: bb217);"⟩,
+  ⟨"core::sync::atomic::load", [169, 217], "_376 = &(*log); _377 = core::sync::atomic::Ordering::Acquire {  }; _375 = core::sync::atomic::{Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]}::load<'4668>(move _376, move _377) -> bb169 (unwind: bb217);"⟩,
+  ⟨"Goto", [170], "pending = move _375 != const 0u64; goto bb170;"⟩,
+  ⟨"Switch", [177, 171], "_379 = copy pending; if move _379 -> bb177 else -> bb171;"⟩,
+  ⟨"shm::hash::load", [172, 217], "_382 = &(*slot_285); _381 = bpftime_runtime::shm::hash::{bpftime_runtime::shm::hash::Slot}::load<'4671>(move _382) -> bb172 (unwind: bb217);"⟩,
+  ⟨"Switch", [173, 176], "_383 = copy state_292; _380 = move _381 == move _383; if move _380 -> bb173 else -> bb176;"⟩,
+  ⟨"shm::hash::mutate::call", [174, 217], "_386 = &find; _387 = (); _385 = {impl Fn<()> for bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::mutate::{closure#1}<'_0, '_1, '_2, '_3, '_4, '_5, '_6, '_7, '_8, '_9, '_10, '_11, '_12>}::call<'5179, '5180, '5181, '5182, '5183, '5184, '5185, '5186, '5187, '5188, '5189, '5190, '5191, '5245>(move _386, move _387) -> bb174 (unwind: bb217);"⟩,
+  ⟨"core::option::is_none", [175, 217], "_384 = &_385; valid = is_none<'5389, (&'5307 Atomic<u32>[{built_in impl Sized for u32}, impl_AtomicPrimitive_for_u32], u32, &'5308 bpftime_runtime::shm::hash::Slot)>[{built_in impl Sized for (&'5307 Atomic<u32>[{built_in impl Sized for u32}, impl_AtomicPrimitive_for_u32], u32, &'5308 bpftime_runtime::shm::hash::Slot)}](move _384) -> bb175 (unwind: bb217);"⟩,
   ⟨"Goto", [178], "goto bb178;"⟩,
   ⟨"Goto", [177], "goto bb177;"⟩,
   ⟨"Goto", [178], "valid = const false; goto bb178;"⟩,
-  ⟨"core::bool::then", [179, 217], "_389 = copy valid; _391 = &(*self); _392 = &src; _393 = &i; _390 = bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::mutate::{closure#8} { _0: move _391, _1: move _392, _2: move _393 }; _388 = then<Option<&'4823 Atomic<u32>[{built_in impl Sized for u32}, impl_AtomicPrimitive_for_u32]>[{built_in impl Sized for &'4823 Atomic<u32>[{built_in impl Sized for u32}, impl_AtomicPrimitive_for_u32]}], bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::mutate::{closure#8}<'4827, '4828, '4829, '4830, '4831, '4832, '4833, '4834, '4835, '4836, '4837>>[{built_in impl Sized for Option<&'4823 Atomic<u32>[{built_in impl Sized for u32}, impl_AtomicPrimitive_for_u32]>[{built_in impl Sized for &'4823 Atomic<u32>[{built_in impl Sized for u32}, impl_AtomicPrimitive_for_u32]}]}, {built_in impl Sized for bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::mutate::{closure#8}<'4827, '4828, '4829, '4830, '4831, '4832, '4833, '4834, '4835, '4836, '4837>}, {impl FnOnce<()> for bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::mutate::{closure#8}<'_0, '_1, '_2, '_3, '_4, '_5, '_6, '_7, '_8, '_9, '_10>}<'4827, '4828, '4829, '4830, '4831, '4832, '4833, '4834, '4835, '4836, '4837>, {built_in impl Destruct for bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::mutate::{closure#8}<'4827, '4828, '4829, '4830, '4831, '4832, '4833, '4834, '4835, '4836, '4837>}](move _389, move _390) -> bb179 (unwind: bb217);"⟩,
-  ⟨"core::option::flatten", [180, 217], "_387 = core::option::{Option<Option<T>[TraitClause0]>[{built_in impl Sized for Option<T>[TraitClause0]}]}::flatten<&'5115 Atomic<u32>[{built_in impl Sized for u32}, impl_AtomicPrimitive_for_u32]>[{built_in impl Sized for &'5115 Atomic<u32>[{built_in impl Sized for u32}, impl_AtomicPrimitive_for_u32]}](move _388) -> bb180 (unwind: bb217);"⟩,
-  ⟨"Switch", [181, 212], "_394 = @discriminant(_387); switch move _394 -> 1isize: bb181, otherwise: bb212;"⟩,
-  ⟨"shm::hash::next_tag", [182, 217], "link_386 = copy (_387 as variant Option::Some)._0; _397 = copy state_291; _398 = copy b; _396 = next_tag(move _397, move _398) -> bb182 (unwind: bb217);"⟩,
-  ⟨"shm::hash::staged", [183, 217], "_401 = copy state_291; _400 = ~(move _401); _399 = move _400 & read BANK; tag_395 = move _396 | move _399; _403 = &store_key; _406 = &(*self); _407 = copy i; _405 = staged<'5458, '5462>(move _406, move _407) -> bb183 (unwind: bb217);"⟩,
-  ⟨"shm::hash::mutate::call", [184, 217], "_404 = (move _405,); _402 = {impl Fn<(ShmSlice<'_10>,)> for bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::mutate::{closure}<'_0, '_1, '_2, '_3, '_4, '_5, '_6, '_7, '_8, '_9>}::call<'5464, '5465, '5466, '5467, '5468, '5469, '5470, '5471, '5472, '5473, '5474, '5521>(move _403, move _404) -> bb184 (unwind: bb217);"⟩,
-  ⟨"Switch", [185, 201], "if move _402 -> bb185 else -> bb201;"⟩,
-  ⟨"shm::hash::move_tag", [186, 217], "_413 = &(*self); _414 = copy i; _412 = move_tag<'5525, '5529>(move _413, move _414) -> bb186 (unwind: bb217);"⟩,
-  ⟨"Switch", [187, 189, 200], "_415 = @discriminant(_412); switch move _415 -> 0isize: bb187, 1isize: bb189, otherwise: bb200;"⟩,
-  ⟨"Assert", [188, 217], "_417 = read bpftime_runtime::sys::abi::EBUSY == const -9223372036854775808i64; assert assert(move _417 == false) (overflow_neg) -> bb188 (unwind: bb217);"⟩,
+  ⟨"core::bool::then", [179, 217], "_391 = copy valid; _393 = &(*self); _394 = &src; _395 = &i; _392 = bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::mutate::{closure#8} { _0: move _393, _1: move _394, _2: move _395 }; _390 = then<Option<&'4875 Atomic<u32>[{built_in impl Sized for u32}, impl_AtomicPrimitive_for_u32]>[{built_in impl Sized for &'4875 Atomic<u32>[{built_in impl Sized for u32}, impl_AtomicPrimitive_for_u32]}], bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::mutate::{closure#8}<'4879, '4880, '4881, '4882, '4883, '4884, '4885, '4886, '4887, '4888, '4889>>[{built_in impl Sized for Option<&'4875 Atomic<u32>[{built_in impl Sized for u32}, impl_AtomicPrimitive_for_u32]>[{built_in impl Sized for &'4875 Atomic<u32>[{built_in impl Sized for u32}, impl_AtomicPrimitive_for_u32]}]}, {built_in impl Sized for bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::mutate::{closure#8}<'4879, '4880, '4881, '4882, '4883, '4884, '4885, '4886, '4887, '4888, '4889>}, {impl FnOnce<()> for bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::mutate::{closure#8}<'_0, '_1, '_2, '_3, '_4, '_5, '_6, '_7, '_8, '_9, '_10>}<'4879, '4880, '4881, '4882, '4883, '4884, '4885, '4886, '4887, '4888, '4889>, {built_in impl Destruct for bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::mutate::{closure#8}<'4879, '4880, '4881, '4882, '4883, '4884, '4885, '4886, '4887, '4888, '4889>}](move _391, move _392) -> bb179 (unwind: bb217);"⟩,
+  ⟨"core::option::flatten", [180, 217], "_389 = core::option::{Option<Option<T>[TraitClause0]>[{built_in impl Sized for Option<T>[TraitClause0]}]}::flatten<&'5167 Atomic<u32>[{built_in impl Sized for u32}, impl_AtomicPrimitive_for_u32]>[{built_in impl Sized for &'5167 Atomic<u32>[{built_in impl Sized for u32}, impl_AtomicPrimitive_for_u32]}](move _390) -> bb180 (unwind: bb217);"⟩,
+  ⟨"Switch", [181, 212], "_396 = @discriminant(_389); switch move _396 -> 1isize: bb181, otherwise: bb212;"⟩,
+  ⟨"shm::hash::next_tag", [182, 217], "link_388 = copy (_389 as variant Option::Some)._0; _399 = copy state_292; _400 = copy b; _398 = next_tag(move _399, move _400) -> bb182 (unwind: bb217);"⟩,
+  ⟨"shm::hash::staged", [183, 217], "_403 = copy state_292; _402 = ~(move _403); _401 = move _402 & read BANK; tag_397 = move _398 | move _401; _405 = &store_key; _408 = &(*self); _409 = copy i; _407 = staged<'5510, '5514>(move _408, move _409) -> bb183 (unwind: bb217);"⟩,
+  ⟨"shm::hash::mutate::call", [184, 217], "_406 = (move _407,); _404 = {impl Fn<(ShmSlice<'_10>,)> for bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::mutate::{closure}<'_0, '_1, '_2, '_3, '_4, '_5, '_6, '_7, '_8, '_9>}::call<'5516, '5517, '5518, '5519, '5520, '5521, '5522, '5523, '5524, '5525, '5526, '5573>(move _405, move _406) -> bb184 (unwind: bb217);"⟩,
+  ⟨"Switch", [185, 201], "if move _404 -> bb185 else -> bb201;"⟩,
+  ⟨"shm::hash::move_tag", [186, 217], "_415 = &(*self); _416 = copy i; _414 = move_tag<'5577, '5581>(move _415, move _416) -> bb186 (unwind: bb217);"⟩,
+  ⟨"Switch", [187, 189, 200], "_417 = @discriminant(_414); switch move _417 -> 0isize: bb187, 1isize: bb189, otherwise: bb200;"⟩,
+  ⟨"Assert", [188, 217], "_419 = read bpftime_runtime::sys::abi::EBUSY == const -9223372036854775808i64; assert assert(move _419 == false) (overflow_neg) -> bb188 (unwind: bb217);"⟩,
   ⟨"Goto", [203], "_0 = wrap.-(read bpftime_runtime::sys::abi::EBUSY); goto bb203;"⟩,
-  ⟨"core::sync::atomic::store", [190, 217], "v_416 = copy (_412 as variant Option::Some)._0; _411 = copy v_416; _410 = &(*_411); _418 = copy tag_395; _419 = core::sync::atomic::Ordering::Release {  }; _409 = core::sync::atomic::{Atomic<u32>[{built_in impl Sized for u32}, impl_AtomicPrimitive_for_u32]}::store<'5543>(move _410, move _418, move _419) -> bb190 (unwind: bb217);"⟩,
-  ⟨"shm::hash::value_of", [191, 217], "_421 = &fill; _424 = &(*self); _425 = copy i; _426 = copy tag_395; _423 = value_of<'5545, '5549>(move _424, move _425, move _426) -> bb191 (unwind: bb217);"⟩,
-  ⟨"shm::hash::mutate::call", [192, 217], "_422 = (move _423,); _420 = {impl Fn<(ShmSlice<'_11>,)> for bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::mutate::{closure#3}<'_0, '_1, '_2, '_3, '_4, '_5, '_6, '_7, '_8, '_9, '_10>}::call<'5551, '5552, '5553, '5554, '5555, '5556, '5557, '5558, '5559, '5560, '5561, '5562, '5613>(move _421, move _422) -> bb192 (unwind: bb217);"⟩,
-  ⟨"shm::hash::record", [193, 217], "_429 = copy i; _430 = copy src; _428 = record(move _429, move _430) -> bb193 (unwind: bb217);"⟩,
-  ⟨"core::sync::atomic::store", [194, 217], "move_id = read MOVE | move _428; _432 = &(*source); _433 = copy move_id; _434 = core::sync::atomic::Ordering::Release {  }; _431 = core::sync::atomic::{Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]}::store<'5616>(move _432, move _433, move _434) -> bb194 (unwind: bb217);"⟩,
-  ⟨"core::sync::atomic::store", [195, 217], "_436 = &(*log); _437 = copy move_id; _438 = core::sync::atomic::Ordering::Release {  }; _435 = core::sync::atomic::{Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]}::store<'5619>(move _436, move _437, move _438) -> bb195 (unwind: bb217);"⟩,
-  ⟨"shm::hash::unlink", [196, 217], "_440 = &(*slot_284); _441 = &(*from); _442 = &(*link_386); _439 = bpftime_runtime::shm::hash::{bpftime_runtime::shm::hash::Slot}::unlink<'5626, '5627, '5628>(move _440, move _441, move _442) -> bb196 (unwind: bb217);"⟩,
-  ⟨"shm::hash::publish_move", [197, 217], "_444 = &(*self); _445 = &(*bucket); _446 = copy i; _447 = &(*slot_284); _443 = publish_move<'5634, '5642, '5643, '5644>(move _444, move _445, move _446, move _447) -> bb197 (unwind: bb217);"⟩,
-  ⟨"core::sync::atomic::store", [198, 217], "_449 = &(*source); _450 = core::sync::atomic::Ordering::Release {  }; _448 = core::sync::atomic::{Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]}::store<'5647>(move _449, const 0u64, move _450) -> bb198 (unwind: bb217);"⟩,
-  ⟨"core::sync::atomic::store", [199, 217], "_452 = &(*log); _453 = core::sync::atomic::Ordering::Release {  }; _451 = core::sync::atomic::{Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]}::store<'5650>(move _452, const 0u64, move _453) -> bb199 (unwind: bb217);"⟩,
+  ⟨"core::sync::atomic::store", [190, 217], "v_418 = copy (_414 as variant Option::Some)._0; _413 = copy v_418; _412 = &(*_413); _420 = copy tag_397; _421 = core::sync::atomic::Ordering::Release {  }; _411 = core::sync::atomic::{Atomic<u32>[{built_in impl Sized for u32}, impl_AtomicPrimitive_for_u32]}::store<'5595>(move _412, move _420, move _421) -> bb190 (unwind: bb217);"⟩,
+  ⟨"shm::hash::value_of", [191, 217], "_423 = &fill; _426 = &(*self); _427 = copy i; _428 = copy tag_397; _425 = value_of<'5597, '5601>(move _426, move _427, move _428) -> bb191 (unwind: bb217);"⟩,
+  ⟨"shm::hash::mutate::call", [192, 217], "_424 = (move _425,); _422 = {impl Fn<(ShmSlice<'_11>,)> for bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::mutate::{closure#3}<'_0, '_1, '_2, '_3, '_4, '_5, '_6, '_7, '_8, '_9, '_10>}::call<'5603, '5604, '5605, '5606, '5607, '5608, '5609, '5610, '5611, '5612, '5613, '5614, '5665>(move _423, move _424) -> bb192 (unwind: bb217);"⟩,
+  ⟨"shm::hash::record", [193, 217], "_431 = copy i; _432 = copy src; _430 = record(move _431, move _432) -> bb193 (unwind: bb217);"⟩,
+  ⟨"core::sync::atomic::store", [194, 217], "move_id = read MOVE | move _430; _434 = &(*source); _435 = copy move_id; _436 = core::sync::atomic::Ordering::Release {  }; _433 = core::sync::atomic::{Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]}::store<'5668>(move _434, move _435, move _436) -> bb194 (unwind: bb217);"⟩,
+  ⟨"core::sync::atomic::store", [195, 217], "_438 = &(*log); _439 = copy move_id; _440 = core::sync::atomic::Ordering::Release {  }; _437 = core::sync::atomic::{Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]}::store<'5671>(move _438, move _439, move _440) -> bb195 (unwind: bb217);"⟩,
+  ⟨"shm::hash::unlink", [196, 217], "_442 = &(*slot_285); _443 = &(*from); _444 = &(*link_388); _441 = bpftime_runtime::shm::hash::{bpftime_runtime::shm::hash::Slot}::unlink<'5678, '5679, '5680>(move _442, move _443, move _444) -> bb196 (unwind: bb217);"⟩,
+  ⟨"shm::hash::publish_move", [197, 217], "_446 = &(*self); _447 = &(*bucket); _448 = copy i; _449 = &(*slot_285); _445 = publish_move<'5686, '5694, '5695, '5696>(move _446, move _447, move _448, move _449) -> bb197 (unwind: bb217);"⟩,
+  ⟨"core::sync::atomic::store", [198, 217], "_451 = &(*source); _452 = core::sync::atomic::Ordering::Release {  }; _450 = core::sync::atomic::{Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]}::store<'5699>(move _451, const 0u64, move _452) -> bb198 (unwind: bb217);"⟩,
+  ⟨"core::sync::atomic::store", [199, 217], "_454 = &(*log); _455 = core::sync::atomic::Ordering::Release {  }; _453 = core::sync::atomic::{Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]}::store<'5702>(move _454, const 0u64, move _455) -> bb199 (unwind: bb217);"⟩,
   ⟨"Goto", [203], "_0 = const 0i64; goto bb203;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
-  ⟨"Assert", [202, 217], "_408 = read bpftime_runtime::sys::abi::EBUSY == const -9223372036854775808i64; assert assert(move _408 == false) (overflow_neg) -> bb202 (unwind: bb217);"⟩,
+  ⟨"Assert", [202, 217], "_410 = read bpftime_runtime::sys::abi::EBUSY == const -9223372036854775808i64; assert assert(move _410 == false) (overflow_neg) -> bb202 (unwind: bb217);"⟩,
   ⟨"Goto", [203], "_0 = wrap.-(read bpftime_runtime::sys::abi::EBUSY); goto bb203;"⟩,
   ⟨"Goto", [204], "goto bb204;"⟩,
-  ⟨"Drop", [205, 219], "conditional_drop[impl_Destruct_for_Option::drop_glue<'4609, Option<ShmLockGuard<'4569>>[{built_in impl Sized for ShmLockGuard<'4569>}]>[{built_in impl Sized for Option<ShmLockGuard<'4569>>[{built_in impl Sized for ShmLockGuard<'4569>}]}]] _second -> bb205 (unwind: bb219);"⟩,
-  ⟨"Drop", [206, 246], "conditional_drop[impl_Destruct_for_ShmLockGuard::drop_glue<'4612, '4613>] _first -> bb206 (unwind: bb246);"⟩,
+  ⟨"Drop", [205, 219], "conditional_drop[impl_Destruct_for_Option::drop_glue<'4661, Option<ShmLockGuard<'4621>>[{built_in impl Sized for ShmLockGuard<'4621>}]>[{built_in impl Sized for Option<ShmLockGuard<'4621>>[{built_in impl Sized for ShmLockGuard<'4621>}]}]] _second -> bb205 (unwind: bb219);"⟩,
+  ⟨"Drop", [206, 246], "conditional_drop[impl_Destruct_for_ShmLockGuard::drop_glue<'4664, '4665>] _first -> bb206 (unwind: bb246);"⟩,
   ⟨"Goto", [207], "goto bb207;"⟩,
   ⟨"Goto", [208], "goto bb208;"⟩,
   ⟨"Goto", [209], "goto bb209;"⟩,
   ⟨"Goto", [210], "goto bb210;"⟩,
   ⟨"Goto", [211], "goto bb211;"⟩,
   ⟨"Goto", [242], "goto bb242;"⟩,
-  ⟨"Drop", [213, 219], "conditional_drop[impl_Destruct_for_Option::drop_glue<'5442, Option<ShmLockGuard<'5402>>[{built_in impl Sized for ShmLockGuard<'5402>}]>[{built_in impl Sized for Option<ShmLockGuard<'5402>>[{built_in impl Sized for ShmLockGuard<'5402>}]}]] _second -> bb213 (unwind: bb219);"⟩,
-  ⟨"Drop", [214, 246], "conditional_drop[impl_Destruct_for_ShmLockGuard::drop_glue<'5453, '5454>] _first -> bb214 (unwind: bb246);"⟩,
+  ⟨"Drop", [213, 219], "conditional_drop[impl_Destruct_for_Option::drop_glue<'5494, Option<ShmLockGuard<'5454>>[{built_in impl Sized for ShmLockGuard<'5454>}]>[{built_in impl Sized for Option<ShmLockGuard<'5454>>[{built_in impl Sized for ShmLockGuard<'5454>}]}]] _second -> bb213 (unwind: bb219);"⟩,
+  ⟨"Drop", [214, 246], "conditional_drop[impl_Destruct_for_ShmLockGuard::drop_glue<'5505, '5506>] _first -> bb214 (unwind: bb246);"⟩,
   ⟨"Goto", [215], "goto bb215;"⟩,
-  ⟨"Drop", [216, 258], "conditional_drop[impl_Destruct_for_ShmLockGuard::drop_glue<'3204, '3205>] guard -> bb216 (unwind: bb258);"⟩,
+  ⟨"Drop", [216, 258], "conditional_drop[impl_Destruct_for_ShmLockGuard::drop_glue<'3213, '3214>] guard -> bb216 (unwind: bb258);"⟩,
   ⟨"Goto", [15], "goto bb15;"⟩,
-  ⟨"Drop", [219, 218], "conditional_drop[impl_Destruct_for_Option::drop_glue<'4501, Option<ShmLockGuard<'4461>>[{built_in impl Sized for ShmLockGuard<'4461>}]>[{built_in impl Sized for Option<ShmLockGuard<'4461>>[{built_in impl Sized for ShmLockGuard<'4461>}]}]] _second -> bb219 (unwind: bb218);"⟩,
+  ⟨"Drop", [219, 218], "conditional_drop[impl_Destruct_for_Option::drop_glue<'4553, Option<ShmLockGuard<'4513>>[{built_in impl Sized for ShmLockGuard<'4513>}]>[{built_in impl Sized for Option<ShmLockGuard<'4513>>[{built_in impl Sized for ShmLockGuard<'4513>}]}]] _second -> bb219 (unwind: bb218);"⟩,
   ⟨"UnwindTerminate", [], "unwind_terminate(in_cleanup);"⟩,
-  ⟨"Drop", [246, 220], "conditional_drop[impl_Destruct_for_ShmLockGuard::drop_glue<'4369, '4370>] _first -> bb246 (unwind: bb220);"⟩,
+  ⟨"Drop", [246, 220], "conditional_drop[impl_Destruct_for_ShmLockGuard::drop_glue<'4421, '4422>] _first -> bb246 (unwind: bb220);"⟩,
   ⟨"UnwindTerminate", [], "unwind_terminate(in_cleanup);"⟩,
-  ⟨"Drop", [246, 222], "conditional_drop[impl_Destruct_for_Option::drop_glue<'3763, ShmLockGuard<'3756>>[{built_in impl Sized for ShmLockGuard<'3756>}]] _344 -> bb246 (unwind: bb222);"⟩,
+  ⟨"Drop", [246, 222], "conditional_drop[impl_Destruct_for_Option::drop_glue<'3781, ShmLockGuard<'3774>>[{built_in impl Sized for ShmLockGuard<'3774>}]] _346 -> bb246 (unwind: bb222);"⟩,
   ⟨"UnwindTerminate", [], "unwind_terminate(in_cleanup);"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
@@ -17147,28 +17154,28 @@ def «shm_hash_mutate» : Body := ⟨[
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
-  ⟨"Drop", [246, 230], "conditional_drop[impl_Destruct_for_ShmLockGuard::drop_glue<'2430, '2431>] _236 -> bb246 (unwind: bb230);"⟩,
+  ⟨"Drop", [246, 230], "conditional_drop[impl_Destruct_for_ShmLockGuard::drop_glue<'2439, '2440>] _237 -> bb246 (unwind: bb230);"⟩,
   ⟨"UnwindTerminate", [], "unwind_terminate(in_cleanup);"⟩,
-  ⟨"Switch", [232, 234, 244], "out = copy (change as variant Result::Err)._0; _85 = @discriminant(hit); switch move _85 -> 0isize: bb232, 1isize: bb234, otherwise: bb244;"⟩,
-  ⟨"Assert", [233, 246], "_87 = read bpftime_runtime::sys::abi::ENOENT == const -9223372036854775808i64; assert assert(move _87 == false) (overflow_neg) -> bb233 (unwind: bb246);"⟩,
+  ⟨"Switch", [232, 234, 244], "out = copy (change as variant Result::Err)._0; _86 = @discriminant(hit); switch move _86 -> 0isize: bb232, 1isize: bb234, otherwise: bb244;"⟩,
+  ⟨"Assert", [233, 246], "_88 = read bpftime_runtime::sys::abi::ENOENT == const -9223372036854775808i64; assert assert(move _88 == false) (overflow_neg) -> bb233 (unwind: bb246);"⟩,
   ⟨"Goto", [241], "_0 = wrap.-(read bpftime_runtime::sys::abi::ENOENT); goto bb241;"⟩,
-  ⟨"core::option::map", [235, 246], "v_86 = copy (hit as variant Option::Some)._0; _84 = copy v_86; link_81 = copy _84._0; idx_82 = copy _84._1; slot_83 = copy _84._2; _89 = copy out; _91 = &(*self); _92 = &idx_82; _93 = &(*slot_83); _90 = bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::mutate::{closure#2} { _0: move _91, _1: move _92, _2: move _93 }; _88 = core::option::{Option<T>[TraitClause0]}::map<ShmSlice<'2137>, (), bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::mutate::{closure#2}<'2138, '2139, '2140, '2141, '2142, '2143, '2137, '2145, '2146, '2147, '2148>>[{built_in impl Sized for ShmSlice<'2137>}, {built_in impl Sized for ()}, {built_in impl Sized for bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::mutate::{closure#2}<'2138, '2139, '2140, '2141, '2142, '2143, '2137, '2145, '2146, '2147, '2148>}, {impl FnOnce<(ShmSlice<'_6>,)> for bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::mutate::{closure#2}<'_0, '_1, '_2, '_3, '_4, '_5, '_6, '_7, '_8, '_9, '_10>}<'2138, '2139, '2140, '2141, '2142, '2143, '2137, '2145, '2146, '2147, '2148>, {built_in impl Destruct for bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::mutate::{closure#2}<'2138, '2139, '2140, '2141, '2142, '2143, '2137, '2145, '2146, '2147, '2148>}](move _89, move _90) -> bb235 (unwind: bb246);"⟩,
-  ⟨"shm::hash::record", [236, 246], "_95 = &(*log); _97 = copy idx_82; _98 = copy b; _96 = record(move _97, move _98) -> bb236 (unwind: bb246);"⟩,
-  ⟨"core::sync::atomic::store", [237, 246], "_99 = core::sync::atomic::Ordering::Release {  }; _94 = core::sync::atomic::{Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]}::store<'2439>(move _95, move _96, move _99) -> bb237 (unwind: bb246);"⟩,
-  ⟨"shm::hash::unlink", [238, 246], "_101 = &(*slot_83); _102 = &(*bucket); _103 = &(*link_81); _100 = bpftime_runtime::shm::hash::{bpftime_runtime::shm::hash::Slot}::unlink<'2578, '2579, '2580>(move _101, move _102, move _103) -> bb238 (unwind: bb246);"⟩,
-  ⟨"shm::hash::free_slot", [239, 246], "_105 = &(*self); _106 = copy idx_82; _107 = &(*slot_83); _104 = free_slot<'3063, '3069, '3070>(move _105, move _106, move _107) -> bb239 (unwind: bb246);"⟩,
-  ⟨"core::sync::atomic::store", [240, 246], "_109 = &(*log); _110 = core::sync::atomic::Ordering::Release {  }; _108 = core::sync::atomic::{Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]}::store<'3166>(move _109, const 0u64, move _110) -> bb240 (unwind: bb246);"⟩,
+  ⟨"core::option::map", [235, 246], "v_87 = copy (hit as variant Option::Some)._0; _85 = copy v_87; link_82 = copy _85._0; idx_83 = copy _85._1; slot_84 = copy _85._2; _90 = copy out; _92 = &(*self); _93 = &idx_83; _94 = &(*slot_84); _91 = bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::mutate::{closure#2} { _0: move _92, _1: move _93, _2: move _94 }; _89 = core::option::{Option<T>[TraitClause0]}::map<ShmSlice<'2146>, (), bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::mutate::{closure#2}<'2147, '2148, '2149, '2150, '2151, '2152, '2146, '2154, '2155, '2156, '2157>>[{built_in impl Sized for ShmSlice<'2146>}, {built_in impl Sized for ()}, {built_in impl Sized for bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::mutate::{closure#2}<'2147, '2148, '2149, '2150, '2151, '2152, '2146, '2154, '2155, '2156, '2157>}, {impl FnOnce<(ShmSlice<'_6>,)> for bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::mutate::{closure#2}<'_0, '_1, '_2, '_3, '_4, '_5, '_6, '_7, '_8, '_9, '_10>}<'2147, '2148, '2149, '2150, '2151, '2152, '2146, '2154, '2155, '2156, '2157>, {built_in impl Destruct for bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::mutate::{closure#2}<'2147, '2148, '2149, '2150, '2151, '2152, '2146, '2154, '2155, '2156, '2157>}](move _90, move _91) -> bb235 (unwind: bb246);"⟩,
+  ⟨"shm::hash::record", [236, 246], "_96 = &(*log); _98 = copy idx_83; _99 = copy b; _97 = record(move _98, move _99) -> bb236 (unwind: bb246);"⟩,
+  ⟨"core::sync::atomic::store", [237, 246], "_100 = core::sync::atomic::Ordering::Release {  }; _95 = core::sync::atomic::{Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]}::store<'2448>(move _96, move _97, move _100) -> bb237 (unwind: bb246);"⟩,
+  ⟨"shm::hash::unlink", [238, 246], "_102 = &(*slot_84); _103 = &(*bucket); _104 = &(*link_82); _101 = bpftime_runtime::shm::hash::{bpftime_runtime::shm::hash::Slot}::unlink<'2587, '2588, '2589>(move _102, move _103, move _104) -> bb238 (unwind: bb246);"⟩,
+  ⟨"shm::hash::free_slot", [239, 246], "_106 = &(*self); _107 = copy idx_83; _108 = &(*slot_84); _105 = free_slot<'3072, '3078, '3079>(move _106, move _107, move _108) -> bb239 (unwind: bb246);"⟩,
+  ⟨"core::sync::atomic::store", [240, 246], "_110 = &(*log); _111 = core::sync::atomic::Ordering::Release {  }; _109 = core::sync::atomic::{Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]}::store<'3175>(move _110, const 0u64, move _111) -> bb240 (unwind: bb246);"⟩,
   ⟨"Goto", [241], "_0 = const 0i64; goto bb241;"⟩,
   ⟨"Goto", [242], "goto bb242;"⟩,
   ⟨"Goto", [243], "goto bb243;"⟩,
-  ⟨"Drop", [252, 258], "conditional_drop[impl_Destruct_for_ShmLockGuard::drop_glue<'1361, '1362>] guard -> bb252 (unwind: bb258);"⟩,
+  ⟨"Drop", [252, 258], "conditional_drop[impl_Destruct_for_ShmLockGuard::drop_glue<'1370, '1371>] guard -> bb252 (unwind: bb258);"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
-  ⟨"Drop", [258, 247], "conditional_drop[impl_Destruct_for_ShmLockGuard::drop_glue<'1239, '1240>] guard -> bb258 (unwind: bb247);"⟩,
+  ⟨"Drop", [258, 247], "conditional_drop[impl_Destruct_for_ShmLockGuard::drop_glue<'1248, '1249>] guard -> bb258 (unwind: bb247);"⟩,
   ⟨"UnwindTerminate", [], "unwind_terminate(in_cleanup);"⟩,
-  ⟨"Drop", [258, 249], "conditional_drop[impl_Destruct_for_Result::drop_glue<'1232, ShmLockGuard<'1225>, i32>[{built_in impl Sized for ShmLockGuard<'1225>}, {built_in impl Sized for i32}]] _51 -> bb258 (unwind: bb249);"⟩,
+  ⟨"Drop", [258, 249], "conditional_drop[impl_Destruct_for_Result::drop_glue<'1241, ShmLockGuard<'1234>, i32>[{built_in impl Sized for ShmLockGuard<'1234>}, {built_in impl Sized for i32}]] _51 -> bb258 (unwind: bb249);"⟩,
   ⟨"UnwindTerminate", [], "unwind_terminate(in_cleanup);"⟩,
-  ⟨"Drop", [251, 258], "code_57 = copy (_51 as variant Result::Err)._0; _59 = copy code_57; _58 = cast<i64>(move _59); _0 = copy _58; conditional_drop[impl_Destruct_for_Result::drop_glue<'1183, ShmLockGuard<'1176>, i32>[{built_in impl Sized for ShmLockGuard<'1176>}, {built_in impl Sized for i32}]] _51 -> bb251 (unwind: bb258);"⟩,
+  ⟨"Drop", [251, 258], "code_58 = copy (_51 as variant Result::Err)._0; _60 = copy code_58; _59 = cast<i64>(move _60); _0 = copy _59; conditional_drop[impl_Destruct_for_Result::drop_glue<'1192, ShmLockGuard<'1185>, i32>[{built_in impl Sized for ShmLockGuard<'1185>}, {built_in impl Sized for i32}]] _51 -> bb251 (unwind: bb258);"⟩,
   ⟨"Goto", [252], "goto bb252;"⟩,
   ⟨"Goto", [253], "goto bb253;"⟩,
   ⟨"Goto", [254], "goto bb254;"⟩,
@@ -17178,7 +17185,7 @@ def «shm_hash_mutate» : Body := ⟨[
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/hash.rs:530
+-- runtime/src/shm/hash.rs:534
 def «shm_hash_next_key» : Body := ⟨[
   ⟨"sys::shm::deref", [1, 41], "tmp = [const 0u8; 256usize]; _8 = &(*self); _7 = impl_Deref_for_View::deref<'329, '333, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}](move _8) -> bb1 (unwind: bb41);"⟩,
   ⟨"core::option::map", [2, 41], "_6 = copy (*_7).key_size; n = cast<usize>(move _6); _13 = copy current; _12 = core::option::{Option<T>[TraitClause0]}::map<Input<'392>, (u64, Probe<'393>), bpftime_runtime::shm::hash::{Probe<'a>}::new<'394>>[{built_in impl Sized for Input<'392>}, {built_in impl Sized for (u64, Probe<'393>)}, {built_in impl Sized for bpftime_runtime::shm::hash::{Probe<'a>}::new<'403>}, {impl FnOnce<(Input<'a>,)> for bpftime_runtime::shm::hash::{Probe<'a>}::new<'a>}<'392>, {built_in impl Destruct for bpftime_runtime::shm::hash::{Probe<'a>}::new<'407>}](move _13, const bpftime_runtime::shm::hash::{Probe<'a>}::new<'0>) -> bb2 (unwind: bb41);"⟩,
@@ -17223,7 +17230,7 @@ def «shm_hash_next_key» : Body := ⟨[
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/hash.rs:576
+-- runtime/src/shm/hash.rs:580
 def «shm_hash_test_bit» : Body := ⟨[
   ⟨"Assert", [1, 13], "_6 = &(*(*self).bits._0) with_metadata(read (*self).bits._0.metadata); _9 = copy hash; _10 = cast<u32>(const 3i32); _11 = move _10 < const 32u32; assert assert(move _11 == true) (overflow) -> bb1 (unwind: bb13);"⟩,
   ⟨"core::slice::get", [2, 13], "_8 = move _9 wrap.>> const 3i32; _7 = cast<usize>(move _8); _5 = core::slice::{[T]}::get<'40, Atomic<u8>[{built_in impl Sized for u8}, impl_AtomicPrimitive_for_u8], usize>[{built_in impl Sized for Atomic<u8>[{built_in impl Sized for u8}, impl_AtomicPrimitive_for_u8]}, {built_in impl Sized for usize}, impl_SliceIndex_slice_for_usize<Atomic<u8>[{built_in impl Sized for u8}, impl_AtomicPrimitive_for_u8]>[{built_in impl Sized for Atomic<u8>[{built_in impl Sized for u8}, impl_AtomicPrimitive_for_u8]}]](move _6, move _7) -> bb2 (unwind: bb13);"⟩,
@@ -17240,11 +17247,11 @@ def «shm_hash_test_bit» : Body := ⟨[
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/hash.rs:587
+-- runtime/src/shm/hash.rs:591
 def «shm_hash_WRITING» : Body := ⟨[
   ⟨"Return", [], "_0 = read core::num::{u64}::MAX; return;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/hash.rs:597
+-- runtime/src/shm/hash.rs:601
 def «shm_hash_row» : Body := ⟨[
   ⟨"sys::shm::deref", [1, 31], "_7 = &(*self); _6 = impl_Deref_for_View::deref<'128, '132, Slab>[{built_in impl Sized for Slab}](move _7) -> bb1 (unwind: bb31);"⟩,
   ⟨"Switch", [2, 4], "_5 = copy (*_6).plan.ty; _4 = move _5 == read STACK_TRACE; if move _4 -> bb2 else -> bb4;"⟩,
@@ -17281,9 +17288,17 @@ def «shm_hash_row» : Body := ⟨[
 
 -- runtime/src/shm/lock.rs:6
 def «shm_lock_DEFAULT_TRYLOCK_ATTEMPTS» : Body := ⟨[
-  ⟨"Return", [], "_0 = const 16u8; return;"⟩], by decide +kernel⟩
+  ⟨"Return", [], "_0 = const 16u32; return;"⟩], by decide +kernel⟩
 
 -- runtime/src/shm/lock.rs:7
+def «shm_lock_MAX_TRYLOCK_ATTEMPTS» : Body := ⟨[
+  ⟨"Return", [], "_0 = const 65536u32; return;"⟩], by decide +kernel⟩
+
+-- runtime/src/shm/lock.rs:8
+def «shm_lock_SYSCALL_TRYLOCK_ATTEMPTS» : Body := ⟨[
+  ⟨"Return", [], "_0 = const 65536u32; return;"⟩], by decide +kernel⟩
+
+-- runtime/src/shm/lock.rs:16
 def «shm_lock_SHM_TRYLOCK_SKIPS» : Body := ⟨[
   ⟨"core::sync::atomic::new", [1, 2], "_0 = core::sync::atomic::{Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]}::new(const 0u64) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
@@ -17310,7 +17325,7 @@ def «sys_lock_take» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/lock.rs:20
+-- runtime/src/shm/lock.rs:29
 def «shm_lock_take_if» : Body := ⟨[
   ⟨"Indirect", [1, 9], "_4 = &available; _5 = (); _3 = TraitClause1::call<'29>(move _4, move _5) -> bb1 (unwind: bb9);"⟩,
   ⟨"Switch", [2, 7], "if move _3 -> bb2 else -> bb7;"⟩,
@@ -17325,78 +17340,91 @@ def «shm_lock_take_if» : Body := ⟨[
   ⟨"UnwindResume", [], "unwind_continue;"⟩,
   ⟨"UnwindTerminate", [], "unwind_terminate(in_cleanup);"⟩], by decide +kernel⟩
 
--- runtime/src/shm/lock.rs:24
+-- runtime/src/shm/lock.rs:33
 def «shm_lock_acquire» : Body := ⟨[
   ⟨"shm::lock::acquire_with_retries", [1, 2], "_2 = &(*self); _0 = acquire_with_retries<'18>(move _2, read DEFAULT_TRYLOCK_ATTEMPTS) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/lock.rs:27
+-- runtime/src/shm/lock.rs:36
 def «shm_lock_acquire_with_retries» : Body := ⟨[
-  ⟨"core::cmp::impls::max", [1, 3], "_3 = &(*self); _5 = copy attempts; _4 = impl_Ord_for_u8::max(move _5, const 1u8) -> bb1 (unwind: bb3);"⟩,
+  ⟨"core::cmp::impls::clamp", [1, 3], "_3 = &(*self); _5 = copy attempts; _4 = impl_Ord_for_u32::clamp(move _5, const 1u32, read MAX_TRYLOCK_ATTEMPTS) -> bb1 (unwind: bb3);"⟩,
   ⟨"shm::lock::retry", [2, 3], "_6 = Option::None {  }; _0 = retry<'40, '41>(move _3, move _4, move _6) -> bb2 (unwind: bb3);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/lock.rs:30
-def «shm_lock_acquire_stripe» : Body := ⟨[
-  ⟨"shm::lock::retry", [1, 2], "_3 = &(*self); _5 = &(*generation); _4 = Option::Some { _0: move _5 }; _0 = retry<'42, '43>(move _3, read DEFAULT_TRYLOCK_ATTEMPTS, move _4) -> bb1 (unwind: bb2);"⟩,
+-- runtime/src/shm/lock.rs:39
+def «shm_lock_acquire_for_call» : Body := ⟨[
+  ⟨"shm::lock::call_attempts", [1, 3], "_3 = &(*self); _5 = copy from_syscall; _4 = call_attempts(move _5) -> bb1 (unwind: bb3);"⟩,
+  ⟨"shm::lock::acquire_with_retries", [2, 3], "_0 = acquire_with_retries<'18>(move _3, move _4) -> bb2 (unwind: bb3);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/lock.rs:36
-def «shm_lock_retry» : Body := ⟨[
-  ⟨"core::iter::traits::collect::into_iter", [1, 54], "_5 = &stripe; generation = bpftime_runtime::shm::lock::{RawLock}::retry::{closure} { _0: move _5 }; _7 = Range { start: const 0u8, end: read DEFAULT_TRYLOCK_ATTEMPTS }; _6 = impl_IntoIterator_for_T::into_iter<Range<u8>[{built_in impl Sized for u8}]>[{built_in impl Sized for Range<u8>[{built_in impl Sized for u8}]}, impl_Iterator_for_Range<u8>[{built_in impl Sized for u8}, impl_Step_for_u8]](move _7) -> bb1 (unwind: bb54);"⟩,
-  ⟨"Goto", [2], "iter_8 = move _6; goto bb2;"⟩,
-  ⟨"core::iter::range::next", [3, 54], "_11 = &mut iter_8; _10 = &two-phase-mut (*_11); _9 = impl_Iterator_for_Range::next<'101, u8>[{built_in impl Sized for u8}, impl_Step_for_u8](move _10) -> bb3 (unwind: bb54);"⟩,
-  ⟨"Switch", [42, 4, 53], "_12 = @discriminant(_9); switch move _12 -> 0isize: bb42, 1isize: bb4, otherwise: bb53;"⟩,
-  ⟨"shm::lock::retry::call", [5, 54], "_14 = &generation; _15 = (); before = {impl Fn<()> for bpftime_runtime::shm::lock::{RawLock}::retry::{closure}<'_0, '_1, '_2, '_3>}::call<'114, '115, '116, '117, '135>(move _14, move _15) -> bb5 (unwind: bb54);"⟩,
-  ⟨"core::iter::traits::collect::into_iter", [6, 54], "_18 = copy attempts; _17 = Range { start: const 0u8, end: move _18 }; _16 = impl_IntoIterator_for_T::into_iter<Range<u8>[{built_in impl Sized for u8}]>[{built_in impl Sized for Range<u8>[{built_in impl Sized for u8}]}, impl_Iterator_for_Range<u8>[{built_in impl Sized for u8}, impl_Step_for_u8]](move _17) -> bb6 (unwind: bb54);"⟩,
-  ⟨"Goto", [7], "iter_19 = move _16; goto bb7;"⟩,
-  ⟨"core::iter::range::next", [8, 54], "_22 = &mut iter_19; _21 = &two-phase-mut (*_22); _20 = impl_Iterator_for_Range::next<'145, u8>[{built_in impl Sized for u8}, impl_Step_for_u8](move _21) -> bb8 (unwind: bb54);"⟩,
-  ⟨"Switch", [38, 9, 52], "_23 = @discriminant(_20); switch move _23 -> 0isize: bb38, 1isize: bb9, otherwise: bb52;"⟩,
-  ⟨"core::option::is_some", [10, 54], "i = copy (_20 as variant Option::Some)._0; _27 = &stripe; _26 = is_some<'169, &'155 Atomic<u32>[{built_in impl Sized for u32}, impl_AtomicPrimitive_for_u32]>[{built_in impl Sized for &'155 Atomic<u32>[{built_in impl Sized for u32}, impl_AtomicPrimitive_for_u32]}](move _27) -> bb10 (unwind: bb54);"⟩,
-  ⟨"Switch", [11, 15], "if move _26 -> bb11 else -> bb15;"⟩,
-  ⟨"core::intrinsics::mul_with_overflow", [12, 14], "_28 = copy i; _29 = mul_with_overflow<u8>[{built_in impl Sized for u8}, impl_Copy_for_u8](copy _28, const 3u8) -> bb12 (unwind: bb14);"⟩,
-  ⟨"Assert", [13, 54], "assert assert(move _29._1 == false) (overflow) -> bb13 (unwind: bb54);"⟩,
-  ⟨"Goto", [17], "delay = move _29._0; goto bb17;"⟩,
-  ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
-  ⟨"core::cmp::impls::min", [16, 54], "_30 = copy i; delay = impl_Ord_for_u8::min(move _30, const 1u8) -> bb16 (unwind: bb54);"⟩,
-  ⟨"Goto", [17], "goto bb17;"⟩,
-  ⟨"core::iter::traits::collect::into_iter", [18, 54], "_33 = copy delay; _32 = Range { start: const 0u8, end: move _33 }; _31 = impl_IntoIterator_for_T::into_iter<Range<u8>[{built_in impl Sized for u8}]>[{built_in impl Sized for Range<u8>[{built_in impl Sized for u8}]}, impl_Iterator_for_Range<u8>[{built_in impl Sized for u8}, impl_Step_for_u8]](move _32) -> bb18 (unwind: bb54);"⟩,
-  ⟨"Goto", [19], "iter_34 = move _31; goto bb19;"⟩,
-  ⟨"core::iter::range::next", [20, 54], "_37 = &mut iter_34; _36 = &two-phase-mut (*_37); _35 = impl_Iterator_for_Range::next<'202, u8>[{built_in impl Sized for u8}, impl_Step_for_u8](move _36) -> bb20 (unwind: bb54);"⟩,
-  ⟨"Switch", [21, 49, 51], "_38 = @discriminant(_35); switch move _38 -> 0isize: bb21, 1isize: bb49, otherwise: bb51;"⟩,
-  ⟨"sys::lock::take", [22, 54], "_41 = &(*self); _40 = bpftime_runtime::sys::lock::{RawLock}::take<'206>(move _41) -> bb22 (unwind: bb54);"⟩,
-  ⟨"Switch", [23, 31], "_42 = @discriminant(_40); switch move _42 -> 1isize: bb23, otherwise: bb31;"⟩,
-  ⟨"Drop", [24, 27], "guard = move (_40 as variant Option::Some)._0; _44 = move guard; _0 = Result::Ok { _0: move _44 }; conditional_drop[impl_Destruct_for_ShmLockGuard::drop_glue<'241, '242>] _44 -> bb24 (unwind: bb27);"⟩,
-  ⟨"Drop", [25, 28], "conditional_drop[impl_Destruct_for_ShmLockGuard::drop_glue<'269, '270>] guard -> bb25 (unwind: bb28);"⟩,
-  ⟨"Drop", [26, 54], "conditional_drop[impl_Destruct_for_Option::drop_glue<'294, ShmLockGuard<'287>>[{built_in impl Sized for ShmLockGuard<'287>}]] _40 -> bb26 (unwind: bb54);"⟩,
-  ⟨"Goto", [45], "goto bb45;"⟩,
-  ⟨"Drop", [28, 30], "conditional_drop[impl_Destruct_for_ShmLockGuard::drop_glue<'273, '274>] guard -> bb28 (unwind: bb30);"⟩,
-  ⟨"Drop", [54, 29], "conditional_drop[impl_Destruct_for_Option::drop_glue<'314, ShmLockGuard<'307>>[{built_in impl Sized for ShmLockGuard<'307>}]] _40 -> bb54 (unwind: bb29);"⟩,
-  ⟨"UnwindTerminate", [], "unwind_terminate(in_cleanup);"⟩,
-  ⟨"UnwindTerminate", [], "unwind_terminate(in_cleanup);"⟩,
-  ⟨"Drop", [32, 54], "conditional_drop[impl_Destruct_for_Option::drop_glue<'226, ShmLockGuard<'219>>[{built_in impl Sized for ShmLockGuard<'219>}]] _40 -> bb32 (unwind: bb54);"⟩,
-  ⟨"core::option::is_none", [33, 54], "_46 = &stripe; _45 = is_none<'266, &'252 Atomic<u32>[{built_in impl Sized for u32}, impl_AtomicPrimitive_for_u32]>[{built_in impl Sized for &'252 Atomic<u32>[{built_in impl Sized for u32}, impl_AtomicPrimitive_for_u32]}](move _46) -> bb33 (unwind: bb54);"⟩,
-  ⟨"Switch", [34, 47], "if move _45 -> bb34 else -> bb47;"⟩,
-  ⟨"sys::lock::ready", [35, 54], "_48 = &(*self); _47 = ready<'318>(move _48) -> bb35 (unwind: bb54);"⟩,
-  ⟨"Switch", [36, 37], "if move _47 -> bb36 else -> bb37;"⟩,
-  ⟨"Goto", [48], "goto bb48;"⟩,
-  ⟨"Goto", [38], "goto bb38;"⟩,
-  ⟨"shm::lock::retry::call", [39, 54], "_52 = &generation; _53 = (); _51 = {impl Fn<()> for bpftime_runtime::shm::lock::{RawLock}::retry::{closure}<'_0, '_1, '_2, '_3>}::call<'170, '171, '172, '173, '191>(move _52, move _53) -> bb39 (unwind: bb54);"⟩,
-  ⟨"core::option::eq", [40, 54], "_50 = &_51; _54 = &before; _49 = impl_PartialEq_Option_for_Option::eq<'198, '199, u32>[{built_in impl Sized for u32}, impl_PartialEq_u32_for_u32](move _50, move _54) -> bb40 (unwind: bb54);"⟩,
-  ⟨"Switch", [41, 46], "if move _49 -> bb41 else -> bb46;"⟩,
-  ⟨"Goto", [42], "goto bb42;"⟩,
-  ⟨"shm::lock::skipped", [43, 54], "_55 = skipped() -> bb43 (unwind: bb54);"⟩,
-  ⟨"Assert", [44, 54], "_58 = read bpftime_runtime::sys::abi::EBUSY == const -9223372036854775808i64; assert assert(move _58 == false) (overflow_neg) -> bb44 (unwind: bb54);"⟩,
-  ⟨"Goto", [45], "_57 = wrap.-(read bpftime_runtime::sys::abi::EBUSY); _56 = cast<i32>(move _57); _0 = Result::Err { _0: move _56 }; goto bb45;"⟩,
+-- runtime/src/shm/lock.rs:42
+def «shm_lock_acquire_stripe» : Body := ⟨[
+  ⟨"shm::lock::call_attempts", [1, 3], "_4 = &(*self); _6 = copy from_syscall; _5 = call_attempts(move _6) -> bb1 (unwind: bb3);"⟩,
+  ⟨"shm::lock::retry", [2, 3], "_8 = &(*generation); _7 = Option::Some { _0: move _8 }; _0 = retry<'42, '43>(move _4, move _5, move _7) -> bb2 (unwind: bb3);"⟩,
   ⟨"Return", [], "return;"⟩,
-  ⟨"Goto", [2], "goto bb2;"⟩,
-  ⟨"Goto", [48], "goto bb48;"⟩,
-  ⟨"Goto", [7], "goto bb7;"⟩,
-  ⟨"core::hint::spin_loop", [50, 54], "_39 = spin_loop() -> bb50 (unwind: bb54);"⟩,
-  ⟨"Goto", [19], "goto bb19;"⟩,
+  ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
+
+-- runtime/src/shm/lock.rs:52
+def «shm_lock_retry» : Body := ⟨[
+  ⟨"Assert", [1, 59], "_5 = &stripe; generation = bpftime_runtime::shm::lock::{RawLock}::retry::{closure} { _0: move _5 }; _8 = copy attempts; _9 = copy _8 == const 0u32; assert assert(move _9 == false) (division_by_zero) -> bb1 (unwind: bb59);"⟩,
+  ⟨"core::cmp::impls::min", [2, 59], "_7 = read MAX_TRYLOCK_ATTEMPTS ub./ move _8; batch_limit = impl_Ord_for_u32::min(move _7, read DEFAULT_TRYLOCK_ATTEMPTS) -> bb2 (unwind: bb59);"⟩,
+  ⟨"core::iter::traits::collect::into_iter", [3, 59], "_12 = copy batch_limit; _11 = Range { start: const 0u32, end: move _12 }; _10 = impl_IntoIterator_for_T::into_iter<Range<u32>[{built_in impl Sized for u32}]>[{built_in impl Sized for Range<u32>[{built_in impl Sized for u32}]}, impl_Iterator_for_Range<u32>[{built_in impl Sized for u32}, impl_Step_for_u32]](move _11) -> bb3 (unwind: bb59);"⟩,
+  ⟨"Goto", [4], "iter_13 = move _10; goto bb4;"⟩,
+  ⟨"core::iter::range::next", [5, 59], "_16 = &mut iter_13; _15 = &two-phase-mut (*_16); _14 = impl_Iterator_for_Range::next<'101, u32>[{built_in impl Sized for u32}, impl_Step_for_u32](move _15) -> bb5 (unwind: bb59);"⟩,
+  ⟨"Switch", [47, 6, 58], "_17 = @discriminant(_14); switch move _17 -> 0isize: bb47, 1isize: bb6, otherwise: bb58;"⟩,
+  ⟨"shm::lock::retry::call", [7, 59], "_19 = &generation; _20 = (); before = {impl Fn<()> for bpftime_runtime::shm::lock::{RawLock}::retry::{closure}<'_0, '_1, '_2, '_3>}::call<'114, '115, '116, '117, '135>(move _19, move _20) -> bb7 (unwind: bb59);"⟩,
+  ⟨"core::iter::traits::collect::into_iter", [8, 59], "_23 = copy attempts; _22 = Range { start: const 0u32, end: move _23 }; _21 = impl_IntoIterator_for_T::into_iter<Range<u32>[{built_in impl Sized for u32}]>[{built_in impl Sized for Range<u32>[{built_in impl Sized for u32}]}, impl_Iterator_for_Range<u32>[{built_in impl Sized for u32}, impl_Step_for_u32]](move _22) -> bb8 (unwind: bb59);"⟩,
+  ⟨"Goto", [9], "iter_24 = move _21; goto bb9;"⟩,
+  ⟨"core::iter::range::next", [10, 59], "_27 = &mut iter_24; _26 = &two-phase-mut (*_27); _25 = impl_Iterator_for_Range::next<'145, u32>[{built_in impl Sized for u32}, impl_Step_for_u32](move _26) -> bb10 (unwind: bb59);"⟩,
+  ⟨"Switch", [43, 11, 57], "_28 = @discriminant(_25); switch move _28 -> 0isize: bb43, 1isize: bb11, otherwise: bb57;"⟩,
+  ⟨"core::option::is_some", [12, 59], "attempt = copy (_25 as variant Option::Some)._0; _32 = &stripe; _31 = is_some<'169, &'155 Atomic<u32>[{built_in impl Sized for u32}, impl_AtomicPrimitive_for_u32]>[{built_in impl Sized for &'155 Atomic<u32>[{built_in impl Sized for u32}, impl_AtomicPrimitive_for_u32]}](move _32) -> bb12 (unwind: bb59);"⟩,
+  ⟨"Switch", [13, 19], "if move _31 -> bb13 else -> bb19;"⟩,
+  ⟨"Switch", [14, 18], "_34 = copy attempt; _33 = move _34 < read DEFAULT_TRYLOCK_ATTEMPTS; if move _33 -> bb14 else -> bb18;"⟩,
+  ⟨"core::intrinsics::mul_with_overflow", [15, 17], "_35 = copy attempt; _36 = mul_with_overflow<u32>[{built_in impl Sized for u32}, impl_Copy_for_u32](copy _35, const 3u32) -> bb15 (unwind: bb17);"⟩,
+  ⟨"Assert", [16, 59], "assert assert(move _36._1 == false) (overflow) -> bb16 (unwind: bb59);"⟩,
+  ⟨"Goto", [22], "delay = move _36._0; goto bb22;"⟩,
+  ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
+  ⟨"Goto", [20], "goto bb20;"⟩,
+  ⟨"Goto", [20], "goto bb20;"⟩,
+  ⟨"core::cmp::impls::min", [21, 59], "_37 = copy attempt; delay = impl_Ord_for_u32::min(move _37, const 1u32) -> bb21 (unwind: bb59);"⟩,
+  ⟨"Goto", [22], "goto bb22;"⟩,
+  ⟨"core::iter::traits::collect::into_iter", [23, 59], "_40 = copy delay; _39 = Range { start: const 0u32, end: move _40 }; _38 = impl_IntoIterator_for_T::into_iter<Range<u32>[{built_in impl Sized for u32}]>[{built_in impl Sized for Range<u32>[{built_in impl Sized for u32}]}, impl_Iterator_for_Range<u32>[{built_in impl Sized for u32}, impl_Step_for_u32]](move _39) -> bb23 (unwind: bb59);"⟩,
+  ⟨"Goto", [24], "iter_41 = move _38; goto bb24;"⟩,
+  ⟨"core::iter::range::next", [25, 59], "_44 = &mut iter_41; _43 = &two-phase-mut (*_44); _42 = impl_Iterator_for_Range::next<'202, u32>[{built_in impl Sized for u32}, impl_Step_for_u32](move _43) -> bb25 (unwind: bb59);"⟩,
+  ⟨"Switch", [26, 54, 56], "_45 = @discriminant(_42); switch move _45 -> 0isize: bb26, 1isize: bb54, otherwise: bb56;"⟩,
+  ⟨"sys::lock::take", [27, 59], "_48 = &(*self); _47 = bpftime_runtime::sys::lock::{RawLock}::take<'206>(move _48) -> bb27 (unwind: bb59);"⟩,
+  ⟨"Switch", [28, 36], "_49 = @discriminant(_47); switch move _49 -> 1isize: bb28, otherwise: bb36;"⟩,
+  ⟨"Drop", [29, 32], "guard = move (_47 as variant Option::Some)._0; _51 = move guard; _0 = Result::Ok { _0: move _51 }; conditional_drop[impl_Destruct_for_ShmLockGuard::drop_glue<'241, '242>] _51 -> bb29 (unwind: bb32);"⟩,
+  ⟨"Drop", [30, 33], "conditional_drop[impl_Destruct_for_ShmLockGuard::drop_glue<'269, '270>] guard -> bb30 (unwind: bb33);"⟩,
+  ⟨"Drop", [31, 59], "conditional_drop[impl_Destruct_for_Option::drop_glue<'294, ShmLockGuard<'287>>[{built_in impl Sized for ShmLockGuard<'287>}]] _47 -> bb31 (unwind: bb59);"⟩,
+  ⟨"Goto", [50], "goto bb50;"⟩,
+  ⟨"Drop", [33, 35], "conditional_drop[impl_Destruct_for_ShmLockGuard::drop_glue<'273, '274>] guard -> bb33 (unwind: bb35);"⟩,
+  ⟨"Drop", [59, 34], "conditional_drop[impl_Destruct_for_Option::drop_glue<'314, ShmLockGuard<'307>>[{built_in impl Sized for ShmLockGuard<'307>}]] _47 -> bb59 (unwind: bb34);"⟩,
+  ⟨"UnwindTerminate", [], "unwind_terminate(in_cleanup);"⟩,
+  ⟨"UnwindTerminate", [], "unwind_terminate(in_cleanup);"⟩,
+  ⟨"Drop", [37, 59], "conditional_drop[impl_Destruct_for_Option::drop_glue<'226, ShmLockGuard<'219>>[{built_in impl Sized for ShmLockGuard<'219>}]] _47 -> bb37 (unwind: bb59);"⟩,
+  ⟨"core::option::is_none", [38, 59], "_53 = &stripe; _52 = is_none<'266, &'252 Atomic<u32>[{built_in impl Sized for u32}, impl_AtomicPrimitive_for_u32]>[{built_in impl Sized for &'252 Atomic<u32>[{built_in impl Sized for u32}, impl_AtomicPrimitive_for_u32]}](move _53) -> bb38 (unwind: bb59);"⟩,
+  ⟨"Switch", [39, 52], "if move _52 -> bb39 else -> bb52;"⟩,
+  ⟨"sys::lock::ready", [40, 59], "_55 = &(*self); _54 = ready<'318>(move _55) -> bb40 (unwind: bb59);"⟩,
+  ⟨"Switch", [41, 42], "if move _54 -> bb41 else -> bb42;"⟩,
+  ⟨"Goto", [53], "goto bb53;"⟩,
+  ⟨"Goto", [43], "goto bb43;"⟩,
+  ⟨"shm::lock::retry::call", [44, 59], "_59 = &generation; _60 = (); _58 = {impl Fn<()> for bpftime_runtime::shm::lock::{RawLock}::retry::{closure}<'_0, '_1, '_2, '_3>}::call<'170, '171, '172, '173, '191>(move _59, move _60) -> bb44 (unwind: bb59);"⟩,
+  ⟨"core::option::eq", [45, 59], "_57 = &_58; _61 = &before; _56 = impl_PartialEq_Option_for_Option::eq<'198, '199, u32>[{built_in impl Sized for u32}, impl_PartialEq_u32_for_u32](move _57, move _61) -> bb45 (unwind: bb59);"⟩,
+  ⟨"Switch", [46, 51], "if move _56 -> bb46 else -> bb51;"⟩,
+  ⟨"Goto", [47], "goto bb47;"⟩,
+  ⟨"shm::lock::skipped", [48, 59], "_62 = skipped() -> bb48 (unwind: bb59);"⟩,
+  ⟨"Assert", [49, 59], "_65 = read bpftime_runtime::sys::abi::EBUSY == const -9223372036854775808i64; assert assert(move _65 == false) (overflow_neg) -> bb49 (unwind: bb59);"⟩,
+  ⟨"Goto", [50], "_64 = wrap.-(read bpftime_runtime::sys::abi::EBUSY); _63 = cast<i32>(move _64); _0 = Result::Err { _0: move _63 }; goto bb50;"⟩,
+  ⟨"Return", [], "return;"⟩,
+  ⟨"Goto", [4], "goto bb4;"⟩,
+  ⟨"Goto", [53], "goto bb53;"⟩,
+  ⟨"Goto", [9], "goto bb9;"⟩,
+  ⟨"core::hint::spin_loop", [55, 59], "_46 = spin_loop() -> bb55 (unwind: bb59);"⟩,
+  ⟨"Goto", [24], "goto bb24;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
@@ -18578,91 +18606,91 @@ def «shm_ring_queue» : Body := ⟨[
   ⟨"Switch", [1, 2], "switch copy op -> 1u32: bb1, 5u32: bb1, otherwise: bb2;"⟩,
   ⟨"Goto", [3], "push = const true; goto bb3;"⟩,
   ⟨"Goto", [3], "push = const false; goto bb3;"⟩,
-  ⟨"Switch", [4, 12], "_7 = copy push; if move _7 -> bb4 else -> bb12;"⟩,
-  ⟨"core::option::is_none", [5, 106], "_9 = &src; _8 = is_none<'208, Input<'194>>[{built_in impl Sized for Input<'194>}](move _9) -> bb5 (unwind: bb106);"⟩,
-  ⟨"Switch", [6, 7], "if move _8 -> bb6 else -> bb7;"⟩,
+  ⟨"Switch", [4, 12], "_8 = copy push; if move _8 -> bb4 else -> bb12;"⟩,
+  ⟨"core::option::is_none", [5, 106], "_10 = &src; _9 = is_none<'208, Input<'194>>[{built_in impl Sized for Input<'194>}](move _10) -> bb5 (unwind: bb106);"⟩,
+  ⟨"Switch", [6, 7], "if move _9 -> bb6 else -> bb7;"⟩,
   ⟨"Goto", [9], "goto bb9;"⟩,
-  ⟨"Switch", [8, 11], "_12 = copy flags; _13 = ~(const 2u64); _11 = move _12 & move _13; _10 = move _11 != const 0u64; if move _10 -> bb8 else -> bb11;"⟩,
+  ⟨"Switch", [8, 11], "_13 = copy flags; _14 = ~(const 2u64); _12 = move _13 & move _14; _11 = move _12 != const 0u64; if move _11 -> bb8 else -> bb11;"⟩,
   ⟨"Goto", [9], "goto bb9;"⟩,
-  ⟨"Assert", [10, 106], "_15 = read bpftime_runtime::sys::abi::EINVAL == const -9223372036854775808i64; assert assert(move _15 == false) (overflow_neg) -> bb10 (unwind: bb106);"⟩,
-  ⟨"Goto", [99], "_14 = wrap.-(read bpftime_runtime::sys::abi::EINVAL); _0 = Result::Err { _0: move _14 }; goto bb99;"⟩,
+  ⟨"Assert", [10, 106], "_16 = read bpftime_runtime::sys::abi::EINVAL == const -9223372036854775808i64; assert assert(move _16 == false) (overflow_neg) -> bb10 (unwind: bb106);"⟩,
+  ⟨"Goto", [99], "_15 = wrap.-(read bpftime_runtime::sys::abi::EINVAL); _0 = Result::Err { _0: move _15 }; goto bb99;"⟩,
   ⟨"Goto", [12], "goto bb12;"⟩,
-  ⟨"shm::segment::writer", [13, 106], "_19 = &(*self); _18 = writer<'212, '216>(move _19) -> bb13 (unwind: bb106);"⟩,
-  ⟨"core::result::branch", [14, 104], "_17 = impl_Try_for_Result::branch<ShmLockGuard<'225>, i64>[{built_in impl Sized for ShmLockGuard<'225>}, {built_in impl Sized for i64}](move _18) -> bb14 (unwind: bb104);"⟩,
-  ⟨"Switch", [15, 95, 103], "_20 = @discriminant(_17); switch move _20 -> 0isize: bb15, 1isize: bb95, otherwise: bb103;"⟩,
-  ⟨"Drop", [16, 101], "val_23 = move (_17 as variant ControlFlow::Continue)._0; _guard = move val_23; conditional_drop[impl_Destruct_for_ShmLockGuard::drop_glue<'264, '265>] val_23 -> bb16 (unwind: bb101);"⟩,
-  ⟨"Drop", [17, 93], "conditional_drop[impl_Destruct_for_ControlFlow::drop_glue<'285, Result<!, i64>[{built_in impl Sized for !}, {built_in impl Sized for i64}], ShmLockGuard<'278>>[{built_in impl Sized for Result<!, i64>[{built_in impl Sized for !}, {built_in impl Sized for i64}]}, {built_in impl Sized for ShmLockGuard<'278>}]] _17 -> bb17 (unwind: bb93);"⟩,
-  ⟨"sys::shm::deref", [18, 93], "_29 = &(*self); _28 = impl_Deref_for_View::deref<'313, '317, Slab>[{built_in impl Sized for Slab}](move _29) -> bb18 (unwind: bb93);"⟩,
-  ⟨"sys::shm::deref", [19, 93], "_27 = &(*_28).plan; _33 = &(*self); _32 = impl_Deref_for_View::deref<'343, '347, Slab>[{built_in impl Sized for Slab}](move _33) -> bb19 (unwind: bb93);"⟩,
-  ⟨"core::sync::atomic::load", [20, 93], "_31 = &(*_32).state; _34 = core::sync::atomic::Ordering::Acquire {  }; _30 = core::sync::atomic::{Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]}::load<'351>(move _31, move _34) -> bb20 (unwind: bb93);"⟩,
-  ⟨"Assert", [21, 93], "_26 = (move _27, move _30); plan = copy _26._0; old = copy _26._1; _39 = copy old; _38 = cast<u32>(move _39); _42 = copy old; _43 = cast<u32>(const 32i32); _44 = move _43 < const 64u32; assert assert(move _44 == true) (overflow) -> bb21 (unwind: bb93);"⟩,
-  ⟨"Switch", [22, 23], "_41 = move _42 wrap.>> const 32i32; _40 = cast<u32>(move _41); _37 = (move _38, move _40); head = copy _37._0; count = copy _37._1; _46 = copy count; _47 = copy (*plan).entries; full = move _46 == move _47; _50 = copy head; _51 = copy (*plan).entries; _49 = move _50 >= move _51; if move _49 -> bb22 else -> bb23;"⟩,
+  ⟨"shm::segment::writer", [13, 106], "_20 = &(*self); _21 = copy sys; _19 = writer<'212, '216>(move _20, move _21) -> bb13 (unwind: bb106);"⟩,
+  ⟨"core::result::branch", [14, 104], "_18 = impl_Try_for_Result::branch<ShmLockGuard<'225>, i64>[{built_in impl Sized for ShmLockGuard<'225>}, {built_in impl Sized for i64}](move _19) -> bb14 (unwind: bb104);"⟩,
+  ⟨"Switch", [15, 95, 103], "_22 = @discriminant(_18); switch move _22 -> 0isize: bb15, 1isize: bb95, otherwise: bb103;"⟩,
+  ⟨"Drop", [16, 101], "val_25 = move (_18 as variant ControlFlow::Continue)._0; _guard = move val_25; conditional_drop[impl_Destruct_for_ShmLockGuard::drop_glue<'264, '265>] val_25 -> bb16 (unwind: bb101);"⟩,
+  ⟨"Drop", [17, 93], "conditional_drop[impl_Destruct_for_ControlFlow::drop_glue<'285, Result<!, i64>[{built_in impl Sized for !}, {built_in impl Sized for i64}], ShmLockGuard<'278>>[{built_in impl Sized for Result<!, i64>[{built_in impl Sized for !}, {built_in impl Sized for i64}]}, {built_in impl Sized for ShmLockGuard<'278>}]] _18 -> bb17 (unwind: bb93);"⟩,
+  ⟨"sys::shm::deref", [18, 93], "_31 = &(*self); _30 = impl_Deref_for_View::deref<'313, '317, Slab>[{built_in impl Sized for Slab}](move _31) -> bb18 (unwind: bb93);"⟩,
+  ⟨"sys::shm::deref", [19, 93], "_29 = &(*_30).plan; _35 = &(*self); _34 = impl_Deref_for_View::deref<'343, '347, Slab>[{built_in impl Sized for Slab}](move _35) -> bb19 (unwind: bb93);"⟩,
+  ⟨"core::sync::atomic::load", [20, 93], "_33 = &(*_34).state; _36 = core::sync::atomic::Ordering::Acquire {  }; _32 = core::sync::atomic::{Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]}::load<'351>(move _33, move _36) -> bb20 (unwind: bb93);"⟩,
+  ⟨"Assert", [21, 93], "_28 = (move _29, move _32); plan = copy _28._0; old = copy _28._1; _41 = copy old; _40 = cast<u32>(move _41); _44 = copy old; _45 = cast<u32>(const 32i32); _46 = move _45 < const 64u32; assert assert(move _46 == true) (overflow) -> bb21 (unwind: bb93);"⟩,
+  ⟨"Switch", [22, 23], "_43 = move _44 wrap.>> const 32i32; _42 = cast<u32>(move _43); _39 = (move _40, move _42); head = copy _39._0; count = copy _39._1; _48 = copy count; _49 = copy (*plan).entries; full = move _48 == move _49; _52 = copy head; _53 = copy (*plan).entries; _51 = move _52 >= move _53; if move _51 -> bb22 else -> bb23;"⟩,
   ⟨"Goto", [24], "bad = const true; goto bb24;"⟩,
-  ⟨"Goto", [24], "_52 = copy count; _53 = copy (*plan).entries; bad = move _52 > move _53; goto bb24;"⟩,
-  ⟨"Switch", [25, 38], "_58 = copy push; if move _58 -> bb25 else -> bb38;"⟩,
-  ⟨"Switch", [26, 28], "_59 = copy bad; if move _59 -> bb26 else -> bb28;"⟩,
-  ⟨"Assert", [27, 93], "_61 = read bpftime_runtime::sys::abi::EINVAL == const -9223372036854775808i64; assert assert(move _61 == false) (overflow_neg) -> bb27 (unwind: bb93);"⟩,
-  ⟨"Goto", [43], "_60 = wrap.-(read bpftime_runtime::sys::abi::EINVAL); _0 = Result::Err { _0: move _60 }; goto bb43;"⟩,
-  ⟨"Switch", [29, 33], "_62 = copy full; if move _62 -> bb29 else -> bb33;"⟩,
-  ⟨"Switch", [30, 32], "_64 = copy flags; _63 = move _64 == const 0u64; if move _63 -> bb30 else -> bb32;"⟩,
-  ⟨"Assert", [31, 93], "_66 = read E2BIG == const -9223372036854775808i64; assert assert(move _66 == false) (overflow_neg) -> bb31 (unwind: bb93);"⟩,
-  ⟨"Goto", [43], "_65 = wrap.-(read E2BIG); _0 = Result::Err { _0: move _65 }; goto bb43;"⟩,
+  ⟨"Goto", [24], "_54 = copy count; _55 = copy (*plan).entries; bad = move _54 > move _55; goto bb24;"⟩,
+  ⟨"Switch", [25, 38], "_60 = copy push; if move _60 -> bb25 else -> bb38;"⟩,
+  ⟨"Switch", [26, 28], "_61 = copy bad; if move _61 -> bb26 else -> bb28;"⟩,
+  ⟨"Assert", [27, 93], "_63 = read bpftime_runtime::sys::abi::EINVAL == const -9223372036854775808i64; assert assert(move _63 == false) (overflow_neg) -> bb27 (unwind: bb93);"⟩,
+  ⟨"Goto", [43], "_62 = wrap.-(read bpftime_runtime::sys::abi::EINVAL); _0 = Result::Err { _0: move _62 }; goto bb43;"⟩,
+  ⟨"Switch", [29, 33], "_64 = copy full; if move _64 -> bb29 else -> bb33;"⟩,
+  ⟨"Switch", [30, 32], "_66 = copy flags; _65 = move _66 == const 0u64; if move _65 -> bb30 else -> bb32;"⟩,
+  ⟨"Assert", [31, 93], "_68 = read E2BIG == const -9223372036854775808i64; assert assert(move _68 == false) (overflow_neg) -> bb31 (unwind: bb93);"⟩,
+  ⟨"Goto", [43], "_67 = wrap.-(read E2BIG); _0 = Result::Err { _0: move _67 }; goto bb43;"⟩,
   ⟨"Goto", [33], "goto bb33;"⟩,
-  ⟨"core::convert::num::from", [34, 93], "_67 = copy count; _68 = copy full; _70 = copy count; _73 = copy full; _72 = ~(move _73); _71 = impl_From_bool_for_u32::from(move _72) -> bb34 (unwind: bb93);"⟩,
-  ⟨"core::intrinsics::add_with_overflow", [35, 37], "_74 = add_with_overflow<u32>[{built_in impl Sized for u32}, impl_Copy_for_u32](copy _70, copy _71) -> bb35 (unwind: bb37);"⟩,
-  ⟨"Assert", [36, 93], "assert assert(move _74._1 == false) (overflow) -> bb36 (unwind: bb93);"⟩,
-  ⟨"Goto", [53], "_69 = move _74._0; _57 = (move _67, move _68, move _69); goto bb53;"⟩,
+  ⟨"core::convert::num::from", [34, 93], "_69 = copy count; _70 = copy full; _72 = copy count; _75 = copy full; _74 = ~(move _75); _73 = impl_From_bool_for_u32::from(move _74) -> bb34 (unwind: bb93);"⟩,
+  ⟨"core::intrinsics::add_with_overflow", [35, 37], "_76 = add_with_overflow<u32>[{built_in impl Sized for u32}, impl_Copy_for_u32](copy _72, copy _73) -> bb35 (unwind: bb37);"⟩,
+  ⟨"Assert", [36, 93], "assert assert(move _76._1 == false) (overflow) -> bb36 (unwind: bb93);"⟩,
+  ⟨"Goto", [53], "_71 = move _76._0; _59 = (move _69, move _70, move _71); goto bb53;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
-  ⟨"Switch", [41, 39], "_75 = copy bad; if move _75 -> bb41 else -> bb39;"⟩,
-  ⟨"Switch", [40, 44], "_77 = copy count; _76 = move _77 == const 0u32; if move _76 -> bb40 else -> bb44;"⟩,
+  ⟨"Switch", [41, 39], "_77 = copy bad; if move _77 -> bb41 else -> bb39;"⟩,
+  ⟨"Switch", [40, 44], "_79 = copy count; _78 = move _79 == const 0u32; if move _78 -> bb40 else -> bb44;"⟩,
   ⟨"Goto", [41], "goto bb41;"⟩,
-  ⟨"Assert", [42, 93], "_79 = read bpftime_runtime::sys::abi::ENOENT == const -9223372036854775808i64; assert assert(move _79 == false) (overflow_neg) -> bb42 (unwind: bb93);"⟩,
-  ⟨"Goto", [43], "_78 = wrap.-(read bpftime_runtime::sys::abi::ENOENT); _0 = Result::Err { _0: move _78 }; goto bb43;"⟩,
+  ⟨"Assert", [42, 93], "_81 = read bpftime_runtime::sys::abi::ENOENT == const -9223372036854775808i64; assert assert(move _81 == false) (overflow_neg) -> bb42 (unwind: bb93);"⟩,
+  ⟨"Goto", [43], "_80 = wrap.-(read bpftime_runtime::sys::abi::ENOENT); _0 = Result::Err { _0: move _80 }; goto bb43;"⟩,
   ⟨"Goto", [90], "goto bb90;"⟩,
-  ⟨"Switch", [45, 49], "_81 = copy (*plan).ty; stack = move _81 == read bpftime_runtime::map::dispatch::STACK; _83 = copy stack; if move _83 -> bb45 else -> bb49;"⟩,
-  ⟨"core::intrinsics::sub_with_overflow", [46, 48], "_84 = copy count; _85 = sub_with_overflow<u32>[{built_in impl Sized for u32}, impl_Copy_for_u32](copy _84, const 1u32) -> bb46 (unwind: bb48);"⟩,
-  ⟨"Assert", [47, 93], "assert assert(move _85._1 == false) (overflow) -> bb47 (unwind: bb93);"⟩,
-  ⟨"Goto", [50], "_82 = move _85._0; goto bb50;"⟩,
+  ⟨"Switch", [45, 49], "_83 = copy (*plan).ty; stack = move _83 == read bpftime_runtime::map::dispatch::STACK; _85 = copy stack; if move _85 -> bb45 else -> bb49;"⟩,
+  ⟨"core::intrinsics::sub_with_overflow", [46, 48], "_86 = copy count; _87 = sub_with_overflow<u32>[{built_in impl Sized for u32}, impl_Copy_for_u32](copy _86, const 1u32) -> bb46 (unwind: bb48);"⟩,
+  ⟨"Assert", [47, 93], "assert assert(move _87._1 == false) (overflow) -> bb47 (unwind: bb93);"⟩,
+  ⟨"Goto", [50], "_84 = move _87._0; goto bb50;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
-  ⟨"Goto", [50], "_82 = const 0u32; goto bb50;"⟩,
-  ⟨"core::intrinsics::sub_with_overflow", [51, 92], "_87 = copy stack; _86 = ~(move _87); _89 = copy count; _90 = sub_with_overflow<u32>[{built_in impl Sized for u32}, impl_Copy_for_u32](copy _89, const 1u32) -> bb51 (unwind: bb92);"⟩,
-  ⟨"Assert", [52, 93], "assert assert(move _90._1 == false) (overflow) -> bb52 (unwind: bb93);"⟩,
-  ⟨"Goto", [53], "_88 = move _90._0; _57 = (move _82, move _86, move _88); goto bb53;"⟩,
-  ⟨"shm::segment::bytes", [54, 93], "offset = copy _57._0; advance = copy _57._1; next_cnt = copy _57._2; // Head and logical index each span at most one lap. _92 = &head; _93 = &(*plan); index = bpftime_runtime::shm::ring::{View<'_0, Slab>[{built_in impl Sized for Slab}]}::queue::{closure} { _0: move _92, _1: move _93 }; _95 = &(*self); bytes = bpftime_runtime::shm::segment::{View<'a, Slab>[{built_in impl Sized for Slab}]}::bytes<'373, '377>(move _95) -> bb54 (unwind: bb93);"⟩,
-  ⟨"shm::ring::queue::call", [55, 93], "_99 = &(*plan); _100 = copy bytes; _103 = &index; _105 = copy offset; _104 = (move _105,); _102 = {impl Fn<(u32,)> for bpftime_runtime::shm::ring::{View<'_0, Slab>[{built_in impl Sized for Slab}]}::queue::{closure}<'_0, '_1, '_2, '_3, '_4, '_5>}::call<'399, '400, '401, '402, '403, '404, '430>(move _103, move _104) -> bb55 (unwind: bb93);"⟩,
-  ⟨"map::array::slot", [56, 93], "_101 = cast<u32>(move _102); _98 = bpftime_runtime::map::array::{MapPlan}::slot<'437, '438>(move _99, move _100, move _101, const 0i32) -> bb56 (unwind: bb93);"⟩,
-  ⟨"core::result::branch", [57, 93], "_97 = impl_Try_for_Result::branch<*mut u8, i64>[{built_in impl Sized for *mut u8}, {built_in impl Sized for i64}](move _98) -> bb57 (unwind: bb93);"⟩,
-  ⟨"Switch", [58, 87, 91], "_106 = @discriminant(_97); switch move _106 -> 0isize: bb58, 1isize: bb87, otherwise: bb91;"⟩,
-  ⟨"core::ptr::mut_ptr::addr", [59, 93], "val_109 = copy (_97 as variant ControlFlow::Continue)._0; row_ptr = copy val_109; _112 = copy row_ptr; _111 = core::ptr::mut_ptr::{*mut T}::addr<u8>(move _112) -> bb59 (unwind: bb93);"⟩,
-  ⟨"sys::atomic::ptr", [60, 93], "_115 = copy bytes; _114 = ptr<'443>(move _115) -> bb60 (unwind: bb93);"⟩,
-  ⟨"core::ptr::mut_ptr::addr", [61, 93], "_113 = core::ptr::mut_ptr::{*mut T}::addr<u8>(move _114) -> bb61 (unwind: bb93);"⟩,
-  ⟨"core::num::wrapping_sub", [62, 93], "off = core::num::{usize}::wrapping_sub(move _111, move _113) -> bb62 (unwind: bb93);"⟩,
-  ⟨"sys::atomic::range", [63, 93], "_117 = copy bytes; _118 = copy off; _120 = copy (*plan).size; _119 = cast<usize>(move _120); row = bpftime_runtime::sys::atomic::{ShmSlice<'a>}::range<'449>(move _117, move _118, move _119) -> bb63 (unwind: bb93);"⟩,
-  ⟨"Switch", [64, 73], "_121 = copy push; if move _121 -> bb64 else -> bb73;"⟩,
-  ⟨"Assert", [65, 93], "_123 = copy row; _127 = copy src; _129 = read bpftime_runtime::sys::abi::EINVAL == const -9223372036854775808i64; assert assert(move _129 == false) (overflow_neg) -> bb65 (unwind: bb93);"⟩,
-  ⟨"core::option::ok_or", [66, 93], "_128 = wrap.-(read bpftime_runtime::sys::abi::EINVAL); _126 = ok_or<Input<'484>, i64>[{built_in impl Sized for Input<'484>}, {built_in impl Sized for i64}, {built_in impl Destruct for i64}](move _127, move _128) -> bb66 (unwind: bb93);"⟩,
-  ⟨"core::result::branch", [67, 93], "_125 = impl_Try_for_Result::branch<Input<'504>, i64>[{built_in impl Sized for Input<'504>}, {built_in impl Sized for i64}](move _126) -> bb67 (unwind: bb93);"⟩,
-  ⟨"Switch", [68, 70, 72], "_130 = @discriminant(_125); switch move _130 -> 0isize: bb68, 1isize: bb70, otherwise: bb72;"⟩,
-  ⟨"sys::atomic::copy", [69, 93], "val_133 = copy (_125 as variant ControlFlow::Continue)._0; _124 = copy val_133; _122 = bpftime_runtime::sys::atomic::{ShmSlice<'a>}::copy<'551, '555>(move _123, move _124) -> bb69 (unwind: bb93);"⟩,
+  ⟨"Goto", [50], "_84 = const 0u32; goto bb50;"⟩,
+  ⟨"core::intrinsics::sub_with_overflow", [51, 92], "_89 = copy stack; _88 = ~(move _89); _91 = copy count; _92 = sub_with_overflow<u32>[{built_in impl Sized for u32}, impl_Copy_for_u32](copy _91, const 1u32) -> bb51 (unwind: bb92);"⟩,
+  ⟨"Assert", [52, 93], "assert assert(move _92._1 == false) (overflow) -> bb52 (unwind: bb93);"⟩,
+  ⟨"Goto", [53], "_90 = move _92._0; _59 = (move _84, move _88, move _90); goto bb53;"⟩,
+  ⟨"shm::segment::bytes", [54, 93], "offset = copy _59._0; advance = copy _59._1; next_cnt = copy _59._2; // Head and logical index each span at most one lap. _94 = &head; _95 = &(*plan); index = bpftime_runtime::shm::ring::{View<'_0, Slab>[{built_in impl Sized for Slab}]}::queue::{closure} { _0: move _94, _1: move _95 }; _97 = &(*self); bytes = bpftime_runtime::shm::segment::{View<'a, Slab>[{built_in impl Sized for Slab}]}::bytes<'373, '377>(move _97) -> bb54 (unwind: bb93);"⟩,
+  ⟨"shm::ring::queue::call", [55, 93], "_101 = &(*plan); _102 = copy bytes; _105 = &index; _107 = copy offset; _106 = (move _107,); _104 = {impl Fn<(u32,)> for bpftime_runtime::shm::ring::{View<'_0, Slab>[{built_in impl Sized for Slab}]}::queue::{closure}<'_0, '_1, '_2, '_3, '_4, '_5>}::call<'399, '400, '401, '402, '403, '404, '430>(move _105, move _106) -> bb55 (unwind: bb93);"⟩,
+  ⟨"map::array::slot", [56, 93], "_103 = cast<u32>(move _104); _100 = bpftime_runtime::map::array::{MapPlan}::slot<'437, '438>(move _101, move _102, move _103, const 0i32) -> bb56 (unwind: bb93);"⟩,
+  ⟨"core::result::branch", [57, 93], "_99 = impl_Try_for_Result::branch<*mut u8, i64>[{built_in impl Sized for *mut u8}, {built_in impl Sized for i64}](move _100) -> bb57 (unwind: bb93);"⟩,
+  ⟨"Switch", [58, 87, 91], "_108 = @discriminant(_99); switch move _108 -> 0isize: bb58, 1isize: bb87, otherwise: bb91;"⟩,
+  ⟨"core::ptr::mut_ptr::addr", [59, 93], "val_111 = copy (_99 as variant ControlFlow::Continue)._0; row_ptr = copy val_111; _114 = copy row_ptr; _113 = core::ptr::mut_ptr::{*mut T}::addr<u8>(move _114) -> bb59 (unwind: bb93);"⟩,
+  ⟨"sys::atomic::ptr", [60, 93], "_117 = copy bytes; _116 = ptr<'443>(move _117) -> bb60 (unwind: bb93);"⟩,
+  ⟨"core::ptr::mut_ptr::addr", [61, 93], "_115 = core::ptr::mut_ptr::{*mut T}::addr<u8>(move _116) -> bb61 (unwind: bb93);"⟩,
+  ⟨"core::num::wrapping_sub", [62, 93], "off = core::num::{usize}::wrapping_sub(move _113, move _115) -> bb62 (unwind: bb93);"⟩,
+  ⟨"sys::atomic::range", [63, 93], "_119 = copy bytes; _120 = copy off; _122 = copy (*plan).size; _121 = cast<usize>(move _122); row = bpftime_runtime::sys::atomic::{ShmSlice<'a>}::range<'449>(move _119, move _120, move _121) -> bb63 (unwind: bb93);"⟩,
+  ⟨"Switch", [64, 73], "_123 = copy push; if move _123 -> bb64 else -> bb73;"⟩,
+  ⟨"Assert", [65, 93], "_125 = copy row; _129 = copy src; _131 = read bpftime_runtime::sys::abi::EINVAL == const -9223372036854775808i64; assert assert(move _131 == false) (overflow_neg) -> bb65 (unwind: bb93);"⟩,
+  ⟨"core::option::ok_or", [66, 93], "_130 = wrap.-(read bpftime_runtime::sys::abi::EINVAL); _128 = ok_or<Input<'484>, i64>[{built_in impl Sized for Input<'484>}, {built_in impl Sized for i64}, {built_in impl Destruct for i64}](move _129, move _130) -> bb66 (unwind: bb93);"⟩,
+  ⟨"core::result::branch", [67, 93], "_127 = impl_Try_for_Result::branch<Input<'504>, i64>[{built_in impl Sized for Input<'504>}, {built_in impl Sized for i64}](move _128) -> bb67 (unwind: bb93);"⟩,
+  ⟨"Switch", [68, 70, 72], "_132 = @discriminant(_127); switch move _132 -> 0isize: bb68, 1isize: bb70, otherwise: bb72;"⟩,
+  ⟨"sys::atomic::copy", [69, 93], "val_135 = copy (_127 as variant ControlFlow::Continue)._0; _126 = copy val_135; _124 = bpftime_runtime::sys::atomic::{ShmSlice<'a>}::copy<'551, '555>(move _125, move _126) -> bb69 (unwind: bb93);"⟩,
   ⟨"Goto", [77], "goto bb77;"⟩,
-  ⟨"core::result::from_residual", [71, 93], "residual_131 = copy (_125 as variant ControlFlow::Break)._0; _132 = copy residual_131; _0 = impl_FromResidual_Result_for_Result::from_residual<*mut u8, i64, i64>[{built_in impl Sized for *mut u8}, {built_in impl Sized for i64}, {built_in impl Sized for i64}, impl_From_for_T<i64>[{built_in impl Sized for i64}]](move _132) -> bb71 (unwind: bb93);"⟩,
+  ⟨"core::result::from_residual", [71, 93], "residual_133 = copy (_127 as variant ControlFlow::Break)._0; _134 = copy residual_133; _0 = impl_FromResidual_Result_for_Result::from_residual<*mut u8, i64, i64>[{built_in impl Sized for *mut u8}, {built_in impl Sized for i64}, {built_in impl Sized for i64}, impl_From_for_T<i64>[{built_in impl Sized for i64}]](move _134) -> bb71 (unwind: bb93);"⟩,
   ⟨"Goto", [89], "goto bb89;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
-  ⟨"Switch", [74, 77], "_134 = @discriminant(dst); switch move _134 -> 1isize: bb74, otherwise: bb77;"⟩,
-  ⟨"sys::atomic::input", [75, 93], "out = copy (dst as variant Option::Some)._0; _137 = copy out; _139 = copy row; _138 = input<'531>(move _139) -> bb75 (unwind: bb93);"⟩,
-  ⟨"sys::atomic::copy", [76, 93], "_136 = bpftime_runtime::sys::atomic::{ShmSlice<'a>}::copy<'535, '539>(move _137, move _138) -> bb76 (unwind: bb93);"⟩,
+  ⟨"Switch", [74, 77], "_136 = @discriminant(dst); switch move _136 -> 1isize: bb74, otherwise: bb77;"⟩,
+  ⟨"sys::atomic::input", [75, 93], "out = copy (dst as variant Option::Some)._0; _139 = copy out; _141 = copy row; _140 = input<'531>(move _141) -> bb75 (unwind: bb93);"⟩,
+  ⟨"sys::atomic::copy", [76, 93], "_138 = bpftime_runtime::sys::atomic::{ShmSlice<'a>}::copy<'535, '539>(move _139, move _140) -> bb76 (unwind: bb93);"⟩,
   ⟨"Goto", [77], "goto bb77;"⟩,
-  ⟨"Assert", [78, 93], "_143 = copy next_cnt; _142 = cast<u64>(move _143); _144 = cast<u32>(const 32i32); _145 = move _144 < const 64u32; assert assert(move _145 == true) (overflow) -> bb78 (unwind: bb93);"⟩,
-  ⟨"core::convert::into", [79, 93], "_141 = move _142 wrap.<< const 32i32; _147 = &index; _150 = copy advance; _149 = into<bool, u32>[{built_in impl Sized for bool}, {built_in impl Sized for u32}, impl_From_bool_for_u32](move _150) -> bb79 (unwind: bb93);"⟩,
-  ⟨"shm::ring::queue::call", [80, 93], "_148 = (move _149,); _146 = {impl Fn<(u32,)> for bpftime_runtime::shm::ring::{View<'_0, Slab>[{built_in impl Sized for Slab}]}::queue::{closure}<'_0, '_1, '_2, '_3, '_4, '_5>}::call<'556, '557, '558, '559, '560, '561, '587>(move _147, move _148) -> bb80 (unwind: bb93);"⟩,
-  ⟨"Switch", [81, 82], "next = move _141 | move _146; switch copy op -> 0u32: bb81, 6u32: bb81, otherwise: bb82;"⟩,
-  ⟨"Goto", [83], "_153 = const true; goto bb83;"⟩,
-  ⟨"Goto", [83], "_153 = const false; goto bb83;"⟩,
-  ⟨"core::bool::then", [84, 93], "_152 = ~(move _153); _155 = &(*self); _156 = &next; _154 = bpftime_runtime::shm::ring::{View<'_0, Slab>[{built_in impl Sized for Slab}]}::queue::{closure#1} { _0: move _155, _1: move _156 }; _151 = then<(), bpftime_runtime::shm::ring::{View<'_0, Slab>[{built_in impl Sized for Slab}]}::queue::{closure#1}<'691, '692, '693, '694, '695, '696, '697>>[{built_in impl Sized for ()}, {built_in impl Sized for bpftime_runtime::shm::ring::{View<'_0, Slab>[{built_in impl Sized for Slab}]}::queue::{closure#1}<'691, '692, '693, '694, '695, '696, '697>}, {impl FnOnce<()> for bpftime_runtime::shm::ring::{View<'_0, Slab>[{built_in impl Sized for Slab}]}::queue::{closure#1}<'_0, '_1, '_2, '_3, '_4, '_5, '_6>}<'691, '692, '693, '694, '695, '696, '697>, {built_in impl Destruct for bpftime_runtime::shm::ring::{View<'_0, Slab>[{built_in impl Sized for Slab}]}::queue::{closure#1}<'691, '692, '693, '694, '695, '696, '697>}](move _152, move _154) -> bb84 (unwind: bb93);"⟩,
-  ⟨"sys::atomic::ptr", [85, 93], "_158 = copy row; _157 = ptr<'834>(move _158) -> bb85 (unwind: bb93);"⟩,
-  ⟨"Drop", [86, 106], "_0 = Result::Ok { _0: move _157 }; conditional_drop[impl_Destruct_for_ShmLockGuard::drop_glue<'838, '839>] _guard -> bb86 (unwind: bb106);"⟩,
+  ⟨"Assert", [78, 93], "_145 = copy next_cnt; _144 = cast<u64>(move _145); _146 = cast<u32>(const 32i32); _147 = move _146 < const 64u32; assert assert(move _147 == true) (overflow) -> bb78 (unwind: bb93);"⟩,
+  ⟨"core::convert::into", [79, 93], "_143 = move _144 wrap.<< const 32i32; _149 = &index; _152 = copy advance; _151 = into<bool, u32>[{built_in impl Sized for bool}, {built_in impl Sized for u32}, impl_From_bool_for_u32](move _152) -> bb79 (unwind: bb93);"⟩,
+  ⟨"shm::ring::queue::call", [80, 93], "_150 = (move _151,); _148 = {impl Fn<(u32,)> for bpftime_runtime::shm::ring::{View<'_0, Slab>[{built_in impl Sized for Slab}]}::queue::{closure}<'_0, '_1, '_2, '_3, '_4, '_5>}::call<'556, '557, '558, '559, '560, '561, '587>(move _149, move _150) -> bb80 (unwind: bb93);"⟩,
+  ⟨"Switch", [81, 82], "next = move _143 | move _148; switch copy op -> 0u32: bb81, 6u32: bb81, otherwise: bb82;"⟩,
+  ⟨"Goto", [83], "_155 = const true; goto bb83;"⟩,
+  ⟨"Goto", [83], "_155 = const false; goto bb83;"⟩,
+  ⟨"core::bool::then", [84, 93], "_154 = ~(move _155); _157 = &(*self); _158 = &next; _156 = bpftime_runtime::shm::ring::{View<'_0, Slab>[{built_in impl Sized for Slab}]}::queue::{closure#1} { _0: move _157, _1: move _158 }; _153 = then<(), bpftime_runtime::shm::ring::{View<'_0, Slab>[{built_in impl Sized for Slab}]}::queue::{closure#1}<'691, '692, '693, '694, '695, '696, '697>>[{built_in impl Sized for ()}, {built_in impl Sized for bpftime_runtime::shm::ring::{View<'_0, Slab>[{built_in impl Sized for Slab}]}::queue::{closure#1}<'691, '692, '693, '694, '695, '696, '697>}, {impl FnOnce<()> for bpftime_runtime::shm::ring::{View<'_0, Slab>[{built_in impl Sized for Slab}]}::queue::{closure#1}<'_0, '_1, '_2, '_3, '_4, '_5, '_6>}<'691, '692, '693, '694, '695, '696, '697>, {built_in impl Destruct for bpftime_runtime::shm::ring::{View<'_0, Slab>[{built_in impl Sized for Slab}]}::queue::{closure#1}<'691, '692, '693, '694, '695, '696, '697>}](move _154, move _156) -> bb84 (unwind: bb93);"⟩,
+  ⟨"sys::atomic::ptr", [85, 93], "_160 = copy row; _159 = ptr<'834>(move _160) -> bb85 (unwind: bb93);"⟩,
+  ⟨"Drop", [86, 106], "_0 = Result::Ok { _0: move _159 }; conditional_drop[impl_Destruct_for_ShmLockGuard::drop_glue<'838, '839>] _guard -> bb86 (unwind: bb106);"⟩,
   ⟨"Goto", [100], "goto bb100;"⟩,
-  ⟨"core::result::from_residual", [88, 93], "residual_107 = copy (_97 as variant ControlFlow::Break)._0; _108 = copy residual_107; _0 = impl_FromResidual_Result_for_Result::from_residual<*mut u8, i64, i64>[{built_in impl Sized for *mut u8}, {built_in impl Sized for i64}, {built_in impl Sized for i64}, impl_From_for_T<i64>[{built_in impl Sized for i64}]](move _108) -> bb88 (unwind: bb93);"⟩,
+  ⟨"core::result::from_residual", [88, 93], "residual_109 = copy (_99 as variant ControlFlow::Break)._0; _110 = copy residual_109; _0 = impl_FromResidual_Result_for_Result::from_residual<*mut u8, i64, i64>[{built_in impl Sized for *mut u8}, {built_in impl Sized for i64}, {built_in impl Sized for i64}, impl_From_for_T<i64>[{built_in impl Sized for i64}]](move _110) -> bb88 (unwind: bb93);"⟩,
   ⟨"Goto", [89], "goto bb89;"⟩,
   ⟨"Goto", [90], "goto bb90;"⟩,
   ⟨"Drop", [98, 106], "conditional_drop[impl_Destruct_for_ShmLockGuard::drop_glue<'362, '363>] _guard -> bb98 (unwind: bb106);"⟩,
@@ -18670,28 +18698,28 @@ def «shm_ring_queue» : Body := ⟨[
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
   ⟨"Drop", [106, 94], "conditional_drop[impl_Destruct_for_ShmLockGuard::drop_glue<'320, '321>] _guard -> bb106 (unwind: bb94);"⟩,
   ⟨"UnwindTerminate", [], "unwind_terminate(in_cleanup);"⟩,
-  ⟨"core::result::from_residual", [96, 101], "residual_21 = copy (_17 as variant ControlFlow::Break)._0; _22 = copy residual_21; _0 = impl_FromResidual_Result_for_Result::from_residual<*mut u8, i64, i64>[{built_in impl Sized for *mut u8}, {built_in impl Sized for i64}, {built_in impl Sized for i64}, impl_From_for_T<i64>[{built_in impl Sized for i64}]](move _22) -> bb96 (unwind: bb101);"⟩,
-  ⟨"Drop", [97, 106], "conditional_drop[impl_Destruct_for_ControlFlow::drop_glue<'341, Result<!, i64>[{built_in impl Sized for !}, {built_in impl Sized for i64}], ShmLockGuard<'334>>[{built_in impl Sized for Result<!, i64>[{built_in impl Sized for !}, {built_in impl Sized for i64}]}, {built_in impl Sized for ShmLockGuard<'334>}]] _17 -> bb97 (unwind: bb106);"⟩,
+  ⟨"core::result::from_residual", [96, 101], "residual_23 = copy (_18 as variant ControlFlow::Break)._0; _24 = copy residual_23; _0 = impl_FromResidual_Result_for_Result::from_residual<*mut u8, i64, i64>[{built_in impl Sized for *mut u8}, {built_in impl Sized for i64}, {built_in impl Sized for i64}, impl_From_for_T<i64>[{built_in impl Sized for i64}]](move _24) -> bb96 (unwind: bb101);"⟩,
+  ⟨"Drop", [97, 106], "conditional_drop[impl_Destruct_for_ControlFlow::drop_glue<'341, Result<!, i64>[{built_in impl Sized for !}, {built_in impl Sized for i64}], ShmLockGuard<'334>>[{built_in impl Sized for Result<!, i64>[{built_in impl Sized for !}, {built_in impl Sized for i64}]}, {built_in impl Sized for ShmLockGuard<'334>}]] _18 -> bb97 (unwind: bb106);"⟩,
   ⟨"Goto", [98], "goto bb98;"⟩,
   ⟨"Goto", [99], "goto bb99;"⟩,
   ⟨"Goto", [100], "goto bb100;"⟩,
   ⟨"Return", [], "return;"⟩,
-  ⟨"Drop", [106, 102], "conditional_drop[impl_Destruct_for_ControlFlow::drop_glue<'305, Result<!, i64>[{built_in impl Sized for !}, {built_in impl Sized for i64}], ShmLockGuard<'298>>[{built_in impl Sized for Result<!, i64>[{built_in impl Sized for !}, {built_in impl Sized for i64}]}, {built_in impl Sized for ShmLockGuard<'298>}]] _17 -> bb106 (unwind: bb102);"⟩,
+  ⟨"Drop", [106, 102], "conditional_drop[impl_Destruct_for_ControlFlow::drop_glue<'305, Result<!, i64>[{built_in impl Sized for !}, {built_in impl Sized for i64}], ShmLockGuard<'298>>[{built_in impl Sized for Result<!, i64>[{built_in impl Sized for !}, {built_in impl Sized for i64}]}, {built_in impl Sized for ShmLockGuard<'298>}]] _18 -> bb106 (unwind: bb102);"⟩,
   ⟨"UnwindTerminate", [], "unwind_terminate(in_cleanup);"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
-  ⟨"Drop", [106, 105], "conditional_drop[impl_Destruct_for_Result::drop_glue<'256, ShmLockGuard<'249>, i64>[{built_in impl Sized for ShmLockGuard<'249>}, {built_in impl Sized for i64}]] _18 -> bb106 (unwind: bb105);"⟩,
+  ⟨"Drop", [106, 105], "conditional_drop[impl_Destruct_for_Result::drop_glue<'256, ShmLockGuard<'249>, i64>[{built_in impl Sized for ShmLockGuard<'249>}, {built_in impl Sized for i64}]] _19 -> bb106 (unwind: bb105);"⟩,
   ⟨"UnwindTerminate", [], "unwind_terminate(in_cleanup);"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/ring.rs:418
+-- runtime/src/shm/ring.rs:419
 def «shm_ring_STRIDE» : Body := ⟨[
   ⟨"Return", [], "_0 = const 1024usize; return;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/ring.rs:419
+-- runtime/src/shm/ring.rs:420
 def «shm_ring_LOG_BUSY» : Body := ⟨[
   ⟨"Return", [], "_0 = read core::num::{u64}::MAX; return;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/ring.rs:444
+-- runtime/src/shm/ring.rs:445
 def «shm_ring_drain» : Body := ⟨[
   ⟨"core::sync::atomic::load", [1, 51], "_8 = &(*self).tail; _9 = core::sync::atomic::Ordering::Acquire {  }; _7 = core::sync::atomic::{Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]}::load<'389>(move _8, move _9) -> bb1 (unwind: bb51);"⟩,
   ⟨"core::sync::atomic::load", [2, 51], "_11 = &(*self).head; _12 = core::sync::atomic::Ordering::Acquire {  }; _10 = core::sync::atomic::{Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]}::load<'392>(move _11, move _12) -> bb2 (unwind: bb51);"⟩,
@@ -18746,19 +18774,19 @@ def «shm_ring_drain» : Body := ⟨[
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/ring.rs:469
+-- runtime/src/shm/ring.rs:470
 def «shm_ring_LOG_BOUND» : Body := ⟨[
   ⟨"core::sync::atomic::new", [1, 2], "_0 = core::sync::atomic::{Atomic<bool>[{built_in impl Sized for bool}, impl_AtomicPrimitive_for_bool]}::new(const false) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/ring.rs:471
+-- runtime/src/shm/ring.rs:472
 def «shm_ring_DRAINS» : Body := ⟨[
   ⟨"core::sync::atomic::new", [1, 2], "_0 = core::sync::atomic::{Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]}::new(const 0u64) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/segment.rs:13
+-- runtime/src/shm/segment.rs:14
 def «shm_segment_SESSION» : Body := ⟨[
   ⟨"sys::shm::new", [1, 2], "_0 = bpftime_runtime::sys::shm::{LiveSlot<H, S, Q>[TraitClause0, TraitClause1, TraitClause2]}::new<Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}]() -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
@@ -18816,7 +18844,7 @@ def «sys_lock_init» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/segment.rs:215
+-- runtime/src/shm/segment.rs:223
 def «shm_segment_vcpus» : Body := ⟨[
   ⟨"core::slice::get", [1, 3], "_5 = &(*self).vcpu; _4 = unsize_cast<&'19 [RawLock], 1024usize>(move _5); _8 = copy (*self).cpus; _7 = cast<usize>(move _8); _6 = RangeTo { end: move _7 }; _3 = core::slice::{[T]}::get<'23, RawLock, RangeTo<usize>[{built_in impl Sized for usize}]>[{built_in impl Sized for RawLock}, {built_in impl Sized for RangeTo<usize>[{built_in impl Sized for usize}]}, impl_SliceIndex_slice_for_RangeTo_usize<RawLock>[{built_in impl Sized for RawLock}]](move _4, move _6) -> bb1 (unwind: bb3);"⟩,
   ⟨"core::option::unwrap_or_default", [2, 3], "_2 = core::option::{Option<T>[TraitClause0]}::unwrap_or_default<&'35 [RawLock]>[{built_in impl Sized for &'35 [RawLock]}, impl_Default_for_ref<'35, RawLock>[{built_in impl Sized for RawLock}]](move _3) -> bb2 (unwind: bb3);"⟩,
@@ -18842,7 +18870,7 @@ def «sys_shm_word» : Body := ⟨[
 def «sys_shm_len» : Body := ⟨[
   ⟨"Return", [], "_0 = copy (*self)._2; return;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/segment.rs:88
+-- runtime/src/shm/segment.rs:89
 def «shm_segment_default» : Body := ⟨[
   ⟨"core::sync::atomic::default", [1, 7], "_1 = impl_Default_for_Atomic_u32::default() -> bb1 (unwind: bb7);"⟩,
   ⟨"core::default::default", [2, 7], "_2 = impl_Default_for_u32::default() -> bb2 (unwind: bb7);"⟩,
@@ -18853,7 +18881,7 @@ def «shm_segment_default» : Body := ⟨[
   ⟨"Return", [], "_0 = Slab { refs: move _1, seed: move _2, state: move _3, offset: move _4, locks: move _5, plan: move _6 }; return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/segment.rs:93
+-- runtime/src/shm/segment.rs:94
 def «shm_segment_valid» : Body := ⟨[
   ⟨"Switch", [1, 2], "_6 = copy (*self).offset; _5 = move _6 & const 7usize; _4 = move _5 != const 0usize; if move _4 -> bb1 else -> bb2;"⟩,
   ⟨"Goto", [3], "bad = const true; goto bb3;"⟩,
@@ -18891,7 +18919,7 @@ def «shm_segment_valid» : Body := ⟨[
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/segment.rs:109
+-- runtime/src/shm/segment.rs:110
 def «shm_segment_slab» : Body := ⟨[
   ⟨"sys::shm::payload", [1, 10], "_6 = &(*self); _7 = copy (*ent).offset; _8 = copy (*ent).len; _5 = bpftime_runtime::sys::shm::{Region<H, S, Q>[TraitClause0, TraitClause1, TraitClause2]}::payload<'35, Header, Handler, AsyncRing, u8>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}, {built_in impl Sized for u8}](move _6, move _7, move _8) -> bb1 (unwind: bb10);"⟩,
   ⟨"core::option::branch", [2, 10], "_4 = impl_Try_for_Option::branch<NonNull<u8>>[{built_in impl Sized for NonNull<u8>}](move _5) -> bb2 (unwind: bb10);"⟩,
@@ -18905,43 +18933,43 @@ def «shm_segment_slab» : Body := ⟨[
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/segment.rs:153
+-- runtime/src/shm/segment.rs:157
 def «shm_segment_writer» : Body := ⟨[
-  ⟨"shm::segment::locks", [1, 25], "_12 = &(*self); _11 = locks<'86, '90>(move _12) -> bb1 (unwind: bb25);"⟩,
-  ⟨"core::slice::first", [2, 25], "_10 = &(*_11) with_metadata(read _11.metadata); _9 = core::slice::{[T]}::first<'94, RawLock>[{built_in impl Sized for RawLock}](move _10) -> bb2 (unwind: bb25);"⟩,
-  ⟨"Assert", [3, 25], "_14 = read bpftime_runtime::sys::abi::EINVAL == const -9223372036854775808i64; assert assert(move _14 == false) (overflow_neg) -> bb3 (unwind: bb25);"⟩,
-  ⟨"core::option::ok_or", [4, 25], "_13 = wrap.-(read bpftime_runtime::sys::abi::EINVAL); _8 = ok_or<&'103 RawLock, i64>[{built_in impl Sized for &'103 RawLock}, {built_in impl Sized for i64}, {built_in impl Destruct for i64}](move _9, move _13) -> bb4 (unwind: bb25);"⟩,
-  ⟨"core::result::branch", [5, 25], "_7 = impl_Try_for_Result::branch<&'123 RawLock, i64>[{built_in impl Sized for &'123 RawLock}, {built_in impl Sized for i64}](move _8) -> bb5 (unwind: bb25);"⟩,
-  ⟨"Switch", [6, 20, 24], "_15 = @discriminant(_7); switch move _15 -> 0isize: bb6, 1isize: bb20, otherwise: bb24;"⟩,
-  ⟨"shm::lock::acquire", [7, 25], "val_18 = copy (_7 as variant ControlFlow::Continue)._0; _6 = copy val_18; _5 = &(*_6); _4 = bpftime_runtime::shm::lock::{RawLock}::acquire<'149>(move _5) -> bb7 (unwind: bb25);"⟩,
-  ⟨"core::result::branch", [8, 18], "_3 = impl_Try_for_Result::branch<ShmLockGuard<'158>, i32>[{built_in impl Sized for ShmLockGuard<'158>}, {built_in impl Sized for i32}](move _4) -> bb8 (unwind: bb18);"⟩,
-  ⟨"Switch", [9, 13, 17], "_19 = @discriminant(_3); switch move _19 -> 0isize: bb9, 1isize: bb13, otherwise: bb17;"⟩,
-  ⟨"Drop", [10, 15], "val_22 = move (_3 as variant ControlFlow::Continue)._0; _2 = move val_22; conditional_drop[impl_Destruct_for_ShmLockGuard::drop_glue<'221, '222>] val_22 -> bb10 (unwind: bb15);"⟩,
-  ⟨"Drop", [11, 15], "_0 = Result::Ok { _0: move _2 }; conditional_drop[impl_Destruct_for_ShmLockGuard::drop_glue<'232, '233>] _2 -> bb11 (unwind: bb15);"⟩,
-  ⟨"Drop", [12, 25], "conditional_drop[impl_Destruct_for_ControlFlow::drop_glue<'297, Result<!, i32>[{built_in impl Sized for !}, {built_in impl Sized for i32}], ShmLockGuard<'290>>[{built_in impl Sized for Result<!, i32>[{built_in impl Sized for !}, {built_in impl Sized for i32}]}, {built_in impl Sized for ShmLockGuard<'290>}]] _3 -> bb12 (unwind: bb25);"⟩,
+  ⟨"shm::segment::locks", [1, 25], "_13 = &(*self); _12 = locks<'86, '90>(move _13) -> bb1 (unwind: bb25);"⟩,
+  ⟨"core::slice::first", [2, 25], "_11 = &(*_12) with_metadata(read _12.metadata); _10 = core::slice::{[T]}::first<'94, RawLock>[{built_in impl Sized for RawLock}](move _11) -> bb2 (unwind: bb25);"⟩,
+  ⟨"Assert", [3, 25], "_15 = read bpftime_runtime::sys::abi::EINVAL == const -9223372036854775808i64; assert assert(move _15 == false) (overflow_neg) -> bb3 (unwind: bb25);"⟩,
+  ⟨"core::option::ok_or", [4, 25], "_14 = wrap.-(read bpftime_runtime::sys::abi::EINVAL); _9 = ok_or<&'103 RawLock, i64>[{built_in impl Sized for &'103 RawLock}, {built_in impl Sized for i64}, {built_in impl Destruct for i64}](move _10, move _14) -> bb4 (unwind: bb25);"⟩,
+  ⟨"core::result::branch", [5, 25], "_8 = impl_Try_for_Result::branch<&'123 RawLock, i64>[{built_in impl Sized for &'123 RawLock}, {built_in impl Sized for i64}](move _9) -> bb5 (unwind: bb25);"⟩,
+  ⟨"Switch", [6, 20, 24], "_16 = @discriminant(_8); switch move _16 -> 0isize: bb6, 1isize: bb20, otherwise: bb24;"⟩,
+  ⟨"shm::lock::acquire_for_call", [7, 25], "val_19 = copy (_8 as variant ControlFlow::Continue)._0; _7 = copy val_19; _6 = &(*_7); _20 = copy from_syscall; _5 = acquire_for_call<'149>(move _6, move _20) -> bb7 (unwind: bb25);"⟩,
+  ⟨"core::result::branch", [8, 18], "_4 = impl_Try_for_Result::branch<ShmLockGuard<'158>, i32>[{built_in impl Sized for ShmLockGuard<'158>}, {built_in impl Sized for i32}](move _5) -> bb8 (unwind: bb18);"⟩,
+  ⟨"Switch", [9, 13, 17], "_21 = @discriminant(_4); switch move _21 -> 0isize: bb9, 1isize: bb13, otherwise: bb17;"⟩,
+  ⟨"Drop", [10, 15], "val_24 = move (_4 as variant ControlFlow::Continue)._0; _3 = move val_24; conditional_drop[impl_Destruct_for_ShmLockGuard::drop_glue<'221, '222>] val_24 -> bb10 (unwind: bb15);"⟩,
+  ⟨"Drop", [11, 15], "_0 = Result::Ok { _0: move _3 }; conditional_drop[impl_Destruct_for_ShmLockGuard::drop_glue<'232, '233>] _3 -> bb11 (unwind: bb15);"⟩,
+  ⟨"Drop", [12, 25], "conditional_drop[impl_Destruct_for_ControlFlow::drop_glue<'297, Result<!, i32>[{built_in impl Sized for !}, {built_in impl Sized for i32}], ShmLockGuard<'290>>[{built_in impl Sized for Result<!, i32>[{built_in impl Sized for !}, {built_in impl Sized for i32}]}, {built_in impl Sized for ShmLockGuard<'290>}]] _4 -> bb12 (unwind: bb25);"⟩,
   ⟨"Goto", [23], "goto bb23;"⟩,
-  ⟨"core::result::from_residual", [14, 15], "residual_20 = copy (_3 as variant ControlFlow::Break)._0; _21 = copy residual_20; _0 = impl_FromResidual_Result_for_Result::from_residual<ShmLockGuard<'266>, i32, i64>[{built_in impl Sized for ShmLockGuard<'266>}, {built_in impl Sized for i32}, {built_in impl Sized for i64}, impl_From_i32_for_i64](move _21) -> bb14 (unwind: bb15);"⟩,
-  ⟨"Drop", [22, 25], "conditional_drop[impl_Destruct_for_ControlFlow::drop_glue<'317, Result<!, i32>[{built_in impl Sized for !}, {built_in impl Sized for i32}], ShmLockGuard<'310>>[{built_in impl Sized for Result<!, i32>[{built_in impl Sized for !}, {built_in impl Sized for i32}]}, {built_in impl Sized for ShmLockGuard<'310>}]] _3 -> bb22 (unwind: bb25);"⟩,
-  ⟨"Drop", [25, 16], "conditional_drop[impl_Destruct_for_ControlFlow::drop_glue<'253, Result<!, i32>[{built_in impl Sized for !}, {built_in impl Sized for i32}], ShmLockGuard<'246>>[{built_in impl Sized for Result<!, i32>[{built_in impl Sized for !}, {built_in impl Sized for i32}]}, {built_in impl Sized for ShmLockGuard<'246>}]] _3 -> bb25 (unwind: bb16);"⟩,
+  ⟨"core::result::from_residual", [14, 15], "residual_22 = copy (_4 as variant ControlFlow::Break)._0; _23 = copy residual_22; _0 = impl_FromResidual_Result_for_Result::from_residual<ShmLockGuard<'266>, i32, i64>[{built_in impl Sized for ShmLockGuard<'266>}, {built_in impl Sized for i32}, {built_in impl Sized for i64}, impl_From_i32_for_i64](move _23) -> bb14 (unwind: bb15);"⟩,
+  ⟨"Drop", [22, 25], "conditional_drop[impl_Destruct_for_ControlFlow::drop_glue<'317, Result<!, i32>[{built_in impl Sized for !}, {built_in impl Sized for i32}], ShmLockGuard<'310>>[{built_in impl Sized for Result<!, i32>[{built_in impl Sized for !}, {built_in impl Sized for i32}]}, {built_in impl Sized for ShmLockGuard<'310>}]] _4 -> bb22 (unwind: bb25);"⟩,
+  ⟨"Drop", [25, 16], "conditional_drop[impl_Destruct_for_ControlFlow::drop_glue<'253, Result<!, i32>[{built_in impl Sized for !}, {built_in impl Sized for i32}], ShmLockGuard<'246>>[{built_in impl Sized for Result<!, i32>[{built_in impl Sized for !}, {built_in impl Sized for i32}]}, {built_in impl Sized for ShmLockGuard<'246>}]] _4 -> bb25 (unwind: bb16);"⟩,
   ⟨"UnwindTerminate", [], "unwind_terminate(in_cleanup);"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
-  ⟨"Drop", [25, 19], "conditional_drop[impl_Destruct_for_Result::drop_glue<'213, ShmLockGuard<'206>, i32>[{built_in impl Sized for ShmLockGuard<'206>}, {built_in impl Sized for i32}]] _4 -> bb25 (unwind: bb19);"⟩,
+  ⟨"Drop", [25, 19], "conditional_drop[impl_Destruct_for_Result::drop_glue<'213, ShmLockGuard<'206>, i32>[{built_in impl Sized for ShmLockGuard<'206>}, {built_in impl Sized for i32}]] _5 -> bb25 (unwind: bb19);"⟩,
   ⟨"UnwindTerminate", [], "unwind_terminate(in_cleanup);"⟩,
-  ⟨"core::result::from_residual", [21, 25], "residual_16 = copy (_7 as variant ControlFlow::Break)._0; _17 = copy residual_16; _0 = impl_FromResidual_Result_for_Result::from_residual<ShmLockGuard<'182>, i64, i64>[{built_in impl Sized for ShmLockGuard<'182>}, {built_in impl Sized for i64}, {built_in impl Sized for i64}, impl_From_for_T<i64>[{built_in impl Sized for i64}]](move _17) -> bb21 (unwind: bb25);"⟩,
+  ⟨"core::result::from_residual", [21, 25], "residual_17 = copy (_8 as variant ControlFlow::Break)._0; _18 = copy residual_17; _0 = impl_FromResidual_Result_for_Result::from_residual<ShmLockGuard<'182>, i64, i64>[{built_in impl Sized for ShmLockGuard<'182>}, {built_in impl Sized for i64}, {built_in impl Sized for i64}, impl_From_for_T<i64>[{built_in impl Sized for i64}]](move _18) -> bb21 (unwind: bb25);"⟩,
   ⟨"Goto", [22], "goto bb22;"⟩,
   ⟨"Goto", [23], "goto bb23;"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/segment.rs:157
+-- runtime/src/shm/segment.rs:165
 def «shm_segment_data» : Body := ⟨[
   ⟨"sys::shm::deref", [1, 3], "_2 = &(*self); _5 = &(*self); _4 = impl_Deref_for_View::deref<'15, '19, Slab>[{built_in impl Sized for Slab}](move _5) -> bb1 (unwind: bb3);"⟩,
   ⟨"sys::shm::offset", [2, 3], "_3 = copy (*_4).offset; _0 = bpftime_runtime::sys::shm::{View<'a, T>[TraitClause0]}::offset<'22, '26, Slab>[{built_in impl Sized for Slab}](move _2, move _3) -> bb2 (unwind: bb3);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/segment.rs:160
+-- runtime/src/shm/segment.rs:168
 def «shm_segment_locks» : Body := ⟨[
   ⟨"core::mem::size_of", [1, 5], "// Reserve initializes exactly this many aligned locks after the header. _4 = &(*self); _5 = size_of<Slab>[{built_in impl Sized for Slab}]() -> bb1 (unwind: bb5);"⟩,
   ⟨"sys::shm::deref", [2, 5], "_8 = &(*self); _7 = impl_Deref_for_View::deref<'29, '33, Slab>[{built_in impl Sized for Slab}](move _8) -> bb2 (unwind: bb5);"⟩,
@@ -18950,7 +18978,7 @@ def «shm_segment_locks» : Body := ⟨[
   ⟨"Return", [], "_0 = &(*_2) with_metadata(read _2.metadata); return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/segment.rs:164
+-- runtime/src/shm/segment.rs:172
 def «shm_segment_bytes» : Body := ⟨[
   ⟨"shm::segment::data", [1, 4], "// The published slab extent includes the plan's entire data region. _4 = &(*self); _3 = bpftime_runtime::shm::segment::{View<'a, Slab>[{built_in impl Sized for Slab}]}::data<'17, '21>(move _4) -> bb1 (unwind: bb4);"⟩,
   ⟨"sys::shm::deref", [2, 4], "_2 = cast<*const u8>(move _3); _7 = &(*self); _6 = impl_Deref_for_View::deref<'25, '29, Slab>[{built_in impl Sized for Slab}](move _7) -> bb2 (unwind: bb4);"⟩,
@@ -18958,7 +18986,7 @@ def «shm_segment_bytes» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/segment.rs:170
+-- runtime/src/shm/segment.rs:178
 def «shm_segment_payload» : Body := ⟨[
   ⟨"shm::segment::data", [1, 11], "set T: '0; _6 = &(*self); _5 = bpftime_runtime::shm::segment::{View<'a, Slab>[{built_in impl Sized for Slab}]}::data<'27, '31>(move _6) -> bb1 (unwind: bb11);"⟩,
   ⟨"core::ptr::non_null::new", [2, 11], "_4 = core::ptr::non_null::{NonNull<T>}::new<u8>(move _5) -> bb2 (unwind: bb11);"⟩,
@@ -18973,7 +19001,7 @@ def «shm_segment_payload» : Body := ⟨[
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/segment.rs:176
+-- runtime/src/shm/segment.rs:184
 def «shm_segment_MAGIC» : Body := ⟨[
   ⟨"Goto", [1], "_24 = read bpftime_runtime::shm::segment::MAGIC::{promoted_const}; _3 = &(*_24); _2 = &(*_3); rest = unsize_cast<&'15 [Layout], 10usize>(move _2); tag = const 4778396532461094152u64; goto bb1;"⟩,
   ⟨"Switch", [2, 8], "_6 = noretag copy rest.metadata; _5 = move _6; _7 = const 1usize; _8 = move _5 >= move _7; if move _8 -> bb2 else -> bb8;"⟩,
@@ -21034,13 +21062,13 @@ def «sys_os_local_pid_call_once» : Body := ⟨[
   ⟨"Return", [], "_0 = cast<u32>(move _3); return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/ring.rs:473
+-- runtime/src/shm/ring.rs:474
 def «shm_ring_bind_log_ring_call» : Body := ⟨[
   ⟨"shm::ring::with_log_ring", [1, 2], "msg = noretag move tupled_args._0; _5 = &(*msg) with_metadata(read msg.metadata); _4 = bpftime_runtime::shm::ring::bind_log_ring::{closure}::{closure} { _0: move _5 }; _0 = with_log_ring<(), bpftime_runtime::shm::ring::bind_log_ring::{closure}::{closure}<'34, '35>>[{built_in impl Sized for ()}, {built_in impl Sized for bpftime_runtime::shm::ring::bind_log_ring::{closure}::{closure}<'34, '35>}, impl_Default_for_unit, for<'_0_1> {impl FnOnce<(&'_2 LogRing,)> for bpftime_runtime::shm::ring::bind_log_ring::{closure}::{closure}<'_0, '_1>}<'34, '35, '44>](move _4) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/ring.rs:473
+-- runtime/src/shm/ring.rs:474
 def «shm_ring_bind_log_ring_call_once» : Body := ⟨[
   ⟨"shm::ring::bind_log_ring::call_mut", [1, 2], "_3 = &mut _1; _0 = {impl FnMut<(&'_0 [u8],)> for bpftime_runtime::shm::ring::bind_log_ring::{closure}}::call_mut<'_0, '15>(move _3, move _2) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
@@ -23701,7 +23729,7 @@ def «shm_hash_hash_words_call_mut» : Body := ⟨[
 def «shm_hash_map_layout_call_mut» : Body := ⟨[
   ⟨"Return", [], "val = noretag move tupled_args._0; _4 = copy val; _0 = cast<u32>(move _4); return;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/hash.rs:564
+-- runtime/src/shm/hash.rs:568
 def «shm_hash_next_prime_call» : Body := ⟨[
   ⟨"core::num::isqrt", [1, 4], "_3 = noretag move tupled_args._0; n = copy (*_3); _8 = copy n; _7 = isqrt(move _8) -> bb1 (unwind: bb4);"⟩,
   ⟨"core::ops::range::new", [2, 4], "_6 = core::ops::range::{RangeInclusive<Idx>[TraitClause0]}::new<usize>[{built_in impl Sized for usize}](const 2usize, move _7) -> bb2 (unwind: bb4);"⟩,
@@ -23709,20 +23737,20 @@ def «shm_hash_next_prime_call» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/hash.rs:564
+-- runtime/src/shm/hash.rs:568
 def «shm_hash_next_prime_call_mut» : Body := ⟨[
   ⟨"shm::hash::next_prime::call", [1, 2], "_3 = &(*state); _0 = {impl Fn<(&'_0 usize,)> for bpftime_runtime::shm::hash::next_prime::{closure}}::call<'_0, '2>(move _3, move args) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/lock.rs:69
+-- runtime/src/shm/lock.rs:90
 def «shm_lock_try_lease_slot_call_mut» : Body := ⟨[
   ⟨"core::slice::get", [1, 3], "_3 = noretag move tupled_args._0; i = copy (*_3); _6 = &(*(*_1)._0) with_metadata(read (*_1)._0.metadata); _7 = copy i; _5 = core::slice::{[T]}::get<'24, RawLock, usize>[{built_in impl Sized for RawLock}, {built_in impl Sized for usize}, impl_SliceIndex_slice_for_usize<RawLock>[{built_in impl Sized for RawLock}]](move _6, move _7) -> bb1 (unwind: bb3);"⟩,
   ⟨"core::option::is_some_and", [2, 3], "_0 = is_some_and<&'43 RawLock, for<'_0_1> bpftime_shm_lock_try_acquire<'_0_1>>[{built_in impl Sized for &'43 RawLock}, {built_in impl Sized for for<'_0_2> bpftime_shm_lock_try_acquire<'_0_2>}, {impl FnOnce<(&'_0 RawLock,)> for for<'_0_1> bpftime_shm_lock_try_acquire<'_0_1>}<'43>, {built_in impl Destruct for for<'_0_2> bpftime_shm_lock_try_acquire<'_0_2>}](move _5, const bpftime_shm_lock_try_acquire<'69>) -> bb2 (unwind: bb3);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/lock.rs:73
+-- runtime/src/shm/lock.rs:94
 def «shm_lock_try_lease_slot_call_once» : Body := ⟨[
   ⟨"Return", [], "i = noretag move tupled_args._0; _4 = copy i; _0 = cast<i32>(move _4); return;"⟩], by decide +kernel⟩
 
@@ -23834,7 +23862,7 @@ def «shm_perf_call_once» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/ring.rs:482
+-- runtime/src/shm/ring.rs:483
 def «shm_ring_with_log_ring_call_once» : Body := ⟨[
   ⟨"sys::shm::deref", [1, 4], "hdr = noretag move tupled_args._0; _4 = move _1._0; _9 = &(*hdr); _8 = impl_Deref_for_Region::deref<'16, Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}](move _9) -> bb1 (unwind: bb4);"⟩,
   ⟨"Indirect", [2, 4], "_7 = &(*_8).log; _6 = &(*_7); _5 = (move _6,); _0 = TraitClause3<'23>::call_once(move _4, move _5) -> bb2 (unwind: bb4);"⟩,
@@ -23846,53 +23874,53 @@ def «shm_ring_with_log_ring_call_once» : Body := ⟨[
   ⟨"UnwindTerminate", [], "unwind_terminate(in_cleanup);"⟩,
   ⟨"UnwindTerminate", [], "unwind_terminate(in_cleanup);"⟩], by decide +kernel⟩
 
--- runtime/src/shm/segment.rs:15
+-- runtime/src/shm/segment.rs:16
 def «shm_segment_call_once» : Body := ⟨[
   ⟨"shm::segment::mapped", [1, 2], "_0 = mapped() -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/ring.rs:482
+-- runtime/src/shm/ring.rs:483
 def «shm_ring_with_log_ring_Closure_DropGlue» : Body := ⟨[
   ⟨"Drop", [1, 2], "drop[{built_in impl Destruct for T1}::drop_glue<'6>] (*_1)._0 -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "_0 = (); return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/ring.rs:487
+-- runtime/src/shm/ring.rs:488
 def «shm_ring_log_emit_call_once» : Body := ⟨[
   ⟨"shm::ring::push", [1, 2], "ring = noretag move tupled_args._0; _5 = &(*ring); _6 = copy (*_1._0); _7 = &(*_1._1) with_metadata(read _1._1.metadata); _4 = push<'17, '18>(move _5, move _6, move _7) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "_0 = (); return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/ring.rs:491
+-- runtime/src/shm/ring.rs:492
 def «shm_ring_drain_logs_call_once» : Body := ⟨[
   ⟨"shm::ring::drain", [1, 2], "ring = noretag move tupled_args._0; _4 = &(*ring); _5 = &two-phase-mut (*_1._0) with_metadata(read _1._0.metadata); _0 = drain<'14, '15>(move _4, move _5) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/segment.rs:24
+-- runtime/src/shm/segment.rs:25
 def «shm_segment_created_call_once» : Body := ⟨[
   ⟨"Return", [], "seg = noretag move tupled_args._0; _0 = copy (*seg).created; return;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/segment.rs:27
+-- runtime/src/shm/segment.rs:28
 def «shm_segment_table_call_once» : Body := ⟨[
   ⟨"Return", [], "seg = noretag move tupled_args._0; _0 = &(*(*seg).table) with_metadata(read (*seg).table.metadata); return;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/segment.rs:27
+-- runtime/src/shm/segment.rs:28
 def «shm_segment_table_PromotedConst» : Body := ⟨[
   ⟨"Return", [], "_1 = []; _0 = &_1; return;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/segment.rs:31
+-- runtime/src/shm/segment.rs:32
 def «shm_segment_create_async_ring_call_mut» : Body := ⟨[
   ⟨"sys::lock::init", [1, 2], "lk = noretag move tupled_args._0; _4 = &(*lk); _0 = bpftime_runtime::sys::lock::{RawLock}::init<'10>(move _4) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/segment.rs:38
+-- runtime/src/shm/segment.rs:39
 def «shm_segment_create_async_ring_call_mut_2» : Body := ⟨[
   ⟨"Return", [], "ch = noretag move tupled_args._0; _4 = copy ch; _0 = cast<u8>(move _4); return;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/segment.rs:39
+-- runtime/src/shm/segment.rs:40
 def «shm_segment_create_async_ring_call_mut_3» : Body := ⟨[
   ⟨"Return", [], "_3 = noretag move tupled_args._0; byte = copy (*_3); _5 = copy byte; _0 = move _5 == const 0u8; return;"⟩], by decide +kernel⟩
 
@@ -23958,13 +23986,13 @@ def «shm_session_rules_call_mut_2» : Body := ⟨[
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/segment.rs:46
+-- runtime/src/shm/segment.rs:47
 def «shm_segment_create_async_ring_call_mut_4» : Body := ⟨[
   ⟨"sys::lock::init", [1, 2], "slot = noretag move tupled_args._0; _4 = &(*slot).lock; _0 = bpftime_runtime::sys::lock::{RawLock}::init<'11>(move _4) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/segment.rs:62
+-- runtime/src/shm/segment.rs:63
 def «shm_segment_open_mapped_call_once» : Body := ⟨[
   ⟨"sys::shm::header", [1, 64], "// Header is zero-valid on creation; openers validate magic before trusting layout. _5 = &two-phase-mut _1._0; _6 = copy (*_1._1); _4 = header<'67, Header>[{built_in impl Sized for Header}](move _5, move _6) -> bb1 (unwind: bb64);"⟩,
   ⟨"Switch", [2, 10, 63], "_7 = @discriminant(_4); switch move _7 -> 0isize: bb2, 1isize: bb10, otherwise: bb63;"⟩,
@@ -24040,7 +24068,7 @@ def «sys_shm_Mapping_DropGlue» : Body := ⟨[
   ⟨"Return", [], "_0 = (); return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/segment.rs:62
+-- runtime/src/shm/segment.rs:63
 def «shm_segment_open_mapped_Closure_DropGlue» : Body := ⟨[
   ⟨"Drop", [1, 2], "// Header is zero-valid on creation; openers validate magic before trusting layout. drop[impl_Destruct_for_Mapping::drop_glue<'7>] (*_1)._0 -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "_0 = (); return;"⟩,
@@ -24847,7 +24875,7 @@ def «sys_task_reset_identity_call_once_2» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/ring.rs:473
+-- runtime/src/shm/ring.rs:474
 def «shm_ring_bind_log_ring_call_mut» : Body := ⟨[
   ⟨"shm::ring::bind_log_ring::call", [1, 2], "_3 = &(*state); _0 = {impl Fn<(&'_0 [u8],)> for bpftime_runtime::shm::ring::bind_log_ring::{closure}}::call<'_0, '2>(move _3, move args) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
@@ -25127,7 +25155,7 @@ def «ffi_bpftime_get_array_map_raw_data_Closure_call_once» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/segment.rs:105
+-- runtime/src/shm/segment.rs:106
 def «shm_segment_entry_call_once» : Body := ⟨[
   ⟨"shm::segment::slab", [1, 8], "ent = noretag move tupled_args._0; _5 = copy ent; _9 = &(*_1._0); _10 = &(*ent); _8 = slab<'129, '130>(move _9, move _10) -> bb1 (unwind: bb8);"⟩,
   ⟨"core::option::branch", [2, 8], "_7 = impl_Try_for_Option::branch<View<'139, Slab>[{built_in impl Sized for Slab}]>[{built_in impl Sized for View<'139, Slab>[{built_in impl Sized for Slab}]}](move _8) -> bb2 (unwind: bb8);"⟩,
@@ -25703,7 +25731,7 @@ def «map_dispatch_hash_frames_call_once_2» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/hash.rs:611
+-- runtime/src/shm/hash.rs:615
 def «shm_hash_fill_row_call» : Body := ⟨[
   ⟨"core::slice::iter", [1, 4], "_6 = &(*(*_1)._0) with_metadata(read (*_1)._0.metadata); _5 = iter<'75, Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]>[{built_in impl Sized for Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]}](move _6) -> bb1 (unwind: bb4);"⟩,
   ⟨"core::iter::traits::iterator::Iterator::zip", [2, 4], "_7 = copy (*(*_1)._1); _4 = core::iter::traits::iterator::Iterator::zip<Iter<'106, Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]>[{built_in impl Sized for Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]}], &'107 [u64]>[impl_Iterator_for_Iter<'106, Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]>[{built_in impl Sized for Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]}], {built_in impl Sized for &'107 [u64]}, {built_in impl Sized for Iter<'106, Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]>[{built_in impl Sized for Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]}]}, {impl IntoIterator for &'a [T]}<'107, u64>[{built_in impl Sized for u64}]](move _5, move _7) -> bb2 (unwind: bb4);"⟩,
@@ -26653,32 +26681,32 @@ def «shm_hash_mutate_call_once_2» : Body := ⟨[
 
 -- runtime/src/shm/hash.rs:504
 def «shm_hash_mutate_call_4» : Body := ⟨[
-  ⟨"core::slice::get", [1, 3], "idx = noretag move tupled_args._0; _5 = &(*(*_1)._0) with_metadata(read (*_1)._0.metadata); _6 = copy idx; _4 = core::slice::{[T]}::get<'60, RawLock, usize>[{built_in impl Sized for RawLock}, {built_in impl Sized for usize}, impl_SliceIndex_slice_for_usize<RawLock>[{built_in impl Sized for RawLock}]](move _5, move _6) -> bb1 (unwind: bb3);"⟩,
-  ⟨"core::option::and_then", [2, 3], "_7 = bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::mutate::{closure#6}::{closure} {  }; _0 = core::option::{Option<T>[TraitClause0]}::and_then<&'220 RawLock, ShmLockGuard<'221>, bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::mutate::{closure#6}::{closure}<'222, '223, '224, '225, '226, '227, '228, '229, '220, '231>>[{built_in impl Sized for &'220 RawLock}, {built_in impl Sized for ShmLockGuard<'221>}, {built_in impl Sized for bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::mutate::{closure#6}::{closure}<'222, '223, '224, '225, '226, '227, '228, '229, '220, '231>}, {impl FnOnce<(&'_8 RawLock,)> for bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::mutate::{closure#6}::{closure}<'_0, '_1, '_2, '_3, '_4, '_5, '_6, '_7, '_8, '_9>}<'222, '223, '224, '225, '226, '227, '228, '229, '220, '231>, {built_in impl Destruct for bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::mutate::{closure#6}::{closure}<'222, '223, '224, '225, '226, '227, '228, '229, '220, '231>}](move _4, move _7) -> bb2 (unwind: bb3);"⟩,
+  ⟨"core::slice::get", [1, 3], "idx = noretag move tupled_args._0; _5 = &(*(*_1)._0) with_metadata(read (*_1)._0.metadata); _6 = copy idx; _4 = core::slice::{[T]}::get<'67, RawLock, usize>[{built_in impl Sized for RawLock}, {built_in impl Sized for usize}, impl_SliceIndex_slice_for_usize<RawLock>[{built_in impl Sized for RawLock}]](move _5, move _6) -> bb1 (unwind: bb3);"⟩,
+  ⟨"core::option::and_then", [2, 3], "_8 = &(*(*_1)._1); _7 = bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::mutate::{closure#6}::{closure} { _0: move _8 }; _0 = core::option::{Option<T>[TraitClause0]}::and_then<&'256 RawLock, ShmLockGuard<'257>, bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::mutate::{closure#6}::{closure}<'258, '259, '260, '261, '262, '263, '264, '265, '266, '256, '268, '269>>[{built_in impl Sized for &'256 RawLock}, {built_in impl Sized for ShmLockGuard<'257>}, {built_in impl Sized for bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::mutate::{closure#6}::{closure}<'258, '259, '260, '261, '262, '263, '264, '265, '266, '256, '268, '269>}, {impl FnOnce<(&'_9 RawLock,)> for bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::mutate::{closure#6}::{closure}<'_0, '_1, '_2, '_3, '_4, '_5, '_6, '_7, '_8, '_9, '_10, '_11>}<'258, '259, '260, '261, '262, '263, '264, '265, '266, '256, '268, '269>, {built_in impl Destruct for bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::mutate::{closure#6}::{closure}<'258, '259, '260, '261, '262, '263, '264, '265, '266, '256, '268, '269>}](move _4, move _7) -> bb2 (unwind: bb3);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/hash.rs:506
+-- runtime/src/shm/hash.rs:510
 def «shm_hash_mutate_call_once_3» : Body := ⟨[
   ⟨"core::cmp::impls::max", [1, 3], "_3 = &(*_1._0); _6 = copy (*_1._1); _7 = copy (*_1._2); _5 = impl_Ord_for_usize::max(move _6, move _7) -> bb1 (unwind: bb3);"⟩,
-  ⟨"shm::hash::mutate::call", [2, 3], "_4 = (move _5,); _0 = {impl Fn<(usize,)> for bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::mutate::{closure#6}<'_0, '_1, '_2, '_3, '_4, '_5, '_6, '_7>}::call<'95, '96, '97, '98, '99, '100, '101, '102, '136>(move _3, move _4) -> bb2 (unwind: bb3);"⟩,
+  ⟨"shm::hash::mutate::call", [2, 3], "_4 = (move _5,); _0 = {impl Fn<(usize,)> for bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::mutate::{closure#6}<'_0, '_1, '_2, '_3, '_4, '_5, '_6, '_7, '_8>}::call<'104, '105, '106, '107, '108, '109, '110, '111, '112, '150>(move _3, move _4) -> bb2 (unwind: bb3);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/hash.rs:511
+-- runtime/src/shm/hash.rs:515
 def «shm_hash_mutate_call_once_4» : Body := ⟨[
   ⟨"shm::hash::link", [1, 2], "_3 = &(*_1._0); _4 = copy (*_1._1); _5 = copy (*_1._2); _0 = bpftime_runtime::shm::hash::{View<'a, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::link<'37, '41>(move _3, move _4, move _5) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/hash.rs:534
+-- runtime/src/shm/hash.rs:538
 def «shm_hash_next_key_call» : Body := ⟨[
   ⟨"core::option::as_ref", [1, 3], "i = noretag move tupled_args._0; _5 = &(*(*_1)._0); _4 = core::option::{Option<T>[TraitClause0]}::as_ref<'120, Probe<'106>>[{built_in impl Sized for Probe<'106>}](move _5) -> bb1 (unwind: bb3);"⟩,
   ⟨"core::option::is_some_and", [2, 3], "_7 = &(*(*_1)._1); _8 = &i; _6 = bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::next_key::{closure}::{closure} { _0: move _7, _1: move _8 }; _0 = is_some_and<&'333 Probe<'334>, bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::next_key::{closure}::{closure}<'335, '336, '337, '338, '339, '340, '341, '342, '333, '334, '345, '346, '347>>[{built_in impl Sized for &'333 Probe<'334>}, {built_in impl Sized for bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::next_key::{closure}::{closure}<'335, '336, '337, '338, '339, '340, '341, '342, '333, '334, '345, '346, '347>}, {impl FnOnce<(&'_8 Probe<'_9>,)> for bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::next_key::{closure}::{closure}<'_0, '_1, '_2, '_3, '_4, '_5, '_6, '_7, '_8, '_9, '_10, '_11, '_12>}<'335, '336, '337, '338, '339, '340, '341, '342, '333, '334, '345, '346, '347>, {built_in impl Destruct for bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::next_key::{closure}::{closure}<'335, '336, '337, '338, '339, '340, '341, '342, '333, '334, '345, '346, '347>}](move _4, move _6) -> bb2 (unwind: bb3);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/hash.rs:536
+-- runtime/src/shm/hash.rs:540
 def «shm_hash_next_key_call_once» : Body := ⟨[
   ⟨"shm::hash::buckets", [1, 4], "h = noretag move tupled_args._0; _6 = &(*_1._0); _5 = buckets<'34, '38>(move _6) -> bb1 (unwind: bb4);"⟩,
   ⟨"shm::hash::bucket_index", [2, 4], "_4 = &(*_5) with_metadata(read _5.metadata); _8 = &(*_1._0); _9 = copy h; _7 = bucket_index<'44, '48>(move _8, move _9) -> bb2 (unwind: bb4);"⟩,
@@ -26686,32 +26714,32 @@ def «shm_hash_next_key_call_once» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/hash.rs:537
+-- runtime/src/shm/hash.rs:541
 def «shm_hash_next_key_call_once_2» : Body := ⟨[
   ⟨"shm::hash::search", [1, 2], "b = noretag move tupled_args._0; _4 = &(*_1._0); _5 = &(*b); _7 = &(*_1._1); _6 = bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::next_key::{closure#2}::{closure} { _0: move _7 }; _0 = search<'443, '444, u32, bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::next_key::{closure#2}::{closure}<'445, '446, '447, '448, '449, '450, '451, '452, '453, '454, '455, '456, '457, '444, '444, '460, '461, '462, '463, '464, '465>>[{built_in impl Sized for u32}, {built_in impl Sized for bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::next_key::{closure#2}::{closure}<'445, '446, '447, '448, '449, '450, '451, '452, '453, '454, '455, '456, '457, '444, '444, '460, '461, '462, '463, '464, '465>}, {impl Fn<((&'_13 Atomic<u32>[{built_in impl Sized for u32}, impl_AtomicPrimitive_for_u32], u32, &'_14 bpftime_runtime::shm::hash::Slot), u32)> for bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::next_key::{closure#2}::{closure}<'_0, '_1, '_2, '_3, '_4, '_5, '_6, '_7, '_8, '_9, '_10, '_11, '_12, '_13, '_14, '_15, '_16, '_17, '_18, '_19, '_20>}<'445, '446, '447, '448, '449, '450, '451, '452, '453, '454, '455, '456, '457, '444, '444, '460, '461, '462, '463, '464, '465>](move _4, move _5, const true, move _6) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/hash.rs:541
+-- runtime/src/shm/hash.rs:545
 def «shm_hash_next_key_call_2» : Body := ⟨[
   ⟨"shm::hash::load", [1, 3], "_5 = &(*(*_1)._0); _4 = bpftime_runtime::shm::hash::{bpftime_runtime::shm::hash::Slot}::load<'45>(move _5) -> bb1 (unwind: bb3);"⟩,
   ⟨"core::option::filter", [2, 3], "_3 = Option::Some { _0: move _4 }; _7 = &(*(*_1)._1); _8 = &(*(*_1)._2); _6 = bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::next_key::{closure#3}::{closure} { _0: move _7, _1: move _8 }; _0 = core::option::{Option<T>[TraitClause0]}::filter<u32, bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::next_key::{closure#3}::{closure}<'205, '206, '207, '208, '209, '210, '211, '212, '213, '214, '215>>[{built_in impl Sized for u32}, {built_in impl Sized for bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::next_key::{closure#3}::{closure}<'205, '206, '207, '208, '209, '210, '211, '212, '213, '214, '215>}, for<'_0_1> {impl FnOnce<(&'_11 u32,)> for bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::next_key::{closure#3}::{closure}<'_0, '_1, '_2, '_3, '_4, '_5, '_6, '_7, '_8, '_9, '_10>}<'205, '206, '207, '208, '209, '210, '211, '212, '213, '214, '215, '260>, {built_in impl Destruct for bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::next_key::{closure#3}::{closure}<'205, '206, '207, '208, '209, '210, '211, '212, '213, '214, '215>}, {built_in impl Destruct for u32}](move _3, move _6) -> bb2 (unwind: bb3);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/hash.rs:547
+-- runtime/src/shm/hash.rs:551
 def «shm_hash_next_key_call_once_3» : Body := ⟨[
   ⟨"sys::atomic::copy", [1, 2], "_3 = copy (*_1._0); _4 = copy (*_1._1); _0 = bpftime_runtime::sys::atomic::{ShmSlice<'a>}::copy<'30, '34>(move _3, move _4) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/hash.rs:547
+-- runtime/src/shm/hash.rs:551
 def «shm_hash_next_key_call_once_4» : Body := ⟨[
   ⟨"sys::atomic::read", [1, 2], "buf = noretag move tupled_args._0; _4 = copy (*_1._0); _5 = &two-phase-mut (*buf) with_metadata(read buf.metadata); _0 = bpftime_runtime::sys::atomic::{Input<'a>}::read<'22, '26>(move _4, const 0usize, move _5) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/hash.rs:556
+-- runtime/src/shm/hash.rs:560
 def «shm_hash_next_key_call_once_5» : Body := ⟨[
   ⟨"sys::atomic::store", [1, 2], "buf = noretag move tupled_args._0; _4 = copy (*_1._0); _5 = &(*buf) with_metadata(read buf.metadata); _0 = bpftime_runtime::sys::atomic::{ShmSlice<'a>}::store<'22, '26>(move _4, move _5) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
@@ -26723,13 +26751,13 @@ def «shm_hash_call_once» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/hash.rs:564
+-- runtime/src/shm/hash.rs:568
 def «shm_hash_next_prime_call_once» : Body := ⟨[
   ⟨"shm::hash::next_prime::call_mut", [1, 2], "_3 = &mut _1; _0 = {impl FnMut<(&'_0 usize,)> for bpftime_runtime::shm::hash::next_prime::{closure}}::call_mut<'_0, '15>(move _3, move _2) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/hash.rs:579
+-- runtime/src/shm/hash.rs:583
 def «shm_hash_test_bit_call_once» : Body := ⟨[
   ⟨"core::sync::atomic::fetch_or", [1, 2], "_3 = &(*_1._0); _4 = copy (*_1._1); _5 = core::sync::atomic::Ordering::Release {  }; _0 = core::sync::atomic::{Atomic<u8>[{built_in impl Sized for u8}, impl_AtomicPrimitive_for_u8]}::fetch_or<'12>(move _3, move _4, move _5) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
@@ -26739,19 +26767,19 @@ def «shm_hash_test_bit_call_once» : Body := ⟨[
 def «sys_lock_take_call_once» : Body := ⟨[
   ⟨"Return", [], "_3 = &(*_1._0); _4 = PhantomData {  }; _0 = ShmLockGuard { _0: move _3, _1: move _4 }; return;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/lock.rs:22
+-- runtime/src/shm/lock.rs:31
 def «shm_lock_take_if_call_once» : Body := ⟨[
   ⟨"Indirect", [1, 2], "_3 = noretag move tupled_args._0; _4 = &(*_1._0); _5 = (); _0 = TraitClause1::call<'12>(move _4, move _5) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/lock.rs:37
+-- runtime/src/shm/lock.rs:53
 def «shm_lock_retry_call» : Body := ⟨[
   ⟨"core::option::map", [1, 2], "_3 = copy (*(*_1)._0); _4 = bpftime_runtime::shm::lock::{RawLock}::retry::{closure}::{closure} {  }; _0 = core::option::{Option<T>[TraitClause0]}::map<&'145 Atomic<u32>[{built_in impl Sized for u32}, impl_AtomicPrimitive_for_u32], u32, bpftime_runtime::shm::lock::{RawLock}::retry::{closure}::{closure}<'146, '147, '148, '149, '145>>[{built_in impl Sized for &'145 Atomic<u32>[{built_in impl Sized for u32}, impl_AtomicPrimitive_for_u32]}, {built_in impl Sized for u32}, {built_in impl Sized for bpftime_runtime::shm::lock::{RawLock}::retry::{closure}::{closure}<'146, '147, '148, '149, '145>}, {impl FnOnce<(&'_4 Atomic<u32>[{built_in impl Sized for u32}, impl_AtomicPrimitive_for_u32],)> for bpftime_runtime::shm::lock::{RawLock}::retry::{closure}::{closure}<'_0, '_1, '_2, '_3, '_4>}<'146, '147, '148, '149, '145>, {built_in impl Destruct for bpftime_runtime::shm::lock::{RawLock}::retry::{closure}::{closure}<'146, '147, '148, '149, '145>}](move _3, move _4) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/lock.rs:69
+-- runtime/src/shm/lock.rs:90
 def «shm_lock_try_lease_slot_call_once_2» : Body := ⟨[
   ⟨"shm::lock::try_lease_slot::call_mut", [1, 2], "_3 = &mut _1; _0 = {impl FnMut<(&'_2 usize,)> for bpftime_runtime::shm::lock::try_lease_slot::{closure}<'_0, '_1>}::call_mut<'_0, '_1, '_2, '25>(move _3, move _2) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
@@ -26871,7 +26899,7 @@ def «shm_lpm_trie_longest_call_once_2» : Body := ⟨[
 def «shm_lpm_trie_longest_PromotedConst» : Body := ⟨[
   ⟨"Return", [], "_2 = wrap.-(read bpftime_runtime::sys::abi::EBUSY); _1 = Result::Err { _0: move _2 }; _0 = &_1; return;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/lock.rs:8
+-- runtime/src/shm/lock.rs:17
 def «shm_lock_call_once» : Body := ⟨[
   ⟨"shm::lock::skipped", [1, 2], "_0 = skipped() -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
@@ -27121,7 +27149,7 @@ def «shm_ring_consume_call_once_2» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/ring.rs:397
+-- runtime/src/shm/ring.rs:398
 def «shm_ring_queue_call» : Body := ⟨[
   ⟨"core::intrinsics::add_with_overflow", [1, 6], "step = noretag move tupled_args._0; _6 = copy (*(*_1)._0); _5 = cast<u64>(move _6); _8 = copy step; _7 = cast<u64>(move _8); _9 = add_with_overflow<u64>[{built_in impl Sized for u64}, impl_Copy_for_u64](copy _5, copy _7) -> bb1 (unwind: bb6);"⟩,
   ⟨"Assert", [2, 5], "assert assert(move _9._1 == false) (overflow) -> bb2 (unwind: bb5);"⟩,
@@ -27131,25 +27159,25 @@ def «shm_ring_queue_call» : Body := ⟨[
   ⟨"UnwindResume", [], "unwind_continue;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/ring.rs:411
+-- runtime/src/shm/ring.rs:412
 def «shm_ring_queue_call_once» : Body := ⟨[
   ⟨"sys::shm::deref", [1, 3], "_5 = &(*_1._0); _4 = impl_Deref_for_View::deref<'21, '25, Slab>[{built_in impl Sized for Slab}](move _5) -> bb1 (unwind: bb3);"⟩,
   ⟨"core::sync::atomic::store", [2, 3], "_3 = &(*_4).state; _6 = copy (*_1._1); _7 = core::sync::atomic::Ordering::Release {  }; _0 = core::sync::atomic::{Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]}::store<'31>(move _3, move _6, move _7) -> bb2 (unwind: bb3);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/ring.rs:456
+-- runtime/src/shm/ring.rs:457
 def «shm_ring_drain_call_mut» : Body := ⟨[
   ⟨"core::sync::atomic::load", [1, 3], "w = noretag move tupled_args._0; _5 = &(*w); _6 = core::sync::atomic::Ordering::Relaxed {  }; _4 = core::sync::atomic::{Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]}::load<'11>(move _5, move _6) -> bb1 (unwind: bb3);"⟩,
   ⟨"core::num::to_ne_bytes", [2, 3], "_0 = core::num::{u64}::to_ne_bytes(move _4) -> bb2 (unwind: bb3);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/ring.rs:457
+-- runtime/src/shm/ring.rs:458
 def «shm_ring_drain_call_mut_2» : Body := ⟨[
   ⟨"Return", [], "_3 = noretag move tupled_args._0; b = move _3._0; c = copy _3._1; _6 = copy c; (*b) = move _6; _0 = (); return;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/ring.rs:464
+-- runtime/src/shm/ring.rs:465
 def «shm_ring_drain_call_once» : Body := ⟨[
   ⟨"core::intrinsics::add_with_overflow", [1, 4], "_6 = copy (*_1._0); _8 = copy (*_1._1); _9 = add_with_overflow<usize>[{built_in impl Sized for usize}, impl_Copy_for_usize](copy _8, const 1usize) -> bb1 (unwind: bb4);"⟩,
   ⟨"Assert", [2, 3], "assert assert(move _9._1 == false) (overflow) -> bb2 (unwind: bb3);"⟩,
@@ -27157,19 +27185,19 @@ def «shm_ring_drain_call_once» : Body := ⟨[
   ⟨"UnwindResume", [], "unwind_continue;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/segment.rs:31
+-- runtime/src/shm/segment.rs:32
 def «shm_segment_create_async_ring_call_once» : Body := ⟨[
   ⟨"shm::segment::create_async_ring::call_mut", [1, 2], "_3 = &mut _1; _0 = {impl FnMut<(&'_1 RawLock,)> for bpftime_runtime::shm::segment::create_async_ring::{closure}<'_0, '_1>}::call_mut<'_0, '_1, '23>(move _3, move _2) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/segment.rs:38
+-- runtime/src/shm/segment.rs:39
 def «shm_segment_create_async_ring_call_once_2» : Body := ⟨[
   ⟨"shm::segment::create_async_ring::call_mut", [1, 2], "_3 = &mut _1; _0 = {impl FnMut<(i8,)> for bpftime_runtime::shm::segment::create_async_ring::{closure#1}<'_0>}::call_mut<'_0, '7>(move _3, move _2) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/segment.rs:39
+-- runtime/src/shm/segment.rs:40
 def «shm_segment_create_async_ring_call_once_3» : Body := ⟨[
   ⟨"shm::segment::create_async_ring::call_mut", [1, 2], "_3 = &mut _1; _0 = {impl FnMut<(&'_1 u8,)> for bpftime_runtime::shm::segment::create_async_ring::{closure#2}<'_0>}::call_mut<'_0, '_1, '19>(move _3, move _2) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
@@ -27187,13 +27215,13 @@ def «shm_session_rules_call_once_2» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/segment.rs:46
+-- runtime/src/shm/segment.rs:47
 def «shm_segment_create_async_ring_call_once_4» : Body := ⟨[
   ⟨"shm::segment::create_async_ring::call_mut", [1, 2], "_3 = &mut _1; _0 = {impl FnMut<(&'_1 AsyncSlot,)> for bpftime_runtime::shm::segment::create_async_ring::{closure#3}<'_0, '_1>}::call_mut<'_0, '_1, '23>(move _3, move _2) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/segment.rs:114
+-- runtime/src/shm/segment.rs:115
 def «shm_segment_slab_call_once» : Body := ⟨[
   ⟨"sys::shm::deref", [1, 4], "view = noretag move tupled_args._0; _8 = &(*view); _7 = impl_Deref_for_View::deref<'19, '23, Slab>[{built_in impl Sized for Slab}](move _8) -> bb1 (unwind: bb4);"⟩,
   ⟨"shm::segment::valid", [2, 4], "_6 = &(*_7); _9 = copy (*_1._0).len; _5 = bpftime_runtime::shm::segment::{Slab}::valid<'29>(move _6, move _9) -> bb2 (unwind: bb4);"⟩,
@@ -27201,7 +27229,7 @@ def «shm_segment_slab_call_once» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/segment.rs:178
+-- runtime/src/shm/segment.rs:186
 def «shm_segment_MAGIC_PromotedConst» : Body := ⟨[
   ⟨"core::alloc::layout::new", [1, 20], "_2 = core::alloc::layout::{Layout}::new<Header>[{built_in impl Sized for Header}]() -> bb1 (unwind: bb20);"⟩,
   ⟨"core::alloc::layout::new", [2, 19], "_3 = core::alloc::layout::{Layout}::new<Handler>[{built_in impl Sized for Handler}]() -> bb2 (unwind: bb19);"⟩,
@@ -27526,7 +27554,7 @@ def «attach_detach_Closure_call_mut» : Body := ⟨[
 def «attach_detach_matching_Closure_call_once» : Body := ⟨[
   ⟨"Return", [], "pc = noretag move tupled_args._0; _4 = copy pc; _5 = copy (*_1._0).key._0; _0 = move _4 == move _5; return;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/ring.rs:473
+-- runtime/src/shm/ring.rs:474
 def «shm_ring_bind_log_ring_Closure_call_once» : Body := ⟨[
   ⟨"shm::ring::push", [1, 2], "log = noretag move tupled_args._0; _5 = &(*log); _6 = &(*_1._0) with_metadata(read _1._0.metadata); _4 = push<'14, '15>(move _5, const 4i32, move _6) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "_0 = (); return;"⟩,
@@ -27870,13 +27898,13 @@ def «map_dispatch_shared_perf_event_output_Closure_call_once» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/hash.rs:611
+-- runtime/src/shm/hash.rs:615
 def «shm_hash_fill_row_call_once» : Body := ⟨[
   ⟨"shm::hash::fill_row::call_mut", [1, 2], "_3 = &mut _1; _0 = {impl FnMut<()> for bpftime_runtime::shm::hash::{View<'_0, Slab>[{built_in impl Sized for Slab}]}::fill_row::{closure}<'_0, '_1, '_2, '_3, '_4, '_5>}::call_mut<'_0, '_1, '_2, '_3, '_4, '_5, '33>(move _3, move _2) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/hash.rs:611
+-- runtime/src/shm/hash.rs:615
 def «shm_hash_fill_row_call_mut» : Body := ⟨[
   ⟨"shm::hash::fill_row::call", [1, 2], "_3 = &(*state); _0 = {impl Fn<()> for bpftime_runtime::shm::hash::{View<'_0, Slab>[{built_in impl Sized for Slab}]}::fill_row::{closure}<'_0, '_1, '_2, '_3, '_4, '_5>}::call<'_0, '_1, '_2, '_3, '_4, '_5, '2>(move _3, move args) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
@@ -28312,59 +28340,59 @@ def «shm_hash_mutate_call_once_8» : Body := ⟨[
 
 -- runtime/src/shm/hash.rs:504
 def «shm_hash_mutate_call_once_9» : Body := ⟨[
-  ⟨"shm::hash::mutate::call_mut", [1, 2], "_3 = &mut _1; _0 = {impl FnMut<(usize,)> for bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::mutate::{closure#6}<'_0, '_1, '_2, '_3, '_4, '_5, '_6, '_7>}::call_mut<'_0, '_1, '_2, '_3, '_4, '_5, '_6, '_7, '55>(move _3, move _2) -> bb1 (unwind: bb2);"⟩,
+  ⟨"shm::hash::mutate::call_mut", [1, 2], "_3 = &mut _1; _0 = {impl FnMut<(usize,)> for bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::mutate::{closure#6}<'_0, '_1, '_2, '_3, '_4, '_5, '_6, '_7, '_8>}::call_mut<'_0, '_1, '_2, '_3, '_4, '_5, '_6, '_7, '_8, '60>(move _3, move _2) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩], by decide +kernel⟩
 
 -- runtime/src/shm/hash.rs:504
 def «shm_hash_mutate_call_mut_5» : Body := ⟨[
-  ⟨"shm::hash::mutate::call", [1, 2], "_3 = &(*state); _0 = {impl Fn<(usize,)> for bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::mutate::{closure#6}<'_0, '_1, '_2, '_3, '_4, '_5, '_6, '_7>}::call<'_0, '_1, '_2, '_3, '_4, '_5, '_6, '_7, '2>(move _3, move args) -> bb1 (unwind: bb2);"⟩,
+  ⟨"shm::hash::mutate::call", [1, 2], "_3 = &(*state); _0 = {impl Fn<(usize,)> for bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::mutate::{closure#6}<'_0, '_1, '_2, '_3, '_4, '_5, '_6, '_7, '_8>}::call<'_0, '_1, '_2, '_3, '_4, '_5, '_6, '_7, '_8, '2>(move _3, move args) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/hash.rs:534
+-- runtime/src/shm/hash.rs:538
 def «shm_hash_next_key_call_once_6» : Body := ⟨[
   ⟨"shm::hash::next_key::call_mut", [1, 2], "_3 = &mut _1; _0 = {impl FnMut<(u32,)> for bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::next_key::{closure}<'_0, '_1, '_2, '_3, '_4, '_5, '_6, '_7>}::call_mut<'_0, '_1, '_2, '_3, '_4, '_5, '_6, '_7, '43>(move _3, move _2) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/hash.rs:534
+-- runtime/src/shm/hash.rs:538
 def «shm_hash_next_key_call_mut» : Body := ⟨[
   ⟨"shm::hash::next_key::call", [1, 2], "_3 = &(*state); _0 = {impl Fn<(u32,)> for bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::next_key::{closure}<'_0, '_1, '_2, '_3, '_4, '_5, '_6, '_7>}::call<'_0, '_1, '_2, '_3, '_4, '_5, '_6, '_7, '2>(move _3, move args) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/hash.rs:541
+-- runtime/src/shm/hash.rs:545
 def «shm_hash_next_key_call_once_7» : Body := ⟨[
   ⟨"shm::hash::next_key::call_mut", [1, 2], "_3 = &mut _1; _0 = {impl FnMut<()> for bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::next_key::{closure#3}<'_0, '_1, '_2, '_3, '_4, '_5, '_6, '_7>}::call_mut<'_0, '_1, '_2, '_3, '_4, '_5, '_6, '_7, '43>(move _3, move _2) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/hash.rs:541
+-- runtime/src/shm/hash.rs:545
 def «shm_hash_next_key_call_mut_2» : Body := ⟨[
   ⟨"shm::hash::next_key::call", [1, 2], "_3 = &(*state); _0 = {impl Fn<()> for bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::next_key::{closure#3}<'_0, '_1, '_2, '_3, '_4, '_5, '_6, '_7>}::call<'_0, '_1, '_2, '_3, '_4, '_5, '_6, '_7, '2>(move _3, move args) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/hash.rs:564
+-- runtime/src/shm/hash.rs:568
 def «shm_hash_next_prime_Closure_call_mut» : Body := ⟨[
   ⟨"core::num::is_multiple_of", [1, 2], "d = noretag move tupled_args._0; _5 = copy (*(*_1)._0); _6 = copy d; _4 = core::num::{usize}::is_multiple_of(move _5, move _6) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "_0 = ~(move _4); return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/lock.rs:37
+-- runtime/src/shm/lock.rs:53
 def «shm_lock_retry_call_once» : Body := ⟨[
   ⟨"shm::lock::retry::call_mut", [1, 2], "_3 = &mut _1; _0 = {impl FnMut<()> for bpftime_runtime::shm::lock::{RawLock}::retry::{closure}<'_0, '_1, '_2, '_3>}::call_mut<'_0, '_1, '_2, '_3, '23>(move _3, move _2) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/lock.rs:37
+-- runtime/src/shm/lock.rs:53
 def «shm_lock_retry_call_mut» : Body := ⟨[
   ⟨"shm::lock::retry::call", [1, 2], "_3 = &(*state); _0 = {impl Fn<()> for bpftime_runtime::shm::lock::{RawLock}::retry::{closure}<'_0, '_1, '_2, '_3>}::call<'_0, '_1, '_2, '_3, '2>(move _3, move args) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/lock.rs:11
+-- runtime/src/shm/lock.rs:20
 def «shm_lock_call_once_2» : Body := ⟨[
   ⟨"shm::lock::bpftime_shm_lock_try_acquire", [1, 2], "_0 = bpftime_shm_lock_try_acquire<'3>(move _2._0) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
@@ -28478,25 +28506,25 @@ def «shm_ring_consume_call_once_4» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/ring.rs:397
+-- runtime/src/shm/ring.rs:398
 def «shm_ring_queue_call_once_2» : Body := ⟨[
   ⟨"shm::ring::queue::call_mut", [1, 2], "_3 = &mut _1; _0 = {impl FnMut<(u32,)> for bpftime_runtime::shm::ring::{View<'_0, Slab>[{built_in impl Sized for Slab}]}::queue::{closure}<'_0, '_1, '_2, '_3, '_4, '_5>}::call_mut<'_0, '_1, '_2, '_3, '_4, '_5, '33>(move _3, move _2) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/ring.rs:397
+-- runtime/src/shm/ring.rs:398
 def «shm_ring_queue_call_mut» : Body := ⟨[
   ⟨"shm::ring::queue::call", [1, 2], "_3 = &(*state); _0 = {impl Fn<(u32,)> for bpftime_runtime::shm::ring::{View<'_0, Slab>[{built_in impl Sized for Slab}]}::queue::{closure}<'_0, '_1, '_2, '_3, '_4, '_5>}::call<'_0, '_1, '_2, '_3, '_4, '_5, '2>(move _3, move args) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/ring.rs:456
+-- runtime/src/shm/ring.rs:457
 def «shm_ring_drain_call_once_2» : Body := ⟨[
   ⟨"shm::ring::drain::call_mut", [1, 2], "_3 = &mut _1; _0 = {impl FnMut<(&'_2 Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64],)> for bpftime_runtime::shm::ring::{LogRing}::drain::{closure}<'_0, '_1, '_2>}::call_mut<'_0, '_1, '_2, '28>(move _3, move _2) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/ring.rs:457
+-- runtime/src/shm/ring.rs:458
 def «shm_ring_drain_call_once_3» : Body := ⟨[
   ⟨"shm::ring::drain::call_mut", [1, 2], "_3 = &mut _1; _0 = {impl FnMut<((&'_2 mut u8, u8),)> for bpftime_runtime::shm::ring::{LogRing}::drain::{closure#1}<'_0, '_1, '_2>}::call_mut<'_0, '_1, '_2, '70>(move _3, move _2) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
@@ -28518,7 +28546,7 @@ def «shm_session_rules_Closure1_call_once» : Body := ⟨[
   ⟨"Return", [], "_0 = ~(move _4); return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/segment.rs:83
+-- runtime/src/shm/segment.rs:84
 def «shm_segment_open_mapped_Closure_call_once» : Body := ⟨[
   ⟨"sys::shm::deref", [1, 3], "_5 = &(*_1._0); _4 = impl_Deref_for_Region::deref<'16, Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}](move _5) -> bb1 (unwind: bb3);"⟩,
   ⟨"core::sync::atomic::store", [2, 3], "_3 = &(*_4).magic; _6 = core::sync::atomic::Ordering::Release {  }; _0 = core::sync::atomic::{Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]}::store<'20>(move _3, read bpftime_runtime::shm::segment::MAGIC, move _6) -> bb2 (unwind: bb3);"⟩,
@@ -28674,7 +28702,7 @@ def «map_dispatch_shared_perf_event_output_Closure_call_mut» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/hash.rs:611
+-- runtime/src/shm/hash.rs:615
 def «shm_hash_fill_row_Closure_call_mut» : Body := ⟨[
   ⟨"core::sync::atomic::load", [1, 2], "_3 = noretag move tupled_args._0; v = copy _3._0; f = copy (*_3._1); _7 = &(*v); _8 = core::sync::atomic::Ordering::Acquire {  }; _6 = core::sync::atomic::{Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]}::load<'35>(move _7, move _8) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "_9 = copy f; _0 = move _6 == move _9; return;"⟩,
@@ -28839,23 +28867,23 @@ def «shm_hash_mutate_Closure4_call_once» : Body := ⟨[
   ⟨"UnwindResume", [], "unwind_continue;"⟩,
   ⟨"UnwindTerminate", [], "unwind_terminate(in_cleanup);"⟩], by decide +kernel⟩
 
--- runtime/src/shm/hash.rs:504
+-- runtime/src/shm/hash.rs:507
 def «shm_hash_mutate_Closure6_call_once» : Body := ⟨[
-  ⟨"shm::lock::acquire", [1, 5], "l = noretag move tupled_args._0; _5 = &(*l); _4 = bpftime_runtime::shm::lock::{RawLock}::acquire<'39>(move _5) -> bb1 (unwind: bb5);"⟩,
-  ⟨"core::result::ok", [2, 3], "_0 = core::result::{Result<T, E>[TraitClause0, TraitClause1]}::ok<ShmLockGuard<'51>, i32>[{built_in impl Sized for ShmLockGuard<'51>}, {built_in impl Sized for i32}, impl_Destruct_for_ShmLockGuard<'51>, {built_in impl Destruct for i32}](move _4) -> bb2 (unwind: bb3);"⟩,
+  ⟨"shm::lock::acquire_for_call", [1, 5], "lock = noretag move tupled_args._0; _5 = &(*lock); _6 = copy (*_1._0); _4 = acquire_for_call<'43>(move _5, move _6) -> bb1 (unwind: bb5);"⟩,
+  ⟨"core::result::ok", [2, 3], "_0 = core::result::{Result<T, E>[TraitClause0, TraitClause1]}::ok<ShmLockGuard<'55>, i32>[{built_in impl Sized for ShmLockGuard<'55>}, {built_in impl Sized for i32}, impl_Destruct_for_ShmLockGuard<'55>, {built_in impl Destruct for i32}](move _4) -> bb2 (unwind: bb3);"⟩,
   ⟨"Return", [], "return;"⟩,
-  ⟨"Drop", [5, 4], "conditional_drop[impl_Destruct_for_Result::drop_glue<'87, ShmLockGuard<'80>, i32>[{built_in impl Sized for ShmLockGuard<'80>}, {built_in impl Sized for i32}]] _4 -> bb5 (unwind: bb4);"⟩,
+  ⟨"Drop", [5, 4], "conditional_drop[impl_Destruct_for_Result::drop_glue<'91, ShmLockGuard<'84>, i32>[{built_in impl Sized for ShmLockGuard<'84>}, {built_in impl Sized for i32}]] _4 -> bb5 (unwind: bb4);"⟩,
   ⟨"UnwindTerminate", [], "unwind_terminate(in_cleanup);"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/hash.rs:534
+-- runtime/src/shm/hash.rs:538
 def «shm_hash_next_key_Closure_call_once» : Body := ⟨[
   ⟨"shm::hash::key_of", [1, 3], "p = noretag move tupled_args._0; _4 = &(*p); _6 = &(*_1._0); _7 = copy (*_1._1); _5 = key_of<'35, '39>(move _6, move _7) -> bb1 (unwind: bb3);"⟩,
   ⟨"shm::hash::matches", [2, 3], "_0 = bpftime_runtime::shm::hash::{Probe<'a>}::matches<'43, '49, '50>(move _4, move _5) -> bb2 (unwind: bb3);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/hash.rs:537
+-- runtime/src/shm/hash.rs:541
 def «shm_hash_next_key_Closure2_call» : Body := ⟨[
   ⟨"shm::hash::next_key::call", [1, 6], "_3 = noretag move tupled_args._0; _4 = noretag move tupled_args._1; i = copy _3._1; _7 = &(*(*_1)._0); _9 = copy i; _8 = (move _9,); _6 = {impl Fn<(u32,)> for bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::next_key::{closure}<'_0, '_1, '_2, '_3, '_4, '_5, '_6, '_7>}::call<'105, '106, '107, '108, '109, '110, '111, '112, '146>(move _7, move _8) -> bb1 (unwind: bb6);"⟩,
   ⟨"core::intrinsics::add_with_overflow", [2, 5], "_11 = copy i; _12 = add_with_overflow<u32>[{built_in impl Sized for u32}, impl_Copy_for_u32](copy _11, const 1u32) -> bb2 (unwind: bb5);"⟩,
@@ -28865,21 +28893,21 @@ def «shm_hash_next_key_Closure2_call» : Body := ⟨[
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/hash.rs:541
+-- runtime/src/shm/hash.rs:545
 def «shm_hash_next_key_Closure3_call_once» : Body := ⟨[
   ⟨"shm::hash::visible", [1, 2], "_3 = noretag move tupled_args._0; s = copy (*_3); _5 = &(*_1._0); _6 = copy (*_1._1); _7 = copy s; _0 = visible<'24, '28>(move _5, move _6, move _7) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/hash.rs:564
+-- runtime/src/shm/hash.rs:568
 def «shm_hash_next_prime_Closure_call_once» : Body := ⟨[
   ⟨"shm::hash::next_prime::Closure::call_mut", [1, 2], "_3 = &mut _1; _0 = {impl FnMut<(usize,)> for bpftime_runtime::shm::hash::next_prime::{closure}::{closure}<'_0, '_1>}::call_mut<'_0, '_1, '13>(move _3, move _2) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/lock.rs:37
+-- runtime/src/shm/lock.rs:53
 def «shm_lock_retry_Closure_call_once» : Body := ⟨[
-  ⟨"core::sync::atomic::load", [1, 2], "g = noretag move tupled_args._0; _4 = &(*g); _5 = core::sync::atomic::Ordering::Relaxed {  }; _0 = core::sync::atomic::{Atomic<u32>[{built_in impl Sized for u32}, impl_AtomicPrimitive_for_u32]}::load<'11>(move _4, move _5) -> bb1 (unwind: bb2);"⟩,
+  ⟨"core::sync::atomic::load", [1, 2], "value = noretag move tupled_args._0; _4 = &(*value); _5 = core::sync::atomic::Ordering::Relaxed {  }; _0 = core::sync::atomic::{Atomic<u32>[{built_in impl Sized for u32}, impl_AtomicPrimitive_for_u32]}::load<'11>(move _4, move _5) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
@@ -28951,7 +28979,7 @@ def «helper_probe_format_buf_Closure1_Closure1_call_once» : Body := ⟨[
 def «helper_probe_format_buf_Closure1_Closure1_call_once_2» : Body := ⟨[
   ⟨"Return", [], "_3 = noretag move tupled_args._0; _0 = const 0i64; return;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/hash.rs:611
+-- runtime/src/shm/hash.rs:615
 def «shm_hash_fill_row_Closure_call_once» : Body := ⟨[
   ⟨"shm::hash::fill_row::Closure::call_mut", [1, 2], "_3 = &mut _1; _0 = {impl FnMut<((&'_6 Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64], &'_7 u64),)> for bpftime_runtime::shm::hash::{View<'_0, Slab>[{built_in impl Sized for Slab}]}::fill_row::{closure}::{closure}<'_0, '_1, '_2, '_3, '_4, '_5, '_6, '_7>}::call_mut<'_0, '_1, '_2, '_3, '_4, '_5, '_6, '_7, '108>(move _3, move _2) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
@@ -29065,13 +29093,13 @@ def «shm_hash_mutate_Closure1_call_mut» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/hash.rs:537
+-- runtime/src/shm/hash.rs:541
 def «shm_hash_next_key_Closure2_call_once» : Body := ⟨[
   ⟨"shm::hash::next_key::Closure2::call_mut", [1, 2], "_3 = &mut _1; _0 = {impl FnMut<((&'_13 Atomic<u32>[{built_in impl Sized for u32}, impl_AtomicPrimitive_for_u32], u32, &'_14 bpftime_runtime::shm::hash::Slot), u32)> for bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::next_key::{closure#2}::{closure}<'_0, '_1, '_2, '_3, '_4, '_5, '_6, '_7, '_8, '_9, '_10, '_11, '_12, '_13, '_14, '_15, '_16, '_17, '_18, '_19, '_20>}::call_mut<'_0, '_1, '_2, '_3, '_4, '_5, '_6, '_7, '_8, '_9, '_10, '_11, '_12, '_13, '_14, '_15, '_16, '_17, '_18, '_19, '_20, '368>(move _3, move _2) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩], by decide +kernel⟩
 
--- runtime/src/shm/hash.rs:537
+-- runtime/src/shm/hash.rs:541
 def «shm_hash_next_key_Closure2_call_mut» : Body := ⟨[
   ⟨"shm::hash::next_key::Closure2::call", [1, 2], "_3 = &(*state); _0 = {impl Fn<((&'_13 Atomic<u32>[{built_in impl Sized for u32}, impl_AtomicPrimitive_for_u32], u32, &'_14 bpftime_runtime::shm::hash::Slot), u32)> for bpftime_runtime::shm::hash::{View<'_0, bpftime_runtime::shm::hash::Map>[{built_in impl Sized for bpftime_runtime::shm::hash::Map}]}::next_key::{closure#2}::{closure}<'_0, '_1, '_2, '_3, '_4, '_5, '_6, '_7, '_8, '_9, '_10, '_11, '_12, '_13, '_14, '_15, '_16, '_17, '_18, '_19, '_20>}::call<'_0, '_1, '_2, '_3, '_4, '_5, '_6, '_7, '_8, '_9, '_10, '_11, '_12, '_13, '_14, '_15, '_16, '_17, '_18, '_19, '_20, '2>(move _3, move args) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,

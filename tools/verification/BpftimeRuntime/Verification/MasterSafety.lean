@@ -12,6 +12,7 @@ structure LockSafety : Prop where
   policy : RetryOrder
   bounded : type_of% @bounded_retry
   delay : type_of% stripe_delay_safe
+  lateDelay : type_of% stripe_late_delay_safe
   exhausted : type_of% @exhausted_busy
   recovery : type_of% @owner_dead
   errors : type_of% failed_locks
@@ -70,8 +71,9 @@ structure SafetyBoundaries : Prop where
   ffi : FFISafety
 
 theorem bpftime_safety_boundaries : SafetyBoundaries :=
-  ⟨⟨lockOrder, retryOrder, @bounded_retry, stripe_delay_safe, @exhausted_busy, @owner_dead, failed_locks,
-    @reentry_exit, empty_lease, try_lease_slot_safe⟩,
+  ⟨⟨lockOrder, retryOrder, @bounded_retry, stripe_delay_safe, stripe_late_delay_safe,
+    @exhausted_busy, @owner_dead, failed_locks, @reentry_exit, empty_lease,
+    try_lease_slot_safe⟩,
    ⟨probe_scope, pin_generation, leaseOrder, teardownOrder, rejected_links⟩,
    ⟨slab_safe, slab_filter, @align_up_safe, ring_new, @record_size_safe, @record_payload, large_record_rejected,
     span_safe, @end_safe, end_filter, instruction_extent, scan_range, scan_bounds, query_values,

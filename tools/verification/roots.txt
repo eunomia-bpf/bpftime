@@ -10,6 +10,7 @@ crate::shm::ring::scan
 crate::shm::ring::query
 crate::map::MapPlan::width
 crate::shm::lock::DEFAULT_TRYLOCK_ATTEMPTS
+crate::shm::lock::MAX_TRYLOCK_ATTEMPTS
 crate::attach::owner::uprobe_pid
 crate::shm::lock::try_lease_slot
 crate::attach::generation_busy

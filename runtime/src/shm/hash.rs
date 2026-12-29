@@ -414,7 +414,7 @@ impl View<'_, Map> {
         };
         let mut retries = 3u8;
         'retry: loop {
-            let guard = status!(lock.acquire_stripe(&bucket.del_gen));
+            let guard = status!(lock.acquire_stripe(&bucket.del_gen, sys));
             if log.load(Acquire) != 0 {
                 status!(self.recover(locks, b));
             }
@@ -501,7 +501,11 @@ impl View<'_, Map> {
                 (scanned > 0).then(|| self.clock.store(next_clk, Relaxed));
                 let from = some_or_return!(self.buckets().get(src), -EINVAL);
                 let (a, z) = (src % STRIPES, b % STRIPES);
-                let acquire = |idx: usize| locks.get(idx).and_then(|l| l.acquire().ok());
+                let acquire = |idx: usize| {
+                    locks
+                        .get(idx)
+                        .and_then(|lock| lock.acquire_for_call(sys).ok())
+                };
                 let _first = some_or_return!(acquire(a.min(z)), -EBUSY);
                 let _second = (a != z).then(|| acquire(a.max(z)));
                 return_if!(matches!(_second, Some(None)), -EBUSY);

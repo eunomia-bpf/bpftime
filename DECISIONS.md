@@ -27,6 +27,15 @@ the maintainer verbatim; changing a decision means adding a new entry.
   is removed from `attach/perf_event_attach_impl/`. Off-CPU / blocked-thread sampling belongs in
   `bpf_iter` task iteration rather than `perf_event`.
 
+- **2026-12-28: raise bounded syscall-origin trylock attempts to 65,536**
+  > 调大 syscall-server（from_syscall = true）的 pthread_mutex_trylock 尝试次数——非常合理，而且应该做 就这样做, 试试?
+  > 另外自旋能不能最大 65536?
+
+  Syscall-origin hash, LRU, LPM, queue and segment control-path acquisitions
+  use at most 65,536 bounded `pthread_mutex_trylock` attempts. Probe-helper map
+  mutations retain 16 attempts, and spin delays after the first 16 iterations
+  stay at one `spin_loop()` per attempt.
+
 - **2026-12-24: keep all generic SHM concurrent data structures and locks inside `runtime/src/shm/`**
   > 直接用现有的 runtime/src/shm/ 做通用 SHM 并发数据结构层，把 runtime/src/map/ 退化成极薄的 BPF 语义适配层：对，明确记住，不允许其他自己做数据结构。也不允许除了我们指定的原语以外其他自己造锁。这样验证也简单
 

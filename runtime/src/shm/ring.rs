@@ -376,10 +376,11 @@ impl crate::sys::View<'_, crate::Slab> {
         dst: Option<ShmSlice<'_>>,
         op: u32,
         flags: u64,
+        sys: bool,
     ) -> Result<Data, i64> {
         let push = matches!(op, 1 | 5);
         return_if!(push && (src.is_none() || flags & !2 != 0), Err(-EINVAL));
-        let _guard = self.writer()?;
+        let _guard = self.writer(sys)?;
         let (plan, old) = (&self.plan, self.state.load(Acquire));
         let (head, count) = (old as u32, (old >> 32) as u32);
         let full = count == plan.entries;

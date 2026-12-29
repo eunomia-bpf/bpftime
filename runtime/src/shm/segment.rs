@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 //! Segment-relative addresses only. Publish magic after every fixed field is ready.
+use super::lock::{ShmLock, SYSCALL_TRYLOCK_ATTEMPTS};
 pub(crate) use super::lpm_trie::Trie;
-use super::{lock::ShmLock, session};
+use super::session;
 use crate::map::Data;
 pub use crate::sys::shm::{contains as bounds, state_mapping};
 use crate::sys::{align_up, shm, ShmSlice, View, EINVAL};
@@ -118,7 +119,10 @@ impl Mapped {
     pub fn allocate(&self, bytes: usize, align: usize) -> Option<usize> {
         let size = self.arena.end;
         return_if!(!align.is_power_of_two() || align > size || bytes == 0, None);
-        let guard = self.lock.acquire_with_retries(255).ok()?;
+        let guard = self
+            .lock
+            .acquire_with_retries(SYSCALL_TRYLOCK_ATTEMPTS)
+            .ok()?;
         let (mut start, mut end) = (self.arena.start, self.arena.start);
         while let Some(word) = self.word(end) {
             let value = word.load(Acquire) as usize;
@@ -150,8 +154,12 @@ impl Mapped {
 }
 #[allow(unsafe_code)]
 impl<'a> View<'a, Slab> {
-    pub(crate) fn writer(&self) -> Result<super::lock::ShmLockGuard<'_>, i64> {
-        Ok(self.locks().first().ok_or(-EINVAL)?.acquire()?)
+    pub(crate) fn writer(&self, from_syscall: bool) -> Result<super::lock::ShmLockGuard<'_>, i64> {
+        Ok(self
+            .locks()
+            .first()
+            .ok_or(-EINVAL)?
+            .acquire_for_call(from_syscall)?)
     }
     #[inline(always)]
     pub(crate) fn data(&self) -> Data {
@@ -225,7 +233,7 @@ pub fn deallocate(ptr: *mut u8) {
     let Some(hdr) = mapped() else { return };
     let off = ptr.addr().wrapping_sub(hdr.offset(0).addr());
     return_if!(off < hdr.arena.start + 16 || off >= hdr.arena.end);
-    let _guard = some_or_return!(hdr.lock.acquire_with_retries(255).ok());
+    let _guard = some_or_return!(hdr.lock.acquire_with_retries(SYSCALL_TRYLOCK_ATTEMPTS).ok());
     let owner = some_or_return!(hdr.word(off - 8)).load(Relaxed) as usize;
     let word = some_or_return!(hdr.word(owner));
     word.store(word.load(Acquire) & !1, Release);

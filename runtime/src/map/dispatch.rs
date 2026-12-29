@@ -398,12 +398,12 @@ impl<'a> View<'a, Slab> {
                     return_if!(key_in.is_some(), -ENOENT);
                     return trie.write_first(some_or_return!(out, -EINVAL)) as i64;
                 }
-                let _guard = status!(self.writer());
+                let _guard = status!(self.writer(sys));
                 let key = some_or_return!(key_in, -EINVAL);
                 return_if!(op == 1 && val_in.is_none(), -EINVAL);
                 trie.modify(key, val_in.filter(|_| op == 1).map(|val| (val, fl)))
             }
-            QUEUE => self.queue(val_in, out, op, fl).err().unwrap_or(0),
+            QUEUE => self.queue(val_in, out, op, fl, sys).err().unwrap_or(0),
             STACK_TRACE => id(key_in).map_or(-EINVAL, |idx| hash::remove_row(self, idx, out)),
             BLOOM_FILTER => {
                 let val = some_or_return!(val_in, -EINVAL);
@@ -452,7 +452,7 @@ impl<'a> View<'a, Slab> {
                 let key = some_or_return!(key_in, fail(err, -EINVAL));
                 trie.longest(key, err)
             }
-            QUEUE => self.queue(None, None, 0, 0).unwrap_or_default(),
+            QUEUE => self.queue(None, None, 0, 0, sys).unwrap_or_default(),
             STACK_TRACE => {
                 read_id().map_or(Data::default(), |idx| hash::lookup_row(self, idx).cast())
             }
