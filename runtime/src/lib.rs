@@ -144,14 +144,13 @@ pub mod elf;
 )]
 mod ffi;
 #[allow(clippy::missing_safety_doc, reason = "See crate safety contract")]
-mod handler;
-#[allow(clippy::missing_safety_doc, reason = "See crate safety contract")]
 mod helper;
 mod logger;
 mod map;
 pub mod maps;
 #[allow(clippy::missing_safety_doc, reason = "See crate safety contract")]
 mod prog;
+#[allow(clippy::missing_safety_doc, reason = "See crate safety contract")]
 mod shm;
 pub mod sys;
 
@@ -159,7 +158,6 @@ pub use attach::owner::*;
 pub use bpftime_vm::Helper;
 pub use config::{apply as apply_config, bootstrap, helper_groups, BootstrapConfig, RuntimeConfig};
 pub use ffi::*;
-pub use handler::{ring::*, table::*};
 pub use helper::{adapters::*, valid_buffer};
 pub(crate) use logger::log_named;
 pub use logger::{level as log_threshold, log_level, LogRecord, LogRing, LOG_LEVELS};
@@ -169,17 +167,17 @@ pub use map::*;
 pub use prog::vm::*;
 pub use shm::{
     async_ring::*,
+    handler_manager::*,
     lock::{bpftime_shm_lock_try_acquire, bpftime_shm_lock_trylock_skips},
-    pid_set::live as live_pids,
-    segment::{created as bpftime_created, state_mapping},
+    perf::*,
+    ring::*,
+    segment::{created as bpftime_created, *},
     session::{rules as async_rules, *},
 };
 #[cfg(target_os = "linux")]
 pub use sys::linux;
 pub use sys::lock::{init_once, lock, try_with, wait_while, wake, Bss};
-pub use sys::platform::{
-    bpftime_possible_cpus, bpftime_vcpu_slot_count, my_sched_getcpu, tls as execution_tls,
-};
+pub use sys::platform::{bpftime_possible_cpus, tls as execution_tls};
 pub use sys::task::{
     bpftime_callback_state, set_override, suppress_callbacks, thread_state, with_callback,
     with_callback_context, with_override, Callbacks, PerfSample, ThreadState, ZERO_STACK,
@@ -236,7 +234,7 @@ extern "C" fn startup() {
     for (slot, addr) in sys::os::VDSO.iter().zip(elf::vdso()) {
         slot.store(addr, Release);
     }
-    unsafe { defaults() };
+    unsafe { defaults(false) };
     let rc = unsafe { pthread_atfork(before_fork, parent_fork, after_fork) };
     PROCESS.fork_ready.store(rc == 0, Release);
 }

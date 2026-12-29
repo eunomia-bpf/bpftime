@@ -76,7 +76,8 @@ fn prng_seed(state: &core::cell::Cell<u64>) -> u64 {
     };
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     let hw = 0u64;
-    sys::os::seed(hw ^ core::ptr::from_ref(state) as u64, &raw const hw as u64)
+    let addr = core::ptr::from_ref;
+    sys::os::seed(hw ^ addr(state) as u64, core::ptr::from_ref(&hw) as u64)
 }
 
 vm_helper!(get_prandom_u32 => {
@@ -149,7 +150,7 @@ fn pid_tgid(translate: bool) -> u64 {
     }
 }
 
-pub use sys::task::current as current_task;
+pub use shm::session::current_task;
 vm_helper!(get_current_task => current_task());
 
 // Publish a basename inside BSS once per image. The base itself means
@@ -212,7 +213,11 @@ pub(crate) fn comm_slice(out: &mut [c_char]) {
     });
 }
 
-vm_helper!(pub(crate) get_current_comm(d, n, _, _, _) => unsafe { comm(d as _, n as _) } as u64);
+vm_helper!(pub(crate) get_current_comm(dst, len, _, _, _) => {
+    return_if!(dst == 0 || !valid_buffer(dst, len), -EFAULT as u64);
+    return_if!(len == 0, -EINVAL as u64);
+    (unsafe { comm(dst as *mut c_char, len as usize) }) as u64
+});
 
 vm_helper!(get_func_ip => callback(true).unwrap_or(0));
 vm_helper!(get_attach_cookie => callback(false).unwrap_or(0));
@@ -269,7 +274,9 @@ vm_helper!(pub(crate) map_lookup_percpu_elem(map, key, cpu, _, _) => {
     unsafe { lookup(fd, key as Key, cpu as i32, &mut 0) as u64 }
 });
 vm_helper!(pub(crate) map_update_elem(m, k, v, f, _) => map_status(unsafe { apply(map_fd(m), 1, k as _, v as _, f, false) }));
-vm_helper!(pub(crate) map_delete_elem(m, k, _, _, _) => map_status(unsafe { apply(map_fd(m), 2, k as _, null_mut(), 0, false) }));
+vm_helper!(pub(crate) map_delete_elem(map, key, _, _, _) => {
+    map_status(unsafe { apply(map_fd(map), 2, key as _, Data::default(), 0, false) })
+});
 vm_helper!(pub(crate) map_push_elem(m, v, f, _, _) => map_status(unsafe { apply(map_fd(m), 5, v as _, v as _, f, false) }));
 vm_helper!(pub(crate) map_pop_elem(m, v, _, _, _) => map_status(unsafe { apply(map_fd(m), 7, v as _, v as _, 0, false) }));
 vm_helper!(pub(crate) map_peek_elem(m, v, _, _, _) => map_status(unsafe { apply(map_fd(m), 6, v as _, v as _, 0, false) }));
@@ -285,8 +292,7 @@ vm_helper!(pub bpf_perf_event_output(_, m, _, d, sz) => {
         #[cfg(target_os = "linux")]
         if slab.plan.ty == 1004 {
             let buf = (size != 0).then(|| unsafe { core::slice::from_raw_parts(data, size) });
-            let out = |imp: &dyn MapBackend| imp.output(slab.bytes().0, buf.unwrap_or(&[]));
-            return result(map::backend(false).map_or(-sys::ENOTSUP as i32, out));
+            return result(shared_perf_event_output(fd, buf.unwrap_or(&[])));
         }
         let slots = some_or_return!(slab.descriptors(map::dispatch::PERF_EVENT_ARRAY), u64::MAX);
         let cpu = bpftime_get_perf_output_cpu() as usize;
@@ -296,18 +302,18 @@ vm_helper!(pub bpf_perf_event_output(_, m, _, d, sz) => {
     .unwrap_or(u64::MAX)
 });
 
-fn reserve(rb: u64, sz: u64) -> Result<Data, i64> {
-    let fd = map_fd(rb);
-    ring_view(fd).reserve(fd, sz as usize)
-}
-
 vm_helper!(pub(crate) ringbuf_output(rb, data, size, flags, _) => {
     return_if!(flags & !3 != 0 || !valid_buffer(data, size), INVALID as u64);
-    let Ok(buf) = reserve(rb, size) else { return u64::MAX };
-    unsafe { copy_padded(buf, size as usize, data as Key, size as usize); publish_record(buf.sub(HEADER).cast(), 0); }
+    let (fd, view) = (map_fd(rb), ring_view(map_fd(rb)));
+    let Ok(buf) = view.reserve(fd, size as usize) else { return u64::MAX };
+    unsafe { copy_padded(buf, size as usize, data as Key, size as usize) };
+    view.submit(buf.addr(), 0);
     0
 });
-vm_helper!(pub(crate) ringbuf_reserve(rb, sz, _, _, _) => reserve(rb, sz).unwrap_or(null_mut()) as u64);
+vm_helper!(pub(crate) ringbuf_reserve(rb, sz, _, _, _) => {
+    let fd = map_fd(rb);
+    ring_view(fd).reserve(fd, sz as usize).unwrap_or_default() as u64
+});
 
 // The verifier supplies a live reservation. Its last header word is the fd.
 // Wakeup flags are advisory since the consumer polls both kinds of record.
@@ -322,11 +328,7 @@ fn commit(data: u64, discard: i32) -> u64 {
 
 vm_helper!(pub(crate) ringbuf_submit(data, _, _, _, _) => commit(data, 0));
 vm_helper!(pub(crate) ringbuf_discard(data, _, _, _, _) => commit(data, 1));
-vm_helper!(pub(crate) ringbuf_query(rb, flags, _, _, _) => {
-    let view = ring_view(map_fd(rb));
-    return_if!(view.data.is_null(), 0);
-    unsafe { shm::ring::query(sys::atom64(view.tail), sys::atom64(view.head), view.cap, flags) }
-});
+vm_helper!(pub(crate) ringbuf_query(rb, flags, _, _, _) => ring_view(map_fd(rb)).query(flags));
 
 pub fn bpftime_get_perf_output_cpu() -> i32 {
     let (n, t) = (bpftime_possible_cpus(), some_or_return!(platform::tls(), 0));

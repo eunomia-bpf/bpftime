@@ -56,10 +56,9 @@ fixture! { isolated, task_probes_read_the_calling_thread, || unsafe {
     const WORKERS: usize = 4096;
     let ready = std::sync::Barrier::new(WORKERS);
     crate::tests::parallel(WORKERS as u32, |i| {
-        let slot = sys::task::scratch();
-        if !slot.is_null() { slot.write(i as i32) }
+        let slot = sys::task::scratch_cell().unwrap();
+        slot.set(i as i32);
         ready.wait();
-        assert!(!slot.is_null());
         let c = sys::task::bpftime_callback_state();
         assert!(!c.is_null());
         assert_eq!((*c).depth, 0);
@@ -79,8 +78,8 @@ fixture! { isolated, task_probes_read_the_calling_thread, || unsafe {
         check(sys::os::tid(), process::id(), sys::task::tp());
         assert!(callback_active());
         assert_eq!(my_sched_getcpu(), i as i32);
-        assert_eq!(sys::task::scratch(), slot);
-        assert_eq!(*slot, i as i32);
+        assert_eq!(sys::task::scratch_cell().unwrap().as_ptr(), slot.as_ptr());
+        assert_eq!(slot.get(), i as i32);
         exec.leave();
         (*c).depth = 0;
     });
@@ -95,16 +94,16 @@ fixture!(shared, current_task_requires_builtin_btf, || unsafe {
     (*config).external_btf = true;
     assert_eq!(current_task(), 0);
     (*config).external_btf = false;
-    let state = thread_state().unwrap();
-    assert_eq!(current_task(), state.task.get() as u64);
+    let buf = &shm::session::TASK_BUFS[sys::task::slot_index().unwrap()];
+    assert_eq!(current_task(), buf.0.get() as u64);
 });
 
 fixture!(isolated, probe_writes_preserve_runtime_tables, || unsafe {
     let preceding = core::ptr::from_ref(&PROCESS) as usize - 1;
     assert!(!overlaps(preceding, 1, &PROCESS));
     assert!(overlaps(preceding, 2, &PROCESS));
-    let state = thread_state().unwrap();
-    let task = state.task.get();
+    let buf = &shm::session::TASK_BUFS[sys::task::slot_index().unwrap()];
+    let task = &raw mut (*buf.0.get().cast::<shm::session::TaskBuf>()).0;
     for dst in [
         (&raw mut (*task).comm).cast::<u8>(),
         task.add(1).cast(),

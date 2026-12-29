@@ -2,7 +2,7 @@
 //! Real preload boundaries. Each case inherits a private SHM name from in_segment.
 #![allow(clippy::unwrap_used)]
 use super::*;
-use crate::shm::pid_set;
+use crate::shm::session as pid_set;
 use std::{
     env, fs,
     io::{Read, Write},
@@ -36,7 +36,7 @@ fn clear() {
     }
 }
 fn exists() -> bool {
-    unsafe { bpftime_rs_shm_status(shm_name()) == 0 }
+    with_shm_name(shm_status) == 0
 }
 fn helper(path: &str, mode: &str, lib: &str) -> Command {
     let mut cmd = Command::new(path);
@@ -286,11 +286,17 @@ fixture!(session, live_peers_keep_segment, || {
     for server in [false, true] {
         clear();
         let srv = waiting();
-        assert!(with_pid_slots(server, |slots| pid_set::add(slots, process::id() as i32)).unwrap());
+        assert!(with_pid_slots(server, |slots| pid_set::add_pid(
+            slots,
+            process::id() as i32
+        ))
+        .unwrap());
         release(srv);
-        assert!(
-            with_pid_slots(server, |slots| pid_set::remove(slots, process::id() as i32)).unwrap()
-        );
+        assert!(with_pid_slots(server, |slots| pid_set::remove_pid(
+            slots,
+            process::id() as i32
+        ))
+        .unwrap());
         assert!(exists());
     }
 });
@@ -383,7 +389,7 @@ fixture!(session, last_peer_killed, || {
 
 fixture!(session, live_cursor_and_crashed_server, || unsafe {
     use super::ring::*;
-    assert!(with_pid_slots(true, |slots| pid_set::add(slots, process::id() as i32)).unwrap());
+    assert!(with_pid_slots(true, |slots| pid_set::add_pid(slots, process::id() as i32)).unwrap());
     ring();
     let initial = [0u64, 1, 2].map(u64::to_ne_bytes);
     for v in &initial {
@@ -396,7 +402,11 @@ fixture!(session, live_cursor_and_crashed_server, || unsafe {
     assert!(poll().is_empty());
     reserve(8).submit(&3u64.to_ne_bytes());
     assert_eq!(poll(), [3u64.to_ne_bytes()]);
-    assert!(with_pid_slots(true, |slots| pid_set::remove(slots, process::id() as i32)).unwrap());
+    assert!(with_pid_slots(true, |slots| pid_set::remove_pid(
+        slots,
+        process::id() as i32
+    ))
+    .unwrap());
     clear();
     let first = waiting();
     ring();

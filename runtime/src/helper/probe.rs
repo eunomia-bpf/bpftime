@@ -6,32 +6,31 @@ use super::{algorithms::*, valid_buffer};
 use crate::*;
 use core::{ptr::copy, sync::atomic::Ordering::Relaxed};
 use map::{dispatch::STACK_TRACE, fill_stack_trace, Data, Key};
-#[cfg(target_os = "linux")]
-use sys::task::ProbeWindow;
 use sys::{os::probe_copy, platform, ShmSlice, EFAULT, EINVAL};
 
 pub(crate) use sys::task::with_window;
-
-enum Read {
-    Copy(i32, usize, bool),
-    #[cfg(target_os = "linux")]
-    Refill(usize, usize),
-}
 
 // Safe because `win` is an exclusive `&mut ProbeWindow` and `transfer` validates `dst`.
 // Keep the syscall and its iovecs off the stack on hits.
 #[cfg(target_os = "linux")]
 #[inline(never)]
-fn refill(win: &mut ProbeWindow, dst: usize, len: usize, behind: usize, fetch: usize) -> i64 {
-    // Land the requested bytes through the kernel so a bad destination
-    // fails the fill. Complete the snapshot only after that succeeded.
-    let (base, end) = (win.storage.as_mut_ptr() as usize, behind + len);
-    let local = [[base, behind], [dst, len], [base + end, fetch - end]];
-    let got = unsafe { sys::os::transfer(local_pid(), &local, [win.base, fetch], false) };
-    return_if!(got < end || got > fetch, -EFAULT);
-    unsafe { copy(dst as Key, (base + behind) as Data, len) };
-    win.len = got;
-    0
+fn refill(dst: usize, len: usize, behind: usize, fetch: usize) -> i64 {
+    sys::task::thread_state()
+        .and_then(|state| {
+            state.with_window_mut(|win| {
+                // Land the requested bytes through the kernel so a bad destination
+                // fails the fill. Complete the snapshot only after that succeeded.
+                let (base, end) = (win.storage.as_mut_ptr() as usize, behind + len);
+                let local = [[base, behind], [dst, len], [base + end, fetch - end]];
+                let got =
+                    unsafe { sys::os::transfer(local_pid(), &local, [win.base, fetch], false) };
+                return_if!(got < end || got > fetch, -EFAULT);
+                unsafe { copy(dst as Key, (base + behind) as Data, len) };
+                win.len = got;
+                0
+            })
+        })
+        .unwrap_or(-EFAULT)
 }
 
 pub use sys::os::probe_read_into as copy_into;
@@ -51,18 +50,19 @@ unsafe fn transfer(pid: i32, dst: usize, src: usize, n: usize, chk: bool, wr: bo
 }
 
 // A failed read may also mean the destination is inaccessible.
-unsafe fn clear_fault(dst: usize, size: usize, checked: bool) -> i64 {
-    let (z, cap) = (ZERO_STACK.as_ptr() as usize, sys::task::SIZE);
-    let put = |i| unsafe { transfer(0, dst + i, z, cap.min(size - i), checked, true) == 0 };
+unsafe fn clear_fault(dst: usize, size: usize, chk: bool) -> i64 {
+    let (zero, cap) = (ZERO_STACK.as_ptr() as usize, sys::task::SIZE);
+    let put = |off| unsafe { transfer(0, dst + off, zero, cap.min(size - off), chk, true) == 0 };
     (0..size).step_by(cap).all(put);
     -EFAULT
 }
 
-unsafe fn copy_str(dst: Data, src: Key, size: usize) -> i64 {
-    let iter = unsafe { words::<u8>(src, size - 1) };
-    let n = iter.take_while(|&b| b != 0).count();
-    unsafe { copy_padded(dst, n + 1, src, n) };
-    n as i64 + 1
+// Copy an unchecked local NUL-terminated prefix into a verified BPF buffer.
+unsafe fn copy_str(dst: Data, src: Key, cap: usize) -> i64 {
+    let iter = unsafe { words::<u8>(src, cap) };
+    let len = iter.take_while(|&byte| byte != 0).count();
+    unsafe { copy_padded(dst, len + 1, src, len) };
+    len as i64 + 1
 }
 
 // Zero-fill any unused output, including the terminator of a command name.
@@ -101,19 +101,24 @@ fn read_stub(out: &mut [u8], src: usize) -> bool {
     true
 }
 
+enum Plan {
+    Copy(i32, usize, bool),
+    #[cfg(target_os = "linux")]
+    Refill(usize, usize),
+}
 // Stack walks repeatedly read adjacent words. Only the current outer
 // callback (including nested tail calls) may reuse this snapshot. Stores
 // outside probe_write_user need not be visible until the next event.
-fn probe_plan(dst: usize, len: usize, src: usize, stub: &mut [u8]) -> Result<Read, i64> {
+fn probe_plan(dst: usize, len: usize, src: usize, stub: &mut [u8]) -> Result<Plan, i64> {
     return_if!(len == 0, Err(0));
     let ok = valid_buffer(src as u64, len as u64) && valid_buffer(dst as u64, len as u64);
     return_if!(!ok, Err(-EFAULT));
-    let copy = |pid, addr, chk| Ok(Read::Copy(pid, addr, chk));
+    let copy = |pid, addr, chk| Ok(Plan::Copy(pid, addr, chk));
     if synthetic(src) {
         let out = some_or_return!(stub.get_mut(..len), Err(-EFAULT));
         let bad = dst < 4096 || synthetic(dst) || !read_stub(out, src);
         return_if!(bad, Err(-EFAULT));
-        return copy(0, stub.as_ptr() as usize, check_destination());
+        return Ok(Plan::Copy(0, stub.as_ptr() as usize, check_destination()));
     }
     let thr = some_or_return!(sys::task::thread_state(), copy(0, src, CHECKED_READ));
     return_if!(!thr.iter.get().is_null(), copy(0, src, true));
@@ -121,14 +126,16 @@ fn probe_plan(dst: usize, len: usize, src: usize, stub: &mut [u8]) -> Result<Rea
     {
         // A replay's task and stack remain local even for a remote PID.
         let has = |base, size| helper::contains(base, size, src, len);
-        let local = has(thr.task.get() as usize, size_of::<TaskStruct>())
-            || has(thr.signal.get() as usize, size_of::<btf::SignalStruct>())
+        let local = shm::session::in_task_buf(src, len)
             || has(ZERO_STACK.as_ptr() as usize, sys::task::SIZE);
         return_if!(local, copy(0, src, check_destination()));
         let sample = thr.with_sample(|ev| (ev.pid, ev.stack_data, ev.stack_rsp, ev.stack_len));
         if let Some((pid, data, rsp, size)) = sample.filter(|ev| ev.0 > 0) {
             let addr = (!data.is_null() && has(rsp, size)).then(|| data as usize + (src - rsp));
-            return addr.map_or_else(|| copy(pid, src, true), |ptr| copy(0, ptr, CHECKED_READ));
+            let hit = addr.map_or(Plan::Copy(pid, src, true), |ptr| {
+                Plan::Copy(0, ptr, CHECKED_READ)
+            });
+            return Ok(hit);
         }
         if CHECKED_READ {
             let win_bytes = with_config(|cfg| cfg.probe_read_window_bytes as usize);
@@ -149,23 +156,21 @@ fn probe_plan(dst: usize, len: usize, src: usize, stub: &mut [u8]) -> Result<Rea
                 let behind = bias.min(page).min(bytes - len);
                 let fetch = bytes.min(4096 - page + behind);
                 win.base = src - behind;
-                Ok(Read::Refill(behind, fetch))
+                Ok(Plan::Refill(behind, fetch))
             }) {
                 return plan;
             }
         }
     }
-    copy(0, src, CHECKED_READ)
+    Ok(Plan::Copy(0, src, CHECKED_READ))
 }
 
 pub unsafe fn probe(dst: usize, len: usize, src: usize) -> i64 {
     let mut stub = [0u8; STUB_SIZE];
     match status!(probe_plan(dst, len, src, &mut stub)) {
-        Read::Copy(pid, addr, chk) => unsafe { transfer(pid, dst, addr, len, chk, false) },
+        Plan::Copy(pid, addr, chk) => unsafe { transfer(pid, dst, addr, len, chk, false) },
         #[cfg(target_os = "linux")]
-        Read::Refill(behind, fetch) => sys::task::thread_state()
-            .and_then(|thr| thr.with_window_mut(|win| refill(win, dst, len, behind, fetch)))
-            .unwrap_or(-EFAULT),
+        Plan::Refill(behind, fetch) => refill(dst, len, behind, fetch),
     }
 }
 
@@ -193,7 +198,9 @@ vm_helper!(pub(crate) probe_write_user(dst: usize, src: usize, n: isize, _: u64,
     let invalid = |addr| !valid_buffer(addr as u64, n as u64) || synthetic(addr);
     return_if!(invalid(dst) || invalid(src), -EFAULT);
     let bytes = n as usize;
-    let bad = overlaps(dst, bytes, &sys::task::THREADS) || overlaps(dst, bytes, &PROCESS);
+    let bad = overlaps(dst, bytes, &sys::task::THREADS)
+        || overlaps(dst, bytes, &PROCESS)
+        || overlaps(dst, bytes, &shm::session::TASK_BUFS);
     return_if!(bad, -EFAULT);
     let checked = !matches!(option_env!("BPFTIME_CHECK_WRITE"), Some("0"));
     unsafe { transfer(0, dst, src, bytes, checked, true) }
@@ -244,11 +251,13 @@ fn scan_string(
     }
 }
 
-vm_helper!(pub bpf_probe_read_str(d: usize, n: usize, s: u64, _: u64, _: u64) -> i64 => {
-    let put = |o, b: &[u8], c| unsafe { transfer(0, d + o, b.as_ptr() as usize, b.len(), c, true) };
-    scan_string((d, n, s as usize, false), put).unwrap_or_else(|e| match e {
-        Some(c) => unsafe { clear_fault(d, n, c) },
-        None => unsafe { copy_str(d as Data, s as Key, n) },
+vm_helper!(pub bpf_probe_read_str(dst: usize, size: usize, src: u64, _: u64, _: u64) -> i64 => {
+    let put = |off, buf: &[u8], chk| {
+        unsafe { transfer(0, dst + off, buf.as_ptr() as usize, buf.len(), chk, true) }
+    };
+    scan_string((dst, size, src as usize, false), put).unwrap_or_else(|err| match err {
+        Some(chk) => unsafe { clear_fault(dst, size, chk) },
+        None => unsafe { copy_str(dst as Data, src as Key, size - 1) },
     })
 });
 
@@ -287,8 +296,8 @@ fn format_buf(
         let emit = |b, n: usize| {
             let k = n.min(avail.saturating_sub(used));
             if direct {
-                let d = dst.range(used, k).0;
-                d.iter().for_each(|c| c.store(b, Relaxed));
+                let slice = dst.range(used, k).0;
+                slice.iter().for_each(|cell| cell.store(b, Relaxed));
             } else if let Some(s) = buf.get_mut(used..used + k) {
                 s.fill(b);
             }
@@ -306,9 +315,7 @@ fn format_buf(
             direct = true;
             continue;
         }
-        if !direct {
-            dst.store(buf.get(..n).unwrap_or_default());
-        }
+        (!direct).then(|| dst.store(buf.get(..n).unwrap_or_default()));
         dst.range(n, 1).clear();
         return used as i64 + 1;
     }
@@ -321,12 +328,15 @@ fn format_limit(dst: u64, size: u64, fmt: u64, data: u64, len: u64, trace: bool)
     (ok && (trace || valid_buffer(dst, size))).then_some(lim as usize)
 }
 
+// Only invoked from unsafe BPF formatting helpers with verified register spans.
 unsafe fn format_output(dst: u64, size: u64, fmt: u64, data: u64, len: u64, trace: bool) -> i64 {
     let lim = some_or_return!(format_limit(dst, size, fmt, data, len, trace), -EINVAL);
     let out = (!trace && size != 0).then(|| unsafe { ShmSlice::new(dst as Key, size as usize) });
-    let (fb, a) = unsafe { (words(fmt as Key, lim), words(data as Key, len as usize / 8)) };
-    let raw = |p: u64, b: &mut [u8]| unsafe { copy_str(b.as_mut_ptr(), p as Key, b.len()) };
-    format_buf(out.unwrap_or_default(), (fmt, data, len, trace), fb, a, raw)
+    let (fb, arg) = unsafe { (words(fmt as Key, lim), words(data as Key, len as usize / 8)) };
+    let raw =
+        |addr, buf: &mut [u8]| unsafe { copy_str(buf.as_mut_ptr(), addr as Key, buf.len() - 1) };
+    let dst_sl = out.unwrap_or_default();
+    format_buf(dst_sl, (fmt, data, len, trace), fb, arg, raw)
 }
 
 vm_helper!(pub trace_printk(fmt, sz, a, b, c) => unsafe { format_output(0, sz, fmt, [a, b, c].as_ptr() as u64, 24, true) } as u64);
@@ -352,7 +362,7 @@ vm_helper!(pub bpftime_get_stack(_: u64, addr: u64, size: usize, flags: u64, _: 
     return_if!(flags & (256 | 2048) != 256, -sys::ENOTSUP);
     return_if!(!valid_buffer(addr, size as u64), -EFAULT);
     let mut buf = [0; 127];
-    let (src, len, ret) = if !size.is_multiple_of(8) { (core::ptr::null(), 0, -EINVAL) } else {
+    let (src, len, ret) = if !size.is_multiple_of(8) { (Key::default(), 0, -EINVAL) } else {
         let n = walk_stack(&mut buf);
         return_if!(n < 0, n as i64);
         let skip = flags as usize & 255;

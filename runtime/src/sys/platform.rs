@@ -3,16 +3,13 @@
  * Copyright (c) 2026, eunomia-bpf org
  * All rights reserved.
  */
+#![forbid(unsafe_code)]
 //! Per-thread execution state. Cells allow nested execution without holding exclusive borrows.
-use super::shm::{release_vcpu, ring_unlock};
-use crate::shm::async_ring::{try_lease_vcpu, vcpu_slot_count};
-use core::{
-    cell::Cell,
-    ffi::c_void,
-    sync::atomic::{compiler_fence, AtomicI32, Ordering},
-};
-const LEASE_EXHAUSTED: i32 = -3; // Set while a lease is being taken.
-const OUTSIDE_EXEC: i32 = -2;
+use core::cell::Cell;
+use core::ffi::c_void;
+use core::sync::atomic::{compiler_fence, AtomicI32, Ordering};
+pub(crate) const LEASE_EXHAUSTED: i32 = -3; // Set while a lease is being taken.
+pub(crate) const OUTSIDE_EXEC: i32 = -2;
 pub(crate) const LAZY_UNSET: i32 = -1;
 const MAX_CPU_COUNT: isize = 1024; // BPFTIME_MAX_CPU_COUNT, kept in lockstep.
 pub(crate) const TC_HITS: usize = 16; // async_tail_call_ring::MAX_RULES.
@@ -22,9 +19,9 @@ pub struct Tls {
     pub(crate) cpu: Cell<i32>,
     real: Cell<i32>,
     pub(crate) leased: Cell<bool>,
-    prefer_async: Cell<bool>,
+    pub(crate) prefer_async: Cell<bool>,
     pub(crate) slot: Cell<i32>,
-    hint: Cell<u32>,
+    pub(crate) hint: Cell<u32>,
     pub(crate) hits: Cell<[u8; TC_HITS]>,
     pub(crate) tail: Cell<Option<u64>>,
     pub(crate) entry: Cell<(u64, usize, *const c_void)>,
@@ -34,75 +31,37 @@ pub use super::task::execution as tls;
 pub fn bpftime_possible_cpus() -> i32 {
     let cached = POSSIBLE_CPUS.load(Ordering::Relaxed);
     return_if!(cached > 0, cached);
-    let n = super::os::sysconf(super::abi::SC_NPROCESSORS_CONF).clamp(1, MAX_CPU_COUNT) as i32;
-    POSSIBLE_CPUS.store(n, Ordering::Relaxed);
-    n
+    let count = super::os::sysconf(super::abi::SC_NPROCESSORS_CONF).clamp(1, MAX_CPU_COUNT) as i32;
+    POSSIBLE_CPUS.store(count, Ordering::Relaxed);
+    count
 }
 #[inline]
-pub(crate) fn current_cpu(t: &Tls) -> i32 {
-    let cached = t.real.get();
+pub(crate) fn current_cpu(state: &Tls) -> i32 {
+    let cached = state.real.get();
     return_if!(cached >= 0, cached);
     #[cfg(target_os = "linux")]
     let cpu = super::os::cpu().0;
     #[cfg(target_os = "macos")] // XNU has no sched_getcpu(); this is the SDK query.
     let cpu = {
-        let mut n = 0usize;
-        return_if!(super::os::pthread_cpu_number_np(&mut n) != 0, -1);
-        n as i32
+        let mut num = 0usize;
+        return_if!(super::os::pthread_cpu_number_np(&mut num) != 0, -1);
+        num as i32
     };
-    if t.cpu.get() != OUTSIDE_EXEC && cpu >= 0 {
-        t.real.set(cpu);
+    if state.cpu.get() != OUTSIDE_EXEC && cpu >= 0 {
+        state.real.set(cpu);
     }
     cpu
 }
-pub fn my_sched_getcpu() -> i32 {
-    let t = some_or_return!(tls(), -1);
-    match t.cpu.get() {
-        cpu @ 0.. => return cpu,
-        LEASE_EXHAUSTED => return -1,
-        LAZY_UNSET => (),
-        _ => return current_cpu(t),
-    }
-    let cpu = current_cpu(t);
-    if vcpu_slot_count() == 0 {
-        t.cpu.set(cpu.max(LAZY_UNSET));
-        return cpu;
-    }
-    return_if!(
-        t.prefer_async.get() && t.claim(LEASE_EXHAUSTED) >= 0,
-        t.cpu.get()
-    );
-    t.reserve();
-    let v = try_lease_vcpu(cpu);
-    if v >= 0 {
-        t.leased.set(true);
-        t.cpu.set(v);
-    }
-    v.max(-1)
-}
-pub fn bpftime_vcpu_slot_count() -> i32 {
-    match vcpu_slot_count() {
-        0 => bpftime_possible_cpus(),
-        s => s,
-    }
-}
 impl Tls {
-    pub(super) fn init(&self) {
+    pub(crate) fn init(&self) {
         self.cpu.set(OUTSIDE_EXEC);
         self.real.set(LAZY_UNSET);
         self.slot.set(-1);
     }
-    fn reserve(&self) {
+    pub(crate) fn reserve(&self) {
         // Publish exhaustion before a nested signal can try a second lease.
         self.cpu.set(LEASE_EXHAUSTED);
         compiler_fence(Ordering::SeqCst);
-    }
-    pub(crate) fn claim(&self, fallback: i32) -> i32 {
-        self.reserve();
-        let (i, cpu) = crate::shm::segment::claim(&self.hint).unwrap_or((-1, fallback));
-        self.slot.set(i);
-        self.cpu.set(cpu);
-        i
     }
     pub fn enter(&self, prefer: bool) -> bool {
         return_if!(self.cpu.get() != OUTSIDE_EXEC, false);
@@ -111,17 +70,5 @@ impl Tls {
         // All sixteen rule counters belong to this outer execution.
         self.hits.set([0; TC_HITS]);
         true
-    }
-
-    pub fn leave(&self) {
-        if let i @ 0.. = self.slot.replace(-1) {
-            unsafe { ring_unlock(i) }
-        }
-        if self.leased.get() {
-            unsafe { release_vcpu(self.cpu.get()) }
-            self.leased.set(false);
-        }
-        // enter overwrites the preference before a fresh claim.
-        self.init();
     }
 }

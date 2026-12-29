@@ -15,11 +15,14 @@ pub(super) struct Reservation {
     data: NonNull<u8>,
     len: usize,
 }
+fn ring_reserve(fd: i32, size: u64) -> Result<Data, i64> {
+    ring_view(fd).reserve(fd, size as usize)
+}
 impl Reservation {
     fn try_reserve(len: usize) -> Result<Self, i64> {
-        let p = unsafe { ring_reserve(FD, len as u64) }?;
+        let ptr = ring_reserve(FD, len as u64)?;
         // SAFETY: data is a fresh reservation of len bytes in the live FD ring.
-        let data = NonNull::new(p).unwrap_or_else(|| panic!("null reservation"));
+        let data = NonNull::new(ptr).unwrap_or_else(|| panic!("null reservation"));
         let page = get_page() as usize;
         let ring = ring_view(FD);
         assert!(!ring.head.is_null());
@@ -34,7 +37,7 @@ impl Reservation {
     pub(super) fn submit(self, bytes: &[u8]) {
         assert_eq!(bytes.len(), self.len);
         unsafe {
-            atomic_store_bytes(self.data.as_ptr(), bytes.as_ptr(), self.len);
+            ShmSlice::new(self.data.as_ptr(), self.len).store(bytes);
             bpftime_ringbuf_submit(FD, self.data.as_ptr(), 0);
         }
     }
@@ -58,7 +61,7 @@ pub(super) fn poll() -> Vec<Vec<u8>> {
     assert_eq!(n, records.len() as i32);
     records
 }
-fixture!(in_shm, last_header_wrap_discard_and_busy_order, || unsafe {
+fixture!(in_shm, last_header_wrap_discard_and_busy_order, || {
     ring();
     for size in [1 << 30, 1 << 31] {
         assert_eq!(ring_reserve(FD, size), Err(-E2BIG));

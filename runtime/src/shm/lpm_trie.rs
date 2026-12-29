@@ -19,10 +19,9 @@
 //!
 //! All state is caller-owned; no heap, globals or allocation. Checked offsets
 //! and indices keep every path panic-free.
-use crate::map::{Data, Key};
-use crate::sys::{
-    atomic_prefix, fail, Input, ShmSlice, View, EBUSY, EEXIST, EINVAL, ENOENT, ENOMEM, ENOSPC,
-};
+use crate::map::Data;
+use crate::sys::{atomic_prefix, fail, Input, ShmSlice, View};
+use crate::sys::{EBUSY, EEXIST, EINVAL, ENOENT, ENOMEM, ENOSPC};
 use crate::MapPlan;
 use core::cell::Cell;
 use core::sync::atomic::{Ordering::*, *};
@@ -52,6 +51,7 @@ record! { Trie {
     data_size: u32, max_prefixlen: u32, pool_size: u32, nodes_off: usize,
     val_off: usize, stride: usize, ring_off: usize,
 }, Default }
+#[allow(unsafe_code)]
 impl Trie {
     #[inline(always)]
     fn layout(p: &MapPlan) -> Option<(Self, usize)> {
@@ -70,36 +70,31 @@ impl Trie {
         Some((h, len))
     }
     #[inline(always)]
-    fn valid(&self, p: &MapPlan) -> bool {
-        let a = |t: &Self| {
-            (
-                t.value_size,
-                t.max_entries,
-                t.pool_size,
-                t.data_size,
-                t.max_prefixlen,
-            )
+    fn valid(&self, plan: &MapPlan) -> bool {
+        let dims = |tr: &Self| (tr.value_size, tr.max_entries, tr.pool_size);
+        let span = |tr: &Self| (tr.data_size, tr.max_prefixlen, tr.nodes_off);
+        let offs = |tr: &Self| (tr.val_off, tr.stride, tr.ring_off);
+        let ok = |(exp, len): (Self, _)| {
+            plan.bytes == len
+                && dims(self) == dims(&exp)
+                && span(self) == span(&exp)
+                && offs(self) == offs(&exp)
         };
-        let b = |t: &Self| (t.nodes_off, t.val_off, t.stride, t.ring_off);
-        let ok = |(e, n)| p.bytes == n && a(self) == a(&e) && b(self) == b(&e);
-        self.magic == TRIE_MAGIC && Self::layout(p).is_some_and(ok)
+        self.magic == TRIE_MAGIC && Self::layout(plan).is_some_and(ok)
     }
     /// As for the hash table, reserve returns private zeroed storage of the requested size.
-    #[allow(unsafe_code)]
     pub(crate) unsafe fn create(
-        p: &MapPlan,
-        f: impl FnOnce(usize) -> Result<Data, i32>,
+        plan: &MapPlan,
+        reserve: impl FnOnce(usize) -> Result<Data, i32>,
     ) -> Result<(), i32> {
-        let (hdr, len) = Self::layout(p).ok_or(crate::INVALID)?;
-        unsafe { f(len)?.cast::<Self>().write(hdr) };
+        let (hdr, len) = Self::layout(plan).ok_or(crate::INVALID)?;
+        unsafe { reserve(len)?.cast::<Self>().write(hdr) };
         Ok(())
     }
-    /// # Safety
     /// The slab must contain a published trie for `'a`.
-    #[allow(unsafe_code)]
     #[inline(always)]
-    pub(crate) unsafe fn at<'a>(slab: &View<'a, crate::Slab>) -> Option<View<'a, Self>> {
-        unsafe { slab.payload::<Self>() }.filter(|h| h.valid(&slab.plan))
+    pub(crate) fn at<'a>(slab: &View<'a, crate::Slab>) -> Option<View<'a, Self>> {
+        unsafe { slab.payload::<Self>() }.filter(|hdr| hdr.valid(&slab.plan))
     }
     // Snapshot live keys once, so search and publication use the same bits.
     #[inline(always)]
@@ -112,13 +107,13 @@ impl Trie {
     }
 }
 #[inline(always)]
-fn bit(data: &[u8], i: usize) -> usize {
-    data.get(i / 8)
-        .map_or(0, |b| ((b >> (7 - i % 8)) & 1) as usize)
+fn bit(data: &[u8], idx: usize) -> usize {
+    data.get(idx / 8)
+        .map_or(0, |byte| ((byte >> (7 - idx % 8)) & 1) as usize)
 }
 // Node publication uses the same atomic widths as the comparison.
+#[allow(unsafe_code)]
 impl View<'_, Trie> {
-    #[allow(unsafe_code)]
     #[inline(always)]
     fn node(&self, idx: u32) -> Option<Node<'_>> {
         return_if!(idx >= self.pool_size, None);
@@ -128,13 +123,11 @@ impl View<'_, Trie> {
         let data = unsafe { self.slice(off + size_of::<NodeHdr>(), self.data_size as usize)? };
         Some((idx, hdr, data))
     }
-    #[allow(unsafe_code)]
     fn ring_slot(&self, position: u64) -> Option<&Cell<u32>> {
         // SAFETY: layout reserves one aligned FIFO entry per pool node.
         let ring = unsafe { self.slice(self.ring_off, self.pool_size as usize)? };
         ring.get(position.checked_rem(self.pool_size as u64)? as usize)
     }
-    #[allow(unsafe_code)]
     fn value(&self, idx: u32) -> Option<ShmSlice<'_>> {
         let off = self.nodes_off + idx as usize * self.stride + self.val_off;
         // The inline value follows the atomic key, entirely within this node.
@@ -159,8 +152,7 @@ impl View<'_, Trie> {
     /// Queue an already-unlinked node in the FIFO ring.
     fn free(&self, idx: u32) {
         let tail = self.ring_tail.load(Relaxed);
-        let slot = some_or_return!(self.ring_slot(tail));
-        slot.set(idx);
+        some_or_return!(self.ring_slot(tail)).set(idx);
         self.ring_tail.store(tail + 1, Release);
     }
     // Both lock-free walks must finish reading (including any key copy)
@@ -181,7 +173,7 @@ impl View<'_, Trie> {
         }
         Err(-EBUSY)
     }
-    fn longest(&self, input: Input, err: &mut i32) -> Data {
+    pub(crate) fn longest(&self, input: Input, err: &mut i32) -> Data {
         let mut buf = [0; MAX_DATA + 4];
         let (key, prefix) = some_or_return!(self.decode(input, &mut buf), fail(err, -EINVAL));
         *err = 0;
@@ -207,40 +199,27 @@ impl View<'_, Trie> {
         let val = result.and_then(|i| self.value(i).ok_or(-EINVAL));
         val.map_or_else(|r| fail(err, r), ShmSlice::ptr)
     }
-    #[allow(unsafe_code)]
-    pub(crate) unsafe fn lookup(&self, key: Key, err: &mut i32) -> Data {
-        return_if!(key.is_null(), fail(err, -EINVAL));
-        self.longest(unsafe { Input::new(key, self.data_size as usize + 4) }, err)
-    }
-    fn write_first(&self, out: ShmSlice<'_>) -> i32 {
+    pub(crate) fn write_first(&self, out: ShmSlice<'_>) -> i32 {
         let mut buf = [0u8; MAX_DATA + 4];
         let dst = some_or_return!(buf.get_mut(..4 + self.data_size as usize), crate::INVALID);
         let (hdr, body) = some_or_return!(dst.split_first_chunk_mut::<4>(), crate::INVALID);
-        status!(self.walk(|(idx, n, data), found| {
-            if is_im(n) {
-                let l = n.child[0].load(Acquire);
-                return if l != NIL {
-                    l
-                } else {
-                    n.child[1].load(Acquire)
-                };
+        status!(self.walk(|(idx, node, data), found| {
+            if is_im(node) {
+                let child = node.child[0].load(Acquire);
+                return_if!(child != NIL, child);
+                return node.child[1].load(Acquire);
             }
             *found = idx;
-            *hdr = n.prefixlen.load(Acquire).to_ne_bytes();
+            *hdr = node.prefixlen.load(Acquire).to_ne_bytes();
             ShmSlice(data).input().read(0, body);
             NIL
         }));
         out.store(dst);
         0
     }
-    #[allow(unsafe_code)]
-    pub(crate) unsafe fn first_key(&self, out: Data) -> i32 {
-        return_if!(out.is_null(), crate::INVALID);
-        self.write_first(unsafe { ShmSlice::new(out, 4 + self.data_size as usize) })
-    }
     // Writers hold the trie lock. Keep the incoming link and its parent
     // during the single descent so deletion can promote a leaf's sibling.
-    fn modify(&self, key: Input, update: Option<(Input, u64)>) -> i64 {
+    pub(crate) fn modify(&self, key: Input, update: Option<(Input, u64)>) -> i64 {
         return_if!(update.is_some_and(|(_, f)| f > BPF_EXIST), -EINVAL);
         let mut buf = [0; MAX_DATA + 4];
         let (key, kplen) = some_or_return!(self.decode(key, &mut buf), -EINVAL);
@@ -284,12 +263,12 @@ impl View<'_, Trie> {
         return_if!(count >= self.max_entries as u64, -ENOSPC);
 
         // Initialize both links once, before publishing the node.
-        let build = |prefix, flags, children: [u32; 2]| {
-            let (idx, n, data) = self.node(self.alloc()?)?;
-            n.child[0].store(children[0], Relaxed);
-            n.child[1].store(children[1], Relaxed);
-            n.prefixlen.store(prefix, Relaxed);
-            n.flags.store(flags, Relaxed);
+        let build = |prefix, flags, [lo, hi]: [u32; 2]| {
+            let (idx, node, data) = self.node(self.alloc()?)?;
+            node.child[0].store(lo, Relaxed);
+            node.child[1].store(hi, Relaxed);
+            node.prefixlen.store(prefix, Relaxed);
+            node.flags.store(flags, Relaxed);
             ShmSlice(data).store(key);
             Some(idx)
         };
@@ -321,14 +300,6 @@ impl View<'_, Trie> {
         self.n_entries.store(count + 1, Relaxed);
         link.store(top, Release);
         0
-    }
-    #[allow(unsafe_code)]
-    pub(crate) unsafe fn change(&self, key: Key, value: Key, update: Option<u64>) -> i64 {
-        let bad = key.is_null() || update.is_some() && value.is_null();
-        return_if!(bad, -EINVAL);
-        let k = unsafe { Input::new(key, self.data_size as usize + 4) };
-        let v = update.map(|f| (unsafe { Input::new(value, self.value_size as usize) }, f));
-        self.modify(k, v)
     }
 }
 
