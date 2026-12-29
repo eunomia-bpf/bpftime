@@ -112,6 +112,99 @@ fixture!(shared, perf_link_close_preserves_target, || unsafe {
 
 fixture!(
     shared,
+    failed_program_load_is_quiet_until_ticket_replacement,
+    || unsafe {
+        let ctx = create_context();
+        let bad = [0u64, 0];
+        assert_eq!(
+            bpftime_progs_create(4, bad.as_ptr().cast(), 2, c"bad".as_ptr(), 2),
+            4
+        );
+        let messages = || {
+            let mut records = [LogRecord::EMPTY; 32];
+            let count = drain_logs(&mut records);
+            let matching = |needle: &[u8]| {
+                records[..count]
+                    .iter()
+                    .filter(|record| {
+                        record.data[..record.len as usize]
+                            .windows(needle.len())
+                            .any(|window| window == needle)
+                    })
+                    .count()
+            };
+            (
+                matching(b"load failed"),
+                matching(b"could not be instantiated"),
+            )
+        };
+        assert_eq!(ctx_run(ctx, 0, -1), 1);
+        assert_eq!(messages(), (1, 1));
+        assert_eq!(ctx_run(ctx, 2, -1), 0);
+        assert_eq!(messages(), (0, 0));
+        assert_eq!(ctx_run(ctx, 0, -1), 1);
+        assert_eq!(messages(), (0, 0));
+        bpftime_close(4);
+        let good = [0xb7u64, 0x95];
+        assert_eq!(
+            bpftime_progs_create(4, good.as_ptr().cast(), 2, c"good".as_ptr(), 2),
+            4
+        );
+        assert_eq!(ctx_run(ctx, 2, -1), 0);
+        assert_eq!(with_program(ctx, 4, |program| program.fd), Some(4));
+        assert_eq!(messages(), (0, 0));
+        assert_eq!(close_context(ctx), 0);
+        bpftime_close(4);
+    }
+);
+
+fixture!(shared, late_mapped_event_retries_and_attaches, || unsafe {
+    struct LateBackend {
+        mapped: std::sync::atomic::AtomicBool,
+        attaches: AtomicUsize,
+    }
+    impl Attach for LateBackend {
+        fn parse(&self, _: &CStr) -> Result<usize, i32> {
+            Ok(0)
+        }
+        fn is_mapped(&self, _: &CStr) -> bool {
+            self.mapped.load(SeqCst)
+        }
+        fn attach(&self, _: &mut AttachGuard, _: Callback, _: usize, _: i32) -> Result<i32, i32> {
+            Ok(self.attaches.fetch_add(1, SeqCst) as i32)
+        }
+        fn detach(&self, _: &mut AttachGuard, _: i32) -> i32 {
+            0
+        }
+    }
+    static BACKEND: LateBackend = LateBackend {
+        mapped: std::sync::atomic::AtomicBool::new(false),
+        attaches: AtomicUsize::new(0),
+    };
+    let ctx = create_context();
+    assert_eq!(register_attach(ctx, &[6], &BACKEND), 0);
+    let code = [0xb7u64, 0x95];
+    assert_eq!(
+        bpftime_progs_create(4, code.as_ptr().cast(), 2, c"late".as_ptr(), 2),
+        4
+    );
+    assert_eq!(probe_event(5, local_pid(), b"late", 0, 6, 0), 5);
+    assert_eq!(attach_link(6, 5, 4, None, 0), 6);
+    assert_eq!(ctx_run(ctx, 1, -1), 0);
+    assert_eq!(BACKEND.attaches.load(SeqCst), 0);
+    BACKEND.mapped.store(true, SeqCst);
+    assert_eq!(ctx_run(ctx, 1, -1), 0);
+    assert_eq!(BACKEND.attaches.load(SeqCst), 1);
+    assert_eq!(ctx_run(ctx, 1, -1), 0);
+    assert_eq!(BACKEND.attaches.load(SeqCst), 1);
+    assert_eq!(close_context(ctx), 0);
+    bpftime_close(6);
+    bpftime_close(5);
+    bpftime_close(4);
+});
+
+fixture!(
+    shared,
     uprobe_target_pid_filters_all_uprobe_types,
     || unsafe {
         struct Count(AtomicUsize);
