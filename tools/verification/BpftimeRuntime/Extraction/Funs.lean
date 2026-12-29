@@ -18,7 +18,7 @@ def attach.UPROBE_TYPES : Array Std.I32 4 :=
   Array.make 4 [ 6, 7, 1008, 1009 ]
 
 /-- [bpftime_runtime::attach::owner::uprobe_pid]:
-    Source: 'runtime/src/attach/owner.rs', lines 65:0-68:1 -/
+    Source: 'runtime/src/attach/owner.rs', lines 66:0-69:1 -/
 def attach.owner.uprobe_pid
   (ev : shm.handler_manager.Handler) : RustM Std.I32 := do
   let s ← lift (Array.to_slice attach.UPROBE_TYPES)

@@ -2024,7 +2024,7 @@ def «shm_session_defaults» : Body := ⟨[
   ⟨"Return", [], "_0 = (); return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:65
+-- runtime/src/attach/owner.rs:66
 def «attach_owner_uprobe_pid» : Body := ⟨[
   ⟨"core::slice::contains", [1, 8], "_9 = read bpftime_runtime::attach::owner::uprobe_pid::{promoted_const}<'10>; _4 = &(*_9); _3 = unsize_cast<&'12 [i32], 4usize>(move _4); _6 = &(*ev).ty; _5 = &(*_6); _2 = core::slice::{[T]}::contains<'19, '20, i32>[{built_in impl Sized for i32}, impl_PartialEq_i32_for_i32](move _3, move _5) -> bb1 (unwind: bb8);"⟩,
   ⟨"Switch", [2, 5], "if move _2 -> bb2 else -> bb5;"⟩,
@@ -2036,7 +2036,7 @@ def «attach_owner_uprobe_pid» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:69
+-- runtime/src/attach/owner.rs:70
 def «attach_owner_wrong_pid» : Body := ⟨[
   ⟨"Switch", [1, 4], "_3 = copy pid; _2 = move _3 > const 0i32; if move _2 -> bb1 else -> bb4;"⟩,
   ⟨"sys::os::local_pid", [2, 3], "_4 = copy pid; _5 = local_pid() -> bb2 (unwind: bb3);"⟩,
@@ -2045,13 +2045,13 @@ def «attach_owner_wrong_pid» : Body := ⟨[
   ⟨"Goto", [5], "_0 = const false; goto bb5;"⟩,
   ⟨"Return", [], "return;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:72
+-- runtime/src/attach/owner.rs:73
 def «attach_owner_override_value» : Body := ⟨[
   ⟨"sys::task::set_override", [1, 2], "_5 = copy val; _4 = set_override(move _5) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "_3 = cast<i64>(move _4); _0 = cast<u64>(move _3); return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:75
+-- runtime/src/attach/owner.rs:76
 def «attach_owner_active_slot» : Body := ⟨[
   ⟨"attach::owner::slots", [1, 19], "_4 = &CTX; _3 = &(*_4); _2 = slots<'49>(move _3) -> bb1 (unwind: bb19);"⟩,
   ⟨"sys::task::execution", [2, 19], "_1 = &(*_2) with_metadata(read _2.metadata); _14 = execution() -> bb2 (unwind: bb19);"⟩,
@@ -2074,7 +2074,7 @@ def «attach_owner_active_slot» : Body := ⟨[
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:79
+-- runtime/src/attach/owner.rs:80
 def «attach_owner_backend_by» : Body := ⟨[
   ⟨"attach::owner::backends", [1, 11], "_5 = &CTX; _4 = &(*_5); _3 = backends(move _4) -> bb1 (unwind: bb11);"⟩,
   ⟨"core::num::checked_sub", [2, 10], "_2 = &two-phase-mut _3; _11 = copy meta; _10 = move _11 & const 127u64; _9 = core::num::{u64}::checked_sub(move _10, const 1u64) -> bb2 (unwind: bb10);"⟩,
@@ -2089,7 +2089,7 @@ def «attach_owner_backend_by» : Body := ⟨[
   ⟨"Goto", [11], "goto bb11;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:82
+-- runtime/src/attach/owner.rs:83
 def «attach_owner_active_backend» : Body := ⟨[
   ⟨"attach::owner::active_slot", [1, 11], "_5 = active_slot() -> bb1 (unwind: bb11);"⟩,
   ⟨"core::option::branch", [2, 11], "_4 = impl_Try_for_Option::branch<&'63 bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for &'63 bpftime_runtime::attach::owner::Slot}](move _5) -> bb2 (unwind: bb11);"⟩,
@@ -2104,7 +2104,7 @@ def «attach_owner_active_backend» : Body := ⟨[
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:85
+-- runtime/src/attach/owner.rs:86
 def «attach_owner_callback» : Body := ⟨[
   ⟨"sys::task::local", [1, 34], "_5 = bpftime_runtime::sys::task::local() -> bb1 (unwind: bb34);"⟩,
   ⟨"core::option::branch", [2, 34], "_4 = impl_Try_for_Option::branch<&'74 Local>[{built_in impl Sized for &'74 Local}](move _5) -> bb2 (unwind: bb34);"⟩,
@@ -2142,7 +2142,7 @@ def «attach_owner_callback» : Body := ⟨[
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:97
+-- runtime/src/attach/owner.rs:98
 def «attach_owner_local_bytes» : Body := ⟨[
   ⟨"sys::linux::writable", [1, 24], "_7 = copy bytes; _6 = writable(move _7) -> bb1 (unwind: bb24);"⟩,
   ⟨"core::result::branch", [2, 22], "_5 = impl_Try_for_Result::branch<MappedRegion, i32>[{built_in impl Sized for MappedRegion}, {built_in impl Sized for i32}](move _6) -> bb2 (unwind: bb22);"⟩,
@@ -2170,7 +2170,7 @@ def «attach_owner_local_bytes» : Body := ⟨[
   ⟨"UnwindTerminate", [], "unwind_terminate(in_cleanup);"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:109
+-- runtime/src/attach/owner.rs:110
 def «attach_owner_context» : Body := ⟨[
   ⟨"core::sync::atomic::load", [1, 9], "_4 = &USERS; _3 = &(*_4); _5 = core::sync::atomic::Ordering::SeqCst {  }; _2 = core::sync::atomic::{Atomic<usize>[{built_in impl Sized for usize}, impl_AtomicPrimitive_for_usize]}::load<'11>(move _3, move _5) -> bb1 (unwind: bb9);"⟩,
   ⟨"Switch", [2, 4], "_1 = move _2 == const 0usize; if move _1 -> bb2 else -> bb4;"⟩,
@@ -2183,7 +2183,7 @@ def «attach_owner_context» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:113
+-- runtime/src/attach/owner.rs:114
 def «attach_owner_with_attach_writer» : Body := ⟨[
   ⟨"attach::acquire", [1, 7], "call = bpftime_runtime::attach::owner::with_attach_writer::{closure} { _0: move run }; _5 = &CTX; _4 = &(*_5).writer; _3 = bpftime_runtime::attach::{ExecutionCount}::acquire<'13>(move _4, const true) -> bb1 (unwind: bb7);"⟩,
   ⟨"core::bool::then", [2, 5], "_6 = bpftime_runtime::attach::owner::with_attach_writer::{closure#1} { _0: move call }; _0 = then<T, bpftime_runtime::attach::owner::with_attach_writer::{closure#1}<T, T1>[TraitClause0, TraitClause1, for<'_0_1> TraitClause2<'33>]>[TraitClause0, {built_in impl Sized for bpftime_runtime::attach::owner::with_attach_writer::{closure#1}<T, T1>[TraitClause0, TraitClause1, for<'_0_2> TraitClause2<'36>]}, {impl FnOnce<()> for bpftime_runtime::attach::owner::with_attach_writer::{closure#1}<T, T1>[TraitClause0, TraitClause1, for<'_0_1> TraitClause2<'_0_1>]}<T, T1>[TraitClause0, TraitClause1, for<'_0_2> TraitClause2<'37>], {impl Destruct for bpftime_runtime::attach::owner::with_attach_writer::{closure#1}<T, T1>[TraitClause0, TraitClause1, for<'_0_1> TraitClause2<'_0_1>]}<T, T1>[TraitClause0, TraitClause1, for<'_0_2> TraitClause2<'39>]](move _3, move _6) -> bb2 (unwind: bb5);"⟩,
@@ -2198,7 +2198,7 @@ def «attach_owner_with_attach_writer» : Body := ⟨[
   ⟨"UnwindTerminate", [], "unwind_terminate(in_cleanup);"⟩,
   ⟨"UnwindTerminate", [], "unwind_terminate(in_cleanup);"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:117
+-- runtime/src/attach/owner.rs:118
 def «attach_owner_live» : Body := ⟨[
   ⟨"core::ptr::mut_ptr::is_null", [1, 6], "_3 = copy ctx; _2 = core::ptr::mut_ptr::{*mut T}::is_null<c_void>(move _3) -> bb1 (unwind: bb6);"⟩,
   ⟨"Switch", [2, 3], "if move _2 -> bb2 else -> bb3;"⟩,
@@ -2208,7 +2208,7 @@ def «attach_owner_live» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:120
+-- runtime/src/attach/owner.rs:121
 def «attach_owner_backend» : Body := ⟨[
   ⟨"core::sync::atomic::load", [1, 21], "// Acquire `BACKEND_LEN` before reading `TYPE_LEN`/`BACKEND_TYPES` (Release-Acquire edge). _6 = &BACKEND_LEN; _5 = &(*_6); _7 = core::sync::atomic::Ordering::Acquire {  }; _4 = core::sync::atomic::{Atomic<usize>[{built_in impl Sized for usize}, impl_AtomicPrimitive_for_usize]}::load<'130>(move _5, move _7) -> bb1 (unwind: bb21);"⟩,
   ⟨"core::sync::atomic::load", [2, 21], "_11 = &TYPE_LEN; _10 = &(*_11); _12 = core::sync::atomic::Ordering::Relaxed {  }; _9 = core::sync::atomic::{Atomic<usize>[{built_in impl Sized for usize}, impl_AtomicPrimitive_for_usize]}::load<'134>(move _10, move _12) -> bb2 (unwind: bb21);"⟩,
@@ -2233,14 +2233,14 @@ def «attach_owner_backend» : Body := ⟨[
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:129
+-- runtime/src/attach/owner.rs:130
 def «attach_owner_create_context» : Body := ⟨[
   ⟨"attach::owner::with_attach_writer", [1, 3], "_2 = bpftime_runtime::attach::owner::create_context::{closure} {  }; _1 = with_attach_writer<*mut c_void, bpftime_runtime::attach::owner::create_context::{closure}>[{built_in impl Sized for *mut c_void}, {built_in impl Sized for bpftime_runtime::attach::owner::create_context::{closure}}, for<'_0_1> {impl FnOnce<(&'_0 mut AttachGuard,)> for bpftime_runtime::attach::owner::create_context::{closure}}<'1>](move _2) -> bb1 (unwind: bb3);"⟩,
   ⟨"core::option::unwrap_or_default", [2, 3], "_0 = core::option::{Option<T>[TraitClause0]}::unwrap_or_default<*mut c_void>[{built_in impl Sized for *mut c_void}, {impl Default for *mut T}<c_void>[{built_in impl MetaSized for c_void}, impl_Thin_for_T<c_void>[{built_in impl Pointee for c_void where Metadata  = ()}]]](move _1) -> bb2 (unwind: bb3);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:132
+-- runtime/src/attach/owner.rs:133
 def «attach_owner_with_program» : Body := ⟨[
   ⟨"attach::owner::live", [1, 8], "_5 = copy ctx; _4 = bpftime_runtime::attach::owner::live(move _5) -> bb1 (unwind: bb8);"⟩,
   ⟨"Switch", [2, 6], "if move _4 -> bb2 else -> bb6;"⟩,
@@ -2254,7 +2254,7 @@ def «attach_owner_with_program» : Body := ⟨[
   ⟨"UnwindResume", [], "unwind_continue;"⟩,
   ⟨"UnwindTerminate", [], "unwind_terminate(in_cleanup);"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:136
+-- runtime/src/attach/owner.rs:137
 def «attach_owner_parse_event» : Body := ⟨[
   ⟨"shm::handler_manager::label_cstr", [1, 48], "_5 = &(*handler); name = label_cstr<'156>(move _5) -> bb1 (unwind: bb48);"⟩,
   ⟨"Switch", [2, 3], "_7 = copy (*handler).custom; if move _7 -> bb2 else -> bb3;"⟩,
@@ -2306,56 +2306,72 @@ def «attach_owner_parse_event» : Body := ⟨[
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:151
+-- runtime/src/attach/owner.rs:152
 def «attach_owner_prepare» : Body := ⟨[
-  ⟨"attach::owner::slots", [1, 45], "ticket = &(*ent)._0; hdr = &(*ent)._1; _14 = &CTX; _13 = &(*_14); _12 = slots<'159>(move _13) -> bb1 (unwind: bb45);"⟩,
-  ⟨"core::slice::get", [2, 45], "_11 = &(*_12) with_metadata(read _12.metadata); _16 = copy fd; _15 = cast<usize>(move _16); _10 = core::slice::{[T]}::get<'163, bpftime_runtime::attach::owner::Slot, usize>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}, {built_in impl Sized for usize}, impl_SliceIndex_slice_for_usize<bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]](move _11, move _15) -> bb2 (unwind: bb45);"⟩,
-  ⟨"core::option::ok_or", [3, 45], "_9 = ok_or<&'172 bpftime_runtime::attach::owner::Slot, i32>[{built_in impl Sized for &'172 bpftime_runtime::attach::owner::Slot}, {built_in impl Sized for i32}, {built_in impl Destruct for i32}](move _10, read MISSING) -> bb3 (unwind: bb45);"⟩,
-  ⟨"core::result::branch", [4, 45], "_8 = impl_Try_for_Result::branch<&'192 bpftime_runtime::attach::owner::Slot, i32>[{built_in impl Sized for &'192 bpftime_runtime::attach::owner::Slot}, {built_in impl Sized for i32}](move _9) -> bb4 (unwind: bb45);"⟩,
-  ⟨"Switch", [5, 40, 44], "_17 = @discriminant(_8); switch move _17 -> 0isize: bb5, 1isize: bb40, otherwise: bb44;"⟩,
-  ⟨"core::sync::atomic::load", [6, 45], "val = copy (_8 as variant ControlFlow::Continue)._0; slot = copy val; _25 = &(*slot).ticket; _26 = core::sync::atomic::Ordering::Relaxed {  }; _24 = core::sync::atomic::{Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]}::load<'218>(move _25, move _26) -> bb6 (unwind: bb45);"⟩,
-  ⟨"core::cell::get", [7, 45], "_28 = &(*slot).owner; _27 = core::cell::{Cell<T>[TraitClause0::ImpliedClause0]}::get<'222, Owner>[{built_in impl Sized for Owner}, impl_Copy_for_Owner](move _28) -> bb7 (unwind: bb45);"⟩,
+  ⟨"attach::owner::slots", [1, 61], "ticket = &(*ent)._0; hdr = &(*ent)._1; _14 = &CTX; _13 = &(*_14); _12 = slots<'174>(move _13) -> bb1 (unwind: bb61);"⟩,
+  ⟨"core::slice::get", [2, 61], "_11 = &(*_12) with_metadata(read _12.metadata); _16 = copy fd; _15 = cast<usize>(move _16); _10 = core::slice::{[T]}::get<'178, bpftime_runtime::attach::owner::Slot, usize>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}, {built_in impl Sized for usize}, impl_SliceIndex_slice_for_usize<bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]](move _11, move _15) -> bb2 (unwind: bb61);"⟩,
+  ⟨"core::option::ok_or", [3, 61], "_9 = ok_or<&'187 bpftime_runtime::attach::owner::Slot, i32>[{built_in impl Sized for &'187 bpftime_runtime::attach::owner::Slot}, {built_in impl Sized for i32}, {built_in impl Destruct for i32}](move _10, read MISSING) -> bb3 (unwind: bb61);"⟩,
+  ⟨"core::result::branch", [4, 61], "_8 = impl_Try_for_Result::branch<&'207 bpftime_runtime::attach::owner::Slot, i32>[{built_in impl Sized for &'207 bpftime_runtime::attach::owner::Slot}, {built_in impl Sized for i32}](move _9) -> bb4 (unwind: bb61);"⟩,
+  ⟨"Switch", [5, 56, 60], "_17 = @discriminant(_8); switch move _17 -> 0isize: bb5, 1isize: bb56, otherwise: bb60;"⟩,
+  ⟨"core::sync::atomic::load", [6, 61], "val = copy (_8 as variant ControlFlow::Continue)._0; slot = copy val; _25 = &(*slot).ticket; _26 = core::sync::atomic::Ordering::Relaxed {  }; _24 = core::sync::atomic::{Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]}::load<'233>(move _25, move _26) -> bb6 (unwind: bb61);"⟩,
+  ⟨"core::cell::get", [7, 61], "_28 = &(*slot).owner; _27 = core::cell::{Cell<T>[TraitClause0::ImpliedClause0]}::get<'237, Owner>[{built_in impl Sized for Owner}, impl_Copy_for_Owner](move _28) -> bb7 (unwind: bb61);"⟩,
   ⟨"Switch", [8, 11], "_23 = (move _24, move _27); old = copy _23._0; owner = copy _23._1; _30 = copy old; _29 = move _30 != const 0u64; if move _29 -> bb8 else -> bb11;"⟩,
   ⟨"Switch", [9, 10], "_32 = copy old; _33 = copy (*ticket); _31 = move _32 != move _33; if move _31 -> bb9 else -> bb10;"⟩,
-  ⟨"Goto", [39], "_0 = Result::Err { _0: read MISSING }; goto bb39;"⟩,
+  ⟨"Goto", [55], "_0 = Result::Err { _0: read MISSING }; goto bb55;"⟩,
   ⟨"Goto", [12], "goto bb12;"⟩,
   ⟨"Goto", [12], "goto bb12;"⟩,
-  ⟨"core::sync::atomic::store", [13, 45], "_35 = &(*slot).ticket; _36 = copy (*ticket); _37 = core::sync::atomic::Ordering::Release {  }; _34 = core::sync::atomic::{Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]}::store<'230>(move _35, move _36, move _37) -> bb13 (unwind: bb45);"⟩,
-  ⟨"Switch", [14, 15], "_39 = @discriminant(owner); switch move _39 -> 0u8: bb14, otherwise: bb15;"⟩,
-  ⟨"Goto", [16], "_38 = const true; goto bb16;"⟩,
-  ⟨"Goto", [16], "_38 = const false; goto bb16;"⟩,
-  ⟨"Switch", [17, 38], "if move _38 -> bb17 else -> bb38;"⟩,
-  ⟨"Switch", [18, 22, 32, 34], "_ = (*hdr).kind; switch copy (*hdr).kind -> 3i32: bb18, 4i32: bb22, 2i32: bb32, otherwise: bb34;"⟩,
-  ⟨"attach::owner::load_handler", [19, 45], "_46 = copy fd; _47 = &(*ent); _45 = load_handler<'234>(move _46, move _47) -> bb19 (unwind: bb45);"⟩,
-  ⟨"core::result::inspect", [20, 45], "_49 = &(*slot); _48 = bpftime_runtime::attach::owner::prepare::{closure} { _0: move _49 }; _44 = core::result::{Result<T, E>[TraitClause0, TraitClause1]}::inspect<*mut ProgState, i32, bpftime_runtime::attach::owner::prepare::{closure}<'290, '291, '292>>[{built_in impl Sized for *mut ProgState}, {built_in impl Sized for i32}, {built_in impl Sized for bpftime_runtime::attach::owner::prepare::{closure}<'290, '291, '292>}, for<'_0_1> {impl FnOnce<(&'_3 *mut ProgState,)> for bpftime_runtime::attach::owner::prepare::{closure}<'_0, '_1, '_2>}<'290, '291, '292, '305>, {built_in impl Destruct for bpftime_runtime::attach::owner::prepare::{closure}<'290, '291, '292>}](move _45, move _48) -> bb20 (unwind: bb45);"⟩,
-  ⟨"core::result::map", [21, 45], "result = core::result::{Result<T, E>[TraitClause0, TraitClause1]}::map<*mut ProgState, i32, Owner, bpftime_runtime::attach::owner::Owner::Program>[{built_in impl Sized for *mut ProgState}, {built_in impl Sized for i32}, {built_in impl Sized for Owner}, {built_in impl Sized for bpftime_runtime::attach::owner::Owner::Program}, {impl FnOnce<(*mut ProgState,)> for bpftime_runtime::attach::owner::Owner::Program}, {built_in impl Destruct for bpftime_runtime::attach::owner::Owner::Program}](move _44, const bpftime_runtime::attach::owner::Owner::Program) -> bb21 (unwind: bb45);"⟩,
-  ⟨"Goto", [35], "goto bb35;"⟩,
-  ⟨"attach::owner::uprobe_pid", [23, 45], "_42 = &shallow (*hdr).kind; _43 = &shallow hdr; _52 = &(*hdr); _51 = uprobe_pid<'238>(move _52) -> bb23 (unwind: bb45);"⟩,
-  ⟨"attach::owner::wrong_pid", [24, 45], "_50 = wrong_pid(move _51) -> bb24 (unwind: bb45);"⟩,
-  ⟨"Switch", [25, 26], "if move _50 -> bb25 else -> bb26;"⟩,
-  ⟨"Goto", [35], "_53 = Owner::Empty { _0: const 0i32 }; result = Result::Ok { _0: move _53 }; goto bb35;"⟩,
-  ⟨"Switch", [27, 31], "_42 = &shallow (*hdr).kind; _43 = &shallow hdr; _55 = copy (*hdr).ty; _54 = move _55 != const 1i32; if move _54 -> bb27 else -> bb31;"⟩,
-  ⟨"attach::owner::backend", [28, 45], "_58 = copy (*hdr).ty; _57 = bpftime_runtime::attach::owner::backend(move _58) -> bb28 (unwind: bb45);"⟩,
-  ⟨"core::option::ok_or", [29, 45], "_56 = ok_or<(usize, &'384 (dyn Attach + '385)), i32>[{built_in impl Sized for (usize, &'384 (dyn Attach + '391))}, {built_in impl Sized for i32}, {built_in impl Destruct for i32}](move _57, read MISSING) -> bb29 (unwind: bb45);"⟩,
-  ⟨"core::result::and_then", [30, 45], "_60 = &(*hdr); _61 = &late; _59 = bpftime_runtime::attach::owner::prepare::{closure#1} { _0: move _60, _1: move _61 }; result = core::result::{Result<T, E>[TraitClause0, TraitClause1]}::and_then<(usize, &'541 (dyn Attach + '542)), i32, Owner, bpftime_runtime::attach::owner::prepare::{closure#1}<'543, '544, '541, '546, '547, '548>>[{built_in impl Sized for (usize, &'541 (dyn Attach + '554))}, {built_in impl Sized for i32}, {built_in impl Sized for Owner}, {built_in impl Sized for bpftime_runtime::attach::owner::prepare::{closure#1}<'543, '544, '541, '546, '547, '548>}, {impl FnOnce<((usize, &'_2 (dyn Attach + '_3)),)> for bpftime_runtime::attach::owner::prepare::{closure#1}<'_0, '_1, '_2, '_3, '_4, '_5>}<'543, '544, '541, '546, '547, '548>, {built_in impl Destruct for bpftime_runtime::attach::owner::prepare::{closure#1}<'543, '544, '541, '546, '547, '548>}](move _56, move _59) -> bb30 (unwind: bb45);"⟩,
-  ⟨"Goto", [35], "goto bb35;"⟩,
-  ⟨"Goto", [34], "goto bb34;"⟩,
-  ⟨"attach::owner::bind_link", [33, 45], "_62 = &two-phase-mut (*guard); _63 = copy fd; _64 = &(*ent); _65 = copy late; result = bind_link<'245, '246>(move _62, move _63, move _64, move _65) -> bb33 (unwind: bb45);"⟩,
-  ⟨"Goto", [35], "goto bb35;"⟩,
-  ⟨"Goto", [35], "_66 = Owner::Empty { _0: const 0i32 }; result = Result::Ok { _0: move _66 }; goto bb35;"⟩,
-  ⟨"core::result::unwrap_or_else", [36, 45], "_68 = &(*slot).owner; _70 = copy result; _69 = core::result::{Result<T, E>[TraitClause0, TraitClause1]}::unwrap_or_else<Owner, i32, Empty>[{built_in impl Sized for Owner}, {built_in impl Sized for i32}, {built_in impl Sized for Empty}, {impl FnOnce<(i32,)> for Empty}, {built_in impl Destruct for Empty}](move _70, const Empty) -> bb36 (unwind: bb45);"⟩,
-  ⟨"core::cell::set", [37, 45], "_67 = set<'355, Owner>[{built_in impl Sized for Owner}, {built_in impl Destruct for Owner}](move _68, move _69) -> bb37 (unwind: bb45);"⟩,
-  ⟨"Goto", [43], "_0 = copy result; goto bb43;"⟩,
-  ⟨"Goto", [39], "_40 = copy owner; _0 = Result::Ok { _0: move _40 }; goto bb39;"⟩,
-  ⟨"Goto", [42], "goto bb42;"⟩,
-  ⟨"core::result::from_residual", [41, 45], "residual = copy (_8 as variant ControlFlow::Break)._0; _19 = copy residual; _0 = impl_FromResidual_Result_for_Result::from_residual<Owner, i32, i32>[{built_in impl Sized for Owner}, {built_in impl Sized for i32}, {built_in impl Sized for i32}, impl_From_for_T<i32>[{built_in impl Sized for i32}]](move _19) -> bb41 (unwind: bb45);"⟩,
-  ⟨"Goto", [42], "goto bb42;"⟩,
-  ⟨"Goto", [43], "goto bb43;"⟩,
+  ⟨"core::sync::atomic::store", [13, 61], "_35 = &(*slot).ticket; _36 = copy (*ticket); _37 = core::sync::atomic::Ordering::Release {  }; _34 = core::sync::atomic::{Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]}::store<'245>(move _35, move _36, move _37) -> bb13 (unwind: bb61);"⟩,
+  ⟨"Switch", [14, 18], "_39 = copy (*hdr).kind; _38 = move _39 == const 3i32; if move _38 -> bb14 else -> bb18;"⟩,
+  ⟨"Switch", [15, 19], "_40 = @discriminant(owner); switch move _40 -> 0u8: bb15, otherwise: bb19;"⟩,
+  ⟨"Switch", [16, 17], "rc_41 = copy (owner as variant Owner::Empty)._0; _43 = copy rc_41; _42 = move _43 < const 0i32; if move _42 -> bb16 else -> bb17;"⟩,
+  ⟨"Goto", [55], "_44 = copy rc_41; _0 = Result::Err { _0: move _44 }; goto bb55;"⟩,
+  ⟨"Goto", [19], "goto bb19;"⟩,
+  ⟨"Goto", [19], "goto bb19;"⟩,
+  ⟨"Switch", [20, 21], "_46 = @discriminant(owner); switch move _46 -> 0u8: bb20, otherwise: bb21;"⟩,
+  ⟨"Goto", [22], "_45 = const true; goto bb22;"⟩,
+  ⟨"Goto", [22], "_45 = const false; goto bb22;"⟩,
+  ⟨"Switch", [23, 54], "if move _45 -> bb23 else -> bb54;"⟩,
+  ⟨"Switch", [24, 28, 38, 40], "_ = (*hdr).kind; switch copy (*hdr).kind -> 3i32: bb24, 4i32: bb28, 2i32: bb38, otherwise: bb40;"⟩,
+  ⟨"attach::owner::load_handler", [25, 61], "_53 = copy fd; _54 = &(*ent); _52 = load_handler<'249>(move _53, move _54) -> bb25 (unwind: bb61);"⟩,
+  ⟨"core::result::inspect", [26, 61], "_56 = &(*slot); _55 = bpftime_runtime::attach::owner::prepare::{closure} { _0: move _56 }; _51 = core::result::{Result<T, E>[TraitClause0, TraitClause1]}::inspect<*mut ProgState, i32, bpftime_runtime::attach::owner::prepare::{closure}<'305, '306, '307>>[{built_in impl Sized for *mut ProgState}, {built_in impl Sized for i32}, {built_in impl Sized for bpftime_runtime::attach::owner::prepare::{closure}<'305, '306, '307>}, for<'_0_1> {impl FnOnce<(&'_3 *mut ProgState,)> for bpftime_runtime::attach::owner::prepare::{closure}<'_0, '_1, '_2>}<'305, '306, '307, '320>, {built_in impl Destruct for bpftime_runtime::attach::owner::prepare::{closure}<'305, '306, '307>}](move _52, move _55) -> bb26 (unwind: bb61);"⟩,
+  ⟨"core::result::map", [27, 61], "result = core::result::{Result<T, E>[TraitClause0, TraitClause1]}::map<*mut ProgState, i32, Owner, bpftime_runtime::attach::owner::Owner::Program>[{built_in impl Sized for *mut ProgState}, {built_in impl Sized for i32}, {built_in impl Sized for Owner}, {built_in impl Sized for bpftime_runtime::attach::owner::Owner::Program}, {impl FnOnce<(*mut ProgState,)> for bpftime_runtime::attach::owner::Owner::Program}, {built_in impl Destruct for bpftime_runtime::attach::owner::Owner::Program}](move _51, const bpftime_runtime::attach::owner::Owner::Program) -> bb27 (unwind: bb61);"⟩,
+  ⟨"Goto", [41], "goto bb41;"⟩,
+  ⟨"attach::owner::uprobe_pid", [29, 61], "_49 = &shallow (*hdr).kind; _50 = &shallow hdr; _59 = &(*hdr); _58 = uprobe_pid<'253>(move _59) -> bb29 (unwind: bb61);"⟩,
+  ⟨"attach::owner::wrong_pid", [30, 61], "_57 = wrong_pid(move _58) -> bb30 (unwind: bb61);"⟩,
+  ⟨"Switch", [31, 32], "if move _57 -> bb31 else -> bb32;"⟩,
+  ⟨"Goto", [41], "_60 = Owner::Empty { _0: const 0i32 }; result = Result::Ok { _0: move _60 }; goto bb41;"⟩,
+  ⟨"Switch", [33, 37], "_49 = &shallow (*hdr).kind; _50 = &shallow hdr; _62 = copy (*hdr).ty; _61 = move _62 != const 1i32; if move _61 -> bb33 else -> bb37;"⟩,
+  ⟨"attach::owner::backend", [34, 61], "_65 = copy (*hdr).ty; _64 = bpftime_runtime::attach::owner::backend(move _65) -> bb34 (unwind: bb61);"⟩,
+  ⟨"core::option::ok_or", [35, 61], "_63 = ok_or<(usize, &'408 (dyn Attach + '409)), i32>[{built_in impl Sized for (usize, &'408 (dyn Attach + '415))}, {built_in impl Sized for i32}, {built_in impl Destruct for i32}](move _64, read MISSING) -> bb35 (unwind: bb61);"⟩,
+  ⟨"core::result::and_then", [36, 61], "_67 = &(*hdr); _68 = &late; _66 = bpftime_runtime::attach::owner::prepare::{closure#1} { _0: move _67, _1: move _68 }; result = core::result::{Result<T, E>[TraitClause0, TraitClause1]}::and_then<(usize, &'565 (dyn Attach + '566)), i32, Owner, bpftime_runtime::attach::owner::prepare::{closure#1}<'567, '568, '565, '570, '571, '572>>[{built_in impl Sized for (usize, &'565 (dyn Attach + '578))}, {built_in impl Sized for i32}, {built_in impl Sized for Owner}, {built_in impl Sized for bpftime_runtime::attach::owner::prepare::{closure#1}<'567, '568, '565, '570, '571, '572>}, {impl FnOnce<((usize, &'_2 (dyn Attach + '_3)),)> for bpftime_runtime::attach::owner::prepare::{closure#1}<'_0, '_1, '_2, '_3, '_4, '_5>}<'567, '568, '565, '570, '571, '572>, {built_in impl Destruct for bpftime_runtime::attach::owner::prepare::{closure#1}<'567, '568, '565, '570, '571, '572>}](move _63, move _66) -> bb36 (unwind: bb61);"⟩,
+  ⟨"Goto", [41], "goto bb41;"⟩,
+  ⟨"Goto", [40], "goto bb40;"⟩,
+  ⟨"attach::owner::bind_link", [39, 61], "_69 = &two-phase-mut (*guard); _70 = copy fd; _71 = &(*ent); _72 = copy late; result = bind_link<'260, '261>(move _69, move _70, move _71, move _72) -> bb39 (unwind: bb61);"⟩,
+  ⟨"Goto", [41], "goto bb41;"⟩,
+  ⟨"Goto", [41], "_73 = Owner::Empty { _0: const 0i32 }; result = Result::Ok { _0: move _73 }; goto bb41;"⟩,
+  ⟨"Switch", [42, 46], "_75 = &result; _78 = @discriminant((*_75)); switch move _78 -> 1isize: bb42, otherwise: bb46;"⟩,
+  ⟨"core::cell::get", [43, 61], "rc_79 = &((*_75) as variant Result::Err)._0; rc_80 = &rc_79; _76 = &shallow _75; _77 = &shallow (*_75); _82 = copy (*(*rc_80)); _84 = &(*slot).reported; _83 = core::cell::{Cell<T>[TraitClause0::ImpliedClause0]}::get<'371, i32>[{built_in impl Sized for i32}, impl_Copy_for_i32](move _84) -> bb43 (unwind: bb61);"⟩,
+  ⟨"Switch", [44, 45], "_81 = move _82 == move _83; if move _81 -> bb44 else -> bb45;"⟩,
+  ⟨"Goto", [47], "_74 = const true; goto bb47;"⟩,
+  ⟨"Goto", [46], "goto bb46;"⟩,
+  ⟨"Goto", [47], "_74 = const false; goto bb47;"⟩,
+  ⟨"Switch", [48, 49], "if move _74 -> bb48 else -> bb49;"⟩,
+  ⟨"Goto", [51], "goto bb51;"⟩,
+  ⟨"core::cell::set", [50, 61], "_86 = &(*slot).reported; _85 = set<'375, i32>[{built_in impl Sized for i32}, {built_in impl Destruct for i32}](move _86, const 0i32) -> bb50 (unwind: bb61);"⟩,
+  ⟨"Goto", [51], "goto bb51;"⟩,
+  ⟨"core::result::unwrap_or_else", [52, 61], "_88 = &(*slot).owner; _90 = copy result; _89 = core::result::{Result<T, E>[TraitClause0, TraitClause1]}::unwrap_or_else<Owner, i32, Empty>[{built_in impl Sized for Owner}, {built_in impl Sized for i32}, {built_in impl Sized for Empty}, {impl FnOnce<(i32,)> for Empty}, {built_in impl Destruct for Empty}](move _90, const Empty) -> bb52 (unwind: bb61);"⟩,
+  ⟨"core::cell::set", [53, 61], "_87 = set<'379, Owner>[{built_in impl Sized for Owner}, {built_in impl Destruct for Owner}](move _88, move _89) -> bb53 (unwind: bb61);"⟩,
+  ⟨"Goto", [59], "_0 = copy result; goto bb59;"⟩,
+  ⟨"Goto", [55], "_47 = copy owner; _0 = Result::Ok { _0: move _47 }; goto bb55;"⟩,
+  ⟨"Goto", [58], "goto bb58;"⟩,
+  ⟨"core::result::from_residual", [57, 61], "residual = copy (_8 as variant ControlFlow::Break)._0; _19 = copy residual; _0 = impl_FromResidual_Result_for_Result::from_residual<Owner, i32, i32>[{built_in impl Sized for Owner}, {built_in impl Sized for i32}, {built_in impl Sized for i32}, impl_From_for_T<i32>[{built_in impl Sized for i32}]](move _19) -> bb57 (unwind: bb61);"⟩,
+  ⟨"Goto", [58], "goto bb58;"⟩,
+  ⟨"Goto", [59], "goto bb59;"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:192
+-- runtime/src/attach/owner.rs:201
 def «attach_owner_bind_link» : Body := ⟨[
   ⟨"attach::owner::handler", [1, 111], "ticket = &(*ent)._0; info = &(*ent)._1; _13 = copy (*info).ty; _12 = bpftime_runtime::attach::owner::handler(move _13, const 3i32) -> bb1 (unwind: bb111);"⟩,
   ⟨"core::result::branch", [2, 111], "_11 = impl_Try_for_Result::branch<(u64, Handler), i32>[{built_in impl Sized for (u64, Handler)}, {built_in impl Sized for i32}](move _12) -> bb2 (unwind: bb111);"⟩,
@@ -2470,7 +2486,7 @@ def «attach_owner_bind_link» : Body := ⟨[
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:237
+-- runtime/src/attach/owner.rs:246
 def «attach_owner_exec_sample_bytes» : Body := ⟨[
   ⟨"sys::task::thread_state", [1, 19], "_6 = thread_state() -> bb1 (unwind: bb19);"⟩,
   ⟨"Switch", [2, 3, 18], "_7 = @discriminant(_6); switch move _7 -> 0isize: bb2, 1isize: bb3, otherwise: bb18;"⟩,
@@ -2493,7 +2509,7 @@ def «attach_owner_exec_sample_bytes» : Body := ⟨[
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:252
+-- runtime/src/attach/owner.rs:261
 def «attach_owner_exec_sample» : Body := ⟨[
   ⟨"core::slice::as_mut_ptr", [1, 6], "_9 = &two-phase-mut (*data) with_metadata(read data.metadata); _8 = as_mut_ptr<'15, T>[TraitClause0](move _9) -> bb1 (unwind: bb6);"⟩,
   ⟨"core::ptr::mut_ptr::cast", [2, 6], "_7 = core::ptr::mut_ptr::{*mut T}::cast<T, u8>[{built_in impl Sized for u8}](move _8) -> bb2 (unwind: bb6);"⟩,
@@ -2503,7 +2519,7 @@ def «attach_owner_exec_sample» : Body := ⟨[
   ⟨"Return", [], "_0 = (); return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:256
+-- runtime/src/attach/owner.rs:265
 def «attach_owner_attached_program» : Body := ⟨[
   ⟨"attach::with_lease", [1, 3], "_4 = &CTX; _3 = &(*_4).readers; _6 = &fd; _5 = bpftime_runtime::attach::owner::attached_program::{closure} { _0: move _6, _1: move run }; _0 = bpftime_runtime::attach::{ExecutionCount}::with_lease<'72, Option<T>[TraitClause0], bpftime_runtime::attach::owner::attached_program::{closure}<'36, T, T1>[TraitClause0, TraitClause1, for<'_0_1> TraitClause2<'37>]>[{built_in impl Sized for Option<T>[TraitClause0]}, {built_in impl Sized for bpftime_runtime::attach::owner::attached_program::{closure}<'36, T, T1>[TraitClause0, TraitClause1, for<'_0_2> TraitClause2<'43>]}, {impl FnOnce<()> for bpftime_runtime::attach::owner::attached_program::{closure}<'_0, T, T1>[TraitClause0, TraitClause1, for<'_0_1> TraitClause2<'_0_1>]}<'36, T, T1>[TraitClause0, TraitClause1, for<'_0_2> TraitClause2<'45>]](move _3, move _5) -> bb1 (unwind: bb3);"⟩,
   ⟨"Drop", [2, 5], "conditional_drop[{built_in impl Destruct for T1}::drop_glue<'80>] run -> bb2 (unwind: bb5);"⟩,
@@ -2514,7 +2530,7 @@ def «attach_owner_attached_program» : Body := ⟨[
   ⟨"UnwindTerminate", [], "unwind_terminate(in_cleanup);"⟩,
   ⟨"UnwindTerminate", [], "unwind_terminate(in_cleanup);"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:264
+-- runtime/src/attach/owner.rs:273
 def «attach_owner_destroy_program» : Body := ⟨[
   ⟨"core::ptr::mut_ptr::is_null", [1, 4], "_5 = copy prog; _4 = core::ptr::mut_ptr::{*mut T}::is_null<ProgState>(move _5) -> bb1 (unwind: bb4);"⟩,
   ⟨"core::bool::then", [2, 4], "_3 = ~(move _4); _7 = &prog; _6 = bpftime_runtime::attach::owner::destroy_program::{closure} { _0: move _7 }; _2 = then<StandaloneProg, bpftime_runtime::attach::owner::destroy_program::{closure}<'18>>[{built_in impl Sized for StandaloneProg}, {built_in impl Sized for bpftime_runtime::attach::owner::destroy_program::{closure}<'18>}, {impl FnOnce<()> for bpftime_runtime::attach::owner::destroy_program::{closure}<'_0>}<'18>, {built_in impl Destruct for bpftime_runtime::attach::owner::destroy_program::{closure}<'18>}](move _3, move _6) -> bb2 (unwind: bb4);"⟩,
@@ -2522,7 +2538,7 @@ def «attach_owner_destroy_program» : Body := ⟨[
   ⟨"Return", [], "_0 = (); return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:268
+-- runtime/src/attach/owner.rs:277
 def «attach_owner_handler» : Body := ⟨[
   ⟨"shm::handler_manager::fd_ticket", [1, 22], "_4 = copy fd; ticket = fd_ticket(move _4) -> bb1 (unwind: bb22);"⟩,
   ⟨"shm::handler_manager::handler_fields", [2, 22], "_9 = copy fd; _10 = copy kind; _8 = handler_fields<Handler, for<'_0_1> bpftime_runtime::shm::handler_manager::{Handler}::snapshot<'_0_1>>[{built_in impl Sized for Handler}, {built_in impl Sized for for<'_0_2> bpftime_runtime::shm::handler_manager::{Handler}::snapshot<'_0_2>}, for<'_0_1> {impl FnOnce<(&'_0 Handler,)> for for<'_0_1> bpftime_runtime::shm::handler_manager::{Handler}::snapshot<'_0_1>}<'6>](move _9, move _10, const bpftime_runtime::shm::handler_manager::{Handler}::snapshot<'15>) -> bb2 (unwind: bb22);"⟩,
@@ -2548,7 +2564,7 @@ def «attach_owner_handler» : Body := ⟨[
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:274
+-- runtime/src/attach/owner.rs:283
 def «attach_owner_load_handler» : Body := ⟨[
   ⟨"shm::handler_manager::insns", [1, 36], "ticket = &(*_2)._0; hdr = &(*_2)._1; _9 = &(*hdr); _8 = insns<'85>(move _9) -> bb1 (unwind: bb36);"⟩,
   ⟨"core::option::ok_or", [2, 36], "_7 = ok_or<&'94 [u8], i32>[{built_in impl Sized for &'94 [u8]}, {built_in impl Sized for i32}, {built_in impl Destruct for i32}](move _8, read INVALID) -> bb2 (unwind: bb36);"⟩,
@@ -2588,13 +2604,13 @@ def «attach_owner_load_handler» : Body := ⟨[
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:342
+-- runtime/src/attach/owner.rs:351
 def «attach_owner_create_program» : Body := ⟨[
   ⟨"attach::with_lease", [1, 2], "_3 = &fd; make = bpftime_runtime::attach::owner::create_program::{closure} { _0: move _3 }; _5 = &CTX; _4 = &(*_5).readers; _7 = &make; _6 = bpftime_runtime::attach::owner::create_program::{closure#1} { _0: move _7 }; _0 = bpftime_runtime::attach::{ExecutionCount}::with_lease<'79, *mut ProgState, bpftime_runtime::attach::owner::create_program::{closure#1}<'43, '44>>[{built_in impl Sized for *mut ProgState}, {built_in impl Sized for bpftime_runtime::attach::owner::create_program::{closure#1}<'43, '44>}, {impl FnOnce<()> for bpftime_runtime::attach::owner::create_program::{closure#1}<'_0, '_1>}<'43, '44>](move _4, move _6) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:346
+-- runtime/src/attach/owner.rs:355
 def «attach_owner_run_link» : Body := ⟨[
   ⟨"core::sync::atomic::load", [1, 6], "_6 = &CTX; _5 = &(*_6).frozen; _7 = core::sync::atomic::Ordering::Relaxed {  }; _4 = core::sync::atomic::{Atomic<bool>[{built_in impl Sized for bool}, impl_AtomicPrimitive_for_bool]}::load<'26>(move _5, move _7) -> bb1 (unwind: bb6);"⟩,
   ⟨"Switch", [2, 3], "if move _4 -> bb2 else -> bb3;"⟩,
@@ -2604,7 +2620,7 @@ def «attach_owner_run_link» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:400
+-- runtime/src/attach/owner.rs:410
 def «attach_owner_reset» : Body := ⟨[
   ⟨"attach::owner::slots", [1, 49], "_10 = &CTX; _9 = &(*_10); _8 = slots<'139>(move _9) -> bb1 (unwind: bb49);"⟩,
   ⟨"core::bool::then", [2, 49], "_12 = copy action; _11 = move _12 == const 0i32; _14 = copy action; _13 = move _14 == const 6i32; _7 = (move _8, move _11, move _13); slots = copy _7._0; stale = copy _7._1; close = copy _7._2; _16 = &(*slots) with_metadata(read slots.metadata); _17 = &stale; retire = bpftime_runtime::attach::owner::reset::{closure} { _0: move _16, _1: move _17 }; // Snapshot once when pruning; full reset detaches before clearing tickets. _19 = copy stale; _20 = copy retire; _18 = then<(), bpftime_runtime::attach::owner::reset::{closure}<'232, '233, '234>>[{built_in impl Sized for ()}, {built_in impl Sized for bpftime_runtime::attach::owner::reset::{closure}<'232, '233, '234>}, {impl FnOnce<()> for bpftime_runtime::attach::owner::reset::{closure}<'_0, '_1, '_2>}<'232, '233, '234>, {built_in impl Destruct for bpftime_runtime::attach::owner::reset::{closure}<'232, '233, '234>}](move _19, move _20) -> bb2 (unwind: bb49);"⟩,
@@ -2657,7 +2673,7 @@ def «attach_owner_reset» : Body := ⟨[
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:439
+-- runtime/src/attach/owner.rs:449
 def «attach_owner_ctx_run» : Body := ⟨[
   ⟨"core::ptr::mut_ptr::is_null", [1, 9], "_5 = copy ctx; _4 = core::ptr::mut_ptr::{*mut T}::is_null<c_void>(move _5) -> bb1 (unwind: bb9);"⟩,
   ⟨"Switch", [2, 3], "if move _4 -> bb2 else -> bb3;"⟩,
@@ -2670,7 +2686,7 @@ def «attach_owner_ctx_run» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:443
+-- runtime/src/attach/owner.rs:453
 def «attach_owner_close_context» : Body := ⟨[
   ⟨"core::ptr::mut_ptr::is_null", [1, 6], "_3 = copy ctx; _2 = core::ptr::mut_ptr::{*mut T}::is_null<c_void>(move _3) -> bb1 (unwind: bb6);"⟩,
   ⟨"Switch", [2, 3], "if move _2 -> bb2 else -> bb3;"⟩,
@@ -2680,7 +2696,7 @@ def «attach_owner_close_context» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:447
+-- runtime/src/attach/owner.rs:457
 def «attach_owner_update» : Body := ⟨[
   ⟨"attach::owner::with_attach_writer", [1, 6], "_6 = &ctx; _7 = &action; _8 = &fd; _5 = bpftime_runtime::attach::owner::update::{closure} { _0: move _6, _1: move _7, _2: move _8 }; _4 = with_attach_writer<i32, bpftime_runtime::attach::owner::update::{closure}<'48, '49, '50>>[{built_in impl Sized for i32}, {built_in impl Sized for bpftime_runtime::attach::owner::update::{closure}<'48, '49, '50>}, for<'_0_1> {impl FnOnce<(&'_3 mut AttachGuard,)> for bpftime_runtime::attach::owner::update::{closure}<'_0, '_1, '_2>}<'48, '49, '50, '63>](move _5) -> bb1 (unwind: bb6);"⟩,
   ⟨"Switch", [2, 3], "_11 = copy action; _10 = move _11 == const 1i32; if move _10 -> bb2 else -> bb3;"⟩,
@@ -2690,86 +2706,95 @@ def «attach_owner_update» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:462
+-- runtime/src/attach/owner.rs:472
 def «attach_owner_initialize» : Body := ⟨[
-  ⟨"core::cmp::impls::clamp", [1, 69], "_7 = copy action; _6 = move _7 == const 1i32; _9 = [const 0i32, const 2i32, const 3i32]; _12 = copy action; _11 = impl_Ord_for_i32::clamp(move _12, const 0i32, const 2i32) -> bb1 (unwind: bb69);"⟩,
-  ⟨"Assert", [2, 69], "_10 = cast<usize>(move _11); _13 = copy _10 < const 3usize; assert assert(move _13 == true) (bounds_check) -> bb2 (unwind: bb69);"⟩,
-  ⟨"shm::segment::mapped", [3, 69], "_8 = copy _9[copy _10]; _5 = (move _6, move _8); late = copy _5._0; kind = copy _5._1; map = mapped() -> bb3 (unwind: bb69);"⟩,
-  ⟨"core::option::map_or", [4, 69], "_18 = copy map; _19 = (const 0usize, const 0u64); _20 = bpftime_runtime::attach::owner::initialize::{closure} {  }; _17 = map_or<&'919 Region<Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}], (usize, u64), bpftime_runtime::attach::owner::initialize::{closure}<'920, '919>>[{built_in impl Sized for &'919 Region<Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}]}, {built_in impl Sized for (usize, u64)}, {built_in impl Sized for bpftime_runtime::attach::owner::initialize::{closure}<'920, '919>}, {impl FnOnce<(&'_1 Region<Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}],)> for bpftime_runtime::attach::owner::initialize::{closure}<'_0, '_1>}<'920, '919>, {built_in impl Destruct for bpftime_runtime::attach::owner::initialize::{closure}<'920, '919>}, {built_in impl Destruct for (usize, u64)}](move _18, move _19, move _20) -> bb4 (unwind: bb69);"⟩,
+  ⟨"core::cmp::impls::clamp", [1, 78], "_7 = copy action; _6 = move _7 == const 1i32; _9 = [const 0i32, const 2i32, const 3i32]; _12 = copy action; _11 = impl_Ord_for_i32::clamp(move _12, const 0i32, const 2i32) -> bb1 (unwind: bb78);"⟩,
+  ⟨"Assert", [2, 78], "_10 = cast<usize>(move _11); _13 = copy _10 < const 3usize; assert assert(move _13 == true) (bounds_check) -> bb2 (unwind: bb78);"⟩,
+  ⟨"shm::segment::mapped", [3, 78], "_8 = copy _9[copy _10]; _5 = (move _6, move _8); late = copy _5._0; kind = copy _5._1; map = mapped() -> bb3 (unwind: bb78);"⟩,
+  ⟨"core::option::map_or", [4, 78], "_18 = copy map; _19 = (const 0usize, const 0u64); _20 = bpftime_runtime::attach::owner::initialize::{closure} {  }; _17 = map_or<&'4465 Region<Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}], (usize, u64), bpftime_runtime::attach::owner::initialize::{closure}<'4466, '4465>>[{built_in impl Sized for &'4465 Region<Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}]}, {built_in impl Sized for (usize, u64)}, {built_in impl Sized for bpftime_runtime::attach::owner::initialize::{closure}<'4466, '4465>}, {impl FnOnce<(&'_1 Region<Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}],)> for bpftime_runtime::attach::owner::initialize::{closure}<'_0, '_1>}<'4466, '4465>, {built_in impl Destruct for bpftime_runtime::attach::owner::initialize::{closure}<'4466, '4465>}, {built_in impl Destruct for (usize, u64)}](move _18, move _19, move _20) -> bb4 (unwind: bb78);"⟩,
   ⟨"Switch", [5, 6], "len = copy _17._0; epoch = copy _17._1; _22 = copy len; _21 = move _22 == const 0usize; if move _21 -> bb5 else -> bb6;"⟩,
-  ⟨"Goto", [55], "_0 = read MISSING; goto bb55;"⟩,
-  ⟨"core::sync::atomic::load", [7, 69], "_27 = copy epoch; _30 = &EPOCH; _29 = &(*_30); _31 = core::sync::atomic::Ordering::Relaxed {  }; _28 = core::sync::atomic::{Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]}::load<'979>(move _29, move _31) -> bb7 (unwind: bb69);"⟩,
-  ⟨"core::sync::atomic::load", [8, 69], "_26 = move _27 != move _28; _35 = &SLOT_COUNT; _34 = &(*_35); _36 = core::sync::atomic::Ordering::Relaxed {  }; _33 = core::sync::atomic::{Atomic<usize>[{built_in impl Sized for usize}, impl_AtomicPrimitive_for_usize]}::load<'984>(move _34, move _36) -> bb8 (unwind: bb69);"⟩,
+  ⟨"Goto", [62], "_0 = read MISSING; goto bb62;"⟩,
+  ⟨"core::sync::atomic::load", [7, 78], "_27 = copy epoch; _30 = &EPOCH; _29 = &(*_30); _31 = core::sync::atomic::Ordering::Relaxed {  }; _28 = core::sync::atomic::{Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]}::load<'4525>(move _29, move _31) -> bb7 (unwind: bb78);"⟩,
+  ⟨"core::sync::atomic::load", [8, 78], "_26 = move _27 != move _28; _35 = &SLOT_COUNT; _34 = &(*_35); _36 = core::sync::atomic::Ordering::Relaxed {  }; _33 = core::sync::atomic::{Atomic<usize>[{built_in impl Sized for usize}, impl_AtomicPrimitive_for_usize]}::load<'4530>(move _34, move _36) -> bb8 (unwind: bb78);"⟩,
   ⟨"Switch", [9, 11], "_37 = copy len; _32 = move _33 < move _37; _25 = (move _26, move _32); changed = copy _25._0; grow = copy _25._1; _38 = copy late; if move _38 -> bb9 else -> bb11;"⟩,
   ⟨"Switch", [10, 11], "_39 = copy changed; if move _39 -> bb10 else -> bb11;"⟩,
-  ⟨"Goto", [54], "_0 = const 0i32; goto bb54;"⟩,
+  ⟨"Goto", [61], "_0 = const 0i32; goto bb61;"⟩,
   ⟨"Switch", [13, 12], "_41 = &two-phase-mut (*guard); _43 = copy grow; if move _43 -> bb13 else -> bb12;"⟩,
   ⟨"Switch", [13, 14], "_44 = copy changed; if move _44 -> bb13 else -> bb14;"⟩,
   ⟨"Goto", [15], "_42 = const 5i32; goto bb15;"⟩,
   ⟨"Goto", [15], "_42 = const 0i32; goto bb15;"⟩,
-  ⟨"attach::owner::reset", [16, 69], "_45 = copy grow; rc = bpftime_runtime::attach::owner::reset<'988>(move _41, move _42, move _45) -> bb16 (unwind: bb69);"⟩,
+  ⟨"attach::owner::reset", [16, 78], "_45 = copy grow; rc = bpftime_runtime::attach::owner::reset<'4534>(move _41, move _42, move _45) -> bb16 (unwind: bb78);"⟩,
   ⟨"Switch", [17, 18], "_47 = copy rc; _46 = move _47 < const 0i32; if move _46 -> bb17 else -> bb18;"⟩,
-  ⟨"Goto", [53], "_0 = copy rc; goto bb53;"⟩,
+  ⟨"Goto", [60], "_0 = copy rc; goto bb60;"⟩,
   ⟨"Switch", [19, 31], "_48 = copy grow; if move _48 -> bb19 else -> bb31;"⟩,
-  ⟨"core::mem::size_of", [20, 69], "_53 = copy len; _54 = size_of<bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]() -> bb20 (unwind: bb69);"⟩,
+  ⟨"core::mem::size_of", [20, 78], "_53 = copy len; _54 = size_of<bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]() -> bb20 (unwind: bb78);"⟩,
   ⟨"core::intrinsics::mul_with_overflow", [21, 30], "_55 = mul_with_overflow<usize>[{built_in impl Sized for usize}, impl_Copy_for_usize](copy _53, copy _54) -> bb21 (unwind: bb30);"⟩,
-  ⟨"Assert", [22, 69], "assert assert(move _55._1 == false) (overflow) -> bb22 (unwind: bb69);"⟩,
-  ⟨"attach::owner::local_bytes", [23, 69], "_52 = move _55._0; _51 = local_bytes<bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}](move _52) -> bb23 (unwind: bb69);"⟩,
+  ⟨"Assert", [22, 78], "assert assert(move _55._1 == false) (overflow) -> bb22 (unwind: bb78);"⟩,
+  ⟨"attach::owner::local_bytes", [23, 78], "_52 = move _55._0; _51 = local_bytes<bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}](move _52) -> bb23 (unwind: bb78);"⟩,
   ⟨"Switch", [24, 28, 29], "_56 = @discriminant(_51); switch move _56 -> 0isize: bb24, 1isize: bb28, otherwise: bb29;"⟩,
-  ⟨"core::ptr::non_null::as_ptr", [25, 69], "v = copy (_51 as variant Result::Ok)._0; _50 = copy v; ptr = core::ptr::non_null::{NonNull<T>}::as_ptr<bpftime_runtime::attach::owner::Slot>(move _50) -> bb25 (unwind: bb69);"⟩,
-  ⟨"core::sync::atomic::store", [26, 69], "_62 = &bpftime_runtime::attach::owner::SLOTS; _61 = &(*_62); _63 = copy ptr; _64 = core::sync::atomic::Ordering::Release {  }; _60 = core::sync::atomic::{Atomic<*mut T>[{built_in impl Sized for *mut T}, {impl AtomicPrimitive for *mut T}<T>[TraitClause0]]}::store<'1126, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}](move _61, move _63, move _64) -> bb26 (unwind: bb69);"⟩,
-  ⟨"core::sync::atomic::store", [27, 69], "_67 = &SLOT_COUNT; _66 = &(*_67); _68 = copy len; _69 = core::sync::atomic::Ordering::Release {  }; _65 = core::sync::atomic::{Atomic<usize>[{built_in impl Sized for usize}, impl_AtomicPrimitive_for_usize]}::store<'1131>(move _66, move _68, move _69) -> bb27 (unwind: bb69);"⟩,
+  ⟨"core::ptr::non_null::as_ptr", [25, 78], "v = copy (_51 as variant Result::Ok)._0; _50 = copy v; ptr = core::ptr::non_null::{NonNull<T>}::as_ptr<bpftime_runtime::attach::owner::Slot>(move _50) -> bb25 (unwind: bb78);"⟩,
+  ⟨"core::sync::atomic::store", [26, 78], "_62 = &bpftime_runtime::attach::owner::SLOTS; _61 = &(*_62); _63 = copy ptr; _64 = core::sync::atomic::Ordering::Release {  }; _60 = core::sync::atomic::{Atomic<*mut T>[{built_in impl Sized for *mut T}, {impl AtomicPrimitive for *mut T}<T>[TraitClause0]]}::store<'4672, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}](move _61, move _63, move _64) -> bb26 (unwind: bb78);"⟩,
+  ⟨"core::sync::atomic::store", [27, 78], "_67 = &SLOT_COUNT; _66 = &(*_67); _68 = copy len; _69 = core::sync::atomic::Ordering::Release {  }; _65 = core::sync::atomic::{Atomic<usize>[{built_in impl Sized for usize}, impl_AtomicPrimitive_for_usize]}::store<'4677>(move _66, move _68, move _69) -> bb27 (unwind: bb78);"⟩,
   ⟨"Goto", [31], "goto bb31;"⟩,
-  ⟨"Goto", [53], "code = copy (_51 as variant Result::Err)._0; _59 = copy code; _0 = copy _59; goto bb53;"⟩,
+  ⟨"Goto", [60], "code = copy (_51 as variant Result::Err)._0; _59 = copy code; _0 = copy _59; goto bb60;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
-  ⟨"core::sync::atomic::store", [32, 69], "_72 = &EPOCH; _71 = &(*_72); _73 = copy epoch; _74 = core::sync::atomic::Ordering::Relaxed {  }; _70 = core::sync::atomic::{Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]}::store<'993>(move _71, move _73, move _74) -> bb32 (unwind: bb69);"⟩,
+  ⟨"core::sync::atomic::store", [32, 78], "_72 = &EPOCH; _71 = &(*_72); _73 = copy epoch; _74 = core::sync::atomic::Ordering::Relaxed {  }; _70 = core::sync::atomic::{Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]}::store<'4539>(move _71, move _73, move _74) -> bb32 (unwind: bb78);"⟩,
   ⟨"Switch", [33, 38], "_75 = copy late; if move _75 -> bb33 else -> bb38;"⟩,
-  ⟨"shm::session::read_agent_epoch", [34, 69], "_78 = read_agent_epoch() -> bb34 (unwind: bb69);"⟩,
-  ⟨"core::cmp::PartialEq::ne", [35, 69], "_77 = &_78; _81 = copy epoch; _80 = Option::Some { _0: move _81 }; _79 = &_80; _76 = core::cmp::PartialEq::ne<'1000, '1001, Option<u64>[{built_in impl Sized for u64}], Option<u64>[{built_in impl Sized for u64}]>[impl_PartialEq_Option_for_Option<u64>[{built_in impl Sized for u64}, impl_PartialEq_u64_for_u64]](move _77, move _79) -> bb35 (unwind: bb69);"⟩,
+  ⟨"shm::session::read_agent_epoch", [34, 78], "_78 = read_agent_epoch() -> bb34 (unwind: bb78);"⟩,
+  ⟨"core::cmp::PartialEq::ne", [35, 78], "_77 = &_78; _81 = copy epoch; _80 = Option::Some { _0: move _81 }; _79 = &_80; _76 = core::cmp::PartialEq::ne<'4546, '4547, Option<u64>[{built_in impl Sized for u64}], Option<u64>[{built_in impl Sized for u64}]>[impl_PartialEq_Option_for_Option<u64>[{built_in impl Sized for u64}, impl_PartialEq_u64_for_u64]](move _77, move _79) -> bb35 (unwind: bb78);"⟩,
   ⟨"Switch", [36, 37], "if move _76 -> bb36 else -> bb37;"⟩,
-  ⟨"Goto", [53], "_0 = const 0i32; goto bb53;"⟩,
+  ⟨"Goto", [60], "_0 = const 0i32; goto bb60;"⟩,
   ⟨"Goto", [38], "goto bb38;"⟩,
-  ⟨"shm::handler_manager::live_fds", [39, 69], "_83 = live_fds() -> bb39 (unwind: bb69);"⟩,
-  ⟨"core::iter::traits::iterator::Iterator::for_each", [40, 68], "_85 = &kind; _86 = &uniq (*guard); _87 = &late; _84 = bpftime_runtime::attach::owner::initialize::{closure#1} { _0: move _85, _1: move _86, _2: move _87 }; _82 = core::iter::traits::iterator::Iterator::for_each<Successors<i32, bpftime_runtime::shm::handler_manager::live_fds::{closure}>[{built_in impl Sized for i32}, {built_in impl Sized for bpftime_runtime::shm::handler_manager::live_fds::{closure}}], bpftime_runtime::attach::owner::initialize::{closure#1}<'1051, '1052, '1053, '1054>>[impl_Iterator_for_Successors<i32, bpftime_runtime::shm::handler_manager::live_fds::{closure}>[{built_in impl Sized for bpftime_runtime::shm::handler_manager::live_fds::{closure}}, for<'_0_2> {impl FnMut<(&'_0 i32,)> for bpftime_runtime::shm::handler_manager::live_fds::{closure}}<'1055>, {built_in impl Sized for i32}], {built_in impl Sized for bpftime_runtime::attach::owner::initialize::{closure#1}<'1051, '1052, '1053, '1054>}, {built_in impl Sized for Successors<i32, bpftime_runtime::shm::handler_manager::live_fds::{closure}>[{built_in impl Sized for i32}, {built_in impl Sized for bpftime_runtime::shm::handler_manager::live_fds::{closure}}]}, {impl FnMut<(i32,)> for bpftime_runtime::attach::owner::initialize::{closure#1}<'_0, '_1, '_2, '_3>}<'1051, '1052, '1053, '1054>](move _83, move _84) -> bb40 (unwind: bb68);"⟩,
+  ⟨"shm::handler_manager::live_fds", [39, 78], "_83 = live_fds() -> bb39 (unwind: bb78);"⟩,
+  ⟨"core::iter::traits::iterator::Iterator::for_each", [40, 77], "_85 = &kind; _86 = &uniq (*guard); _87 = &late; _84 = bpftime_runtime::attach::owner::initialize::{closure#1} { _0: move _85, _1: move _86, _2: move _87 }; _82 = core::iter::traits::iterator::Iterator::for_each<Successors<i32, bpftime_runtime::shm::handler_manager::live_fds::{closure}>[{built_in impl Sized for i32}, {built_in impl Sized for bpftime_runtime::shm::handler_manager::live_fds::{closure}}], bpftime_runtime::attach::owner::initialize::{closure#1}<'4597, '4598, '4599, '4600>>[impl_Iterator_for_Successors<i32, bpftime_runtime::shm::handler_manager::live_fds::{closure}>[{built_in impl Sized for bpftime_runtime::shm::handler_manager::live_fds::{closure}}, for<'_0_2> {impl FnMut<(&'_0 i32,)> for bpftime_runtime::shm::handler_manager::live_fds::{closure}}<'4601>, {built_in impl Sized for i32}], {built_in impl Sized for bpftime_runtime::attach::owner::initialize::{closure#1}<'4597, '4598, '4599, '4600>}, {built_in impl Sized for Successors<i32, bpftime_runtime::shm::handler_manager::live_fds::{closure}>[{built_in impl Sized for i32}, {built_in impl Sized for bpftime_runtime::shm::handler_manager::live_fds::{closure}}]}, {impl FnMut<(i32,)> for bpftime_runtime::attach::owner::initialize::{closure#1}<'_0, '_1, '_2, '_3>}<'4597, '4598, '4599, '4600>](move _83, move _84) -> bb40 (unwind: bb77);"⟩,
   ⟨"Switch", [43, 41], "_88 = copy late; if move _88 -> bb43 else -> bb41;"⟩,
   ⟨"Switch", [42, 44], "_90 = copy kind; _89 = move _90 != const 0i32; if move _89 -> bb42 else -> bb44;"⟩,
   ⟨"Goto", [43], "goto bb43;"⟩,
-  ⟨"Goto", [53], "_0 = const 0i32; goto bb53;"⟩,
-  ⟨"attach::owner::slots", [45, 69], "err = bpftime_runtime::attach::owner::initialize::{closure#2} {  }; _99 = &CTX; _98 = &(*_99); _97 = slots<'1137>(move _98) -> bb45 (unwind: bb69);"⟩,
-  ⟨"core::slice::iter", [46, 69], "_96 = &(*_97) with_metadata(read _97.metadata); _95 = iter<'1141, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}](move _96) -> bb46 (unwind: bb69);"⟩,
-  ⟨"core::iter::traits::iterator::Iterator::take", [47, 69], "_100 = copy len; _94 = core::iter::traits::iterator::Iterator::take<Iter<'1153, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[impl_Iterator_for_Iter<'1153, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}], {built_in impl Sized for Iter<'1153, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}](move _95, move _100) -> bb47 (unwind: bb69);"⟩,
-  ⟨"core::iter::traits::iterator::Iterator::enumerate", [48, 69], "_93 = enumerate<Take<Iter<'1243, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'1243, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[impl_Iterator_for_Take<Iter<'1243, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'1243, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}, impl_Iterator_for_Iter<'1243, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]], {built_in impl Sized for Take<Iter<'1243, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'1243, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}](move _94) -> bb48 (unwind: bb69);"⟩,
-  ⟨"core::iter::traits::iterator::Iterator::filter_map", [49, 69], "_101 = copy err; errors = filter_map<Enumerate<Take<Iter<'1760, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'1760, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'1760, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'1760, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}], (i32, i32), bpftime_runtime::attach::owner::initialize::{closure#2}<'1764>>[impl_Iterator_for_Enumerate<Take<Iter<'1760, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'1760, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'1760, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'1760, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}, impl_Iterator_for_Take<Iter<'1760, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'1760, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}, impl_Iterator_for_Iter<'1760, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]]], {built_in impl Sized for (i32, i32)}, {built_in impl Sized for bpftime_runtime::attach::owner::initialize::{closure#2}<'1764>}, {built_in impl Sized for Enumerate<Take<Iter<'1760, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'1760, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'1760, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'1760, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}]}, {impl FnMut<((usize, &'_1 bpftime_runtime::attach::owner::Slot),)> for bpftime_runtime::attach::owner::initialize::{closure#2}<'_0>}<'1764, '1760>](move _93, move _101) -> bb49 (unwind: bb69);"⟩,
-  ⟨"core::iter::adapters::filter_map::clone", [50, 69], "_105 = &errors; _104 = impl_Clone_for_FilterMap::clone<'3173, Enumerate<Take<Iter<'2671, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'2671, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'2671, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'2671, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}], bpftime_runtime::attach::owner::initialize::{closure#2}<'2675>>[{built_in impl Sized for Enumerate<Take<Iter<'2671, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'2671, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'2671, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'2671, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}]}, {built_in impl Sized for bpftime_runtime::attach::owner::initialize::{closure#2}<'2675>}, impl_Clone_for_Enumerate<Take<Iter<'2671, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'2671, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'2671, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'2671, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}, impl_Clone_for_Take<Iter<'2671, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'2671, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}, impl_Clone_for_Iter<'2671, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]]], {built_in impl Clone for bpftime_runtime::attach::owner::initialize::{closure#2}<'2675>}](move _105) -> bb50 (unwind: bb69);"⟩,
-  ⟨"core::iter::traits::iterator::Iterator::count", [51, 69], "_103 = core::iter::traits::iterator::Iterator::count<FilterMap<Enumerate<Take<Iter<'5565, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'5565, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'5565, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'5565, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}], bpftime_runtime::attach::owner::initialize::{closure#2}<'5583>>[{built_in impl Sized for Enumerate<Take<Iter<'5565, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'5565, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'5565, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'5565, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}]}, {built_in impl Sized for bpftime_runtime::attach::owner::initialize::{closure#2}<'5583>}]>[impl_Iterator_for_FilterMap<(i32, i32), Enumerate<Take<Iter<'5565, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'5565, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'5565, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'5565, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}], bpftime_runtime::attach::owner::initialize::{closure#2}<'5583>>[{built_in impl Sized for Enumerate<Take<Iter<'5565, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'5565, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'5565, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'5565, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}]}, {built_in impl Sized for bpftime_runtime::attach::owner::initialize::{closure#2}<'5583>}, impl_Iterator_for_Enumerate<Take<Iter<'5565, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'5565, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'5565, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'5565, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}, impl_Iterator_for_Take<Iter<'5565, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'5565, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}, impl_Iterator_for_Iter<'5565, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]]], {impl FnMut<((usize, &'_1 bpftime_runtime::attach::owner::Slot),)> for bpftime_runtime::attach::owner::initialize::{closure#2}<'_0>}<'5583, '5565>, {built_in impl Sized for (i32, i32)}], {built_in impl Sized for FilterMap<Enumerate<Take<Iter<'5565, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'5565, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'5565, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'5565, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}], bpftime_runtime::attach::owner::initialize::{closure#2}<'5583>>[{built_in impl Sized for Enumerate<Take<Iter<'5565, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'5565, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'5565, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'5565, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}]}, {built_in impl Sized for bpftime_runtime::attach::owner::initialize::{closure#2}<'5583>}]}, {built_in impl Destruct for FilterMap<Enumerate<Take<Iter<'5565, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'5565, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'5565, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'5565, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}], bpftime_runtime::attach::owner::initialize::{closure#2}<'5583>>[{built_in impl Sized for Enumerate<Take<Iter<'5565, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'5565, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'5565, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'5565, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}]}, {built_in impl Sized for bpftime_runtime::attach::owner::initialize::{closure#2}<'5583>}]}, {built_in impl Destruct for (i32, i32)}](move _104) -> bb51 (unwind: bb69);"⟩,
-  ⟨"Switch", [52, 56], "failures = cast<i32>(move _103); _107 = copy failures; _106 = move _107 == const 0i32; if move _106 -> bb52 else -> bb56;"⟩,
-  ⟨"Goto", [53], "_0 = const 0i32; goto bb53;"⟩,
-  ⟨"Goto", [54], "goto bb54;"⟩,
-  ⟨"Goto", [55], "goto bb55;"⟩,
-  ⟨"Goto", [67], "goto bb67;"⟩,
-  ⟨"core::array::index", [57, 69], "_111 = [const 0u8; 1009usize]; _159 = []; _115 = &_159; _114 = &(*_115); _116 = RangeFull {  }; _113 = impl_Index_for_array::index<'8383, u8, RangeFull, 0usize>[{built_in impl Sized for u8}, {built_in impl Sized for RangeFull}, impl_Index_for_slice<u8, RangeFull>[{built_in impl Sized for u8}, {built_in impl Sized for RangeFull}, impl_SliceIndex_slice_for_RangeFull<u8>[{built_in impl Sized for u8}]]](move _114, move _116) -> bb57 (unwind: bb69);"⟩,
-  ⟨"core::fmt::num_buffer::new", [58, 69], "_112 = &(*_113) with_metadata(read _113.metadata); _110 = (move _111, move _112); buf = copy _110._0; sep = copy _110._1; _120 = core::fmt::num_buffer::{NumBuffer<T>[TraitClause0, TraitClause1]}::new<i32>[{built_in impl Sized for i32}, impl_NumBufferTrait_for_i32]() -> bb58 (unwind: bb69);"⟩,
-  ⟨"core::fmt::num_buffer::new", [59, 69], "_121 = core::fmt::num_buffer::{NumBuffer<T>[TraitClause0, TraitClause1]}::new<i32>[{built_in impl Sized for i32}, impl_NumBufferTrait_for_i32]() -> bb59 (unwind: bb69);"⟩,
-  ⟨"core::fmt::num::imp::format_into", [60, 69], "_119 = (move _120, move _121); num_a = move _119._0; num_b = move _119._1; _125 = copy failures; _127 = &mut num_a; _126 = &two-phase-mut (*_127); _124 = core::fmt::num::imp::{i32}::format_into<'8392>(move _125, move _126) -> bb60 (unwind: bb69);"⟩,
-  ⟨"core::str::as_bytes", [61, 69], "_123 = &(*_124) with_metadata(read _124.metadata); total = as_bytes<'8396>(move _123) -> bb61 (unwind: bb69);"⟩,
-  ⟨"maps::join", [62, 69], "_160 = [const 32u8, const 104u8, const 97u8, const 110u8, const 100u8, const 108u8, const 101u8, const 114u8, const 40u8, const 115u8, const 41u8, const 32u8, const 99u8, const 111u8, const 117u8, const 108u8, const 100u8, const 32u8, const 110u8, const 111u8, const 116u8, const 32u8, const 98u8, const 101u8, const 32u8, const 105u8, const 110u8, const 115u8, const 116u8, const 97u8, const 110u8, const 116u8, const 105u8, const 97u8, const 116u8, const 101u8, const 100u8, const 58u8, const 32u8]; msg = &_160; _133 = &mut buf; _132 = &mut (*_133); _131 = unsize_cast<&'8398 mut [u8], 1009usize>(move _132); _161 = [const 98u8, const 112u8, const 102u8, const 116u8, const 105u8, const 109u8, const 101u8, const 58u8, const 32u8]; _140 = &_161; _139 = &(*_140); _138 = unsize_cast<&'8400 [u8], 9usize>(move _139); _141 = &(*total) with_metadata(read total.metadata); _143 = &(*msg); _142 = unsize_cast<&'8401 [u8], 39usize>(move _143); _137 = [move _138, move _141, move _142]; _136 = &_137; _135 = &(*_136); _134 = unsize_cast<&'8407 [&'8408 [u8]], 3usize>(move _135); _130 = join<'8421, '8422, '8423>(move _131, move _134) -> bb62 (unwind: bb69);"⟩,
-  ⟨"core::option::unwrap_or", [63, 69], "pos = core::option::{Option<T>[TraitClause0]}::unwrap_or<usize>[{built_in impl Sized for usize}, {built_in impl Destruct for usize}](move _130, const 0usize) -> bb63 (unwind: bb69);"⟩,
-  ⟨"core::iter::traits::iterator::Iterator::try_for_each", [64, 69], "_145 = &two-phase-mut errors; _147 = &mut num_a; _148 = &mut num_b; _149 = &mut pos; _150 = &mut buf; _151 = &mut sep; _146 = bpftime_runtime::attach::owner::initialize::{closure#3} { _0: move _147, _1: move _148, _2: move _149, _3: move _150, _4: move _151 }; _144 = try_for_each<'13103, FilterMap<Enumerate<Take<Iter<'10568, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'10568, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'10568, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'10568, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}], bpftime_runtime::attach::owner::initialize::{closure#2}<'10586>>[{built_in impl Sized for Enumerate<Take<Iter<'10568, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'10568, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'10568, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'10568, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}]}, {built_in impl Sized for bpftime_runtime::attach::owner::initialize::{closure#2}<'10586>}], bpftime_runtime::attach::owner::initialize::{closure#3}<'10587, '10588, '10589, '10590, '10591, '10592, '10593>, Option<()>[{built_in impl Sized for ()}]>[impl_Iterator_for_FilterMap<(i32, i32), Enumerate<Take<Iter<'10568, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'10568, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'10568, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'10568, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}], bpftime_runtime::attach::owner::initialize::{closure#2}<'10586>>[{built_in impl Sized for Enumerate<Take<Iter<'10568, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'10568, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'10568, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'10568, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}]}, {built_in impl Sized for bpftime_runtime::attach::owner::initialize::{closure#2}<'10586>}, impl_Iterator_for_Enumerate<Take<Iter<'10568, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'10568, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'10568, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'10568, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}, impl_Iterator_for_Take<Iter<'10568, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'10568, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}, impl_Iterator_for_Iter<'10568, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]]], {impl FnMut<((usize, &'_1 bpftime_runtime::attach::owner::Slot),)> for bpftime_runtime::attach::owner::initialize::{closure#2}<'_0>}<'10586, '10568>, {built_in impl Sized for (i32, i32)}], {built_in impl Sized for bpftime_runtime::attach::owner::initialize::{closure#3}<'10587, '10588, '10589, '10590, '10591, '10592, '10593>}, {built_in impl Sized for Option<()>[{built_in impl Sized for ()}]}, {built_in impl Sized for FilterMap<Enumerate<Take<Iter<'10568, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'10568, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'10568, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'10568, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}], bpftime_runtime::attach::owner::initialize::{closure#2}<'10586>>[{built_in impl Sized for Enumerate<Take<Iter<'10568, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'10568, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'10568, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'10568, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}]}, {built_in impl Sized for bpftime_runtime::attach::owner::initialize::{closure#2}<'10586>}]}, {impl FnMut<((i32, i32),)> for bpftime_runtime::attach::owner::initialize::{closure#3}<'_0, '_1, '_2, '_3, '_4, '_5, '_6>}<'10587, '10588, '10589, '10590, '10591, '10592, '10593>, impl_Try_for_Option<()>[{built_in impl Sized for ()}]](move _145, move _146) -> bb64 (unwind: bb69);"⟩,
-  ⟨"core::array::index", [65, 69], "_156 = &buf; _158 = copy pos; _157 = RangeTo { end: move _158 }; _155 = impl_Index_for_array::index<'13107, u8, RangeTo<usize>[{built_in impl Sized for usize}], 1009usize>[{built_in impl Sized for u8}, {built_in impl Sized for RangeTo<usize>[{built_in impl Sized for usize}]}, impl_Index_for_slice<u8, RangeTo<usize>[{built_in impl Sized for usize}]>[{built_in impl Sized for u8}, {built_in impl Sized for RangeTo<usize>[{built_in impl Sized for usize}]}, impl_SliceIndex_slice_for_RangeTo_usize<u8>[{built_in impl Sized for u8}]]](move _156, move _157) -> bb65 (unwind: bb69);"⟩,
-  ⟨"shm::ring::log_emit", [66, 69], "_154 = &(*_155) with_metadata(read _155.metadata); _153 = &(*_154) with_metadata(read _154.metadata); _152 = log_emit<'13111>(const 3i32, move _153) -> bb66 (unwind: bb69);"⟩,
-  ⟨"Goto", [67], "_0 = copy failures; goto bb67;"⟩,
+  ⟨"Goto", [60], "_0 = const 0i32; goto bb60;"⟩,
+  ⟨"attach::owner::slots", [45, 78], "err = bpftime_runtime::attach::owner::initialize::{closure#2} {  }; _99 = &CTX; _98 = &(*_99); _97 = slots<'4683>(move _98) -> bb45 (unwind: bb78);"⟩,
+  ⟨"core::slice::iter", [46, 78], "_96 = &(*_97) with_metadata(read _97.metadata); _95 = iter<'4687, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}](move _96) -> bb46 (unwind: bb78);"⟩,
+  ⟨"core::iter::traits::iterator::Iterator::take", [47, 78], "_100 = copy len; _94 = core::iter::traits::iterator::Iterator::take<Iter<'4699, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[impl_Iterator_for_Iter<'4699, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}], {built_in impl Sized for Iter<'4699, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}](move _95, move _100) -> bb47 (unwind: bb78);"⟩,
+  ⟨"core::iter::traits::iterator::Iterator::enumerate", [48, 78], "_93 = enumerate<Take<Iter<'4789, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'4789, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[impl_Iterator_for_Take<Iter<'4789, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'4789, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}, impl_Iterator_for_Iter<'4789, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]], {built_in impl Sized for Take<Iter<'4789, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'4789, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}](move _94) -> bb48 (unwind: bb78);"⟩,
+  ⟨"core::iter::traits::iterator::Iterator::filter_map", [49, 78], "_101 = copy err; errors_92 = filter_map<Enumerate<Take<Iter<'5306, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'5306, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'5306, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'5306, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}], (i32, i32), bpftime_runtime::attach::owner::initialize::{closure#2}<'5310>>[impl_Iterator_for_Enumerate<Take<Iter<'5306, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'5306, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'5306, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'5306, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}, impl_Iterator_for_Take<Iter<'5306, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'5306, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}, impl_Iterator_for_Iter<'5306, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]]], {built_in impl Sized for (i32, i32)}, {built_in impl Sized for bpftime_runtime::attach::owner::initialize::{closure#2}<'5310>}, {built_in impl Sized for Enumerate<Take<Iter<'5306, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'5306, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'5306, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'5306, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}]}, {impl FnMut<((usize, &'_1 bpftime_runtime::attach::owner::Slot),)> for bpftime_runtime::attach::owner::initialize::{closure#2}<'_0>}<'5310, '5306>](move _93, move _101) -> bb49 (unwind: bb78);"⟩,
+  ⟨"core::iter::adapters::filter_map::clone", [50, 78], "_105 = &errors_92; _104 = impl_Clone_for_FilterMap::clone<'6719, Enumerate<Take<Iter<'6217, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'6217, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'6217, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'6217, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}], bpftime_runtime::attach::owner::initialize::{closure#2}<'6221>>[{built_in impl Sized for Enumerate<Take<Iter<'6217, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'6217, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'6217, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'6217, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}]}, {built_in impl Sized for bpftime_runtime::attach::owner::initialize::{closure#2}<'6221>}, impl_Clone_for_Enumerate<Take<Iter<'6217, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'6217, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'6217, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'6217, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}, impl_Clone_for_Take<Iter<'6217, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'6217, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}, impl_Clone_for_Iter<'6217, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]]], {built_in impl Clone for bpftime_runtime::attach::owner::initialize::{closure#2}<'6221>}](move _105) -> bb50 (unwind: bb78);"⟩,
+  ⟨"core::iter::traits::iterator::Iterator::count", [51, 78], "_103 = core::iter::traits::iterator::Iterator::count<FilterMap<Enumerate<Take<Iter<'9111, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'9111, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'9111, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'9111, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}], bpftime_runtime::attach::owner::initialize::{closure#2}<'9129>>[{built_in impl Sized for Enumerate<Take<Iter<'9111, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'9111, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'9111, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'9111, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}]}, {built_in impl Sized for bpftime_runtime::attach::owner::initialize::{closure#2}<'9129>}]>[impl_Iterator_for_FilterMap<(i32, i32), Enumerate<Take<Iter<'9111, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'9111, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'9111, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'9111, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}], bpftime_runtime::attach::owner::initialize::{closure#2}<'9129>>[{built_in impl Sized for Enumerate<Take<Iter<'9111, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'9111, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'9111, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'9111, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}]}, {built_in impl Sized for bpftime_runtime::attach::owner::initialize::{closure#2}<'9129>}, impl_Iterator_for_Enumerate<Take<Iter<'9111, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'9111, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'9111, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'9111, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}, impl_Iterator_for_Take<Iter<'9111, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'9111, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}, impl_Iterator_for_Iter<'9111, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]]], {impl FnMut<((usize, &'_1 bpftime_runtime::attach::owner::Slot),)> for bpftime_runtime::attach::owner::initialize::{closure#2}<'_0>}<'9129, '9111>, {built_in impl Sized for (i32, i32)}], {built_in impl Sized for FilterMap<Enumerate<Take<Iter<'9111, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'9111, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'9111, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'9111, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}], bpftime_runtime::attach::owner::initialize::{closure#2}<'9129>>[{built_in impl Sized for Enumerate<Take<Iter<'9111, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'9111, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'9111, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'9111, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}]}, {built_in impl Sized for bpftime_runtime::attach::owner::initialize::{closure#2}<'9129>}]}, {built_in impl Destruct for FilterMap<Enumerate<Take<Iter<'9111, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'9111, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'9111, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'9111, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}], bpftime_runtime::attach::owner::initialize::{closure#2}<'9129>>[{built_in impl Sized for Enumerate<Take<Iter<'9111, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'9111, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'9111, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'9111, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}]}, {built_in impl Sized for bpftime_runtime::attach::owner::initialize::{closure#2}<'9129>}]}, {built_in impl Destruct for (i32, i32)}](move _104) -> bb51 (unwind: bb78);"⟩,
+  ⟨"Switch", [52, 53], "failures = cast<i32>(move _103); _107 = copy failures; _106 = move _107 == const 0i32; if move _106 -> bb52 else -> bb53;"⟩,
+  ⟨"Goto", [59], "_0 = const 0i32; goto bb59;"⟩,
+  ⟨"attach::owner::slots", [54, 78], "_110 = &CTX; _109 = &(*_110); slots = slots<'11928>(move _109) -> bb54 (unwind: bb78);"⟩,
+  ⟨"core::iter::traits::iterator::Iterator::filter", [55, 78], "_112 = move errors_92; _114 = &(*slots) with_metadata(read slots.metadata); _113 = bpftime_runtime::attach::owner::initialize::{closure#3} { _0: move _114 }; errors_111 = core::iter::traits::iterator::Iterator::filter<FilterMap<Enumerate<Take<Iter<'14013, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'14013, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'14013, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'14013, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}], bpftime_runtime::attach::owner::initialize::{closure#2}<'14031>>[{built_in impl Sized for Enumerate<Take<Iter<'14013, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'14013, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'14013, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'14013, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}]}, {built_in impl Sized for bpftime_runtime::attach::owner::initialize::{closure#2}<'14031>}], bpftime_runtime::attach::owner::initialize::{closure#3}<'14032, '14033>>[impl_Iterator_for_FilterMap<(i32, i32), Enumerate<Take<Iter<'14013, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'14013, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'14013, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'14013, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}], bpftime_runtime::attach::owner::initialize::{closure#2}<'14031>>[{built_in impl Sized for Enumerate<Take<Iter<'14013, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'14013, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'14013, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'14013, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}]}, {built_in impl Sized for bpftime_runtime::attach::owner::initialize::{closure#2}<'14031>}, impl_Iterator_for_Enumerate<Take<Iter<'14013, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'14013, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'14013, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'14013, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}, impl_Iterator_for_Take<Iter<'14013, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'14013, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}, impl_Iterator_for_Iter<'14013, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]]], {impl FnMut<((usize, &'_1 bpftime_runtime::attach::owner::Slot),)> for bpftime_runtime::attach::owner::initialize::{closure#2}<'_0>}<'14031, '14013>, {built_in impl Sized for (i32, i32)}], {built_in impl Sized for bpftime_runtime::attach::owner::initialize::{closure#3}<'14032, '14033>}, {built_in impl Sized for FilterMap<Enumerate<Take<Iter<'14013, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'14013, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'14013, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'14013, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}], bpftime_runtime::attach::owner::initialize::{closure#2}<'14031>>[{built_in impl Sized for Enumerate<Take<Iter<'14013, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'14013, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'14013, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'14013, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}]}, {built_in impl Sized for bpftime_runtime::attach::owner::initialize::{closure#2}<'14031>}]}, for<'_0_1> {impl FnMut<(&'_2 (i32, i32),)> for bpftime_runtime::attach::owner::initialize::{closure#3}<'_0, '_1>}<'14032, '14033, '14428>](move _112, move _113) -> bb55 (unwind: bb78);"⟩,
+  ⟨"core::iter::adapters::filter::clone", [56, 78], "_118 = &errors_111; _117 = impl_Clone_for_Filter::clone<'21018, FilterMap<Enumerate<Take<Iter<'18554, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'18554, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'18554, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'18554, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}], bpftime_runtime::attach::owner::initialize::{closure#2}<'18572>>[{built_in impl Sized for Enumerate<Take<Iter<'18554, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'18554, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'18554, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'18554, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}]}, {built_in impl Sized for bpftime_runtime::attach::owner::initialize::{closure#2}<'18572>}], bpftime_runtime::attach::owner::initialize::{closure#3}<'18573, '18574>>[{built_in impl Sized for FilterMap<Enumerate<Take<Iter<'18554, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'18554, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'18554, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'18554, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}], bpftime_runtime::attach::owner::initialize::{closure#2}<'18572>>[{built_in impl Sized for Enumerate<Take<Iter<'18554, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'18554, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'18554, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'18554, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}]}, {built_in impl Sized for bpftime_runtime::attach::owner::initialize::{closure#2}<'18572>}]}, {built_in impl Sized for bpftime_runtime::attach::owner::initialize::{closure#3}<'18573, '18574>}, impl_Clone_for_FilterMap<Enumerate<Take<Iter<'18554, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'18554, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'18554, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'18554, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}], bpftime_runtime::attach::owner::initialize::{closure#2}<'18572>>[{built_in impl Sized for Enumerate<Take<Iter<'18554, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'18554, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'18554, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'18554, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}]}, {built_in impl Sized for bpftime_runtime::attach::owner::initialize::{closure#2}<'18572>}, impl_Clone_for_Enumerate<Take<Iter<'18554, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'18554, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'18554, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'18554, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}, impl_Clone_for_Take<Iter<'18554, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'18554, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}, impl_Clone_for_Iter<'18554, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]]], {built_in impl Clone for bpftime_runtime::attach::owner::initialize::{closure#2}<'18572>}], {built_in impl Clone for bpftime_runtime::attach::owner::initialize::{closure#3}<'18573, '18574>}](move _118) -> bb56 (unwind: bb78);"⟩,
+  ⟨"core::iter::adapters::filter::count", [57, 78], "_116 = impl_Iterator_for_Filter::count<FilterMap<Enumerate<Take<Iter<'23100, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'23100, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'23100, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'23100, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}], bpftime_runtime::attach::owner::initialize::{closure#2}<'23118>>[{built_in impl Sized for Enumerate<Take<Iter<'23100, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'23100, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'23100, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'23100, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}]}, {built_in impl Sized for bpftime_runtime::attach::owner::initialize::{closure#2}<'23118>}], bpftime_runtime::attach::owner::initialize::{closure#3}<'23119, '23120>>[{built_in impl Sized for bpftime_runtime::attach::owner::initialize::{closure#3}<'23119, '23120>}, impl_Iterator_for_FilterMap<(i32, i32), Enumerate<Take<Iter<'23100, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'23100, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'23100, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'23100, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}], bpftime_runtime::attach::owner::initialize::{closure#2}<'23118>>[{built_in impl Sized for Enumerate<Take<Iter<'23100, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'23100, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'23100, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'23100, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}]}, {built_in impl Sized for bpftime_runtime::attach::owner::initialize::{closure#2}<'23118>}, impl_Iterator_for_Enumerate<Take<Iter<'23100, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'23100, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'23100, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'23100, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}, impl_Iterator_for_Take<Iter<'23100, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'23100, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}, impl_Iterator_for_Iter<'23100, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]]], {impl FnMut<((usize, &'_1 bpftime_runtime::attach::owner::Slot),)> for bpftime_runtime::attach::owner::initialize::{closure#2}<'_0>}<'23118, '23240>, {built_in impl Sized for (i32, i32)}], for<'_0_1> {impl FnMut<(&'_2 (i32, i32),)> for bpftime_runtime::attach::owner::initialize::{closure#3}<'_0, '_1>}<'23119, '23120, '23311>, {built_in impl Sized for FilterMap<Enumerate<Take<Iter<'23100, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'23100, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'23100, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'23100, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}], bpftime_runtime::attach::owner::initialize::{closure#2}<'23118>>[{built_in impl Sized for Enumerate<Take<Iter<'23100, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'23100, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'23100, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'23100, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}]}, {built_in impl Sized for bpftime_runtime::attach::owner::initialize::{closure#2}<'23118>}]}](move _117) -> bb57 (unwind: bb78);"⟩,
+  ⟨"Switch", [58, 63], "unreported = cast<i32>(move _116); _120 = copy unreported; _119 = move _120 == const 0i32; if move _119 -> bb58 else -> bb63;"⟩,
+  ⟨"Goto", [59], "_0 = copy failures; goto bb59;"⟩,
+  ⟨"Goto", [60], "goto bb60;"⟩,
+  ⟨"Goto", [61], "goto bb61;"⟩,
+  ⟨"Goto", [62], "goto bb62;"⟩,
+  ⟨"Goto", [76], "goto bb76;"⟩,
+  ⟨"core::array::index", [64, 78], "_124 = [const 0u8; 1009usize]; _178 = []; _128 = &_178; _127 = &(*_128); _129 = RangeFull {  }; _126 = impl_Index_for_array::index<'25554, u8, RangeFull, 0usize>[{built_in impl Sized for u8}, {built_in impl Sized for RangeFull}, impl_Index_for_slice<u8, RangeFull>[{built_in impl Sized for u8}, {built_in impl Sized for RangeFull}, impl_SliceIndex_slice_for_RangeFull<u8>[{built_in impl Sized for u8}]]](move _127, move _129) -> bb64 (unwind: bb78);"⟩,
+  ⟨"core::fmt::num_buffer::new", [65, 78], "_125 = &(*_126) with_metadata(read _126.metadata); _123 = (move _124, move _125); buf = copy _123._0; sep = copy _123._1; _133 = core::fmt::num_buffer::{NumBuffer<T>[TraitClause0, TraitClause1]}::new<i32>[{built_in impl Sized for i32}, impl_NumBufferTrait_for_i32]() -> bb65 (unwind: bb78);"⟩,
+  ⟨"core::fmt::num_buffer::new", [66, 78], "_134 = core::fmt::num_buffer::{NumBuffer<T>[TraitClause0, TraitClause1]}::new<i32>[{built_in impl Sized for i32}, impl_NumBufferTrait_for_i32]() -> bb66 (unwind: bb78);"⟩,
+  ⟨"core::fmt::num::imp::format_into", [67, 78], "_132 = (move _133, move _134); num_a = move _132._0; num_b = move _132._1; _138 = copy unreported; _140 = &mut num_a; _139 = &two-phase-mut (*_140); _137 = core::fmt::num::imp::{i32}::format_into<'25563>(move _138, move _139) -> bb67 (unwind: bb78);"⟩,
+  ⟨"core::str::as_bytes", [68, 78], "_136 = &(*_137) with_metadata(read _137.metadata); total = as_bytes<'25567>(move _136) -> bb68 (unwind: bb78);"⟩,
+  ⟨"maps::join", [69, 78], "_179 = [const 32u8, const 104u8, const 97u8, const 110u8, const 100u8, const 108u8, const 101u8, const 114u8, const 40u8, const 115u8, const 41u8, const 32u8, const 99u8, const 111u8, const 117u8, const 108u8, const 100u8, const 32u8, const 110u8, const 111u8, const 116u8, const 32u8, const 98u8, const 101u8, const 32u8, const 105u8, const 110u8, const 115u8, const 116u8, const 97u8, const 110u8, const 116u8, const 105u8, const 97u8, const 116u8, const 101u8, const 100u8, const 58u8, const 32u8]; msg = &_179; _146 = &mut buf; _145 = &mut (*_146); _144 = unsize_cast<&'25569 mut [u8], 1009usize>(move _145); _180 = [const 98u8, const 112u8, const 102u8, const 116u8, const 105u8, const 109u8, const 101u8, const 58u8, const 32u8]; _153 = &_180; _152 = &(*_153); _151 = unsize_cast<&'25571 [u8], 9usize>(move _152); _154 = &(*total) with_metadata(read total.metadata); _156 = &(*msg); _155 = unsize_cast<&'25572 [u8], 39usize>(move _156); _150 = [move _151, move _154, move _155]; _149 = &_150; _148 = &(*_149); _147 = unsize_cast<&'25578 [&'25579 [u8]], 3usize>(move _148); _143 = join<'25592, '25593, '25594>(move _144, move _147) -> bb69 (unwind: bb78);"⟩,
+  ⟨"core::option::unwrap_or", [70, 78], "pos = core::option::{Option<T>[TraitClause0]}::unwrap_or<usize>[{built_in impl Sized for usize}, {built_in impl Destruct for usize}](move _143, const 0usize) -> bb70 (unwind: bb78);"⟩,
+  ⟨"core::iter::adapters::filter::clone", [71, 78], "_160 = &errors_111; _159 = impl_Clone_for_Filter::clone<'28108, FilterMap<Enumerate<Take<Iter<'25644, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'25644, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'25644, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'25644, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}], bpftime_runtime::attach::owner::initialize::{closure#2}<'25662>>[{built_in impl Sized for Enumerate<Take<Iter<'25644, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'25644, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'25644, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'25644, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}]}, {built_in impl Sized for bpftime_runtime::attach::owner::initialize::{closure#2}<'25662>}], bpftime_runtime::attach::owner::initialize::{closure#3}<'25663, '25664>>[{built_in impl Sized for FilterMap<Enumerate<Take<Iter<'25644, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'25644, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'25644, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'25644, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}], bpftime_runtime::attach::owner::initialize::{closure#2}<'25662>>[{built_in impl Sized for Enumerate<Take<Iter<'25644, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'25644, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'25644, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'25644, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}]}, {built_in impl Sized for bpftime_runtime::attach::owner::initialize::{closure#2}<'25662>}]}, {built_in impl Sized for bpftime_runtime::attach::owner::initialize::{closure#3}<'25663, '25664>}, impl_Clone_for_FilterMap<Enumerate<Take<Iter<'25644, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'25644, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'25644, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'25644, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}], bpftime_runtime::attach::owner::initialize::{closure#2}<'25662>>[{built_in impl Sized for Enumerate<Take<Iter<'25644, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'25644, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'25644, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'25644, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}]}, {built_in impl Sized for bpftime_runtime::attach::owner::initialize::{closure#2}<'25662>}, impl_Clone_for_Enumerate<Take<Iter<'25644, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'25644, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'25644, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'25644, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}, impl_Clone_for_Take<Iter<'25644, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'25644, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}, impl_Clone_for_Iter<'25644, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]]], {built_in impl Clone for bpftime_runtime::attach::owner::initialize::{closure#2}<'25662>}], {built_in impl Clone for bpftime_runtime::attach::owner::initialize::{closure#3}<'25663, '25664>}](move _160) -> bb71 (unwind: bb78);"⟩,
+  ⟨"core::iter::traits::iterator::Iterator::try_for_each", [72, 78], "_158 = &two-phase-mut _159; _162 = &mut num_a; _163 = &mut num_b; _164 = &mut pos; _165 = &mut buf; _166 = &mut sep; _161 = bpftime_runtime::attach::owner::initialize::{closure#4} { _0: move _162, _1: move _163, _2: move _164, _3: move _165, _4: move _166 }; _157 = try_for_each<'50170, Filter<FilterMap<Enumerate<Take<Iter<'38502, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'38502, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'38502, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'38502, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}], bpftime_runtime::attach::owner::initialize::{closure#2}<'38518>>[{built_in impl Sized for Enumerate<Take<Iter<'38502, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'38502, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'38502, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'38502, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}]}, {built_in impl Sized for bpftime_runtime::attach::owner::initialize::{closure#2}<'38518>}], bpftime_runtime::attach::owner::initialize::{closure#3}<'38574, '38575>>[{built_in impl Sized for FilterMap<Enumerate<Take<Iter<'38502, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'38502, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'38502, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'38502, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}], bpftime_runtime::attach::owner::initialize::{closure#2}<'38518>>[{built_in impl Sized for Enumerate<Take<Iter<'38502, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'38502, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'38502, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'38502, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}]}, {built_in impl Sized for bpftime_runtime::attach::owner::initialize::{closure#2}<'38518>}]}, {built_in impl Sized for bpftime_runtime::attach::owner::initialize::{closure#3}<'38574, '38575>}], bpftime_runtime::attach::owner::initialize::{closure#4}<'38576, '38577, '38578, '38579, '38580, '38581, '38582>, Option<()>[{built_in impl Sized for ()}]>[impl_Iterator_for_Filter<FilterMap<Enumerate<Take<Iter<'38502, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'38502, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'38502, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'38502, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}], bpftime_runtime::attach::owner::initialize::{closure#2}<'38518>>[{built_in impl Sized for Enumerate<Take<Iter<'38502, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'38502, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'38502, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'38502, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}]}, {built_in impl Sized for bpftime_runtime::attach::owner::initialize::{closure#2}<'38518>}], bpftime_runtime::attach::owner::initialize::{closure#3}<'38574, '38575>>[{built_in impl Sized for bpftime_runtime::attach::owner::initialize::{closure#3}<'38574, '38575>}, impl_Iterator_for_FilterMap<(i32, i32), Enumerate<Take<Iter<'38502, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'38502, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'38502, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'38502, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}], bpftime_runtime::attach::owner::initialize::{closure#2}<'38518>>[{built_in impl Sized for Enumerate<Take<Iter<'38502, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'38502, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'38502, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'38502, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}]}, {built_in impl Sized for bpftime_runtime::attach::owner::initialize::{closure#2}<'38518>}, impl_Iterator_for_Enumerate<Take<Iter<'38502, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'38502, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'38502, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'38502, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}, impl_Iterator_for_Take<Iter<'38502, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'38502, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}, impl_Iterator_for_Iter<'38502, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]]], {impl FnMut<((usize, &'_1 bpftime_runtime::attach::owner::Slot),)> for bpftime_runtime::attach::owner::initialize::{closure#2}<'_0>}<'38518, '38772>, {built_in impl Sized for (i32, i32)}], for<'_0_2> {impl FnMut<(&'_2 (i32, i32),)> for bpftime_runtime::attach::owner::initialize::{closure#3}<'_0, '_1>}<'38574, '38575, '38843>, {built_in impl Sized for FilterMap<Enumerate<Take<Iter<'38502, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'38502, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'38502, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'38502, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}], bpftime_runtime::attach::owner::initialize::{closure#2}<'38518>>[{built_in impl Sized for Enumerate<Take<Iter<'38502, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'38502, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'38502, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'38502, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}]}, {built_in impl Sized for bpftime_runtime::attach::owner::initialize::{closure#2}<'38518>}]}], {built_in impl Sized for bpftime_runtime::attach::owner::initialize::{closure#4}<'38576, '38577, '38578, '38579, '38580, '38581, '38582>}, {built_in impl Sized for Option<()>[{built_in impl Sized for ()}]}, {built_in impl Sized for Filter<FilterMap<Enumerate<Take<Iter<'38502, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'38502, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'38502, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'38502, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}], bpftime_runtime::attach::owner::initialize::{closure#2}<'38518>>[{built_in impl Sized for Enumerate<Take<Iter<'38502, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'38502, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'38502, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'38502, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}]}, {built_in impl Sized for bpftime_runtime::attach::owner::initialize::{closure#2}<'38518>}], bpftime_runtime::attach::owner::initialize::{closure#3}<'38574, '38575>>[{built_in impl Sized for FilterMap<Enumerate<Take<Iter<'38502, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'38502, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'38502, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'38502, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}], bpftime_runtime::attach::owner::initialize::{closure#2}<'38518>>[{built_in impl Sized for Enumerate<Take<Iter<'38502, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'38502, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'38502, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'38502, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}]}, {built_in impl Sized for bpftime_runtime::attach::owner::initialize::{closure#2}<'38518>}]}, {built_in impl Sized for bpftime_runtime::attach::owner::initialize::{closure#3}<'38574, '38575>}]}, {impl FnMut<((i32, i32),)> for bpftime_runtime::attach::owner::initialize::{closure#4}<'_0, '_1, '_2, '_3, '_4, '_5, '_6>}<'38576, '38577, '38578, '38579, '38580, '38581, '38582>, impl_Try_for_Option<()>[{built_in impl Sized for ()}]](move _158, move _161) -> bb72 (unwind: bb78);"⟩,
+  ⟨"core::iter::traits::iterator::Iterator::for_each", [73, 78], "_168 = move errors_111; _170 = &(*slots) with_metadata(read slots.metadata); _169 = bpftime_runtime::attach::owner::initialize::{closure#5} { _0: move _170 }; _167 = core::iter::traits::iterator::Iterator::for_each<Filter<FilterMap<Enumerate<Take<Iter<'60503, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'60503, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'60503, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'60503, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}], bpftime_runtime::attach::owner::initialize::{closure#2}<'60519>>[{built_in impl Sized for Enumerate<Take<Iter<'60503, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'60503, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'60503, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'60503, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}]}, {built_in impl Sized for bpftime_runtime::attach::owner::initialize::{closure#2}<'60519>}], bpftime_runtime::attach::owner::initialize::{closure#3}<'60575, '60576>>[{built_in impl Sized for FilterMap<Enumerate<Take<Iter<'60503, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'60503, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'60503, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'60503, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}], bpftime_runtime::attach::owner::initialize::{closure#2}<'60519>>[{built_in impl Sized for Enumerate<Take<Iter<'60503, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'60503, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'60503, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'60503, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}]}, {built_in impl Sized for bpftime_runtime::attach::owner::initialize::{closure#2}<'60519>}]}, {built_in impl Sized for bpftime_runtime::attach::owner::initialize::{closure#3}<'60575, '60576>}], bpftime_runtime::attach::owner::initialize::{closure#5}<'60577, '60578>>[impl_Iterator_for_Filter<FilterMap<Enumerate<Take<Iter<'60503, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'60503, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'60503, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'60503, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}], bpftime_runtime::attach::owner::initialize::{closure#2}<'60519>>[{built_in impl Sized for Enumerate<Take<Iter<'60503, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'60503, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'60503, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'60503, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}]}, {built_in impl Sized for bpftime_runtime::attach::owner::initialize::{closure#2}<'60519>}], bpftime_runtime::attach::owner::initialize::{closure#3}<'60575, '60576>>[{built_in impl Sized for bpftime_runtime::attach::owner::initialize::{closure#3}<'60575, '60576>}, impl_Iterator_for_FilterMap<(i32, i32), Enumerate<Take<Iter<'60503, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'60503, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'60503, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'60503, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}], bpftime_runtime::attach::owner::initialize::{closure#2}<'60519>>[{built_in impl Sized for Enumerate<Take<Iter<'60503, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'60503, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'60503, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'60503, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}]}, {built_in impl Sized for bpftime_runtime::attach::owner::initialize::{closure#2}<'60519>}, impl_Iterator_for_Enumerate<Take<Iter<'60503, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'60503, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'60503, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'60503, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}, impl_Iterator_for_Take<Iter<'60503, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'60503, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}, impl_Iterator_for_Iter<'60503, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]]], {impl FnMut<((usize, &'_1 bpftime_runtime::attach::owner::Slot),)> for bpftime_runtime::attach::owner::initialize::{closure#2}<'_0>}<'60519, '60768>, {built_in impl Sized for (i32, i32)}], for<'_0_2> {impl FnMut<(&'_2 (i32, i32),)> for bpftime_runtime::attach::owner::initialize::{closure#3}<'_0, '_1>}<'60575, '60576, '60839>, {built_in impl Sized for FilterMap<Enumerate<Take<Iter<'60503, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'60503, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'60503, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'60503, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}], bpftime_runtime::attach::owner::initialize::{closure#2}<'60519>>[{built_in impl Sized for Enumerate<Take<Iter<'60503, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'60503, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'60503, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'60503, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}]}, {built_in impl Sized for bpftime_runtime::attach::owner::initialize::{closure#2}<'60519>}]}], {built_in impl Sized for bpftime_runtime::attach::owner::initialize::{closure#5}<'60577, '60578>}, {built_in impl Sized for Filter<FilterMap<Enumerate<Take<Iter<'60503, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'60503, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'60503, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'60503, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}], bpftime_runtime::attach::owner::initialize::{closure#2}<'60519>>[{built_in impl Sized for Enumerate<Take<Iter<'60503, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'60503, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'60503, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'60503, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}]}, {built_in impl Sized for bpftime_runtime::attach::owner::initialize::{closure#2}<'60519>}], bpftime_runtime::attach::owner::initialize::{closure#3}<'60575, '60576>>[{built_in impl Sized for FilterMap<Enumerate<Take<Iter<'60503, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'60503, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'60503, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'60503, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}], bpftime_runtime::attach::owner::initialize::{closure#2}<'60519>>[{built_in impl Sized for Enumerate<Take<Iter<'60503, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'60503, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]>[{built_in impl Sized for Take<Iter<'60503, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[{built_in impl Sized for Iter<'60503, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}]}]}, {built_in impl Sized for bpftime_runtime::attach::owner::initialize::{closure#2}<'60519>}]}, {built_in impl Sized for bpftime_runtime::attach::owner::initialize::{closure#3}<'60575, '60576>}]}, {impl FnMut<((i32, i32),)> for bpftime_runtime::attach::owner::initialize::{closure#5}<'_0, '_1>}<'60577, '60578>](move _168, move _169) -> bb73 (unwind: bb78);"⟩,
+  ⟨"core::array::index", [74, 78], "_175 = &buf; _177 = copy pos; _176 = RangeTo { end: move _177 }; _174 = impl_Index_for_array::index<'72087, u8, RangeTo<usize>[{built_in impl Sized for usize}], 1009usize>[{built_in impl Sized for u8}, {built_in impl Sized for RangeTo<usize>[{built_in impl Sized for usize}]}, impl_Index_for_slice<u8, RangeTo<usize>[{built_in impl Sized for usize}]>[{built_in impl Sized for u8}, {built_in impl Sized for RangeTo<usize>[{built_in impl Sized for usize}]}, impl_SliceIndex_slice_for_RangeTo_usize<u8>[{built_in impl Sized for u8}]]](move _175, move _176) -> bb74 (unwind: bb78);"⟩,
+  ⟨"shm::ring::log_emit", [75, 78], "_173 = &(*_174) with_metadata(read _174.metadata); _172 = &(*_173) with_metadata(read _173.metadata); _171 = log_emit<'72091>(const 3i32, move _172) -> bb75 (unwind: bb78);"⟩,
+  ⟨"Goto", [76], "_0 = copy failures; goto bb76;"⟩,
   ⟨"Return", [], "return;"⟩,
-  ⟨"Goto", [69], "goto bb69;"⟩,
+  ⟨"Goto", [78], "goto bb78;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:502
+-- runtime/src/attach/owner.rs:517
 def «attach_owner_refresh_samples» : Body := ⟨[
   ⟨"attach::owner::with_attach_writer", [1, 2], "_2 = bpftime_runtime::attach::owner::refresh_samples::{closure} {  }; _1 = with_attach_writer<i32, bpftime_runtime::attach::owner::refresh_samples::{closure}>[{built_in impl Sized for i32}, {built_in impl Sized for bpftime_runtime::attach::owner::refresh_samples::{closure}}, for<'_0_1> {impl FnOnce<(&'_0 mut AttachGuard,)> for bpftime_runtime::attach::owner::refresh_samples::{closure}}<'1>](move _2) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "_0 = (); return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:506
+-- runtime/src/attach/owner.rs:521
 def «attach_owner_release_samples» : Body := ⟨[
   ⟨"attach::owner::with_attach_writer", [1, 2], "_2 = bpftime_runtime::attach::owner::release_samples::{closure} {  }; _1 = with_attach_writer<Option<i32>[{built_in impl Sized for i32}], bpftime_runtime::attach::owner::release_samples::{closure}>[{built_in impl Sized for Option<i32>[{built_in impl Sized for i32}]}, {built_in impl Sized for bpftime_runtime::attach::owner::release_samples::{closure}}, for<'_0_1> {impl FnOnce<(&'_0 mut AttachGuard,)> for bpftime_runtime::attach::owner::release_samples::{closure}}<'1>](move _2) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "_0 = (); return;"⟩,
@@ -2892,7 +2917,7 @@ def «attach_Attach_stack» : Body := ⟨[
 def «attach_Attach_notify» : Body := ⟨[
   ⟨"Return", [], "_0 = (); return;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:184
+-- runtime/src/attach/owner.rs:193
 def «attach_owner_backends» : Body := ⟨[
   ⟨"core::sync::atomic::load", [1, 7], "_5 = &BACKEND_LEN; _4 = &(*_5); _6 = core::sync::atomic::Ordering::SeqCst {  }; _3 = core::sync::atomic::{Atomic<usize>[{built_in impl Sized for usize}, impl_AtomicPrimitive_for_usize]}::load<'5632>(move _4, move _6) -> bb1 (unwind: bb7);"⟩,
   ⟨"core::slice::len", [2, 7], "_10 = &bpftime_runtime::attach::owner::BACKENDS; _9 = &(*_10); _8 = unsize_cast<&'6018 [Bss<MaybeUninit<&'6019 (dyn Attach + '6020)>[{built_in impl Sized for &'6025 (dyn Attach + '6026)}]>[{built_in impl Sized for MaybeUninit<&'6043 (dyn Attach + '6044)>[{built_in impl Sized for &'6049 (dyn Attach + '6050)}]}]], 64usize>(move _9); _7 = core::slice::{[T]}::len<'7430, Bss<MaybeUninit<&'6724 (dyn Attach + '6725)>[{built_in impl Sized for &'6724 (dyn Attach + '6731)}]>[{built_in impl Sized for MaybeUninit<&'6724 (dyn Attach + '6749)>[{built_in impl Sized for &'6724 (dyn Attach + '6755)}]}]>[{built_in impl Sized for Bss<MaybeUninit<&'6724 (dyn Attach + '6821)>[{built_in impl Sized for &'6724 (dyn Attach + '6827)}]>[{built_in impl Sized for MaybeUninit<&'6724 (dyn Attach + '6845)>[{built_in impl Sized for &'6724 (dyn Attach + '6851)}]}]}](move _8) -> bb2 (unwind: bb7);"⟩,
@@ -12470,11 +12495,11 @@ def «attach_owner_ACTIVE_PRELOAD_PID» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:57
+-- runtime/src/attach/owner.rs:58
 def «attach_owner_clone» : Body := ⟨[
   ⟨"Return", [], "set 'static: 'static; _0 = copy (*self); return;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:174
+-- runtime/src/attach/owner.rs:183
 def «attach_owner_slots» : Body := ⟨[
   ⟨"core::sync::atomic::load", [1, 7], "_4 = &SLOT_COUNT; _3 = &(*_4); _5 = core::sync::atomic::Ordering::SeqCst {  }; count = core::sync::atomic::{Atomic<usize>[{built_in impl Sized for usize}, impl_AtomicPrimitive_for_usize]}::load<'19>(move _3, move _5) -> bb1 (unwind: bb7);"⟩,
   ⟨"Switch", [2, 3], "_7 = copy count; _6 = move _7 == const 0usize; if move _6 -> bb2 else -> bb3;"⟩,
@@ -12526,15 +12551,15 @@ def «shm_handler_manager_label_cstr» : Body := ⟨[
   ⟨"Return", [], "_0 = &(*_6) with_metadata(read _6.metadata); return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:59
-def «attach_owner_Owner_Empty» : Body := ⟨[
-  ⟨"Return", [], "_0 = Owner::Empty { _0: move _1 }; return;"⟩], by decide +kernel⟩
-
--- runtime/src/attach/owner.rs:60
+-- runtime/src/attach/owner.rs:61
 def «attach_owner_Owner_Program» : Body := ⟨[
   ⟨"Return", [], "_0 = Owner::Program { _0: move _1 }; return;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:180
+-- runtime/src/attach/owner.rs:60
+def «attach_owner_Owner_Empty» : Body := ⟨[
+  ⟨"Return", [], "_0 = Owner::Empty { _0: move _1 }; return;"⟩], by decide +kernel⟩
+
+-- runtime/src/attach/owner.rs:189
 def «attach_owner_program» : Body := ⟨[
   ⟨"attach::owner::slots", [1, 11], "_10 = &(*self); _9 = slots<'48>(move _10) -> bb1 (unwind: bb11);"⟩,
   ⟨"core::slice::get", [2, 11], "_8 = &(*_9) with_metadata(read _9.metadata); _12 = copy fd; _11 = cast<usize>(move _12); _7 = core::slice::{[T]}::get<'52, bpftime_runtime::attach::owner::Slot, usize>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}, {built_in impl Sized for usize}, impl_SliceIndex_slice_for_usize<bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]](move _8, move _11) -> bb2 (unwind: bb11);"⟩,
@@ -12582,7 +12607,7 @@ def «shm_handler_manager_insns» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:326
+-- runtime/src/attach/owner.rs:335
 def «attach_owner_load» : Body := ⟨[
   ⟨"core::option::is_none", [1, 62], "_7 = &extra; _6 = is_none<'11345, &'11315 (dyn Attach + '11316)>[{built_in impl Sized for &'11315 (dyn Attach + '11322)}](move _7) -> bb1 (unwind: bb62);"⟩,
   ⟨"Switch", [2, 6], "if move _6 -> bb2 else -> bb6;"⟩,
@@ -12648,7 +12673,7 @@ def «attach_owner_load» : Body := ⟨[
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:283
+-- runtime/src/attach/owner.rs:292
 def «attach_owner_drop» : Body := ⟨[
   ⟨"attach::owner::state_mut", [1, 16], "_4 = &two-phase-mut (*self); _3 = state_mut<'21>(move _4) -> bb1 (unwind: bb16);"⟩,
   ⟨"Switch", [2, 3, 15], "_5 = @discriminant(_3); switch move _5 -> 0isize: bb2, 1isize: bb3, otherwise: bb15;"⟩,
@@ -12668,20 +12693,20 @@ def «attach_owner_drop» : Body := ⟨[
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:291
+-- runtime/src/attach/owner.rs:300
 def «attach_owner_state_mut» : Body := ⟨[
   ⟨"core::ptr::mut_ptr::as_mut", [1, 2], "// SAFETY: `StandaloneProg` holds unique ownership of its private `ProgAlloc` mapping. _2 = copy (*self)._0; _0 = core::ptr::mut_ptr::{*mut T}::as_mut<'15, ProgState>(move _2) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:296
+-- runtime/src/attach/owner.rs:305
 def «attach_owner_prepare_2» : Body := ⟨[
   ⟨"core::ffi::c_str::to_bytes", [1, 3], "_5 = copy fd; _8 = &(*name) with_metadata(read name.metadata); _7 = to_bytes<'45>(move _8) -> bb1 (unwind: bb3);"⟩,
   ⟨"attach::owner::load", [2, 3], "_6 = &(*_7) with_metadata(read _7.metadata); _9 = &(*code) with_metadata(read code.metadata); _12 = &(*attach) with_metadata(read attach.metadata); _11 = unsize_cast<&'47 (dyn Attach + '48),  at []>(move _12); _10 = Option::Some { _0: move _11 }; _0 = bpftime_runtime::attach::owner::{StandaloneProg}::load<'75, '76, '77>(move _5, move _6, move _9, move _10) -> bb2 (unwind: bb3);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:301
+-- runtime/src/attach/owner.rs:310
 def «attach_owner_exec» : Body := ⟨[
   ⟨"core::ptr::from_mut", [1, 7], "_7 = &two-phase-mut (*ctx); _6 = from_mut<'32, T>(move _7) -> bb1 (unwind: bb7);"⟩,
   ⟨"core::ptr::mut_ptr::cast", [2, 7], "_5 = core::ptr::mut_ptr::{*mut T}::cast<T, u8>[{built_in impl Sized for u8}](move _6) -> bb2 (unwind: bb7);"⟩,
@@ -12692,7 +12717,7 @@ def «attach_owner_exec» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:305
+-- runtime/src/attach/owner.rs:314
 def «attach_owner_alloc» : Body := ⟨[
   ⟨"core::slice::len", [1, 57], "_9 = &(*code) with_metadata(read code.metadata); _8 = core::slice::{[T]}::len<'85, u8>[{built_in impl Sized for u8}](move _9) -> bb1 (unwind: bb57);"⟩,
   ⟨"core::slice::len", [2, 57], "_12 = &(*code) with_metadata(read code.metadata); _11 = core::slice::{[T]}::len<'88, u8>[{built_in impl Sized for u8}](move _12) -> bb2 (unwind: bb57);"⟩,
@@ -12753,7 +12778,7 @@ def «attach_owner_alloc» : Body := ⟨[
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:372
+-- runtime/src/attach/owner.rs:381
 def «attach_owner_detach» : Body := ⟨[
   ⟨"core::cell::get", [1, 39], "_9 = &(*self).owner; _8 = core::cell::{Cell<T>[TraitClause0::ImpliedClause0]}::get<'73, Owner>[{built_in impl Sized for Owner}, impl_Copy_for_Owner](move _9) -> bb1 (unwind: bb39);"⟩,
   ⟨"Switch", [2, 34], "_10 = @discriminant(_8); switch move _10 -> 3u8: bb2, otherwise: bb34;"⟩,
@@ -12796,20 +12821,21 @@ def «attach_owner_detach» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:386
+-- runtime/src/attach/owner.rs:395
 def «attach_owner_clear» : Body := ⟨[
-  ⟨"Assert", [1, 14], "_4 = const 4usize; _5 = copy _4 < const 5usize; assert assert(move _5 == true) (bounds_check) -> bb1 (unwind: bb14);"⟩,
-  ⟨"core::sync::atomic::store", [2, 14], "_3 = &(*self).link[copy _4]; _6 = core::sync::atomic::Ordering::SeqCst {  }; _2 = core::sync::atomic::{Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]}::store<'17>(move _3, const 0u64, move _6) -> bb2 (unwind: bb14);"⟩,
-  ⟨"core::sync::atomic::store", [3, 14], "_8 = &(*self).ticket; _9 = core::sync::atomic::Ordering::Release {  }; _7 = core::sync::atomic::{Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]}::store<'20>(move _8, const 0u64, move _9) -> bb3 (unwind: bb14);"⟩,
-  ⟨"core::cell::replace", [4, 14], "// Detach or backend destruction has quiesced links. Programs // are unpublished and all readers have drained before reclamation. _11 = &(*self).owner; _12 = Owner::Empty { _0: const 0i32 }; _10 = core::cell::{Cell<T>[TraitClause0::ImpliedClause0]}::replace<'24, Owner>[{built_in impl Sized for Owner}](move _11, move _12) -> bb4 (unwind: bb14);"⟩,
-  ⟨"Switch", [5, 6, 10, 13], "_13 = @discriminant(_10); switch move _13 -> 0u8: bb5, 1u8: bb6, 2u8: bb10, 3u8: bb5, otherwise: bb13;"⟩,
-  ⟨"Goto", [12], "_0 = (); goto bb12;"⟩,
-  ⟨"core::mem::drop", [7, 8], "prog = copy (_10 as variant Owner::Program)._0; _20 = copy prog; _19 = StandaloneProg { _0: move _20 }; _0 = core::mem::drop<StandaloneProg>[{built_in impl Sized for StandaloneProg}, impl_Destruct_for_StandaloneProg](move _19) -> bb7 (unwind: bb8);"⟩,
-  ⟨"Goto", [12], "goto bb12;"⟩,
-  ⟨"Drop", [14, 9], "conditional_drop[impl_Destruct_for_StandaloneProg::drop_glue<'42>] _19 -> bb14 (unwind: bb9);"⟩,
+  ⟨"Assert", [1, 15], "_4 = const 4usize; _5 = copy _4 < const 5usize; assert assert(move _5 == true) (bounds_check) -> bb1 (unwind: bb15);"⟩,
+  ⟨"core::sync::atomic::store", [2, 15], "_3 = &(*self).link[copy _4]; _6 = core::sync::atomic::Ordering::SeqCst {  }; _2 = core::sync::atomic::{Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]}::store<'19>(move _3, const 0u64, move _6) -> bb2 (unwind: bb15);"⟩,
+  ⟨"core::sync::atomic::store", [3, 15], "_8 = &(*self).ticket; _9 = core::sync::atomic::Ordering::Release {  }; _7 = core::sync::atomic::{Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]}::store<'22>(move _8, const 0u64, move _9) -> bb3 (unwind: bb15);"⟩,
+  ⟨"core::cell::set", [4, 15], "// Detach or backend destruction has quiesced links. Programs // are unpublished and all readers have drained before reclamation. _11 = &(*self).reported; _10 = set<'26, i32>[{built_in impl Sized for i32}, {built_in impl Destruct for i32}](move _11, const 0i32) -> bb4 (unwind: bb15);"⟩,
+  ⟨"core::cell::replace", [5, 15], "_13 = &(*self).owner; _14 = Owner::Empty { _0: const 0i32 }; _12 = core::cell::{Cell<T>[TraitClause0::ImpliedClause0]}::replace<'30, Owner>[{built_in impl Sized for Owner}](move _13, move _14) -> bb5 (unwind: bb15);"⟩,
+  ⟨"Switch", [6, 7, 11, 14], "_15 = @discriminant(_12); switch move _15 -> 0u8: bb6, 1u8: bb7, 2u8: bb11, 3u8: bb6, otherwise: bb14;"⟩,
+  ⟨"Goto", [13], "_0 = (); goto bb13;"⟩,
+  ⟨"core::mem::drop", [8, 9], "prog = copy (_12 as variant Owner::Program)._0; _22 = copy prog; _21 = StandaloneProg { _0: move _22 }; _0 = core::mem::drop<StandaloneProg>[{built_in impl Sized for StandaloneProg}, impl_Destruct_for_StandaloneProg](move _21) -> bb8 (unwind: bb9);"⟩,
+  ⟨"Goto", [13], "goto bb13;"⟩,
+  ⟨"Drop", [15, 10], "conditional_drop[impl_Destruct_for_StandaloneProg::drop_glue<'48>] _21 -> bb15 (unwind: bb10);"⟩,
   ⟨"UnwindTerminate", [], "unwind_terminate(in_cleanup);"⟩,
-  ⟨"Indirect", [11, 14], "imp = copy (_10 as variant Owner::Event)._0; data = copy (_10 as variant Owner::Event)._2; _16 = &(*imp) with_metadata(read imp.metadata); _17 = copy data; _21 = vtable_lookup<method_free_event>(read _16.metadata); _0 = (read _21)<'41>(move _16, move _17) -> bb11 (unwind: bb14);"⟩,
-  ⟨"Goto", [12], "goto bb12;"⟩,
+  ⟨"Indirect", [12, 15], "imp = copy (_12 as variant Owner::Event)._0; data = copy (_12 as variant Owner::Event)._2; _18 = &(*imp) with_metadata(read imp.metadata); _19 = copy data; _23 = vtable_lookup<method_free_event>(read _18.metadata); _0 = (read _23)<'47>(move _18, move _19) -> bb12 (unwind: bb15);"⟩,
+  ⟨"Goto", [13], "goto bb13;"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
@@ -12820,7 +12846,7 @@ def «attach_register_attach_call_once» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:188
+-- runtime/src/attach/owner.rs:197
 def «attach_owner_backends_call_mut» : Body := ⟨[
   ⟨"core::cell::get", [1, 3], "slot = noretag move tupled_args._0; _9 = &(*slot)._0; _8 = core::cell::{UnsafeCell<T>[TraitClause0]}::get<'596, MaybeUninit<&'486 (dyn Attach + '487)>[{built_in impl Sized for &'486 (dyn Attach + '493)}]>[{built_in impl MetaSized for MaybeUninit<&'486 (dyn Attach + '503)>[{built_in impl Sized for &'486 (dyn Attach + '509)}]}](move _9) -> bb1 (unwind: bb3);"⟩,
   ⟨"core::mem::maybe_uninit::assume_init_ref", [2, 3], "_7 = &(*_8); _6 = assume_init_ref<'656, &'626 (dyn Attach + '627)>[{built_in impl Sized for &'626 (dyn Attach + '633)}](move _7) -> bb2 (unwind: bb3);"⟩,
@@ -20173,17 +20199,17 @@ def «sys_task_default_3» : Body := ⟨[
 def «sys_task_THREADS» : Body := ⟨[
   ⟨"Return", [], "_0 = const [ThreadSlot { owner: Atomic { 0: UnsafeCell { 0: Align8 { 0: 0u64 } } }, state: Bss { _0: UnsafeCell { 0: RawMemory(0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00) } } }; 16384usize]; return;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:66
+-- runtime/src/attach/owner.rs:67
 def «attach_owner_uprobe_pid_PromotedConst» : Body := ⟨[
   ⟨"Return", [], "_1 = read UPROBE_TYPES; _0 = &_1; return;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:88
+-- runtime/src/attach/owner.rs:89
 def «attach_owner_callback_call» : Body := ⟨[
   ⟨"core::bool::then_some", [1, 2], "ev = noretag move tupled_args._0; _4 = copy (*ev).func_ip; _6 = copy (*ev).has_cookie; _7 = copy (*ev).attach_cookie; _5 = then_some<u64>[{built_in impl Sized for u64}, {built_in impl Destruct for u64}](move _6, move _7) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "_0 = (move _4, move _5); return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:89
+-- runtime/src/attach/owner.rs:90
 def «attach_owner_callback_call_once» : Body := ⟨[
   ⟨"sys::task::thread_state", [1, 9], "_6 = thread_state() -> bb1 (unwind: bb9);"⟩,
   ⟨"core::option::branch", [2, 9], "_5 = impl_Try_for_Option::branch<&'35 ThreadState>[{built_in impl Sized for &'35 ThreadState}](move _6) -> bb2 (unwind: bb9);"⟩,
@@ -20196,7 +20222,7 @@ def «attach_owner_callback_call_once» : Body := ⟨[
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:95
+-- runtime/src/attach/owner.rs:96
 def «attach_owner_callback_call_once_2» : Body := ⟨[
   ⟨"Assert", [1, 3], "_4 = const 3usize; _5 = copy _4 < const 5usize; assert assert(move _5 == true) (bounds_check) -> bb1 (unwind: bb3);"⟩,
   ⟨"core::sync::atomic::load", [2, 3], "_3 = &(*_1._0).link[copy _4]; _6 = core::sync::atomic::Ordering::Relaxed {  }; _0 = core::sync::atomic::{Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]}::load<'9>(move _3, move _6) -> bb2 (unwind: bb3);"⟩,
@@ -20209,7 +20235,7 @@ def «sys_linux_MappedRegion_DropGlue» : Body := ⟨[
   ⟨"Return", [], "_0 = (); return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:114
+-- runtime/src/attach/owner.rs:115
 def «attach_owner_with_attach_writer_call_once» : Body := ⟨[
   ⟨"Indirect", [1, 3], "_3 = move _1._0; _8 = PhantomData {  }; _7 = AttachGuard { _0: move _8 }; _6 = &mut _7; _5 = &two-phase-mut (*_6); _4 = (move _5,); _0 = TraitClause2<'11>::call_once(move _3, move _4) -> bb1 (unwind: bb3);"⟩,
   ⟨"Drop", [2, 5], "conditional_drop[{impl Destruct for bpftime_runtime::attach::owner::with_attach_writer::{closure}<T, T1>[TraitClause0, TraitClause1, for<'_0_1> TraitClause2<'_0_1>]}::drop_glue<'21, T, T1>[TraitClause0, TraitClause1, for<'_0_1> TraitClause2<'20>]] _1 -> bb2 (unwind: bb5);"⟩,
@@ -20220,7 +20246,7 @@ def «attach_owner_with_attach_writer_call_once» : Body := ⟨[
   ⟨"UnwindTerminate", [], "unwind_terminate(in_cleanup);"⟩,
   ⟨"UnwindTerminate", [], "unwind_terminate(in_cleanup);"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:115
+-- runtime/src/attach/owner.rs:116
 def «attach_owner_with_attach_writer_call_once_2» : Body := ⟨[
   ⟨"attach::scope", [1, 3], "_4 = &CTX; _3 = &(*_4).writer; _5 = move _1._0; _0 = scope<'40, T, bpftime_runtime::attach::owner::with_attach_writer::{closure}<T, T1>[TraitClause0, TraitClause1, for<'_0_1> TraitClause2<'21>]>[TraitClause0, {built_in impl Sized for bpftime_runtime::attach::owner::with_attach_writer::{closure}<T, T1>[TraitClause0, TraitClause1, for<'_0_2> TraitClause2<'24>]}, {impl FnOnce<()> for bpftime_runtime::attach::owner::with_attach_writer::{closure}<T, T1>[TraitClause0, TraitClause1, for<'_0_1> TraitClause2<'_0_1>]}<T, T1>[TraitClause0, TraitClause1, for<'_0_2> TraitClause2<'25>]](move _3, move _5) -> bb1 (unwind: bb3);"⟩,
   ⟨"Drop", [2, 5], "conditional_drop[{impl Destruct for bpftime_runtime::attach::owner::with_attach_writer::{closure#1}<T, T1>[TraitClause0, TraitClause1, for<'_0_1> TraitClause2<'_0_1>]}::drop_glue<'48, T, T1>[TraitClause0, TraitClause1, for<'_0_1> TraitClause2<'47>]] _1 -> bb2 (unwind: bb5);"⟩,
@@ -20231,19 +20257,19 @@ def «attach_owner_with_attach_writer_call_once_2» : Body := ⟨[
   ⟨"UnwindTerminate", [], "unwind_terminate(in_cleanup);"⟩,
   ⟨"UnwindTerminate", [], "unwind_terminate(in_cleanup);"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:114
+-- runtime/src/attach/owner.rs:115
 def «attach_owner_with_attach_writer_Closure_DropGlue» : Body := ⟨[
   ⟨"Drop", [1, 2], "drop[{built_in impl Destruct for T1}::drop_glue<'4>] (*_1)._0 -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "_0 = (); return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:115
+-- runtime/src/attach/owner.rs:116
 def «attach_owner_with_attach_writer_Closure1_DropGlue» : Body := ⟨[
   ⟨"Drop", [1, 2], "drop[{impl Destruct for bpftime_runtime::attach::owner::with_attach_writer::{closure}<T, T1>[TraitClause0, TraitClause1, for<'_0_1> TraitClause2<'_0_1>]}::drop_glue<'7, T, T1>[TraitClause0, TraitClause1, for<'_0_1> TraitClause2<'6>]] (*_1)._0 -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "_0 = (); return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:123
+-- runtime/src/attach/owner.rs:124
 def «attach_owner_backend_call_mut» : Body := ⟨[
   ⟨"core::sync::atomic::load", [1, 9], "slot = noretag move tupled_args._0; _5 = &(*slot); _6 = core::sync::atomic::Ordering::Relaxed {  }; word = core::sync::atomic::{Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]}::load<'18>(move _5, move _6) -> bb1 (unwind: bb9);"⟩,
   ⟨"core::bool::then", [2, 9], "_11 = copy word; _10 = cast<i32>(move _11); _12 = copy (*(*_1)._0); _9 = move _10 == move _12; _14 = &word; _13 = bpftime_runtime::attach::owner::backend::{closure}::{closure} { _0: move _14 }; _8 = then<Option<u64>[{built_in impl Sized for u64}], bpftime_runtime::attach::owner::backend::{closure}::{closure}<'63, '64, '65>>[{built_in impl Sized for Option<u64>[{built_in impl Sized for u64}]}, {built_in impl Sized for bpftime_runtime::attach::owner::backend::{closure}::{closure}<'63, '64, '65>}, {impl FnOnce<()> for bpftime_runtime::attach::owner::backend::{closure}::{closure}<'_0, '_1, '_2>}<'63, '64, '65>, {built_in impl Destruct for bpftime_runtime::attach::owner::backend::{closure}::{closure}<'63, '64, '65>}](move _9, move _13) -> bb2 (unwind: bb9);"⟩,
@@ -20256,68 +20282,68 @@ def «attach_owner_backend_call_mut» : Body := ⟨[
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:130
+-- runtime/src/attach/owner.rs:131
 def «attach_owner_create_context_call_once» : Body := ⟨[
   ⟨"core::sync::atomic::fetch_add", [1, 3], "_3 = noretag move tupled_args._0; _7 = &USERS; _6 = &(*_7); _8 = core::sync::atomic::Ordering::Release {  }; _5 = core::sync::atomic::{Atomic<usize>[{built_in impl Sized for usize}, impl_AtomicPrimitive_for_usize]}::fetch_add<'9>(move _6, const 1usize, move _8) -> bb1 (unwind: bb3);"⟩,
   ⟨"attach::owner::context", [2, 3], "_9 = context() -> bb2 (unwind: bb3);"⟩,
   ⟨"Return", [], "_4 = (move _5, move _9); _0 = copy _4._1; return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:148
+-- runtime/src/attach/owner.rs:149
 def «attach_owner_parse_event_call_once» : Body := ⟨[
   ⟨"Return", [], "_3 = noretag move tupled_args._0; _0 = read INVALID; return;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:141
+-- runtime/src/attach/owner.rs:142
 def «attach_owner_parse_event_PromotedConst1» : Body := ⟨[
   ⟨"Return", [], "_1 = []; _0 = &_1; return;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:141
+-- runtime/src/attach/owner.rs:142
 def «attach_owner_parse_event_PromotedConst» : Body := ⟨[
   ⟨"Return", [], "_1 = []; _0 = &_1; return;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:160
+-- runtime/src/attach/owner.rs:166
 def «attach_owner_prepare_call_once» : Body := ⟨[
   ⟨"core::ptr::mut_ptr::cast", [1, 3], "_3 = noretag move tupled_args._0; prog = copy (*_3); _5 = &(*_1._0).published; _7 = copy prog; _6 = core::ptr::mut_ptr::{*mut T}::cast<ProgState, ProgAlloc>[{built_in impl Sized for ProgAlloc}](move _7) -> bb1 (unwind: bb3);"⟩,
   ⟨"core::sync::atomic::store", [2, 3], "_8 = core::sync::atomic::Ordering::Release {  }; _0 = core::sync::atomic::{Atomic<*mut T>[{built_in impl Sized for *mut T}, {impl AtomicPrimitive for *mut T}<T>[TraitClause0]]}::store<'12, ProgAlloc>[{built_in impl Sized for ProgAlloc}](move _5, move _6, move _8) -> bb2 (unwind: bb3);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:163
+-- runtime/src/attach/owner.rs:169
 def «attach_owner_prepare_call_once_2» : Body := ⟨[
   ⟨"attach::owner::parse_event", [1, 3], "_3 = noretag move tupled_args._0; idx = copy _3._0; imp = copy _3._1; _8 = &(*imp) with_metadata(read imp.metadata); _7 = unsize_cast<&'53 (dyn Attach + '54),  at []>(move _8); _9 = &(*_1._0); _10 = copy (*_1._1); _6 = parse_event<'64, '65>(move _7, move _9, move _10) -> bb1 (unwind: bb3);"⟩,
   ⟨"core::result::map", [2, 3], "_12 = &(*imp) with_metadata(read imp.metadata); _13 = &idx; _11 = bpftime_runtime::attach::owner::prepare::{closure#1}::{closure} { _0: move _12, _1: move _13 }; _0 = core::result::{Result<T, E>[TraitClause0, TraitClause1]}::map<usize, i32, Owner, bpftime_runtime::attach::owner::prepare::{closure#1}::{closure}<'193, '194, '195, '196, '197, '198, '199, '200, '201>>[{built_in impl Sized for usize}, {built_in impl Sized for i32}, {built_in impl Sized for Owner}, {built_in impl Sized for bpftime_runtime::attach::owner::prepare::{closure#1}::{closure}<'193, '194, '195, '196, '197, '198, '199, '200, '201>}, {impl FnOnce<(usize,)> for bpftime_runtime::attach::owner::prepare::{closure#1}::{closure}<'_0, '_1, '_2, '_3, '_4, '_5, '_6, '_7, '_8>}<'193, '194, '195, '196, '197, '198, '199, '200, '201>, {built_in impl Destruct for bpftime_runtime::attach::owner::prepare::{closure#1}::{closure}<'193, '194, '195, '196, '197, '198, '199, '200, '201>}](move _6, move _11) -> bb2 (unwind: bb3);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:59
+-- runtime/src/attach/owner.rs:61
 def «attach_owner_Owner_call_once» : Body := ⟨[
-  ⟨"attach::owner::Owner::Empty", [1, 2], "_0 = Empty(move _2._0) -> bb1 (unwind: bb2);"⟩,
+  ⟨"attach::owner::Owner::Program", [1, 2], "_0 = bpftime_runtime::attach::owner::Owner::Program(move _2._0) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩], by decide +kernel⟩
 
 -- runtime/src/attach/owner.rs:60
 def «attach_owner_Owner_call_once_2» : Body := ⟨[
-  ⟨"attach::owner::Owner::Program", [1, 2], "_0 = bpftime_runtime::attach::owner::Owner::Program(move _2._0) -> bb1 (unwind: bb2);"⟩,
+  ⟨"attach::owner::Owner::Empty", [1, 2], "_0 = Empty(move _2._0) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:223
+-- runtime/src/attach/owner.rs:232
 def «attach_owner_bind_link_call_once» : Body := ⟨[
   ⟨"core::ptr::non_null::as_ptr", [1, 2], "ptr = noretag move tupled_args._0; _6 = copy ptr; _5 = core::ptr::non_null::{NonNull<T>}::as_ptr<u8>(move _6) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "_4 = cast<*const u8>(move _5); _7 = copy (*_1._0).count; _0 = (move _4, move _7); return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:231
+-- runtime/src/attach/owner.rs:240
 def «attach_owner_bind_link_call_once_2» : Body := ⟨[
   ⟨"Return", [], "err = noretag move tupled_args._0; _0 = copy err; return;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:240
+-- runtime/src/attach/owner.rs:249
 def «attach_owner_exec_sample_bytes_call_once» : Body := ⟨[
   ⟨"core::cell::set", [1, 2], "old = noretag move tupled_args._0; _4 = &(*_1._0).sample; _5 = copy old; _0 = set<'10, *const PerfSample>[{built_in impl Sized for *const PerfSample}, {built_in impl Destruct for *const PerfSample}](move _4, move _5) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:241
+-- runtime/src/attach/owner.rs:250
 def «attach_owner_exec_sample_bytes_call_mut» : Body := ⟨[
   ⟨"Switch", [1, 4], "prog = noretag move tupled_args._0; _5 = copy (*(*_1)._0); _4 = move _5 != const 0u64; if move _4 -> bb1 else -> bb4;"⟩,
   ⟨"Switch", [2, 3], "_7 = copy (*prog).ticket; _8 = copy (*(*_1)._0); _6 = move _7 != move _8; if move _6 -> bb2 else -> bb3;"⟩,
@@ -20329,13 +20355,13 @@ def «attach_owner_exec_sample_bytes_call_mut» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:241
+-- runtime/src/attach/owner.rs:250
 def «attach_owner_exec_sample_bytes_call_once_2» : Body := ⟨[
   ⟨"attach::owner::exec_sample_bytes::call_mut", [1, 2], "_3 = &mut _1; _0 = {impl FnMut<(&'_4 ProgState,)> for bpftime_runtime::attach::owner::exec_sample_bytes::{closure#1}<'_0, '_1, '_2, '_3>}::call_mut<'_0, '_1, '_2, '_3, '_4, '35>(move _3, move _2) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:257
+-- runtime/src/attach/owner.rs:266
 def «attach_owner_attached_program_call_once» : Body := ⟨[
   ⟨"attach::owner::program", [1, 12], "_8 = &CTX; _7 = &(*_8); _9 = copy (*_1._0); _6 = bpftime_runtime::attach::owner::{Context}::program<'46>(move _7, move _9) -> bb1 (unwind: bb12);"⟩,
   ⟨"core::option::branch", [2, 12], "_5 = impl_Try_for_Option::branch<&'61 ProgAlloc>[{built_in impl Sized for &'61 ProgAlloc}](move _6) -> bb2 (unwind: bb12);"⟩,
@@ -20353,13 +20379,13 @@ def «attach_owner_attached_program_call_once» : Body := ⟨[
   ⟨"UnwindResume", [], "unwind_continue;"⟩,
   ⟨"UnwindTerminate", [], "unwind_terminate(in_cleanup);"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:257
+-- runtime/src/attach/owner.rs:266
 def «attach_owner_attached_program_Closure_DropGlue» : Body := ⟨[
   ⟨"Drop", [1, 2], "drop[{built_in impl Destruct for T1}::drop_glue<'6>] (*_1)._1 -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "_0 = (); return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:265
+-- runtime/src/attach/owner.rs:274
 def «attach_owner_destroy_program_call_once» : Body := ⟨[
   ⟨"Return", [], "_3 = copy (*_1._0); _0 = StandaloneProg { _0: move _3 }; return;"⟩], by decide +kernel⟩
 
@@ -20369,27 +20395,27 @@ def «shm_handler_manager_call_once» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:281
+-- runtime/src/attach/owner.rs:290
 def «attach_owner_StandaloneProg_DropGlue» : Body := ⟨[
   ⟨"attach::owner::drop", [1, 2], "_2 = &mut (*_1); _3 = impl_Drop_for_StandaloneProg::drop<'6>(move _2) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "_0 = (); return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:343
+-- runtime/src/attach/owner.rs:352
 def «attach_owner_create_program_call» : Body := ⟨[
   ⟨"attach::owner::handler", [1, 3], "_4 = copy (*(*_1)._0); _3 = bpftime_runtime::attach::owner::handler(move _4, const 3i32) -> bb1 (unwind: bb3);"⟩,
   ⟨"core::result::and_then", [2, 3], "_6 = &(*(*_1)._0); _5 = bpftime_runtime::attach::owner::create_program::{closure}::{closure} { _0: move _6 }; _0 = core::result::{Result<T, E>[TraitClause0, TraitClause1]}::and_then<(u64, Handler), i32, *mut ProgState, bpftime_runtime::attach::owner::create_program::{closure}::{closure}<'39, '40>>[{built_in impl Sized for (u64, Handler)}, {built_in impl Sized for i32}, {built_in impl Sized for *mut ProgState}, {built_in impl Sized for bpftime_runtime::attach::owner::create_program::{closure}::{closure}<'39, '40>}, {impl FnOnce<((u64, Handler),)> for bpftime_runtime::attach::owner::create_program::{closure}::{closure}<'_0, '_1>}<'39, '40>, {built_in impl Destruct for bpftime_runtime::attach::owner::create_program::{closure}::{closure}<'39, '40>}](move _3, move _5) -> bb2 (unwind: bb3);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:344
+-- runtime/src/attach/owner.rs:353
 def «attach_owner_create_program_call_once» : Body := ⟨[
   ⟨"attach::owner::create_program::call", [1, 3], "_4 = &(*_1._0); _5 = (); _3 = {impl Fn<()> for bpftime_runtime::attach::owner::create_program::{closure}<'_0>}::call<'13, '19>(move _4, move _5) -> bb1 (unwind: bb3);"⟩,
   ⟨"core::result::unwrap_or_default", [2, 3], "_0 = core::result::{Result<T, E>[TraitClause0, TraitClause1]}::unwrap_or_default<*mut ProgState, i32>[{built_in impl Sized for *mut ProgState}, {built_in impl Sized for i32}, {impl Default for *mut T}<ProgState>[{built_in impl MetaSized for ProgState}, impl_Thin_for_T<ProgState>[{built_in impl Pointee for ProgState where Metadata  = ()}]], {built_in impl Destruct for *mut ProgState}, {built_in impl Destruct for i32}](move _3) -> bb2 (unwind: bb3);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:348
+-- runtime/src/attach/owner.rs:357
 def «attach_owner_run_link_call_once» : Body := ⟨[
   ⟨"attach::owner::slots", [1, 77], "_10 = &CTX; _9 = &(*_10); _8 = slots<'275>(move _9) -> bb1 (unwind: bb77);"⟩,
   ⟨"core::slice::get", [2, 77], "_7 = &(*_8) with_metadata(read _8.metadata); _12 = copy (*_1._0); _11 = cast<usize>(move _12); _6 = core::slice::{[T]}::get<'281, bpftime_runtime::attach::owner::Slot, usize>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}, {built_in impl Sized for usize}, impl_SliceIndex_slice_for_usize<bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]](move _7, move _11) -> bb2 (unwind: bb77);"⟩,
@@ -20470,7 +20496,7 @@ def «attach_owner_run_link_call_once» : Body := ⟨[
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:402
+-- runtime/src/attach/owner.rs:412
 def «attach_owner_reset_call» : Body := ⟨[
   ⟨"core::slice::iter", [1, 23], "_6 = &(*(*_1)._0) with_metadata(read (*_1)._0.metadata); _5 = iter<'70, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}](move _6) -> bb1 (unwind: bb23);"⟩,
   ⟨"core::iter::traits::iterator::Iterator::enumerate", [2, 23], "_4 = enumerate<Iter<'82, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]>[impl_Iterator_for_Iter<'82, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}], {built_in impl Sized for Iter<'82, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]}](move _5) -> bb2 (unwind: bb23);"⟩,
@@ -20497,7 +20523,7 @@ def «attach_owner_reset_call» : Body := ⟨[
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:420
+-- runtime/src/attach/owner.rs:430
 def «attach_owner_reset_call_2» : Body := ⟨[
   ⟨"core::sync::atomic::load", [1, 10], "st = noretag move tupled_args._0; _6 = &(*(*st)).ticket; _7 = core::sync::atomic::Ordering::Relaxed {  }; _5 = core::sync::atomic::{Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]}::load<'15>(move _6, move _7) -> bb1 (unwind: bb10);"⟩,
   ⟨"Switch", [2, 8], "_4 = move _5 == const 0u64; if move _4 -> bb2 else -> bb8;"⟩,
@@ -20511,43 +20537,43 @@ def «attach_owner_reset_call_2» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:421
+-- runtime/src/attach/owner.rs:431
 def «attach_owner_reset_call_mut» : Body := ⟨[
   ⟨"attach::owner::reset::call", [1, 2], "slot = noretag move tupled_args._0; _4 = &(*(*_1)._0); _7 = &slot; _6 = &(*_7); _5 = (move _6,); _0 = {impl Fn<(&'_1 &'_2 bpftime_runtime::attach::owner::Slot,)> for bpftime_runtime::attach::owner::reset::{closure#1}<'_0>}::call<'40, '41, '42, '59>(move _4, move _5) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:424
+-- runtime/src/attach/owner.rs:434
 def «attach_owner_reset_call_once» : Body := ⟨[
   ⟨"core::sync::atomic::store", [1, 2], "_4 = &BACKEND_LEN; _3 = &(*_4); _5 = core::sync::atomic::Ordering::SeqCst {  }; _0 = core::sync::atomic::{Atomic<usize>[{built_in impl Sized for usize}, impl_AtomicPrimitive_for_usize]}::store<'7>(move _3, const 0usize, move _5) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:425
+-- runtime/src/attach/owner.rs:435
 def «attach_owner_reset_call_once_2» : Body := ⟨[
   ⟨"core::sync::atomic::store", [1, 2], "_4 = &SLOT_COUNT; _3 = &(*_4); _5 = core::sync::atomic::Ordering::SeqCst {  }; _0 = core::sync::atomic::{Atomic<usize>[{built_in impl Sized for usize}, impl_AtomicPrimitive_for_usize]}::store<'7>(move _3, const 0usize, move _5) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:432
+-- runtime/src/attach/owner.rs:442
 def «attach_owner_reset_call_once_3» : Body := ⟨[
   ⟨"core::sync::atomic::store", [1, 2], "_4 = &TYPE_LEN; _3 = &(*_4); _5 = core::sync::atomic::Ordering::Relaxed {  }; _0 = core::sync::atomic::{Atomic<usize>[{built_in impl Sized for usize}, impl_AtomicPrimitive_for_usize]}::store<'7>(move _3, const 0usize, move _5) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:433
+-- runtime/src/attach/owner.rs:443
 def «attach_owner_reset_call_once_4» : Body := ⟨[
   ⟨"core::sync::atomic::store", [1, 2], "_4 = &USERS; _3 = &(*_4); _5 = core::sync::atomic::Ordering::Release {  }; _0 = core::sync::atomic::{Atomic<usize>[{built_in impl Sized for usize}, impl_AtomicPrimitive_for_usize]}::store<'7>(move _3, const 0usize, move _5) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:434
+-- runtime/src/attach/owner.rs:444
 def «attach_owner_reset_call_once_5» : Body := ⟨[
   ⟨"core::iter::traits::iterator::Iterator::for_each", [1, 2], "_3 = move _1._0; _5 = &mut (*_1._1); _6 = &(*_1._2); _4 = bpftime_runtime::attach::owner::reset::{closure#6}::{closure} { _0: move _5, _1: move _6 }; _0 = core::iter::traits::iterator::Iterator::for_each<core::iter::adapters::map::Map<Iter<'4394, Bss<MaybeUninit<&'4491 (dyn Attach + '4396)>[{built_in impl Sized for &'4491 (dyn Attach + '4402)}]>[{built_in impl Sized for MaybeUninit<&'4491 (dyn Attach + '4420)>[{built_in impl Sized for &'4491 (dyn Attach + '4426)}]}]>[{built_in impl Sized for Bss<MaybeUninit<&'4491 (dyn Attach + '4492)>[{built_in impl Sized for &'4491 (dyn Attach + '4498)}]>[{built_in impl Sized for MaybeUninit<&'4491 (dyn Attach + '4516)>[{built_in impl Sized for &'4491 (dyn Attach + '4522)}]}]}], bpftime_runtime::attach::owner::{Context}::backends::{closure}<'4394, '4491, '4525, '4526, '4527>>[{built_in impl Sized for Iter<'4394, Bss<MaybeUninit<&'4491 (dyn Attach + '4396)>[{built_in impl Sized for &'4491 (dyn Attach + '4402)}]>[{built_in impl Sized for MaybeUninit<&'4491 (dyn Attach + '4420)>[{built_in impl Sized for &'4491 (dyn Attach + '4426)}]}]>[{built_in impl Sized for Bss<MaybeUninit<&'4491 (dyn Attach + '4492)>[{built_in impl Sized for &'4491 (dyn Attach + '4498)}]>[{built_in impl Sized for MaybeUninit<&'4491 (dyn Attach + '4516)>[{built_in impl Sized for &'4491 (dyn Attach + '4522)}]}]}]}, {built_in impl Sized for bpftime_runtime::attach::owner::{Context}::backends::{closure}<'4394, '4491, '4525, '4526, '4527>}], bpftime_runtime::attach::owner::reset::{closure#6}::{closure}<'4385, '4386, '4387, '4392, '4389, '4390, '4391>>[impl_Iterator_for_Map<&'4392 (dyn Attach + '4393), Iter<'4394, Bss<MaybeUninit<&'4491 (dyn Attach + '4396)>[{built_in impl Sized for &'4491 (dyn Attach + '4402)}]>[{built_in impl Sized for MaybeUninit<&'4491 (dyn Attach + '4420)>[{built_in impl Sized for &'4491 (dyn Attach + '4426)}]}]>[{built_in impl Sized for Bss<MaybeUninit<&'4491 (dyn Attach + '4492)>[{built_in impl Sized for &'4491 (dyn Attach + '4498)}]>[{built_in impl Sized for MaybeUninit<&'4491 (dyn Attach + '4516)>[{built_in impl Sized for &'4491 (dyn Attach + '4522)}]}]}], bpftime_runtime::attach::owner::{Context}::backends::{closure}<'4394, '4491, '4525, '4526, '4527>>[{built_in impl Sized for Iter<'4394, Bss<MaybeUninit<&'4491 (dyn Attach + '4396)>[{built_in impl Sized for &'4491 (dyn Attach + '4402)}]>[{built_in impl Sized for MaybeUninit<&'4491 (dyn Attach + '4420)>[{built_in impl Sized for &'4491 (dyn Attach + '4426)}]}]>[{built_in impl Sized for Bss<MaybeUninit<&'4491 (dyn Attach + '4492)>[{built_in impl Sized for &'4491 (dyn Attach + '4498)}]>[{built_in impl Sized for MaybeUninit<&'4491 (dyn Attach + '4516)>[{built_in impl Sized for &'4491 (dyn Attach + '4522)}]}]}]}, {built_in impl Sized for bpftime_runtime::attach::owner::{Context}::backends::{closure}<'4394, '4491, '4525, '4526, '4527>}, impl_Iterator_for_Iter<'4394, Bss<MaybeUninit<&'4491 (dyn Attach + '4932)>[{built_in impl Sized for &'4491 (dyn Attach + '4938)}]>[{built_in impl Sized for MaybeUninit<&'4491 (dyn Attach + '4956)>[{built_in impl Sized for &'4491 (dyn Attach + '4962)}]}]>[{built_in impl Sized for Bss<MaybeUninit<&'4491 (dyn Attach + '5028)>[{built_in impl Sized for &'4491 (dyn Attach + '5034)}]>[{built_in impl Sized for MaybeUninit<&'4491 (dyn Attach + '5052)>[{built_in impl Sized for &'4491 (dyn Attach + '5058)}]}]}], {impl FnMut<(&'_0 Bss<MaybeUninit<&'_1 (dyn Attach + '_2)>[{built_in impl Sized for &'_1 (dyn Attach + '_2)}]>[{built_in impl Sized for MaybeUninit<&'_1 (dyn Attach + '_2)>[{built_in impl Sized for &'_1 (dyn Attach + '_2)}]}],)> for bpftime_runtime::attach::owner::{Context}::backends::{closure}<'_0, '_1, '_2, '_3, '_4>}<'4394, '4491, '4525, '4526, '4527>, {built_in impl Sized for &'4392 (dyn Attach + '4393)}], {built_in impl Sized for bpftime_runtime::attach::owner::reset::{closure#6}::{closure}<'4385, '4386, '4387, '4392, '4389, '4390, '4391>}, {built_in impl Sized for core::iter::adapters::map::Map<Iter<'4394, Bss<MaybeUninit<&'4491 (dyn Attach + '4396)>[{built_in impl Sized for &'4491 (dyn Attach + '4402)}]>[{built_in impl Sized for MaybeUninit<&'4491 (dyn Attach + '4420)>[{built_in impl Sized for &'4491 (dyn Attach + '4426)}]}]>[{built_in impl Sized for Bss<MaybeUninit<&'4491 (dyn Attach + '4492)>[{built_in impl Sized for &'4491 (dyn Attach + '4498)}]>[{built_in impl Sized for MaybeUninit<&'4491 (dyn Attach + '4516)>[{built_in impl Sized for &'4491 (dyn Attach + '4522)}]}]}], bpftime_runtime::attach::owner::{Context}::backends::{closure}<'4394, '4491, '4525, '4526, '4527>>[{built_in impl Sized for Iter<'4394, Bss<MaybeUninit<&'4491 (dyn Attach + '4396)>[{built_in impl Sized for &'4491 (dyn Attach + '4402)}]>[{built_in impl Sized for MaybeUninit<&'4491 (dyn Attach + '4420)>[{built_in impl Sized for &'4491 (dyn Attach + '4426)}]}]>[{built_in impl Sized for Bss<MaybeUninit<&'4491 (dyn Attach + '4492)>[{built_in impl Sized for &'4491 (dyn Attach + '4498)}]>[{built_in impl Sized for MaybeUninit<&'4491 (dyn Attach + '4516)>[{built_in impl Sized for &'4491 (dyn Attach + '4522)}]}]}]}, {built_in impl Sized for bpftime_runtime::attach::owner::{Context}::backends::{closure}<'4394, '4491, '4525, '4526, '4527>}]}, {impl FnMut<(&'_3 (dyn Attach + '_4),)> for bpftime_runtime::attach::owner::reset::{closure#6}::{closure}<'_0, '_1, '_2, '_3, '_4, '_5, '_6>}<'4385, '4386, '4387, '4392, '4389, '4390, '4391>](move _3, move _4) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:436
+-- runtime/src/attach/owner.rs:446
 def «attach_owner_reset_call_once_6» : Body := ⟨[
   ⟨"core::sync::atomic::load", [1, 5], "_6 = &bpftime_runtime::attach::owner::SLOTS; _5 = &(*_6); _7 = core::sync::atomic::Ordering::Relaxed {  }; _4 = core::sync::atomic::{Atomic<*mut T>[{built_in impl Sized for *mut T}, {impl AtomicPrimitive for *mut T}<T>[TraitClause0]]}::load<'11, bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}](move _5, move _7) -> bb1 (unwind: bb5);"⟩,
   ⟨"core::ptr::mut_ptr::cast", [2, 5], "_3 = core::ptr::mut_ptr::{*mut T}::cast<bpftime_runtime::attach::owner::Slot, u8>[{built_in impl Sized for u8}](move _4) -> bb2 (unwind: bb5);"⟩,
@@ -20556,25 +20582,25 @@ def «attach_owner_reset_call_once_6» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:402
+-- runtime/src/attach/owner.rs:412
 def «attach_owner_reset_call_once_7» : Body := ⟨[
   ⟨"attach::owner::reset::call_mut", [1, 2], "_3 = &mut _1; _0 = {impl FnMut<()> for bpftime_runtime::attach::owner::reset::{closure}<'_0, '_1, '_2>}::call_mut<'_0, '_1, '_2, '18>(move _3, move _2) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:420
+-- runtime/src/attach/owner.rs:430
 def «attach_owner_reset_call_mut_2» : Body := ⟨[
   ⟨"attach::owner::reset::call", [1, 2], "_3 = &(*state); _0 = {impl Fn<(&'_1 &'_2 bpftime_runtime::attach::owner::Slot,)> for bpftime_runtime::attach::owner::reset::{closure#1}<'_0>}::call<'_0, '_1, '_2, '2>(move _3, move args) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:386
+-- runtime/src/attach/owner.rs:395
 def «attach_owner_call_mut» : Body := ⟨[
   ⟨"attach::owner::clear", [1, 2], "// Detach or backend destruction has quiesced links. Programs // are unpublished and all readers have drained before reclamation. _0 = bpftime_runtime::attach::owner::{bpftime_runtime::attach::owner::Slot}::clear<'5>(move _2._0) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:448
+-- runtime/src/attach/owner.rs:458
 def «attach_owner_update_call_once» : Body := ⟨[
   ⟨"attach::owner::live", [1, 29], "guard = noretag move tupled_args._0; _5 = copy (*_1._0); _4 = bpftime_runtime::attach::owner::live(move _5) -> bb1 (unwind: bb29);"⟩,
   ⟨"Switch", [2, 27], "if move _4 -> bb2 else -> bb27;"⟩,
@@ -20607,7 +20633,7 @@ def «attach_owner_update_call_once» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:465
+-- runtime/src/attach/owner.rs:475
 def «attach_owner_initialize_call_once» : Body := ⟨[
   ⟨"core::slice::len", [1, 4], "hdr = noretag move tupled_args._0; _5 = &(*(*hdr).table) with_metadata(read (*hdr).table.metadata); _4 = core::slice::{[T]}::len<'15, Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]>[{built_in impl Sized for Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]}](move _5) -> bb1 (unwind: bb4);"⟩,
   ⟨"sys::shm::deref", [2, 4], "_9 = &(*hdr); _8 = impl_Deref_for_Region::deref<'19, Header, Handler, AsyncRing>[{built_in impl Sized for Header}, {built_in impl Sized for Handler}, {built_in impl Sized for AsyncRing}](move _9) -> bb2 (unwind: bb4);"⟩,
@@ -20625,14 +20651,14 @@ def «shm_handler_manager_live_fds_call» : Body := ⟨[
   ⟨"UnwindResume", [], "unwind_continue;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:478
+-- runtime/src/attach/owner.rs:488
 def «attach_owner_initialize_call_mut» : Body := ⟨[
   ⟨"attach::owner::handler", [1, 3], "fd = noretag move tupled_args._0; _6 = copy fd; _7 = copy (*(*_1)._0); _5 = bpftime_runtime::attach::owner::handler(move _6, move _7) -> bb1 (unwind: bb3);"⟩,
   ⟨"core::result::and_then", [2, 3], "_9 = &mut (*(*_1)._1); _10 = &fd; _11 = &(*(*_1)._2); _8 = bpftime_runtime::attach::owner::initialize::{closure#1}::{closure} { _0: move _9, _1: move _10, _2: move _11 }; _4 = core::result::{Result<T, E>[TraitClause0, TraitClause1]}::and_then<(u64, Handler), i32, Owner, bpftime_runtime::attach::owner::initialize::{closure#1}::{closure}<'127, '128, '129, '130, '131, '132, '133>>[{built_in impl Sized for (u64, Handler)}, {built_in impl Sized for i32}, {built_in impl Sized for Owner}, {built_in impl Sized for bpftime_runtime::attach::owner::initialize::{closure#1}::{closure}<'127, '128, '129, '130, '131, '132, '133>}, {impl FnOnce<((u64, Handler),)> for bpftime_runtime::attach::owner::initialize::{closure#1}::{closure}<'_0, '_1, '_2, '_3, '_4, '_5, '_6>}<'127, '128, '129, '130, '131, '132, '133>, {built_in impl Destruct for bpftime_runtime::attach::owner::initialize::{closure#1}::{closure}<'127, '128, '129, '130, '131, '132, '133>}](move _5, move _8) -> bb2 (unwind: bb3);"⟩,
   ⟨"Return", [], "_0 = (); return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:480
+-- runtime/src/attach/owner.rs:490
 def «attach_owner_initialize_call» : Body := ⟨[
   ⟨"core::cell::get", [1, 6], "_3 = noretag move tupled_args._0; idx = copy _3._0; st = copy _3._1; _7 = &(*st).owner; _6 = core::cell::{Cell<T>[TraitClause0::ImpliedClause0]}::get<'15, Owner>[{built_in impl Sized for Owner}, impl_Copy_for_Owner](move _7) -> bb1 (unwind: bb6);"⟩,
   ⟨"Switch", [2, 4], "_9 = @discriminant(_6); switch move _9 -> 0u8: bb2, otherwise: bb4;"⟩,
@@ -20642,8 +20668,15 @@ def «attach_owner_initialize_call» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:492
+-- runtime/src/attach/owner.rs:498
 def «attach_owner_initialize_call_mut_2» : Body := ⟨[
+  ⟨"Assert", [1, 3], "_3 = noretag move tupled_args._0; idx = &(*_3)._0; rc = &(*_3)._1; _9 = copy (*idx); _8 = cast<usize>(move _9); _10 = &raw const (*(*_1)._0) with_metadata(read (*_1)._0.metadata); _11 = noretag copy _10.metadata; _12 = copy _8 < copy _11; assert assert(move _12 == true) (bounds_check) -> bb1 (unwind: bb3);"⟩,
+  ⟨"core::cell::get", [2, 3], "_7 = &(*(*_1)._0)[copy _8].reported; _6 = core::cell::{Cell<T>[TraitClause0::ImpliedClause0]}::get<'17, i32>[{built_in impl Sized for i32}, impl_Copy_for_i32](move _7) -> bb2 (unwind: bb3);"⟩,
+  ⟨"Return", [], "_13 = copy (*rc); _0 = move _6 != move _13; return;"⟩,
+  ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
+
+-- runtime/src/attach/owner.rs:506
+def «attach_owner_initialize_call_mut_3» : Body := ⟨[
   ⟨"core::fmt::num::imp::format_into", [1, 16], "_3 = noretag move tupled_args._0; slot_id = copy _3._0; err_code = copy _3._1; _9 = copy slot_id; _11 = &mut (*(*_1)._0); _10 = &two-phase-mut (*_11); _8 = core::fmt::num::imp::{i32}::format_into<'88>(move _9, move _10) -> bb1 (unwind: bb16);"⟩,
   ⟨"core::str::as_bytes", [2, 16], "_7 = &(*_8) with_metadata(read _8.metadata); id_str = as_bytes<'92>(move _7) -> bb2 (unwind: bb16);"⟩,
   ⟨"core::fmt::num::imp::format_into", [3, 16], "_15 = copy err_code; _17 = &mut (*(*_1)._1); _16 = &two-phase-mut (*_17); _14 = core::fmt::num::imp::{i32}::format_into<'96>(move _15, move _16) -> bb3 (unwind: bb16);"⟩,
@@ -20662,25 +20695,32 @@ def «attach_owner_initialize_call_mut_2» : Body := ⟨[
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
+-- runtime/src/attach/owner.rs:513
+def «attach_owner_initialize_call_mut_4» : Body := ⟨[
+  ⟨"Assert", [1, 3], "_3 = noretag move tupled_args._0; idx = copy _3._0; rc = copy _3._1; _8 = copy idx; _7 = cast<usize>(move _8); _9 = &raw const (*(*_1)._0) with_metadata(read (*_1)._0.metadata); _10 = noretag copy _9.metadata; _11 = copy _7 < copy _10; assert assert(move _11 == true) (bounds_check) -> bb1 (unwind: bb3);"⟩,
+  ⟨"core::cell::set", [2, 3], "_6 = &(*(*_1)._0)[copy _7].reported; _12 = copy rc; _0 = set<'12, i32>[{built_in impl Sized for i32}, {built_in impl Destruct for i32}](move _6, move _12) -> bb2 (unwind: bb3);"⟩,
+  ⟨"Return", [], "return;"⟩,
+  ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
+
 -- runtime/src/shm/handler_manager.rs:282
 def «shm_handler_manager_live_fds_call_mut» : Body := ⟨[
   ⟨"shm::handler_manager::live_fds::call", [1, 2], "_3 = &(*state); _0 = {impl Fn<(&'_0 i32,)> for bpftime_runtime::shm::handler_manager::live_fds::{closure}}::call<'_0, '2>(move _3, move args) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:480
-def «attach_owner_initialize_call_mut_3» : Body := ⟨[
+-- runtime/src/attach/owner.rs:490
+def «attach_owner_initialize_call_mut_5» : Body := ⟨[
   ⟨"attach::owner::initialize::call", [1, 2], "_3 = &(*state); _0 = {impl Fn<((usize, &'_1 bpftime_runtime::attach::owner::Slot),)> for bpftime_runtime::attach::owner::initialize::{closure#2}<'_0>}::call<'_0, '_1, '2>(move _3, move args) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:503
+-- runtime/src/attach/owner.rs:518
 def «attach_owner_refresh_samples_call_once» : Body := ⟨[
   ⟨"attach::owner::initialize", [1, 2], "guard = noretag move tupled_args._0; _4 = &two-phase-mut (*guard); _0 = initialize<'6>(move _4, const 2i32) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:507
+-- runtime/src/attach/owner.rs:522
 def «attach_owner_release_samples_call_once» : Body := ⟨[
   ⟨"attach::owner::context", [1, 4], "guard = noretag move tupled_args._0; _5 = context() -> bb1 (unwind: bb4);"⟩,
   ⟨"core::ptr::mut_ptr::is_null", [2, 4], "_4 = core::ptr::mut_ptr::{*mut T}::is_null<c_void>(move _5) -> bb2 (unwind: bb4);"⟩,
@@ -20692,7 +20732,7 @@ def «attach_owner_release_samples_call_once» : Body := ⟨[
 def «attach_Attach_helpers_PromotedConst» : Body := ⟨[
   ⟨"Return", [], "_1 = []; _0 = &_1; return;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:188
+-- runtime/src/attach/owner.rs:197
 def «attach_owner_backends_call_once» : Body := ⟨[
   ⟨"attach::owner::backends::call_mut", [1, 2], "_3 = &mut _1; _0 = {impl FnMut<(&'_0 Bss<MaybeUninit<&'_1 (dyn Attach + '_2)>[{built_in impl Sized for &'_1 (dyn Attach + '_2)}]>[{built_in impl Sized for MaybeUninit<&'_1 (dyn Attach + '_2)>[{built_in impl Sized for &'_1 (dyn Attach + '_2)}]}],)> for bpftime_runtime::attach::owner::{Context}::backends::{closure}<'_0, '_1, '_2, '_3, '_4>}::call_mut<'_0, '_1, '_2, '_3, '_4, '696>(move _3, move _2) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
@@ -24522,17 +24562,17 @@ def «sys_task_suppress_callbacks_call_once» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:176
+-- runtime/src/attach/owner.rs:185
 def «attach_owner_slots_PromotedConst» : Body := ⟨[
   ⟨"Return", [], "_1 = []; _0 = &_1; return;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:88
+-- runtime/src/attach/owner.rs:89
 def «attach_owner_callback_call_once_3» : Body := ⟨[
   ⟨"attach::owner::callback::call_mut", [1, 2], "_3 = &mut _1; _0 = {impl FnMut<(&'_0 PerfSample,)> for bpftime_runtime::attach::owner::callback::{closure}}::call_mut<'_0, '15>(move _3, move _2) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:88
+-- runtime/src/attach/owner.rs:89
 def «attach_owner_callback_call_mut» : Body := ⟨[
   ⟨"attach::owner::callback::call", [1, 2], "_3 = &(*state); _0 = {impl Fn<(&'_0 PerfSample,)> for bpftime_runtime::attach::owner::callback::{closure}}::call<'_0, '2>(move _3, move args) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
@@ -24542,7 +24582,7 @@ def «attach_owner_callback_call_mut» : Body := ⟨[
 def «sys_linux_writable_call_once» : Body := ⟨[
   ⟨"Return", [], "region = noretag move tupled_args._0; _4 = copy (*region)._0; _0 = move _4 != const 0usize; return;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:123
+-- runtime/src/attach/owner.rs:124
 def «attach_owner_backend_call_once» : Body := ⟨[
   ⟨"attach::owner::backend::call_mut", [1, 2], "_3 = &mut _1; _0 = {impl FnMut<(&'_0 Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64],)> for bpftime_runtime::attach::owner::backend::{closure}<'_0, '_1>}::call_mut<'_0, '_1, '23>(move _3, move _2) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
@@ -24568,19 +24608,19 @@ def «shm_handler_manager_insns_call_once» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:327
+-- runtime/src/attach/owner.rs:336
 def «attach_owner_load_call_mut» : Body := ⟨[
   ⟨"Indirect", [1, 2], "imp = noretag move tupled_args._0; _6 = &(*imp) with_metadata(read imp.metadata); _7 = vtable_lookup<method_flags>(read _6.metadata); _5 = (read _7)<'21>(move _6) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "_4 = move _5 & read ATTACH_DEVICE; _0 = move _4 != const 0u8; return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:332
+-- runtime/src/attach/owner.rs:341
 def «attach_owner_load_call_mut_2» : Body := ⟨[
   ⟨"core::option::is_none", [1, 2], "_3 = noretag move tupled_args._0; _4 = &(*(*_1)._0); _0 = is_none<'122, &'92 (dyn Attach + '93)>[{built_in impl Sized for &'92 (dyn Attach + '99)}](move _4) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:331
+-- runtime/src/attach/owner.rs:340
 def «attach_owner_load_PromotedConst» : Body := ⟨[
   ⟨"Return", [], "_1 = []; _0 = &_1; return;"⟩], by decide +kernel⟩
 
@@ -24596,62 +24636,62 @@ def «attach_Attach_call_mut» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:303
+-- runtime/src/attach/owner.rs:312
 def «attach_owner_exec_call_once» : Body := ⟨[
   ⟨"prog::vm::rs_exec", [1, 2], "st = noretag move tupled_args._0; _4 = &(*st); _5 = &two-phase-mut (*_1._0) with_metadata(read _1._0.metadata); _8 = const 0u64; _7 = &mut _8; _6 = &two-phase-mut (*_7); _0 = rs_exec<'22, '23, '24>(move _4, move _5, move _6, const false) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:320
+-- runtime/src/attach/owner.rs:329
 def «attach_owner_alloc_call_once» : Body := ⟨[
   ⟨"core::array::map", [1, 2], "cfg = noretag move tupled_args._0; _4 = copy (*cfg).vm_name; _5 = bpftime_runtime::attach::owner::{StandaloneProg}::alloc::{closure}::{closure} {  }; _0 = core::array::{[T; N]}::map<i8, bpftime_runtime::attach::owner::{StandaloneProg}::alloc::{closure}::{closure}<'50, '51, '52>, u8, 128usize>[{built_in impl Sized for i8}, {built_in impl Sized for bpftime_runtime::attach::owner::{StandaloneProg}::alloc::{closure}::{closure}<'50, '51, '52>}, {built_in impl Sized for u8}, {impl FnMut<(i8,)> for bpftime_runtime::attach::owner::{StandaloneProg}::alloc::{closure}::{closure}<'_0, '_1, '_2>}<'50, '51, '52>, {built_in impl Destruct for bpftime_runtime::attach::owner::{StandaloneProg}::alloc::{closure}::{closure}<'50, '51, '52>}, {built_in impl Destruct for u8}, {built_in impl Destruct for i8}](move _4, move _5) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:343
+-- runtime/src/attach/owner.rs:352
 def «attach_owner_create_program_call_once_2» : Body := ⟨[
   ⟨"attach::owner::create_program::call_mut", [1, 2], "_3 = &mut _1; _0 = {impl FnMut<()> for bpftime_runtime::attach::owner::create_program::{closure}<'_0>}::call_mut<'_0, '8>(move _3, move _2) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:343
+-- runtime/src/attach/owner.rs:352
 def «attach_owner_create_program_call_mut» : Body := ⟨[
   ⟨"attach::owner::create_program::call", [1, 2], "_3 = &(*state); _0 = {impl Fn<()> for bpftime_runtime::attach::owner::create_program::{closure}<'_0>}::call<'_0, '2>(move _3, move args) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:377
+-- runtime/src/attach/owner.rs:386
 def «attach_owner_detach_call» : Body := ⟨[
   ⟨"core::slice::get", [1, 3], "fd = noretag move tupled_args._0; _5 = &(*(*_1)._0) with_metadata(read (*_1)._0.metadata); _7 = copy fd; _6 = cast<usize>(move _7); _4 = core::slice::{[T]}::get<'31, bpftime_runtime::attach::owner::Slot, usize>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}, {built_in impl Sized for usize}, impl_SliceIndex_slice_for_usize<bpftime_runtime::attach::owner::Slot>[{built_in impl Sized for bpftime_runtime::attach::owner::Slot}]](move _5, move _6) -> bb1 (unwind: bb3);"⟩,
   ⟨"core::option::map", [2, 3], "_8 = bpftime_runtime::attach::owner::{bpftime_runtime::attach::owner::Slot}::detach::{closure}::{closure} {  }; _0 = core::option::{Option<T>[TraitClause0]}::map<&'99 bpftime_runtime::attach::owner::Slot, u64, bpftime_runtime::attach::owner::{bpftime_runtime::attach::owner::Slot}::detach::{closure}::{closure}<'100, '101, '102, '99>>[{built_in impl Sized for &'99 bpftime_runtime::attach::owner::Slot}, {built_in impl Sized for u64}, {built_in impl Sized for bpftime_runtime::attach::owner::{bpftime_runtime::attach::owner::Slot}::detach::{closure}::{closure}<'100, '101, '102, '99>}, {impl FnOnce<(&'_3 bpftime_runtime::attach::owner::Slot,)> for bpftime_runtime::attach::owner::{bpftime_runtime::attach::owner::Slot}::detach::{closure}::{closure}<'_0, '_1, '_2, '_3>}<'100, '101, '102, '99>, {built_in impl Destruct for bpftime_runtime::attach::owner::{bpftime_runtime::attach::owner::Slot}::detach::{closure}::{closure}<'100, '101, '102, '99>}](move _4, move _8) -> bb2 (unwind: bb3);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:383
+-- runtime/src/attach/owner.rs:392
 def «attach_owner_detach_call_once» : Body := ⟨[
   ⟨"attach::owner::clear", [1, 2], "_3 = &(*_1._0); _0 = bpftime_runtime::attach::owner::{bpftime_runtime::attach::owner::Slot}::clear<'9>(move _3) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:402
+-- runtime/src/attach/owner.rs:412
 def «attach_owner_reset_call_mut_3» : Body := ⟨[
   ⟨"attach::owner::reset::call", [1, 2], "_3 = &(*state); _0 = {impl Fn<()> for bpftime_runtime::attach::owner::reset::{closure}<'_0, '_1, '_2>}::call<'_0, '_1, '_2, '2>(move _3, move args) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:420
+-- runtime/src/attach/owner.rs:430
 def «attach_owner_reset_call_once_8» : Body := ⟨[
   ⟨"attach::owner::reset::call_mut", [1, 2], "_3 = &mut _1; _0 = {impl FnMut<(&'_1 &'_2 bpftime_runtime::attach::owner::Slot,)> for bpftime_runtime::attach::owner::reset::{closure#1}<'_0>}::call_mut<'_0, '_1, '_2, '35>(move _3, move _2) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:421
+-- runtime/src/attach/owner.rs:431
 def «attach_owner_reset_call_once_9» : Body := ⟨[
   ⟨"attach::owner::reset::call_mut", [1, 2], "_3 = &mut _1; _0 = {impl FnMut<(&'_1 bpftime_runtime::attach::owner::Slot,)> for bpftime_runtime::attach::owner::reset::{closure#8}<'_0, '_1, '_2>}::call_mut<'_0, '_1, '_2, '28>(move _3, move _2) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:386
+-- runtime/src/attach/owner.rs:395
 def «attach_owner_call_once» : Body := ⟨[
   ⟨"attach::owner::clear", [1, 2], "// Detach or backend destruction has quiesced links. Programs // are unpublished and all readers have drained before reclamation. _0 = bpftime_runtime::attach::owner::{bpftime_runtime::attach::owner::Slot}::clear<'3>(move _2._0) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
@@ -24663,21 +24703,33 @@ def «shm_handler_manager_live_fds_call_once» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:478
+-- runtime/src/attach/owner.rs:488
 def «attach_owner_initialize_call_once_2» : Body := ⟨[
   ⟨"attach::owner::initialize::call_mut", [1, 2], "_3 = &mut _1; _0 = {impl FnMut<(i32,)> for bpftime_runtime::attach::owner::initialize::{closure#1}<'_0, '_1, '_2, '_3>}::call_mut<'_0, '_1, '_2, '_3, '23>(move _3, move _2) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:480
+-- runtime/src/attach/owner.rs:490
 def «attach_owner_initialize_call_once_3» : Body := ⟨[
   ⟨"attach::owner::initialize::call_mut", [1, 2], "_3 = &mut _1; _0 = {impl FnMut<((usize, &'_1 bpftime_runtime::attach::owner::Slot),)> for bpftime_runtime::attach::owner::initialize::{closure#2}<'_0>}::call_mut<'_0, '_1, '23>(move _3, move _2) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:492
+-- runtime/src/attach/owner.rs:498
 def «attach_owner_initialize_call_once_4» : Body := ⟨[
-  ⟨"attach::owner::initialize::call_mut", [1, 2], "_3 = &mut _1; _0 = {impl FnMut<((i32, i32),)> for bpftime_runtime::attach::owner::initialize::{closure#3}<'_0, '_1, '_2, '_3, '_4, '_5, '_6>}::call_mut<'_0, '_1, '_2, '_3, '_4, '_5, '_6, '38>(move _3, move _2) -> bb1 (unwind: bb2);"⟩,
+  ⟨"attach::owner::initialize::call_mut", [1, 2], "_3 = &mut _1; _0 = {impl FnMut<(&'_2 (i32, i32),)> for bpftime_runtime::attach::owner::initialize::{closure#3}<'_0, '_1>}::call_mut<'_0, '_1, '_2, '25>(move _3, move _2) -> bb1 (unwind: bb2);"⟩,
+  ⟨"Return", [], "return;"⟩,
+  ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩], by decide +kernel⟩
+
+-- runtime/src/attach/owner.rs:506
+def «attach_owner_initialize_call_once_5» : Body := ⟨[
+  ⟨"attach::owner::initialize::call_mut", [1, 2], "_3 = &mut _1; _0 = {impl FnMut<((i32, i32),)> for bpftime_runtime::attach::owner::initialize::{closure#4}<'_0, '_1, '_2, '_3, '_4, '_5, '_6>}::call_mut<'_0, '_1, '_2, '_3, '_4, '_5, '_6, '38>(move _3, move _2) -> bb1 (unwind: bb2);"⟩,
+  ⟨"Return", [], "return;"⟩,
+  ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩], by decide +kernel⟩
+
+-- runtime/src/attach/owner.rs:513
+def «attach_owner_initialize_call_once_6» : Body := ⟨[
+  ⟨"attach::owner::initialize::call_mut", [1, 2], "_3 = &mut _1; _0 = {impl FnMut<((i32, i32),)> for bpftime_runtime::attach::owner::initialize::{closure#5}<'_0, '_1>}::call_mut<'_0, '_1, '13>(move _3, move _2) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩], by decide +kernel⟩
 
@@ -27340,18 +27392,18 @@ def «sys_shm_map_call_mut» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:125
+-- runtime/src/attach/owner.rs:126
 def «attach_owner_backend_Closure_call_once» : Body := ⟨[
   ⟨"Assert", [1, 3], "_4 = copy (*_1._0); _5 = cast<u32>(const 32i32); _6 = move _5 < const 64u32; assert assert(move _6 == true) (overflow) -> bb1 (unwind: bb3);"⟩,
   ⟨"core::num::checked_sub", [2, 3], "_3 = move _4 wrap.>> const 32i32; _0 = core::num::{u64}::checked_sub(move _3, const 1u64) -> bb2 (unwind: bb3);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:164
+-- runtime/src/attach/owner.rs:170
 def «attach_owner_prepare_Closure1_call_once» : Body := ⟨[
   ⟨"Return", [], "data = noretag move tupled_args._0; _5 = &(*_1._0) with_metadata(read _1._0.metadata); _4 = unsize_cast<&'19 (dyn Attach + '20),  at []>(move _5); _7 = copy (*_1._1); _6 = cast<u8>(move _7); _8 = copy data; _0 = Owner::Event { _0: move _4, _1: move _6, _2: move _8 }; return;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:259
+-- runtime/src/attach/owner.rs:268
 def «attach_owner_attached_program_Closure_call_once» : Body := ⟨[
   ⟨"Indirect", [1, 3], "_3 = move _1._0; _5 = &(*_1._1); _4 = (move _5,); _0 = TraitClause2<'14>::call_once(move _3, move _4) -> bb1 (unwind: bb3);"⟩,
   ⟨"Drop", [2, 5], "conditional_drop[{impl Destruct for bpftime_runtime::attach::owner::attached_program::{closure}::{closure}<'_0, '_1, T, T1>[TraitClause0, TraitClause1, for<'_0_1> TraitClause2<'_0_1>]}::drop_glue<'_0, '_1, '28, T, T1>[TraitClause0, TraitClause1, for<'_0_1> TraitClause2<'25>]] _1 -> bb2 (unwind: bb5);"⟩,
@@ -27362,63 +27414,63 @@ def «attach_owner_attached_program_Closure_call_once» : Body := ⟨[
   ⟨"UnwindTerminate", [], "unwind_terminate(in_cleanup);"⟩,
   ⟨"UnwindTerminate", [], "unwind_terminate(in_cleanup);"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:259
+-- runtime/src/attach/owner.rs:268
 def «attach_owner_attached_program_Closure_Closure_DropGlue» : Body := ⟨[
   ⟨"Drop", [1, 2], "drop[{built_in impl Destruct for T1}::drop_glue<'7>] (*_1)._0 -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "_0 = (); return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:327
+-- runtime/src/attach/owner.rs:336
 def «attach_owner_load_call_once» : Body := ⟨[
   ⟨"attach::owner::load::call_mut", [1, 2], "_3 = &mut _1; _0 = {impl FnMut<(&'_3 (dyn Attach + '_4),)> for bpftime_runtime::attach::owner::{StandaloneProg}::load::{closure}<'_0, '_1, '_2, '_3, '_4>}::call_mut<'_0, '_1, '_2, '_3, '_4, '51>(move _3, move _2) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:332
+-- runtime/src/attach/owner.rs:341
 def «attach_owner_load_call_once_2» : Body := ⟨[
   ⟨"attach::owner::load::call_mut", [1, 2], "_3 = &mut _1; _0 = {impl FnMut<(&'_8 &'_3 (dyn Attach + '_4),)> for bpftime_runtime::attach::owner::{StandaloneProg}::load::{closure#1}<'_0, '_1, '_2, '_3, '_4, '_5, '_6, '_7>}::call_mut<'_0, '_1, '_2, '_3, '_4, '_5, '_6, '_7, '_8, '84>(move _3, move _2) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:343
+-- runtime/src/attach/owner.rs:352
 def «attach_owner_create_program_Closure_call_once» : Body := ⟨[
   ⟨"attach::owner::load_handler", [1, 2], "ent = noretag move tupled_args._0; _4 = copy (*_1._0); _6 = &ent; _5 = &(*_6); _0 = load_handler<'10>(move _4, move _5) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:354
+-- runtime/src/attach/owner.rs:363
 def «attach_owner_run_link_Closure_call_mut» : Body := ⟨[
   ⟨"Assert", [1, 3], "idx = noretag move tupled_args._0; _5 = copy idx; _6 = copy _5 < const 5usize; assert assert(move _6 == true) (bounds_check) -> bb1 (unwind: bb3);"⟩,
   ⟨"core::sync::atomic::load", [2, 3], "_4 = &(*(*_1)._0).link[copy _5]; _7 = core::sync::atomic::Ordering::Relaxed {  }; _0 = core::sync::atomic::{Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]}::load<'15>(move _4, move _7) -> bb2 (unwind: bb3);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:363
+-- runtime/src/attach/owner.rs:372
 def «attach_owner_run_link_Closure_call_once» : Body := ⟨[
   ⟨"core::ptr::from_ref", [1, 3], "byte = noretag move tupled_args._0; _6 = &(*byte); _5 = from_ref<'11, u8>(move _6) -> bb1 (unwind: bb3);"⟩,
   ⟨"core::ptr::const_ptr::addr", [2, 3], "_4 = core::ptr::const_ptr::{*const T}::addr<u8>(move _5) -> bb2 (unwind: bb3);"⟩,
   ⟨"Return", [], "_0 = cast<u64>(move _4); return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:366
+-- runtime/src/attach/owner.rs:375
 def «attach_owner_run_link_Closure_call_once_2» : Body := ⟨[
   ⟨"prog::vm::rs_exec", [1, 2], "_3 = &(*_1._0); _4 = &two-phase-mut (*_1._1) with_metadata(read _1._1.metadata); _6 = &mut (*_1._2); _5 = &two-phase-mut (*_6); _7 = copy (*_1._3); _0 = rs_exec<'29, '30, '31>(move _3, move _4, move _5, move _7) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:377
+-- runtime/src/attach/owner.rs:386
 def «attach_owner_detach_call_once_2» : Body := ⟨[
   ⟨"attach::owner::detach::call_mut", [1, 2], "_3 = &mut _1; _0 = {impl FnMut<(i32,)> for bpftime_runtime::attach::owner::{bpftime_runtime::attach::owner::Slot}::detach::{closure}<'_0, '_1, '_2>}::call_mut<'_0, '_1, '_2, '18>(move _3, move _2) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:377
+-- runtime/src/attach/owner.rs:386
 def «attach_owner_detach_call_mut» : Body := ⟨[
   ⟨"attach::owner::detach::call", [1, 2], "_3 = &(*state); _0 = {impl Fn<(i32,)> for bpftime_runtime::attach::owner::{bpftime_runtime::attach::owner::Slot}::detach::{closure}<'_0, '_1, '_2>}::call<'_0, '_1, '_2, '2>(move _3, move args) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:434
+-- runtime/src/attach/owner.rs:444
 def «attach_owner_reset_Closure6_call_mut» : Body := ⟨[
   ⟨"Indirect", [1, 2], "imp = noretag move tupled_args._0; _4 = &(*imp) with_metadata(read imp.metadata); _5 = &two-phase-mut (*(*_1)._0); _6 = copy (*(*_1)._1); _7 = vtable_lookup<method_destroy>(read _4.metadata); _0 = (read _7)<'29, '30>(move _4, move _5, move _6) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
@@ -27428,13 +27480,13 @@ def «attach_owner_reset_Closure6_call_mut» : Body := ⟨[
 def «shm_handler_manager_live_fds_Closure_call_once» : Body := ⟨[
   ⟨"Return", [], "_3 = noretag move tupled_args._0; next = copy (*_3); _5 = copy next; _0 = move _5 >= const 0i32; return;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:478
+-- runtime/src/attach/owner.rs:488
 def «attach_owner_initialize_Closure1_call_once» : Body := ⟨[
   ⟨"attach::owner::prepare", [1, 2], "ent = noretag move tupled_args._0; _4 = &two-phase-mut (*_1._0); _5 = copy (*_1._1); _7 = &ent; _6 = &(*_7); _8 = copy (*_1._2); _0 = bpftime_runtime::attach::owner::prepare<'23, '24>(move _4, move _5, move _6, move _8) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:507
+-- runtime/src/attach/owner.rs:522
 def «attach_owner_release_samples_Closure_call_once» : Body := ⟨[
   ⟨"attach::owner::reset", [1, 2], "_3 = &two-phase-mut (*_1._0); _0 = bpftime_runtime::attach::owner::reset<'8>(move _3, const 6i32, const false) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
@@ -28517,23 +28569,23 @@ def «sys_shm_or_unlink_Closure_call_once» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:320
+-- runtime/src/attach/owner.rs:329
 def «attach_owner_alloc_Closure_call_mut» : Body := ⟨[
   ⟨"Return", [], "ch = noretag move tupled_args._0; _4 = copy ch; _0 = cast<u8>(move _4); return;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:354
+-- runtime/src/attach/owner.rs:363
 def «attach_owner_run_link_Closure_call_once_3» : Body := ⟨[
   ⟨"attach::owner::run_link::Closure::call_mut", [1, 2], "_3 = &mut _1; _0 = {impl FnMut<(usize,)> for bpftime_runtime::attach::owner::run_link::{closure}::{closure}<'_0, '_1, '_2, '_3, '_4>}::call_mut<'_0, '_1, '_2, '_3, '_4, '28>(move _3, move _2) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:377
+-- runtime/src/attach/owner.rs:386
 def «attach_owner_detach_Closure_call_once» : Body := ⟨[
   ⟨"core::sync::atomic::load", [1, 2], "st = noretag move tupled_args._0; _4 = &(*st).ticket; _5 = core::sync::atomic::Ordering::Relaxed {  }; _0 = core::sync::atomic::{Atomic<u64>[{built_in impl Sized for u64}, impl_AtomicPrimitive_for_u64]}::load<'11>(move _4, move _5) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
   ⟨"UnwindResume", [], "unwind_continue;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:434
+-- runtime/src/attach/owner.rs:444
 def «attach_owner_reset_Closure6_call_once» : Body := ⟨[
   ⟨"attach::owner::reset::Closure6::call_mut", [1, 2], "_3 = &mut _1; _0 = {impl FnMut<(&'_3 (dyn Attach + '_4),)> for bpftime_runtime::attach::owner::reset::{closure#6}::{closure}<'_0, '_1, '_2, '_3, '_4, '_5, '_6>}::call_mut<'_0, '_1, '_2, '_3, '_4, '_5, '_6, '61>(move _3, move _2) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,
@@ -28847,7 +28899,7 @@ def «shm_session_rules_Closure1_call_once_3» : Body := ⟨[
   ⟨"Return", [], "return;"⟩,
   ⟨"UndefinedBehavior", [], "undefined_behavior;"⟩], by decide +kernel⟩
 
--- runtime/src/attach/owner.rs:320
+-- runtime/src/attach/owner.rs:329
 def «attach_owner_alloc_Closure_call_once» : Body := ⟨[
   ⟨"attach::owner::alloc::Closure::call_mut", [1, 2], "_3 = &mut _1; _0 = {impl FnMut<(i8,)> for bpftime_runtime::attach::owner::{StandaloneProg}::alloc::{closure}::{closure}<'_0, '_1, '_2>}::call_mut<'_0, '_1, '_2, '15>(move _3, move _2) -> bb1 (unwind: bb2);"⟩,
   ⟨"Return", [], "return;"⟩,

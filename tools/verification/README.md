@@ -32,7 +32,7 @@ any certificates. Lake needs no network dependencies.
   The audit finds 23/23 emitted functions, including closure bodies, directly
   in theorem statements. All 45 named definitions, including constants,
   match helpers and dictionaries, are reachable from those statements.
-* **Control flow.** `flow.py` lowers all 2,342 local bodies (22,105 blocks)
+* **Control flow.** `flow.py` lowers all 2,346 local bodies (22,145 blocks)
   including closures, cleanup paths and initializers. Each successor set must
   match the targets in the printed terminator. The operation strings
   retain the disassembly apart from storage markers, fake reads,
@@ -42,13 +42,13 @@ any certificates. Lake needs no network dependencies.
   path and proves every walk to the target visits the guard first. A
   nonzero start selects a branch. `Excludes` checks the target event and
   rules out all walks from the selected start. The kernel checks the
-  regions without a trace-length cutoff. `RuntimeOrder.lean` has 239
-  ordering obligations, 98 exclusions and 511 operand equalities.
+  regions without a trace-length cutoff. `RuntimeOrder.lean` has 240
+  ordering obligations, 98 exclusions and 512 operand equalities.
   `Retry.lean` adds two ordering obligations and four operand equalities
   for owner death. `Exports.lean` checks 18 operand equalities, including
-  seven for link encoding. The totals are 241 ordering obligations,
-  98 exclusions and 533 operand equalities.
-* **Audit.** The build checks 5,855 declarations. It rejects axiom and
+  seven for link encoding. The totals are 242 ordering obligations,
+  98 exclusions and 534 operand equalities.
+* **Audit.** The build checks 5,864 declarations. It rejects axiom and
   opaque declarations in the imported proof modules and permits only
   `propext`, `Classical.choice` and `Quot.sound` as axiom dependencies.
   There are 62 named theorems in `Verification/` and five in `Flow.lean`.
