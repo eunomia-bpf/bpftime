@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 #![forbid(unsafe_code)]
 use super::*;
-use bpftime_runtime::{linux::OwnedFd, maps::number as parse_number};
+use bpftime_runtime::{linux::OwnedFd, maps::decimal as parse_decimal};
 use core::fmt::NumBuffer;
 use core::sync::atomic::{AtomicI32, Ordering::*};
 
@@ -16,11 +16,9 @@ fn sample<'a>(fd: &Fd, buf: &'a mut [u8]) -> Result<&'a [u8], i64> {
 }
 
 fn number(bytes: &[u8]) -> Option<u32> {
-    let s = bytes
-        .trim_ascii_start()
-        .split(|b| !b.is_ascii_digit())
-        .next()?;
-    parse_number(s, 10)?.try_into().ok()
+    let trimmed = bytes.trim_ascii_start();
+    let digits = trimmed.split(|byte| !byte.is_ascii_digit()).next()?;
+    parse_decimal(digits)?.try_into().ok()
 }
 pub(super) fn decimal(n: u32, digits: &mut NumBuffer<u32>) -> &[u8] {
     n.format_into(digits).as_bytes()
@@ -37,8 +35,7 @@ impl Pmu {
         Self(p, f, AtomicI32::new(-1))
     }
     fn prefix(&self) -> &'static [u8] {
-        return_if!(self.0.to_bytes().ends_with(b"/retprobe"), b"config:");
-        b""
+        [&b""[..], b"config:"][usize::from(self.0.to_bytes().ends_with(b"/retprobe"))]
     }
     pub(super) fn read(&self) -> i32 {
         let Self(name, fallback, cached) = self;
@@ -199,9 +196,10 @@ extern "C" fn cleanup() {
         let path = cstr(path)?;
         if let Some(dir) = OwnedFd::open(path, (DIRECTORY | NOFOLLOW) as i32) {
             dir.entries(|name| {
-                name.to_bytes()
-                    .starts_with(b"_")
-                    .then(|| io(Io::Unlink(dir.as_raw().into(), name, 0)));
+                let dir_fd = dir.as_raw().into();
+                if name.to_bytes().starts_with(b"_") && io(Io::Unlink(dir_fd, name, 0)) != 0 {
+                    io(Io::Unlink(dir_fd, name, 0x200));
+                }
             });
         }
         io(Io::Unlink(AT_FDCWD, path, 0x200));
@@ -211,60 +209,62 @@ extern "C" fn cleanup() {
 }
 
 pub(super) fn with_kernel() -> bool {
-    env(c"BPFTIME_RUN_WITH_KERNEL", |v| {
-        matches!(v, Some(b"1" | b"true"))
-    })
-}
-
-fn kallsyms(path: &[u8]) -> bool {
-    path == b"/proc/kallsyms"
+    let enabled = |val: Option<&[u8]>| matches!(val, Some(b"1" | b"true"));
+    env(c"BPFTIME_RUN_WITH_KERNEL", enabled)
 }
 
 pub(super) fn redirect(path: &CStr, writable: bool, out: &mut Path) -> Option<()> {
-    let p = path.to_bytes();
+    let (raw, mut data, mut sample_buf) = (path.to_bytes(), [0; 32], [0; 1024]);
+    let path_bytes = [raw, b"/sys/kernel/btf"][usize::from(raw == b"/sys/kernel/btf/")];
     // Explicit paths bypass synthetic file creation, including on overflow.
-    let mut override_path = |key| env(key, |v| v.map(|s| join(out, &[s]).map(drop)));
-    let (mut data, mut sample_buf) = ([0; 32], [0; 1024]);
-    let (bytes, source) = if kallsyms(p) {
-        if let Some(r) = override_path(c"BPFTIME_KALLSYMS_PATH") {
-            return r;
+    let mut override_path = |key| env(key, |val| val.map(|dst| join(out, &[dst]).map(drop)));
+    let btf_rest = path_bytes.strip_prefix(b"/sys/kernel/btf");
+    let (bytes, source) = if path_bytes == b"/proc/kallsyms" {
+        if let Some(res) = override_path(c"BPFTIME_KALLSYMS_PATH") {
+            return res;
         }
         let fd = open_cstr(path, 0, 0).ok()?;
         let prefix = sample(&fd, &mut sample_buf).ok()?;
         return_if!(prefix.is_empty() || !hidden(prefix), None);
         (prefix, Some(fd))
-    } else if p == b"/sys/kernel/btf/vmlinux" {
-        if let Some(r) = override_path(c"BPFTIME_BTF_PATH") {
-            return r;
+    } else if btf_rest == Some(b"/vmlinux") {
+        if let Some(res) = override_path(c"BPFTIME_BTF_PATH") {
+            return res;
         }
         return_if!(with_kernel(), None);
         (btf::VMLINUX, None)
+    } else if matches!(btf_rest, Some(b"" | [b'/', ..])) {
+        // Isolate synthetic vmlinux from host split-BTF module files.
+        return_if!(writable || with_kernel(), None);
+        (&[][..], None)
     } else {
-        let n = content(path, writable, &mut data)?;
-        (data.get(..n)?, None)
+        let len = content(path, writable, &mut data)?;
+        (data.get(..len)?, None)
     };
     synth_dir(|dir, owner, pid| {
         if *owner != pid {
-            let (mut rb, mut d1, mut d2) = ([0u8; 4], NumBuffer::new(), NumBuffer::new());
-            return_if!(linux::getrandom(&mut rb) != 4, None);
-            let id = decimal(pid as u32, &mut d1);
-            let r = decimal(u32::from_ne_bytes(rb), &mut d2);
+            let (mut rng, mut pid_buf, mut rng_buf) = ([0; 4], NumBuffer::new(), NumBuffer::new());
+            return_if!(linux::getrandom(&mut rng) != 4, None);
+            let id = decimal(pid as u32, &mut pid_buf);
+            let tag = decimal(u32::from_ne_bytes(rng), &mut rng_buf);
             let pfx = b"/bpftime-synthetic-fs-";
-            env(c"TMPDIR", |v| {
-                join(dir, &[v.unwrap_or(b"/tmp"), pfx, id, b"-", r])
-            })?;
+            let put = |tmp: Option<&[u8]>| join(dir, &[tmp.unwrap_or(b"/tmp"), pfx, id, b"-", tag]);
+            env(c"TMPDIR", put)?;
             return_if!(io(Io::Mkdir(cstr(dir)?, 0o700)) != 0, None);
             (*owner == 0).then(|| atexit(cleanup));
             *owner = pid;
         }
         let base = cstr(dir)?.to_bytes();
-        let end = join(out, &[base, b"/", p])?;
+        let end = join(out, &[base, b"/", path_bytes])?;
         for b in out[base.len() + 1..end].iter_mut().filter(|b| **b == b'/') {
             *b = b'_';
         }
         // Only a completed, read-only file is reusable. The directory itself
         // is the cache index, so there is no second table to invalidate.
         let name = cstr(out)?;
+        if let Some(rest) = btf_rest.filter(|&rest| rest != b"/vmlinux") {
+            return (rest != b"" || matches!(io(Io::Mkdir(name, 0o700)), 0 | -17)).then_some(());
+        }
         let hit = stat(AT_FDCWD as i32, name, 0x100).is_ok_and(|st| kind(st) == 0o100000);
         return_if!(hit, Some(()));
         let fd = sys::open_cstr(name, 1 | 0o100 | 0o200, 0o600).ok()?;
@@ -330,8 +330,6 @@ fn synthetic_kallsyms() {
     ] {
         assert!(fallback.contains(name))
     }
-    assert!(kallsyms(b"/proc/kallsyms"));
-    assert!(!kallsyms(b"/proc/self/status") && !kallsyms(b"/proc/kallsyms.bak"));
     assert!(!hidden(FALLBACK));
     assert!(!hidden(
         b"0000000000000000 T _stext\nffffffffc0123456 t nf_conntrack_in\t[livepatch]\n"

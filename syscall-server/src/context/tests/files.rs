@@ -252,8 +252,16 @@ fn synthetic_files() {
             fs::read(redirected(btf_path).unwrap()).unwrap(),
             btf::VMLINUX
         );
+        let btf_dir = redirected(c"/sys/kernel/btf").unwrap();
+        assert_eq!(btf_dir, redirected(c"/sys/kernel/btf/").unwrap());
+        assert_eq!(fs::read_dir(&btf_dir).unwrap().count(), 0);
+        assert!(
+            !std::path::Path::new(&redirected(c"/sys/kernel/btf/acpi_cpufreq").unwrap()).exists()
+        );
         env::set_var("BPFTIME_RUN_WITH_KERNEL", "1");
         assert!(redirected(btf_path).is_none());
+        assert!(redirected(c"/sys/kernel/btf").is_none());
+        assert!(redirected(c"/sys/kernel/btf/acpi_cpufreq").is_none());
         env::set_var("BPFTIME_BTF_PATH", &first);
         assert_eq!(redirected(btf_path).as_ref(), Some(&first));
         std::eprintln!("{}", dir.display());
