@@ -20,6 +20,7 @@ pub struct Output<const N: usize> {
     kind: u32,
     standalone: bool,
     minimum: i32,
+    raw: bool,
     staged: usize,
     batch: [LogRecord; N],
 }
@@ -37,6 +38,7 @@ impl<const N: usize> Output<N> {
         kind: 0,
         standalone: false,
         minimum: 0,
+        raw: true,
         staged: 0,
         batch: [LogRecord::EMPTY; N],
     };
@@ -126,7 +128,7 @@ impl<const N: usize> Output<N> {
             // Both the startup writer and LogRing::drain bound the record length.
             let data = &r.data[..r.len as usize];
             let bytes = match r.level {
-                ..0 => data,
+                ..0 if self.raw => data,
                 level if (minimum..LOG_LEVELS.len() as i32).contains(&level) => {
                     let label = LOG_LEVELS[level as usize].as_bytes();
                     // A bounded record plus the longest label fits in line.
@@ -191,8 +193,20 @@ pub(super) fn setup_from_env(standalone: bool) -> i32 {
     env(c"BPFTIME_LOG_OUTPUT", |value| {
         let def = option_env!("DEFAULT_LOGGER_OUTPUT_PATH").unwrap_or("");
         let target = value.unwrap_or(def.as_bytes());
-        let level = log_level(target == b"console");
+        // With no log destination configured, the syscall server still prints
+        // warning and error diagnostics so attach failures (e.g. dropped
+        // handlers) are visible without BPFTIME_LOG_OUTPUT. Info, debug and
+        // raw bpf_trace_printk output stay silent.
+        let default_warning = target.is_empty() && !standalone;
+        let (target, level) = if default_warning {
+            (&b"console"[..], log_level(false).max(3))
+        } else {
+            (target, log_level(target == b"console"))
+        };
         setup(target, level, standalone);
+        if default_warning {
+            with_output(|out| out.raw = false);
+        }
         return_if!(!ENABLED.load(Acquire), 6);
         level
     })
@@ -206,6 +220,7 @@ pub(super) fn setup(target: &[u8], minimum: i32, standalone: bool) {
     with_output(|out| {
         out.disable();
         (out.staged, out.kind, out.standalone, out.minimum) = (0, 0, standalone, minimum);
+        out.raw = true;
         let enabled = out.setup(target).is_some();
         ENABLED.store(enabled, Release);
         (enabled && standalone).then(|| atexit(finish));
@@ -327,5 +342,60 @@ mod tests {
                 fs::remove_file(path).unwrap();
             }
         })
+    }
+}
+
+#[cfg(test)]
+#[allow(unsafe_code)]
+mod default_output_tests {
+    use super::*;
+    use std::process::Command;
+
+    const CHILD: &str = "BPFTIME_DEFAULT_OUTPUT_TEST";
+
+    #[test]
+    fn unset_log_output_surfaces_dropped_handlers() {
+        if std::env::var_os(CHILD).is_some() {
+            unsafe {
+                let _ = initialize_global_shm(0, false);
+                setup_from_env(false);
+                assert!(ENABLED.load(Acquire));
+
+                // Info and raw bpf_trace_printk output stay hidden by default.
+                message(2, b"info hidden");
+                message(-1, b"raw hidden");
+
+                // One custom event with no attach backend fails to instantiate,
+                // the same failure path as a full verihook registry.
+                let ctx = create_context();
+                assert!(custom_event(-1, 9999, c"missing") >= 0);
+                assert_eq!(ctx_run(ctx, 0, -1), 1);
+                drain(false);
+                assert_eq!(close_context(ctx), 0);
+            }
+            return;
+        }
+
+        let name = std::format!("bpftime-default-output-{}", std::process::id());
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "log_output::default_output_tests::unset_log_output_surfaces_dropped_handlers",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("BPFTIME_GLOBAL_SHM_NAME", &name)
+            .env_remove("BPFTIME_LOG_OUTPUT")
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_file(std::format!("/dev/shm/{name}"));
+        assert!(out.status.success(), "child failed: {out:?}");
+        let stderr = std::string::String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("[warning] bpftime: 1 handler(s) could not be instantiated: "),
+            "stderr: {stderr:?}"
+        );
+        assert!(!stderr.contains("info hidden"), "stderr: {stderr:?}");
+        assert!(!stderr.contains("raw hidden"), "stderr: {stderr:?}");
     }
 }

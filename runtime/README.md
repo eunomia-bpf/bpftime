@@ -212,8 +212,9 @@ slice or unbound ring. Read `len` bytes of `data` without assuming a trailing
 NUL. A negative `level` denotes raw trace text. The
 [server](../syscall-server/src/log_output.rs) handles output after draining.
 `BPFTIME_LOG_OUTPUT` selects `console` or a path. When unset or empty, the
-`DEFAULT_LOGGER_OUTPUT_PATH` value compiled into the server is used; it is
-empty (silent) unless set at build time. Abrupt exit can lose pending records.
+`DEFAULT_LOGGER_OUTPUT_PATH` value compiled into the server is used; when that
+is empty too, the syscall server prints warnings and errors to `stderr` while
+info, debug and raw trace text stay silent. Abrupt exit can lose pending records.
 
 ## Host safety under `LD_PRELOAD`
 
