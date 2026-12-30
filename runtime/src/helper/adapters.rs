@@ -158,7 +158,7 @@ vm_helper!(get_current_task => current_task());
 fn read_comm(write: impl FnOnce(&[u8])) -> i64 {
     let cache = &PROCESS.comm;
     let replay = sample(|ev| ev.comm).filter(|ptr| !ptr.is_null());
-    let mut name = replay.map_or_else(|| cache.load(Acquire), |ptr| ptr.cast_mut());
+    let mut name = replay.map_or_else(|| cache.load(Acquire), <*const c_char>::cast_mut);
     #[cfg(target_os = "macos")]
     if name.is_null() {
         name = sys::os::getprogname().cast_mut();

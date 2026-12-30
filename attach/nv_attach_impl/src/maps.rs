@@ -121,7 +121,9 @@ impl MapBackend for GpuMaps {
         let (kind, entries, size) = status!(check_create(id, attr));
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let token = (1 << 63) | ((clock(1) << 18) ^ (SEQ.fetch_add(1, Relaxed) << 2));
-        (!matches!(kind, HOST | PER_THREAD_HOST)).then(device::map_context);
+        if !matches!(kind, HOST | PER_THREAD_HOST) {
+            device::map_context();
+        }
         let cfg = with_config(|cfg| (cfg.has_map_gpu_thread_count, cfg.map_gpu_thread_count));
         let threads = match kind {
             HOST | DEVICE | KERNEL => 1,
@@ -130,7 +132,11 @@ impl MapBackend for GpuMaps {
             _ => return -ENOTSUP,
         }
         .max(1) as usize;
-        let stride = [size.checked_mul(threads), size.checked_add(8)][usize::from(kind == RING)];
+        let stride = if kind == RING {
+            size.checked_add(8)
+        } else {
+            size.checked_mul(threads)
+        };
         let mut map = Map::default();
         (map.slot, map.kind, map.token, map.entries) = (id as usize, kind, token, entries);
         (map.key_size, map.threads) = (attr.key_size as usize, threads);
@@ -147,7 +153,7 @@ impl MapBackend for GpuMaps {
                     Ok(map)
                 });
             }
-            let err = [-ENOMEM, E2BIG][usize::from(bytes.is_none())];
+            let err = if bytes.is_none() { E2BIG } else { -ENOMEM };
             return_if!(kind != RING || map.threads == 1, err);
             map.threads /= 2;
         }
@@ -188,7 +194,7 @@ impl MapBackend for GpuMaps {
                 _ => (false, None, 0),
             };
             let (index, ext) = (cur.ok_or(EINV)?, map.kind == KERNEL && map.id != 0);
-            let oob = [-ENOENT, E2BIG][usize::from(write && !ext)] as i64;
+            let oob = (if write && !ext { E2BIG } else { -ENOENT }) as i64;
             return_if!(index >= map.entries, Err(oob));
             let scratch = &tail[..map.stride];
             if ext {
@@ -199,9 +205,13 @@ impl MapBackend for GpuMaps {
             let off = index * map.stride;
             if !map.device() {
                 let slot = &tail[..len][off..off + map.stride];
-                matches!(op, MapOp::Update(..) | MapOp::Delete)
-                    .then(|| sys::store_bytes(slot, src_val));
-                return (fence(if write { Release } else { Acquire }), Ok(slot)).1;
+                if matches!(op, MapOp::Update(..) | MapOp::Delete) {
+                    sys::store_bytes(slot, src_val);
+                }
+                return {
+                    fence(if write { Release } else { Acquire });
+                    Ok(slot)
+                };
             }
             let imported = bpftime_mode() == 1;
             let mut buf = vec![0u8; usize::from(!write) * map.stride];
@@ -227,7 +237,9 @@ impl MapBackend for GpuMaps {
 // Mark retired before removing the view so concurrent lookups cannot resurrect it.
 pub fn release(map: &Map, retire: bool) {
     return_if!(!map.device() && map.kind != KERNEL);
-    retire.then(|| map.retired.store(1, Release));
+    if retire {
+        map.retired.store(1, Release);
+    }
     device::release(map.slot, map.token);
 }
 
@@ -263,7 +275,10 @@ pub fn poll_ringbuf(id: i32, emit: impl FnMut(&[u8])) -> i32 {
     return_if!(!crate::register(), -ENOTSUP);
     let run = with_map_storage(id, |map_ref| {
         let (map, tail) = ffi::shm_prefix::<Map>(map_ref.storage)?;
-        (map.kind == RING).then(|| (drain(map, tail, emit), 0).1)
+        (map.kind == RING).then(|| {
+            drain(map, tail, emit);
+            0
+        })
     });
     run.flatten().unwrap_or(EBADF)
 }

@@ -78,7 +78,9 @@ fn agent_so<'a>(buf: &'a mut Path, fallback: Option<&'a CStr>) -> Option<&'a CSt
 }
 
 fn init_agent(fallback: Option<&CStr>, resident: Option<&mut MaybeUninit<i32>>) {
-    let _ = resident.map(|flag| flag.write(1));
+    if let Some(flag) = resident {
+        flag.write(1);
+    }
     let mut buf = [0; 4096];
     let path = some_or_return!(agent_so(&mut buf, fallback), log(4, b"Missing AGENT_SO"));
     // Preload must share libc with the host to preserve its pthread key slots.
@@ -91,7 +93,9 @@ fn init_agent(fallback: Option<&CStr>, resident: Option<&mut MaybeUninit<i32>>) 
     return_if!(handle.is_null(), log(4, b"Failed to open agent"));
     let symbol = |name: &CStr| unsafe { linux::dlsym(handle, name.as_ptr()) };
     let raw = symbol(c"bpftime_agent_injected").cast::<AtomicBool>();
-    let _ = unsafe { raw.as_ref() }.map(|f| f.store(injected, Ordering::Release));
+    if let Some(flag) = unsafe { raw.as_ref() } {
+        flag.store(injected, Ordering::Release);
+    }
     let setup = symbol(c"_bpftime__setup_syscall_trace_callback");
     let mut hook = get_call_hook();
     if setup.is_null() {

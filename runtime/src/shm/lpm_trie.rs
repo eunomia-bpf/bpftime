@@ -179,11 +179,15 @@ impl View<'_, Trie> {
                 return_if!(atomic_prefix(data, key, plen) < plen as usize, NIL);
                 bit(key, plen as usize)
             };
-            (!is_im(n)).then(|| *found = idx);
+            if !is_im(n) {
+                *found = idx;
+            }
             return_if!(plen == prefix, NIL);
             n.child[child].load(Acquire)
         });
-        (result == Err(-EBUSY)).then(super::lock::skipped);
+        if result == Err(-EBUSY) {
+            super::lock::skipped();
+        }
         let val = result.and_then(|i| self.value(i).ok_or(-EINVAL));
         val.map_or_else(|r| fail(err, r), ShmSlice::ptr)
     }
@@ -243,8 +247,12 @@ impl View<'_, Trie> {
             }
             // Restore capacity before a dying writer can publish either node for reuse.
             self.n_entries.store(count - 1, Release);
-            _ = parent.map(|p| self.free(p.1));
-            (!branching).then(|| self.free(idx));
+            if let Some(parent_node) = parent {
+                self.free(parent_node.1);
+            }
+            if !branching {
+                self.free(idx);
+            }
             return 0;
         }
         let (value, _) = some_or_return!(update.filter(|&(_, f)| f != BPF_EXIST), -ENOENT);

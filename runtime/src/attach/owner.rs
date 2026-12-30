@@ -123,7 +123,11 @@ pub(super) fn backend(ty: i32) -> Option<(usize, &'static dyn Attach)> {
     Some((idx, CTX.backends().nth(idx)?))
 }
 pub fn create_context() -> Ptr {
-    with_attach_writer(|_| (USERS.fetch_add(1, Release), context()).1).unwrap_or_default()
+    with_attach_writer(|_| {
+        USERS.fetch_add(1, Release);
+        context()
+    })
+    .unwrap_or_default()
 }
 pub fn with_program<T>(ctx: Ptr, fd: i32, run: impl FnOnce(&ProgState) -> T) -> Option<T> {
     return_if!(!live(ctx), None);
@@ -392,7 +396,9 @@ impl Slot {
         return_if!(action == 0 && self.ticket.load(Relaxed) != 0 && alive, 0);
         return_if!(action == 3 && CTX.readers.busy(), BUSY);
         let rc = imp.detach(guard, id);
-        (rc >= 0).then(|| self.clear());
+        if rc >= 0 {
+            self.clear();
+        }
         rc
     }
     fn clear(&self) {
@@ -423,30 +429,46 @@ fn reset(guard: &mut AttachGuard, action: i32, resize: bool) -> i32 {
         }
     };
     // Snapshot once when pruning; full reset detaches before clearing tickets.
-    stale.then(retire);
+    if stale {
+        retire();
+    }
     for slot in slots {
         let rc = slot.detach(guard, action);
         return_if!(rc < 0, rc);
     }
     return_if!(action == 4, 0);
-    (!stale).then(retire);
+    if !stale {
+        retire();
+    }
     let dead = |st: &&Slot| st.ticket.load(Relaxed) == 0 && !matches!(st.owner.get(), Empty(0));
     return_if!(stale && !slots.iter().any(|slot| dead(&slot)), 0);
     // Withdraw first. A racing reader pins the old publication or sees null.
     let (backends, unmap) = (CTX.backends(), (close || resize) && !slots.is_empty());
-    close.then(|| BACKEND_LEN.store(0, SeqCst));
-    unmap.then(|| SLOT_COUNT.store(0, SeqCst));
+    if close {
+        BACKEND_LEN.store(0, SeqCst);
+    }
+    if unmap {
+        SLOT_COUNT.store(0, SeqCst);
+    }
     if CTX.readers.busy() {
         BACKEND_LEN.store(backends.len(), Release);
         SLOT_COUNT.store(slots.len(), Release);
         return BUSY;
     }
     // Detach drains patched kernels before releasing their mailbox.
-    close.then(|| TYPE_LEN.store(0, Relaxed));
-    close.then(|| USERS.store(0, Release));
-    (!stale).then(|| backends.for_each(|imp| imp.destroy(guard, close)));
+    if close {
+        TYPE_LEN.store(0, Relaxed);
+    }
+    if close {
+        USERS.store(0, Release);
+    }
+    if !stale {
+        backends.for_each(|imp| imp.destroy(guard, close));
+    }
     slots.iter().filter(dead).for_each(Slot::clear);
-    unmap.then(|| unsafe { sys::shm::munmap(SLOTS.load(Relaxed).cast(), size_of_val(slots)) });
+    if unmap {
+        unsafe { sys::shm::munmap(SLOTS.load(Relaxed).cast(), size_of_val(slots)) };
+    }
     0
 }
 pub fn ctx_run(ctx: Ptr, action: i32, fd: i32) -> i32 {

@@ -39,7 +39,9 @@ pub fn reads(words: &[u64], reg: u64) -> bool {
         if read {
             return true;
         }
-        (!stop).then(|| todo.push(next + usize::from(op == 0x18)));
+        if !stop {
+            todo.push(next + usize::from(op == 0x18));
+        }
     }
     false
 }

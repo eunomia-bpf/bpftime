@@ -164,10 +164,16 @@ pub fn frida_on_main<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'stati
 #[cfg(frida)]
 pub fn frida_inject(pid: i32, blob: &[u8], dat: &CStr, inproc: bool) -> Result<u32> {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    let create = [frida_injector_new, frida_injector_new_inprocess][usize::from(inproc)];
+    let inj = if inproc {
+        frida_injector_new_inprocess()
+    } else {
+        frida_injector_new()
+    };
     #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-    let (_, create) = (inproc, frida_injector_new);
-    let inj = create();
+    let inj = {
+        let _ = inproc;
+        frida_injector_new()
+    };
     #[cfg(target_os = "linux")]
     let lib = unsafe { _frida_g_bytes_new_static(NonNull::from(blob).cast(), blob.len()) };
     #[cfg(target_os = "linux")]

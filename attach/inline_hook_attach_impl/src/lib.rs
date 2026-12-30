@@ -119,8 +119,14 @@ pub fn reclaim_quiescent() -> i32 {
         // SAFETY: `reclaim_states` only calls this when the site has no links or active readers.
         let res = unsafe { h.reclaim_quiescent() };
         match res {
-            Ok(()) => (p.1 = 0, 0).1,
-            Err((h, rc)) => (p.0 = Some(h), rc).1,
+            Ok(()) => {
+                p.1 = 0;
+                0
+            }
+            Err((h, rc)) => {
+                p.0 = Some(h);
+                rc
+            }
         }
     };
     with_attach_writer(|g| PATCHES.reclaim_states(g, one)).unwrap_or(-16)

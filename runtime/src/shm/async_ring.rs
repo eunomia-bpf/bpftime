@@ -51,7 +51,9 @@ pub fn ring_stack(ring_ptr: *mut AsyncRing, idx: i32) -> *mut u8 {
     view.offset(AsyncRing::size(view.capacity as usize, 0) + idx as usize * bytes)
 }
 pub(crate) fn bump_generation() {
-    let _ = ring().map_or(0, |view| view.prog_array_gen.fetch_add(1, AcqRel));
+    if let Some(view) = ring() {
+        view.prog_array_gen.fetch_add(1, AcqRel);
+    }
 }
 pub(crate) fn vcpu_slot_count() -> i32 {
     let seg = some_or_return!(mapped(), 0);
@@ -78,7 +80,10 @@ pub fn my_sched_getcpu() -> i32 {
     return_if!(async_hit, state.cpu.get());
     state.reserve();
     let vcpu = mapped().map_or(-1, |hdr| lock::try_lease_slot(hdr.vcpus(), cpu));
-    (vcpu >= 0).then(|| (state.leased.set(true), state.cpu.set(vcpu)));
+    if vcpu >= 0 {
+        state.leased.set(true);
+        state.cpu.set(vcpu);
+    }
     vcpu.max(-1)
 }
 pub fn bpftime_vcpu_slot_count() -> i32 {
@@ -93,8 +98,9 @@ impl plat::Tls {
         self.reserve();
         let found = ring().and_then(|view| {
             let hint = &self.hint;
-            (hint.get() == 0)
-                .then(|| hint.set(view.prod_seed.fetch_add(1, Relaxed).wrapping_add(1)));
+            if hint.get() == 0 {
+                hint.set(view.prod_seed.fetch_add(1, Relaxed).wrapping_add(1));
+            }
             let start = hint.replace(hint.get().wrapping_add(1));
             super::ring::scan(start as usize, view.capacity as usize).find_map(|(pos, reclaim)| {
                 let (lock, ready, exec) = view.flags(pos as u32)?;

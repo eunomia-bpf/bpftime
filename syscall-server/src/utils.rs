@@ -38,7 +38,11 @@ impl Pmu {
         Self(p, f, AtomicI32::new(-1))
     }
     fn prefix(&self) -> &'static [u8] {
-        [&b""[..], b"config:"][usize::from(self.0.to_bytes().ends_with(b"/retprobe"))]
+        if self.0.to_bytes().ends_with(b"/retprobe") {
+            b"config:"
+        } else {
+            &b""[..]
+        }
     }
     pub(super) fn read(&self) -> i32 {
         let Self(name, fallback, cached) = self;
@@ -201,7 +205,11 @@ pub(super) fn with_kernel() -> bool {
 
 pub(super) fn redirect(path: &CStr, writable: bool, out: &mut Path) -> Option<()> {
     let (raw, mut data, mut sample_buf) = (path.to_bytes(), [0; 32], [0; 1024]);
-    let path_bytes = [raw, b"/sys/kernel/btf"][usize::from(raw == b"/sys/kernel/btf/")];
+    let path_bytes = if raw == b"/sys/kernel/btf/" {
+        b"/sys/kernel/btf"
+    } else {
+        raw
+    };
     // Explicit paths bypass synthetic file creation, including on overflow.
     let mut override_path = |key| env(key, |val| val.map(|dst| join(out, &[dst]).map(drop)));
     let btf_rest = path_bytes.strip_prefix(b"/sys/kernel/btf");
@@ -237,7 +245,9 @@ pub(super) fn redirect(path: &CStr, writable: bool, out: &mut Path) -> Option<()
             let put = |tmp: Option<&[u8]>| join(dir, &[tmp.unwrap_or(b"/tmp"), pfx, id, b"-", tag]);
             env(c"TMPDIR", put)?;
             return_if!(io(Io::Mkdir(cstr(dir)?, 0o700)) != 0, None);
-            (*owner == 0).then(|| atexit(cleanup));
+            if *owner == 0 {
+                let _ = atexit(cleanup);
+            }
             *owner = pid;
         }
         let base = cstr(dir)?.to_bytes();

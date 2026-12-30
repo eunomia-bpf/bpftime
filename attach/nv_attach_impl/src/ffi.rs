@@ -142,7 +142,13 @@ pub(crate) fn shm_prefix<T: ShmHeader>(storage: &[AtomicU8]) -> Option<(&T, &[At
 pub(crate) fn init_map(buf: &mut [u8], build: impl FnOnce() -> Result<maps::Map, i32>) -> i32 {
     let raw = buf.as_mut_ptr().cast::<maps::Map>();
     return_if!(buf.len() < size_of::<maps::Map>() || !raw.is_aligned(), -22);
-    build().map_or_else(|err| err, |map| (unsafe { raw.write(map) }, 0).1)
+    build().map_or_else(
+        |err| err,
+        |map| {
+            unsafe { raw.write(map) };
+            0
+        },
+    )
 }
 
 // Dynamic loader and C++ symbol demangling.
@@ -171,8 +177,10 @@ fn dev_ptr(host: usize, runtime_api: bool) -> u64 {
         return output(|out| unsafe { cuMemHostGetDevicePointer_v2(out, host, 0) }).unwrap_or(0);
     }
     let hit = output(|out| unsafe { cudaHostGetDevicePointer(out, host, 0) });
-    hit.filter(|&addr| addr != 0)
-        .unwrap_or_else(|| (cudaGetLastError(), 0).1) as u64
+    hit.filter(|&addr| addr != 0).unwrap_or_else(|| {
+        cudaGetLastError();
+        0
+    }) as u64
 }
 
 // Opaque driver-issued CUDA context and device-buffer handles (owning stream and teardown).
@@ -184,9 +192,12 @@ impl CudaCtx {
         (cuCtxGetCurrent(&mut ctx) == 0 && ctx != 0).then_some(Self(ctx))
     }
     pub(crate) fn open(dev: i32, primary: bool) -> Option<Self> {
-        let res = handle(|out| match primary {
-            true => cuDevicePrimaryCtxRetain(out, dev),
-            false => cuCtxCreate_v2(out, 0, dev),
+        let res = handle(|out| {
+            if primary {
+                cuDevicePrimaryCtxRetain(out, dev)
+            } else {
+                cuCtxCreate_v2(out, 0, dev)
+            }
         });
         res.map(Self)
     }
@@ -205,9 +216,14 @@ pub(crate) struct CudaBuf(u64, usize, usize, bool);
 #[cfg(any(not(test), native))]
 impl Drop for CudaBuf {
     fn drop(&mut self) {
-        let free_fn = [cuMemFree_v2, cuIpcCloseMemHandle][usize::from(self.3)];
-        (self.2 != 0).then(|| unsafe { cuStreamDestroy_v2(self.2) });
-        unsafe { free_fn(self.0) };
+        if self.2 != 0 {
+            unsafe { cuStreamDestroy_v2(self.2) };
+        }
+        if self.3 {
+            unsafe { cuIpcCloseMemHandle(self.0) };
+        } else {
+            unsafe { cuMemFree_v2(self.0) };
+        }
     }
 }
 impl CudaBuf {
@@ -358,8 +374,12 @@ pub(crate) struct GdrRegion(&'static GdrLib, usize, usize, usize, usize, usize);
 impl Drop for GdrRegion {
     fn drop(&mut self) {
         let api = self.0;
-        (self.3 != 0).then(|| unsafe { (api.unmap)(self.1, self.2, self.3, self.4) });
-        (self.2 != 0).then(|| unsafe { (api.unpin)(self.1, self.2) });
+        if self.3 != 0 {
+            let _ = unsafe { (api.unmap)(self.1, self.2, self.3, self.4) };
+        }
+        if self.2 != 0 {
+            let _ = unsafe { (api.unpin)(self.1, self.2) };
+        }
         unsafe { (api.close)(self.1) };
     }
 }
@@ -418,8 +438,10 @@ pub(crate) fn shm_pin(register: bool) -> Option<usize> {
         cudaGetLastError();
     }
     let ok = unsafe { cudaHostRegister(addr, len, 3) == 0 };
-    ok.then(|| dev_ptr(addr, true) as usize)
-        .or_else(|| (cudaGetLastError(), None).1)
+    ok.then(|| dev_ptr(addr, true) as usize).or_else(|| {
+        cudaGetLastError();
+        None
+    })
 }
 pub(crate) fn slice_device_ptr(storage: &[AtomicU8], translate: bool) -> u64 {
     let addr = storage.as_ptr() as usize;
@@ -473,7 +495,10 @@ impl Module {
         return_if!(image.is_empty(), None);
         // Copy only the extent exported by the loaded module.
         let Some(raw) = handle(|out| unsafe { cuModuleLoadData(out, ptr(image)) }) else {
-            return (log(4, "Cannot load patched CUDA module"), None).1;
+            return {
+                log(4, "Cannot load patched CUDA module");
+                None
+            };
         };
         let module = Self(raw);
         if mailbox != 0 {
@@ -609,8 +634,12 @@ pub(crate) mod hook {
         let valid = matches!((copy_kind, write), (1 | 4, true) | (2 | 4, false) | (3, _));
         let dev = base.checked_add(off as u64).filter(|_| valid && cnt != 0);
         let dev = some_or_return!(dev, 999);
-        let (dst, src) = [(other, dev), (dev, other)][usize::from(write)];
-        [999, 0][usize::from(cuda_copy(dst, src, cnt, stream, false))]
+        let (dst, src) = if write { (dev, other) } else { (other, dev) };
+        if cuda_copy(dst, src, cnt, stream, false) {
+            0
+        } else {
+            999
+        }
     }
     // Re-invoke `cuLaunchKernel` under verihook ENTRY_GUARD with the intercepted call's parameters.
     pub(crate) fn relaunch(

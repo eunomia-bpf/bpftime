@@ -143,10 +143,14 @@ mod linux {
         };
         let mut up = || {
             let live = matches!(child.try_wait(), Ok(None));
-            (!live).then(|| CHILD.store(0, Relaxed));
+            if !live {
+                CHILD.store(0, Relaxed);
+            }
             live
         };
-        _ = [2, 15].map(|sig| set_signal(sig, false, Some(interrupt)));
+        for sig in [2, 15] {
+            let _ = set_signal(sig, false, Some(interrupt));
+        }
         let mut ticks = 0..60;
         while ticks.next().is_some() && up() && !ready() {
             std::thread::sleep(Duration::from_millis(50));

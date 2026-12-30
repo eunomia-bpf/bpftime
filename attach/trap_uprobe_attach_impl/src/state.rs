@@ -88,7 +88,9 @@ pub(crate) fn dispatch(
         r[arch::PC] = ret;
         // Resume the saved site directly. A detached site has no calls,
         // even if the same address now holds different instructions.
-        _ = site.filter(|_| outer).map(|c| invoke(c, r, RETURN));
+        if let Some(cb) = site.filter(|_| outer) {
+            invoke(cb, r, RETURN);
+        }
         return true;
     }
     let code = some_or_return!(code_for(pc), false);

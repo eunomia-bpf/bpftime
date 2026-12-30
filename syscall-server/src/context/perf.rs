@@ -13,7 +13,9 @@ static CLOCK: AtomicBool = AtomicBool::new(false);
 pub(super) fn sampler(create: bool) -> Option<&'static bpftime_perf_event::Sampler> {
     static USED: AtomicBool = AtomicBool::new(false);
     static SLOT: bpftime_perf_event::Sampler = bpftime_perf_event::Sampler::empty();
-    (create && !USED.load(Relaxed)).then(|| USED.store(true, Release));
+    if create && !USED.load(Relaxed) {
+        USED.store(true, Release);
+    }
     USED.load(Acquire).then_some(&SLOT)
 }
 #[cfg(linux_sampler)]
@@ -24,7 +26,9 @@ pub(super) fn perf_poll(only_async: bool) {
     let s = some_or_return!(sampler(true));
     s.poll_if(only_async, running);
     // Exit never waits for a poller. A busy poller completes teardown.
-    (!running()).then(|| s.finish());
+    if !running() {
+        s.finish();
+    }
 }
 fn resolve_probe<'a>(name: &'a CStr, out: &'a mut [Path; 2]) -> &'a CStr {
     let bytes = name.to_bytes();
@@ -77,7 +81,9 @@ pub(super) fn open(call: Call) -> i32 {
     if a.ty == 2 && !kernel() {
         let id = utils::tracepoint_id(a.config as u32);
         let fd = probe_event(-1, p32, &[], id as i32 as u64, a.ty, 0);
-        (fd >= 0 && id == utils::BPF_ENTRY && enabled).then(|| set_event_enabled(fd, true));
+        if fd >= 0 && id == utils::BPF_ENTRY && enabled {
+            set_event_enabled(fd, true);
+        }
         return fd;
     }
     return_if!(a.ty != 1 || !matches!(a.config, 0 | 1 | 9 | 10), forward());
@@ -91,7 +97,9 @@ pub(super) fn open(call: Call) -> i32 {
     return_if!(fd < 0, fd);
     configure_perf(fd, a.rate, a.bits & (1 << 10) != 0, p32, enabled);
     #[cfg(linux_sampler)]
-    (a.config <= 1).then(|| CLOCK.store(true, Release));
+    if a.config <= 1 {
+        CLOCK.store(true, Release);
+    }
     fd
 }
 pub(super) fn control(call: Call) -> i32 {

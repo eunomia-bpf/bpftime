@@ -30,7 +30,9 @@ fn nonzero<T: From<u8> + Eq>(value: T, default: T) -> T {
 }
 
 fn run_sample<T>(fd: i32, ticket: u64, mut sample: PerfSample, comm: &Comm, data: &mut [T]) {
-    (comm[0] != 0).then(|| sample.comm = comm.as_ptr());
+    if comm[0] != 0 {
+        sample.comm = comm.as_ptr();
+    }
     unsafe { exec_sample(fd, ticket, &sample, data) };
 }
 
@@ -115,7 +117,9 @@ impl Sampler {
         return_if!(self.0.swap(true, AcqRel), T::default());
         // Only the thread that acquired busy may borrow the collector state.
         let out = run(unsafe { &mut *self.1 .0.get() });
-        (!hold).then(|| self.0.swap(false, AcqRel));
+        if !hold {
+            self.0.swap(false, AcqRel);
+        }
         out
     }
 
@@ -284,7 +288,9 @@ impl State {
             let mut reconcile = |slots: &[AtomicI32]| self.reconcile(&specs, slots, now);
             with_pid_slots(false, &mut reconcile).unwrap_or_else(|| reconcile(&[]));
         }
-        (!empty).then(|| self.drain());
+        if !empty {
+            self.drain();
+        }
         count
     }
 

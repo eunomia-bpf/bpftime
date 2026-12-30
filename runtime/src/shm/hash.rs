@@ -275,7 +275,12 @@ impl<'a> View<'a, Map> {
             let peer = if stripe == b % STRIPES { dest } else { b } % STRIPES;
             // Recovery never waits for a second stripe. Both logs name the
             // same move until publication. The destination log clears last.
-            let take = || locks.get(peer).and_then(|l| l.take()).ok_or(-EBUSY);
+            let take = || {
+                locks
+                    .get(peer)
+                    .and_then(super::lock::ShmLock::take)
+                    .ok_or(-EBUSY)
+            };
             let _peer = (peer != stripe).then(take).transpose()?;
             if self.journal(peer).load(Acquire) == pending {
                 if self.link(b, i).is_none() && self.link(dest, i).is_none() {
@@ -361,7 +366,9 @@ impl View<'_, Map> {
         let found = self.search(bucket, true, |(_, idx, slot), state| {
             return_if!(!probe.matches(self.key_of(idx)), None);
             let src = self.value_of(idx, state);
-            let _ = out.map(|dst| dst.copy(src.input()));
+            if let Some(dst) = out {
+                dst.copy(src.input());
+            }
             Some((slot, src))
         });
         let (slot, value) = some_or_return!(found, Data::default());
@@ -404,7 +411,9 @@ impl View<'_, Map> {
             let (value, flags) = match change {
                 Err(out) => {
                     let (link, idx, slot) = some_or_return!(hit, -ENOENT);
-                    let _ = out.map(|dst| dst.copy(self.value_of(idx, slot.load()).input()));
+                    if let Some(dst) = out {
+                        dst.copy(self.value_of(idx, slot.load()).input());
+                    }
                     log.store(record(idx, b), Release);
                     slot.unlink(bucket, link);
                     self.free_slot(idx, slot);
@@ -439,7 +448,9 @@ impl View<'_, Map> {
             }
             return_if!(flags == 2, -ENOENT);
             let fill = |dst: ShmSlice| {
-                (size < value_size).then(|| dst.clear());
+                if size < value_size {
+                    dst.clear();
+                }
                 dst.range(offset, size).copy(value);
             };
             if let Some((claim, tag, slot)) = self.alloc_slot(b) {
@@ -480,7 +491,9 @@ impl View<'_, Map> {
                 }
                 let src = self.shared_bucket(self.key_of(i));
                 let next_clk = start.wrapping_add(scanned as u64 + 1);
-                (scanned > 0).then(|| self.clock.store(next_clk, Relaxed));
+                if scanned > 0 {
+                    self.clock.store(next_clk, Relaxed);
+                }
                 let from = some_or_return!(self.buckets().get(src), -EINVAL);
                 let (src_stripe, dst_stripe) = (src % STRIPES, b % STRIPES);
                 let take = |idx: usize| locks.get(idx)?.acquire_for_call(sys).ok();
@@ -526,8 +539,11 @@ impl View<'_, Map> {
                 let same = matches(idx);
                 if !same {
                     let src = self.key_of(idx).input();
-                    tmp.get_mut(..n)
-                        .map_or_else(|| out.copy(src), |buf| src.read(0, buf));
+                    if let Some(buf) = tmp.get_mut(..n) {
+                        src.read(0, buf);
+                    } else {
+                        out.copy(src);
+                    }
                 }
                 fence(Acquire);
                 if state != slot.load() {
@@ -536,7 +552,9 @@ impl View<'_, Map> {
                 if same {
                     break;
                 }
-                let _ = tmp.get(..n).map(|buf| out.store(buf));
+                if let Some(buf) = tmp.get(..n) {
+                    out.store(buf);
+                }
                 return 0;
             }
         }

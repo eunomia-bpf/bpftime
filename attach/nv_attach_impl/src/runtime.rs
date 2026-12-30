@@ -226,7 +226,10 @@ impl Attach for CudaAttach {
         with_rt(|rt| {
             let id = rt.next_id as usize;
             rt.next_id += 1;
-            (rt.parsed.insert(id, names), Ok(id)).1
+            {
+                rt.parsed.insert(id, names);
+                Ok(id)
+            }
         })
     }
     fn free_event(&self, event: usize) {
@@ -251,7 +254,9 @@ impl Attach for CudaAttach {
             let pass = ptx::select(ty, kernels.first().map_or("", String::as_str)).ok_or(-1)?;
             let id = rt.next_id;
             rt.next_id += 1;
-            rt.session.loaded.then(|| rt.drain());
+            if rt.session.loaded {
+                rt.drain();
+            }
             let words = code.iter().copied().map(u64::from_ne_bytes).collect();
             let probe = ptx::Probe {
                 program: name.to_owned(),
@@ -281,10 +286,14 @@ impl Attach for CudaAttach {
     fn destroy(&self, _: &mut AttachGuard, close: bool) {
         let mut active = ACTIVE.lock().unwrap();
         let owner = if close { active.take() } else { active.clone() };
-        close.then(|| HAS_PROBES.store(false, Ordering::Release));
+        if close {
+            HAS_PROBES.store(false, Ordering::Release);
+        }
         drop(active);
         if let Some(rt) = some_or_return!(owner).write().unwrap().as_mut() {
-            close.then(|| rt.clear());
+            if close {
+                rt.clear();
+            }
             rt.mailbox = None;
         }
     }
@@ -309,16 +318,19 @@ pub fn factory(ctx: Addr) -> i32 {
         next_id: 1,
         ..Runtime::default()
     });
-    ready
-        .is_none()
-        .then(|| ffi::log(4, "CUDA backend unavailable"));
+    if ready.is_none() {
+        ffi::log(4, "CUDA backend unavailable");
+    }
     let prev = ACTIVE.lock().unwrap().replace(Arc::new(RwLock::new(ready)));
     let rc = register_attach(ctx, &[8, 9], &CudaAttach);
     if rc < 0 {
         *ACTIVE.lock().unwrap() = prev;
         return rc;
     }
-    (HAS_PROBES.store(false, Ordering::Release), 0).1
+    {
+        HAS_PROBES.store(false, Ordering::Release);
+        0
+    }
 }
 
 #[cfg(test)]

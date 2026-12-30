@@ -86,7 +86,9 @@ pub(super) fn release_inner(fd: i32) {
             prev_buf.copy_from_slice(next_buf);
             drop(guard);
             has_prev = true;
-            (old > 0).then(|| fd::dispose(old));
+            if old > 0 {
+                fd::dispose(old);
+            }
         }
     };
     let size = attr.key_size as usize;
@@ -114,7 +116,9 @@ fn change(fd: i32, key: u64, value: Option<u64>, flags: u64) -> i32 {
     let rc = run(rep);
     drop(guard);
     let stale = if rc < 0 { new_fd } else { old };
-    (stale > 0).then(|| fd::dispose(stale));
+    if stale > 0 {
+        fd::dispose(stale);
+    }
     rc
 }
 // Pair the two UAPI layouts with the same runtime fields in both directions.
@@ -136,7 +140,9 @@ fn create(map: &mut Map, len: usize) -> i32 {
     let make = |fd, nm: &[u8; 16], at| create_map(fd, cstr(nm).map_or(nm, CStr::to_bytes), at);
     let orig_ty = map.ty;
     if kernel() {
-        (map.ty == GPU_KERNEL_SHARED_ARRAY_MAP).then(|| map.ty = ARRAY_MAP);
+        if map.ty == GPU_KERNEL_SHARED_ARRAY_MAP {
+            map.ty = ARRAY_MAP;
+        }
         let raw_fd = unsafe { hooks::bpf_attr(CREATE, map, len) };
         return fd::create(raw_fd, |fd| {
             let info = or_return!(query(fd));
@@ -167,7 +173,9 @@ fn info(req: &Query) -> i32 {
         let len = size_of::<MapInfo>().min(req.size as usize);
         let src = core::ptr::from_ref(&out).cast::<u8>();
         // SAFETY: `req.data` is a validated caller output buffer of `req.size` bytes.
-        (len != 0).then(|| unsafe { copy_raw(src, req.data as _, len) });
+        if len != 0 {
+            unsafe { copy_raw(src, req.data as _, len) };
+        }
     } else if is_program(fd) && req.size >= 8 {
         return_if!(req.data == 0, -EFAULT);
         // SAFETY: `req.data` holds at least 8 writable bytes for the program id at offset 4.
@@ -245,8 +253,9 @@ fn batch(cmd: i32, req: &mut Batch) -> i32 {
                 continue;
             }
             return_if!(rc != 0, rc);
-            (idx != copied && key_sz != 0)
-                .then(|| unsafe { copy_raw::<u8>(key as _, out as _, key_sz) });
+            if idx != copied && key_sz != 0 {
+                unsafe { copy_raw::<u8>(key as _, out as _, key_sz) };
+            }
             copied += 1;
         }
         req.count = copied;
@@ -255,7 +264,9 @@ fn batch(cmd: i32, req: &mut Batch) -> i32 {
     req.count = walked;
     return_if!(walked == 0, end);
     return_if!(req.output == 0, -EFAULT);
-    (key_sz != 0).then(|| unsafe { core::ptr::copy::<u8>(prev as _, req.output as _, key_sz) });
+    if key_sz != 0 {
+        unsafe { core::ptr::copy::<u8>(prev as _, req.output as _, key_sz) };
+    }
     end
 }
 pub(super) fn handle_call(call: Call, tid: u32) -> i32 {
@@ -267,7 +278,9 @@ pub(super) fn handle_call(call: Call, tid: u32) -> i32 {
     return_if!(!active(), host());
     return_if!(cmd == LINK && tid == 0 && fd::pass_through(), host());
     let mirror = kernel();
-    (!mirror).then(|| program::enter(cmd, addr, len, tid));
+    if !mirror {
+        program::enter(cmd, addr, len, tid);
+    }
     // A failed feature probe must not leave its errno on the next BPF request.
     errno_slot().set(0);
     return_if!(addr == 0 && len != 0, -EFAULT);
@@ -294,14 +307,18 @@ pub(super) fn handle_call(call: Call, tid: u32) -> i32 {
         }
         CREATE..=LOAD | ATTACH | TEST_RUN | INFO | RAW_TRACE | POP | LOOKUP_BATCH..=LINK => {
             // Short inputs keep their zero tail; unaligned caller addresses are allowed.
-            (size != 0).then(|| unsafe { copy_raw(addr as _, buf.as_mut_ptr(), size) });
+            if size != 0 {
+                unsafe { copy_raw(addr as _, buf.as_mut_ptr(), size) };
+            }
         }
         _ => return host(),
     }
     // Write validated u32 output fields back into the caller's bpf_attr buffer.
     let out = |off: usize, val: u32| {
         let dst = addr.wrapping_add(off as u64) as *mut u32;
-        (size >= off + 4).then(|| unsafe { dst.write_unaligned(val) });
+        if size >= off + 4 {
+            unsafe { dst.write_unaligned(val) };
+        }
     };
     // The selected layout fits the zero-filled plain-data storage.
     match cmd {
@@ -316,7 +333,9 @@ pub(super) fn handle_call(call: Call, tid: u32) -> i32 {
         LOAD => {
             let fd = program::load(&mut from_buf(&buf), size, host);
             // Loading the compiler can change errno on a successful request.
-            (fd >= 0).then(|| errno_slot().set(0));
+            if fd >= 0 {
+                errno_slot().set(0);
+            }
             fd
         }
         INFO => info(&from_buf(&buf)),

@@ -41,7 +41,9 @@ pub fn bpftime_epoll_hook(func: Option<Epoll>) {
 #[allow(unsafe_code)]
 pub fn bpftime_release_fd(fd: i32) {
     let free = unsafe { transmute::<usize, Option<FreeFd>>(HOOKS[1].load(Acquire)) };
-    let _ = free.map(|cb| cb(fd));
+    if let Some(cb) = free {
+        cb(fd);
+    }
 }
 const FREE: u64 = 0;
 const RESERVED: u64 = 1;
@@ -74,7 +76,9 @@ impl Mapped {
             1 => self.slab(ent).map_or((), dispatch::release_map),
             3 => {
                 segment::deallocate(ent.data());
-                _ = object_slice(ent).map(|slice| segment::deallocate(slice.ptr()));
+                if let Some(slice) = object_slice(ent) {
+                    segment::deallocate(slice.ptr());
+                }
             }
             4 => {
                 if let Some(ev) = ent.perf() {
@@ -96,10 +100,9 @@ impl Mapped {
         let prog = ent.kind == 3;
         let target = |link: &&Handler| (if prog { link.ty } else { link.id }) == fd;
         for idx in 0..self.table.len() as i32 {
-            let _ = self
-                .handler(idx, 2)
-                .filter(target)
-                .map(|l| unpublish(idx, prog, Some(l.owner)));
+            if let Some(link) = self.handler(idx, 2).filter(target) {
+                unpublish(idx, prog, Some(link.owner));
+            }
         }
     }
 }
@@ -144,7 +147,13 @@ pub fn replace(table: Slots<'_>, fd: i32, apply: impl FnOnce(bool) -> i32) -> i3
 
 pub fn prepare(slot: &AtomicU64, replacing: bool) -> u64 {
     let from = if replacing { BUSY } else { FREE };
-    let step = |word| [word & GENERATION, next(word)][usize::from(replacing)];
+    let step = |word| {
+        if replacing {
+            next(word)
+        } else {
+            word & GENERATION
+        }
+    };
     transition(slot, from, |word| step(word) | PREPARING).unwrap_or(0)
 }
 
@@ -229,7 +238,9 @@ impl Handler {
         // Automatic reservations already checked this table before accepting the fd.
         let slot = some_or_return!(view.table.get(fd as usize), -ENOSPC as i32);
         let rc = make(view).map_or_else(|err| err, |ent| ent.publish(view, slot, fd, id >= 0));
-        (rc < 0 && id < 0).then(|| bpftime_release_fd(fd));
+        if rc < 0 && id < 0 {
+            bpftime_release_fd(fd);
+        }
         rc
     }
     fn prepare(&mut self, view: &Mapped, fd: i32) -> Result<(), i32> {
@@ -248,9 +259,13 @@ impl Handler {
     }
     fn publish(mut self, view: &Mapped, slot: &AtomicU64, fd: i32, explicit: bool) -> i32 {
         let replace_live = explicit && self.kind == 1 && claim_live(slot);
-        replace_live.then(|| view.clear(fd, true));
+        if replace_live {
+            view.clear(fd, true);
+        }
         let ticket = prepare(slot, replace_live);
-        (ticket == 0 && self.kind == 3).then(|| view.dispose(&self));
+        if ticket == 0 && self.kind == 3 {
+            view.dispose(&self);
+        }
         return_if!(ticket == 0, -EEXIST as i32);
         let result = self.prepare(view, fd);
         let owned = finish(slot, ticket, result.is_ok());
@@ -260,8 +275,14 @@ impl Handler {
             view.dispose(&self);
             return -EBUSY as i32;
         }
-        let err = [-EBUSY as i32, -ECANCELED][usize::from(self.kind == 4)];
-        let _ = view.slot(fd).map(|cell| unsafe { cell.get().write(self) });
+        let err = if self.kind == 4 {
+            -ECANCELED
+        } else {
+            -EBUSY as i32
+        };
+        if let Some(cell) = view.slot(fd) {
+            unsafe { cell.get().write(self) };
+        }
         return_if!(installed(slot) && publish(slot, ticket), fd);
         err
     }
@@ -342,9 +363,13 @@ pub fn unpublish(fd: i32, cascade: bool, link_owner: Option<i32>) {
     return_if!(!claim_live(slot));
     let release = link_owner.map_or(cascade, |pid| pid != 0 && pid == local_pid());
     // Removing an event only unlinks its dependents. It cannot close itself.
-    (cascade || link_owner.is_none()).then(|| view.clear(fd, cascade));
+    if cascade || link_owner.is_none() {
+        view.clear(fd, cascade);
+    }
     clear(slot);
-    release.then(|| bpftime_release_fd(fd));
+    if release {
+        bpftime_release_fd(fd);
+    }
 }
 // Private to the preload boundary. Prepare the alias while the previous
 // handler still owns its resources. Nothing after a successful dup3 can fail.
@@ -367,8 +392,12 @@ pub fn bpftime_map_dup3(fd: i32, to: i32, flags: i32, dup: fn(i32, i32, i32, Ptr
             view.dispose(&alias);
             return rc;
         }
-        is_live.then(|| view.clear(to, true));
-        let _ = view.slot(to).map(|cell| unsafe { cell.get().write(alias) });
+        if is_live {
+            view.clear(to, true);
+        }
+        if let Some(cell) = view.slot(to) {
+            unsafe { cell.get().write(alias) };
+        }
         rc
     })
 }

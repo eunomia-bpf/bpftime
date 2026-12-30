@@ -133,7 +133,9 @@ pub(crate) fn fd_store(
         }
     };
     slot.store(entry, Release);
-    (kind == PROG_ARRAY).then(bump_generation);
+    if kind == PROG_ARRAY {
+        bump_generation();
+    }
     0
 }
 pub(crate) fn next_key(slab: &View<'_, Slab>, key: Option<u32>, out: Option<ShmSlice<'_>>) -> i64 {

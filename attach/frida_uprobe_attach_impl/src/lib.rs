@@ -64,7 +64,9 @@ impl Attach for Frida {
     #[allow(unsafe_code)]
     fn destroy(&self, g: &mut AttachGuard, close: bool) {
         return_if!(!close);
-        let _ = unsafe { (*self.0 .0.get()).take() }.map(|m| m.clear(g, None));
+        if let Some(manager) = unsafe { (*self.0 .0.get()).take() } {
+            let _ = manager.clear(g, None);
+        }
     }
     fn flags(&self) -> u8 {
         ATTACH_UPROBE
