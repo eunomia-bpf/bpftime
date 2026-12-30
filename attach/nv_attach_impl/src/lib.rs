@@ -1,18 +1,8 @@
 #![deny(unsafe_code)]
 //! NVIDIA host runtime. The loader, mailbox and maps share native Rust types.
-
-// Keep paired releases local to acquisitions, including early returns.
-struct OnDrop<F: FnMut()>(F);
-impl<F: FnMut()> Drop for OnDrop<F> {
-    fn drop(&mut self) {
-        (self.0)()
-    }
-}
-
 mod device;
 mod elf;
 mod ffi;
-mod gdr;
 mod hooks;
 mod mailbox;
 mod maps;
@@ -21,7 +11,7 @@ mod runtime;
 
 pub use ffi::register;
 pub use maps::poll_ringbuf;
-pub use ptx::set_late_ptx;
+pub use ptx::{cuobjdump, set_late_ptx};
 pub use runtime::factory as bpftime_cuda_factory;
 
 use bpftime_runtime::Addr;
@@ -37,7 +27,7 @@ pub fn bpftime_cuda_run(name: &std::ffi::CStr, dims: &[i32; 7]) -> i32 {
     use bpftime_runtime::*;
     let ctx = create_context();
     return_if!(ctx.is_null(), 1);
-    let _owner = OnDrop(|| _ = close_context(ctx));
+    let _owner = core::mem::DropGuard::new(ctx, |ctx| _ = close_context(ctx));
     // The context owns both the registered backend and its handlers.
     return_if!(runtime::factory(ctx) < 0 || ctx_run(ctx, 0, -1) < 0, 1);
     let ran = runtime::read_symbol(0, |r, _| {

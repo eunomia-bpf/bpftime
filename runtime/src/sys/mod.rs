@@ -34,6 +34,7 @@ pub fn host_errno() -> i32 {
     errno_slot().get()
 }
 
+pub use atomic::store_bytes;
 pub(crate) use atomic::*;
 #[cfg(target_os = "linux")]
 pub use linux::raw;
@@ -45,7 +46,7 @@ pub(crate) use shm::View;
 // Target UAPI errno values returned through the C ABI, never host errno.
 pub use abi::{
     E2BIG, EAGAIN, EBADF, EBUSY, ECANCELED, EEXIST, EFAULT, EINVAL, ENAMETOOLONG, ENOENT, ENOMEM,
-    ENOSPC, ENOTSUP, EOPNOTSUPP, EPERM,
+    ENOSPC, ENOTSUP, EOPNOTSUPP, EOVERFLOW, EPERM,
 };
 
 #[cfg(target_os = "linux")]

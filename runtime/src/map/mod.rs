@@ -3,7 +3,6 @@
 pub(crate) type Data = *mut u8;
 pub(crate) type Key = *const u8;
 pub(crate) mod array;
-pub(crate) mod bloom_filter;
 pub(crate) mod dispatch;
 #[cfg(test)]
 pub(crate) use crate::shm::perf;

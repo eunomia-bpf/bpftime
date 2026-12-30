@@ -10,39 +10,38 @@
 
 use super::segment::{self, mapped, table, Mapped};
 use crate::map::{dispatch, Data};
-use crate::sys::{lock::Bss, os::local_pid, EBADF, EBUSY, ECANCELED, EEXIST};
+use crate::sys::{os::local_pid, EBADF, EBUSY, ECANCELED, EEXIST};
 use crate::sys::{ENAMETOOLONG, ENOMEM, ENOSPC};
 use crate::{logger, with_log_ring, MapAttr, PerfData, Ptr, INVALID, MISSING, RINGBUF};
+use bpftime_vm::Insn;
 use core::ffi::{c_char, CStr};
+use core::mem::transmute;
 use core::ptr::NonNull;
-use core::slice::from_raw_parts;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering::*};
 pub(crate) type Slots<'a> = &'a [AtomicU64];
 type Reserve = fn(i32) -> i32;
 type FreeFd = fn(i32);
 type Epoll = extern "C" fn(i32) -> i32;
 record! { Handler {
     kind: i32, ty: i32, id: i32, owner: i32, value: u64, aux: usize, offset: usize, len: usize,
-    spill: i32, enabled: AtomicBool, custom: bool, has_cookie: bool, name: [c_char; 72],
+    spill: i32, enabled: AtomicBool, custom: bool, has_cookie: bool, name: [[c_char; 24]; 3],
     aot_len: u64, attr: MapAttr,
-} }
+}, Default }
 // Preload hook slots initialized once during setup before concurrent dispatch.
-static HOOKS: Bss<(Option<Reserve>, Option<FreeFd>, Option<Epoll>)> = Bss::new((None, None, None));
-#[allow(unsafe_code)]
-fn release_fd(fd: i32) {
-    let _ = unsafe { (*HOOKS.0.get()).1 }.map(|free_fn| free_fn(fd));
+// Zero-initialized in .bss: 0 means unset, otherwise a live Rust/C function pointer.
+static HOOKS: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
+pub fn bpftime_fd_hooks(reserve: Option<Reserve>, free: Option<FreeFd>, ep: Option<Epoll>) {
+    HOOKS[0].store(reserve.map_or(0, |f| f as usize), Release);
+    HOOKS[1].store(free.map_or(0, |f| f as usize), Release);
+    bpftime_epoll_hook(ep);
+}
+pub fn bpftime_epoll_hook(func: Option<Epoll>) {
+    HOOKS[2].store(func.map_or(0, |f| f as usize), Release);
 }
 #[allow(unsafe_code)]
-pub unsafe fn bpftime_fd_hooks(reserve: Option<Reserve>, free: Option<FreeFd>, ep: Option<Epoll>) {
-    unsafe { *HOOKS.0.get() = (reserve, free, ep) };
-}
-#[allow(unsafe_code)]
-pub unsafe fn bpftime_epoll_hook(func: Option<Epoll>) {
-    unsafe { (*HOOKS.0.get()).2 = func };
-}
-#[allow(unsafe_code)]
-pub unsafe fn bpftime_release_fd(fd: i32) {
-    release_fd(fd);
+pub fn bpftime_release_fd(fd: i32) {
+    let free = unsafe { transmute::<usize, Option<FreeFd>>(HOOKS[1].load(Acquire)) };
+    let _ = free.map(|cb| cb(fd));
 }
 const FREE: u64 = 0;
 const RESERVED: u64 = 1;
@@ -97,9 +96,10 @@ impl Mapped {
         let prog = ent.kind == 3;
         let target = |link: &&Handler| (if prog { link.ty } else { link.id }) == fd;
         for idx in 0..self.table.len() as i32 {
-            if let Some(link) = self.handler(idx, 2).filter(target) {
-                unpublish(idx, prog, Some(link.owner));
-            }
+            let _ = self
+                .handler(idx, 2)
+                .filter(target)
+                .map(|l| unpublish(idx, prog, Some(l.owner)));
         }
     }
 }
@@ -195,27 +195,22 @@ impl Handler {
     }
     pub fn label_cstr(&self) -> &CStr {
         let spill = mapped().and_then(|hdr| hdr.names.get(self.spill as usize));
-        unsafe { CStr::from_ptr(spill.map_or(self.name.as_ptr(), |ent| ent.name.get().cast())) }
+        let ptr = spill.map_or(self.name.as_flattened().as_ptr(), |e| e.name.get().cast());
+        unsafe { CStr::from_ptr(ptr) }
     }
-    pub fn insns(&self) -> Option<&[u8]> {
-        let ptr = self.data();
+    pub fn insns(&self) -> Option<&'static [AtomicU8]> {
         let ok = self.kind == 3 && self.aux != 0 && self.aux.checked_mul(8) == Some(self.len);
-        (ok && !ptr.is_null()).then(|| unsafe { from_raw_parts(ptr, self.len) })
+        ok.then(|| mapped()?.arena_slice(self.offset, self.len).map(|sl| sl.0))?
     }
     /// Copy live instruction words by value so callers never borrow shared memory as a slice.
-    pub(crate) fn insn_words(
-        &self,
-    ) -> Option<impl ExactSizeIterator<Item = bpftime_vm::Insn> + Clone> {
-        let data = self.data();
-        let bytes = crate::prog::instruction_bytes(data as usize, self.aux)?;
-        return_if!(bytes > self.len, None);
-        Some(unsafe { crate::helper::adapters::words(data, self.aux) })
+    pub(crate) fn insn_words(&self) -> Option<impl ExactSizeIterator<Item = Insn> + Clone> {
+        let blocks = crate::sys::Input::Shared(self.insns()?).blocks::<8>();
+        Some(blocks.map(Insn::from_bytes))
     }
-    // All fields have valid zero representations. Only events may spill a name.
     pub(crate) fn new(kind: i32, name: &[u8]) -> Self {
-        let mut ent: Self = unsafe { core::mem::zeroed() };
+        let mut ent = Self::default();
         (ent.kind, ent.spill) = (kind, -1);
-        crate::config::copy(&mut ent.name, name);
+        crate::config::copy(ent.name.as_flattened_mut(), name);
         ent
     }
     pub(crate) fn link(fd: i32, prog: i32, target: i32, owner: i32, cookie: Option<u64>) -> i32 {
@@ -234,7 +229,7 @@ impl Handler {
         // Automatic reservations already checked this table before accepting the fd.
         let slot = some_or_return!(view.table.get(fd as usize), -ENOSPC as i32);
         let rc = make(view).map_or_else(|err| err, |ent| ent.publish(view, slot, fd, id >= 0));
-        (rc < 0 && id < 0).then(|| release_fd(fd));
+        (rc < 0 && id < 0).then(|| bpftime_release_fd(fd));
         rc
     }
     fn prepare(&mut self, view: &Mapped, fd: i32) -> Result<(), i32> {
@@ -299,7 +294,8 @@ pub fn handler_fields<T>(fd: i32, kind: i32, read: impl FnOnce(&Handler) -> T) -
 #[allow(unsafe_code)]
 pub fn bpftime_reserve_fd() -> i32 {
     // Registration excludes dispatch. The hooks take only descriptor numbers.
-    let (reserve, _, epoll) = unsafe { *HOOKS.0.get() };
+    let reserve = unsafe { transmute::<usize, Option<Reserve>>(HOOKS[0].load(Acquire)) };
+    let epoll = unsafe { transmute::<usize, Option<Epoll>>(HOOKS[2].load(Acquire)) };
     let (slots, full) = (table(), -ENOSPC as i32);
     let free = |fd: i32| slots.get(fd as usize).is_some_and(is_free);
     let Some(reserve) = reserve else {
@@ -310,15 +306,15 @@ pub fn bpftime_reserve_fd() -> i32 {
     loop {
         let fd = reserve(floor);
         return_if!(fd < 0 || free(fd), fd);
-        release_fd(fd);
+        bpftime_release_fd(fd);
         return_if!(fd as usize >= slots.len(), full);
         floor = fd + 1;
     }
 }
 fn release_name(idx: i32) {
-    _ = mapped()
-        .and_then(|hdr| hdr.names.get(idx as usize))
-        .map(|ent| ent.state.store(0, Release));
+    if let Some(ent) = mapped().and_then(|hdr| hdr.names.get(idx as usize)) {
+        ent.state.store(0, Release);
+    }
 }
 /// Create a BPF link handler, validating program and perf-event targets.
 pub fn create_link(fd: i32, prog: i32, target: i32, ty: u32, cookie: u64) -> i32 {
@@ -326,12 +322,9 @@ pub fn create_link(fd: i32, prog: i32, target: i32, ty: u32, cookie: u64) -> i32
     return_if!(bad, -EBADF);
     Handler::link(fd, prog, target, 0, (ty == 41).then_some(cookie))
 }
-#[allow(unsafe_code)]
 /// Return the mapped AOT ELF object slice for a published program handler, if present.
 pub(crate) fn object_slice(handler: &Handler) -> Option<crate::sys::ShmSlice<'static>> {
-    let len = handler.aot_len as usize;
-    let ptr = mapped()?.payload(handler.value as usize, len)?;
-    Some(unsafe { crate::sys::ShmSlice::new(ptr.as_ptr(), len) })
+    mapped()?.arena_slice(handler.value as usize, handler.aot_len as usize)
 }
 fn store(view: &Mapped, src: &[u8]) -> Result<usize, i32> {
     let off = view.allocate(src.len(), 8).ok_or(-ENOMEM as i32)?;
@@ -351,7 +344,7 @@ pub fn unpublish(fd: i32, cascade: bool, link_owner: Option<i32>) {
     // Removing an event only unlinks its dependents. It cannot close itself.
     (cascade || link_owner.is_none()).then(|| view.clear(fd, cascade));
     clear(slot);
-    release.then(|| release_fd(fd));
+    release.then(|| bpftime_release_fd(fd));
 }
 // Private to the preload boundary. Prepare the alias while the previous
 // handler still owns its resources. Nothing after a successful dup3 can fail.
@@ -422,7 +415,7 @@ pub(crate) fn event(fd: i32, ty: i32, name: &[u8], probe: Option<(i32, u64, usiz
     let module = !custom && ty >= 6 && !matches!(ty, 8 | 9);
     return_if!(module && i64::try_from(value).is_err(), INVALID);
     let mut ent = Handler::new(4, name);
-    if name.len() >= ent.name.len() {
+    if name.len() >= ent.name.as_flattened().len() {
         let view = some_or_return!(mapped(), MISSING);
         return_if!(name.len() >= 2048, -ENAMETOOLONG);
         let mut cells = view.names.iter().enumerate();

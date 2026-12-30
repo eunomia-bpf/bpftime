@@ -368,8 +368,8 @@ fn ring_slot_claim_converges_and_writes_user_ringbuf_records() {
         let addrs = jobs.map(|job| job.join().unwrap());
         assert!(addrs.iter().all(|&addr| addr == addrs[0]));
     });
-    assert_eq!(RingSlot::claim(&table, 0).err(), Some(-EPERM));
-    assert_eq!(RingSlot::claim(&table, -1).err(), Some(-EPERM));
+    assert_eq!(RingSlot::claim(&table, 0).err(), Some(-EPERM as i32));
+    assert_eq!(RingSlot::claim(&table, -1).err(), Some(-EPERM as i32));
     assert!((1001..1064).all(|id| RingSlot::claim(&table, id).is_ok()));
     assert_eq!(RingSlot::claim(&table, 9999).err(), Some(-ENOMEM));
     // Verify user_ringbuf record header, length prefix, payload, and ENOSPC backpressure.

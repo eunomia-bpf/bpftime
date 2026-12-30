@@ -8,10 +8,9 @@
 //! shared perf event state, and sample admission.
 use super::handler_manager::{get, Handler};
 use super::{lock::ShmLock, ring::Ring, segment::mapped};
-use crate::map::{Data, Key};
+use crate::map::Data;
 use crate::sys::{ShmSlice, E2BIG, EBUSY, ECANCELED, EINVAL, ENOMEM, ENOTSUP};
 use crate::INVALID;
-use core::ptr::from_ref;
 use core::sync::atomic::{Ordering::*, *};
 
 // software perf records (linux/perf_event.h): 2=PERF_RECORD_LOST, 9=PERF_RECORD_SAMPLE
@@ -64,15 +63,8 @@ record! { PerfData {
     is_freq: AtomicBool, target_pid: AtomicI32, pagesize: usize, mapping: PerfMapping,
     lost_records: AtomicU64, write_lock: ShmLock,
 } }
-/// # Safety
-/// Keep the event and its shared segment live through the returned mapping.
-#[allow(unsafe_code)]
-pub unsafe fn perf_mapping(event: *mut PerfData, bytes: usize) -> Result<Data, i64> {
-    let ev = unsafe { event.as_ref() }.ok_or(-EINVAL)?;
-    ev.ensure_mapping(bytes)
-}
 impl PerfData {
-    fn ensure_mapping(&self, bytes: usize) -> Result<Data, i64> {
+    pub fn ensure_mapping(&self, bytes: usize) -> Result<Data, i64> {
         let (page, map) = (self.pagesize, &self.mapping);
         return_if!(page < 1056, Err(-EINVAL));
         if map.len.load(Acquire) == 0 {
@@ -151,9 +143,8 @@ impl PerfRing<'_> {
         0
     }
 }
-pub fn bpftime_perf_data(fd: i32) -> *mut PerfData {
-    let ev = get(fd, 4).and_then(Handler::perf);
-    ev.map_or(Default::default(), |ptr| from_ref(ptr).cast_mut())
+pub fn perf_data(fd: i32) -> Option<&'static PerfData> {
+    get(fd, 4).and_then(Handler::perf)
 }
 pub(crate) fn perf_set_enabled(enabled: Option<&AtomicBool>, value: bool) -> i32 {
     some_or_return!(enabled, INVALID).store(value, Release);
@@ -168,7 +159,7 @@ pub fn configure_perf(fd: i32, period: u64, freq: bool, pid: i32, on: bool) -> i
     perf_set_enabled(Some(&ent.enabled), on)
 }
 // Safe core for software perf event output after FFI validates the payload slice.
-fn perf_output(fd: i32, payload: &[u8]) -> i32 {
+pub fn perf_output(fd: i32, payload: &[u8]) -> i32 {
     let ent = some_or_return!(get(fd, 4), INVALID);
     let perf = some_or_return!(ent.perf(), -ENOTSUP as i32);
     let ring = status!(admit(payload.len(), perf.ring()));
@@ -177,10 +168,4 @@ fn perf_output(fd: i32, payload: &[u8]) -> i32 {
         return -EBUSY as i32;
     };
     ring.output(&perf.lost_records, payload)
-}
-#[allow(unsafe_code)]
-pub unsafe fn bpftime_perf_event_output(fd: i32, buf: Key, len: usize) -> i32 {
-    return_if!(len > 0 && buf.is_null(), INVALID);
-    let data = (len != 0).then(|| unsafe { core::slice::from_raw_parts(buf, len) });
-    perf_output(fd, data.unwrap_or(&[]))
 }

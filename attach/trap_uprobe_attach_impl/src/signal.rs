@@ -1,9 +1,35 @@
 // SPDX-License-Identifier: MIT
 #![allow(unsafe_code)]
 use super::*;
+use bpftime_runtime::sys::abi::{SA_NODEFER, SA_RESTART, SA_SIGINFO, SIGTRAP};
 use bpftime_runtime::{bpftime_callback_state, tls, with_callback_context};
-use os::*;
+use os::{raise, EIO};
 use state::{Slot, Tls};
+
+#[derive(Default)]
+#[repr(C)]
+pub(crate) struct SigAction {
+    pub sa_sigaction: usize,
+    _mask: [u64; 16],
+    pub sa_flags: i32,
+    _restorer: usize,
+}
+// Only the prefixes through si_code and the general registers are accessed.
+// x86 stores the signal mask after mcontext; arm64/riscv64 place it before.
+#[repr(C)]
+pub(crate) struct SigInfo {
+    _head: [i32; 2],
+    pub si_code: i32,
+}
+#[repr(C)]
+struct UContext {
+    _head: [usize; 5],
+    #[cfg(not(target_arch = "x86_64"))]
+    _mask: [u64; 17],
+    #[cfg(target_arch = "aarch64")]
+    _fault: u64,
+    regs: arch::Gprs,
+}
 
 static PREVIOUS: AtomicPtr<SigAction> = AtomicPtr::new(null_mut());
 type SigHandler = unsafe extern "C" fn(i32, *mut SigInfo, Ptr);
@@ -29,9 +55,8 @@ pub(super) fn install() -> Result<(), i32> {
     sigtrap(None, Some(&mut old))?;
     return_if!(old.sa_sigaction == on_trap as Ptr as usize, Ok(()));
     unsafe { bpftime_runtime::signal_fork_reset(|| state::reset_slots(tls().get())) }?;
-    let mut act = SigAction::default();
-    act.sa_sigaction = on_trap as Ptr as usize;
-    act.sa_flags = SA_SIGINFO | SA_NODEFER | SA_RESTART;
+    let (mut act, flags) = (SigAction::default(), SA_SIGINFO | SA_NODEFER | SA_RESTART);
+    (act.sa_sigaction, act.sa_flags) = (on_trap as Ptr as usize, flags);
     PREVIOUS.store(from_ref(retain(old)?).cast_mut(), Release);
     sigtrap(Some(&act), None)
 }
@@ -59,20 +84,6 @@ fn swap_depth(next: Option<u32>) -> Option<u32> {
     Some(core::mem::replace(&mut st.signal_depth, val))
 }
 
-fn with_depth(f: impl FnOnce(bool)) {
-    let old = swap_depth(None);
-    f(old == Some(0));
-    // Release while this handler is still counted, so a nested signal
-    // cannot see the slot unset while return frames are pending.
-    if old == Some(0) {
-        #[cfg(test)]
-        assert_eq!(swap_depth(Some(1)), Some(1));
-        state::release(tls());
-        core::sync::atomic::compiler_fence(SeqCst);
-    }
-    _ = old.and_then(|d| swap_depth(Some(d)));
-}
-
 pub(super) fn value(arg: Option<u32>) -> Option<u64> {
     with_callback_context::<(arch::Regs, bool), _>(|(r, returning)| match arg {
         Some(i) => arch::arg(r, i as usize),
@@ -94,19 +105,29 @@ fn return_slot(regs: &mut arch::Gprs) -> Option<&mut u64> {
 }
 
 fn trap(sig: i32, info: Option<&SigInfo>, ctx: Option<&mut UContext>, fwd: impl FnOnce(usize)) {
-    with_depth(|outer| {
-        let handled = info.is_none_or(|meta| meta.si_code > 0)
-            && ctx.is_some_and(|uc| state::dispatch(tls(), &mut uc.regs, outer, return_slot));
-        return_if!(handled);
-        // Forward the original signal frame for host and non-breakpoint traps.
-        let prev = some_or_return!(unsafe { PREVIOUS.load(Acquire).as_ref() });
+    let old = swap_depth(None);
+    let outer = old == Some(0);
+    let handled = info.is_none_or(|meta| meta.si_code > 0)
+        && ctx.is_some_and(|uc| state::dispatch(tls(), &mut uc.regs, outer, return_slot));
+    let prev = unsafe { PREVIOUS.load(Acquire).as_ref() }.filter(|_| !handled);
+    if let Some(prev) = prev {
+        // Forward the original signal frame for host and non-breakpoint traps (0=DFL, 1=IGN).
         match prev.sa_sigaction {
-            SIG_IGN => {}
-            SIG_DFL => _ = (sigtrap(Some(prev), None), raise(sig)),
+            1 => {}
+            0 => _ = (sigtrap(Some(prev), None), raise(sig)),
             func if prev.sa_flags & SA_SIGINFO != 0 => fwd(func),
             func => unsafe { core::mem::transmute::<usize, unsafe extern "C" fn(i32)>(func)(sig) },
         }
-    });
+    }
+    // Release while this handler is still counted, so a nested signal
+    // cannot see the slot unset while return frames are pending.
+    if outer {
+        #[cfg(test)]
+        assert_eq!(swap_depth(Some(1)), Some(1));
+        state::release(tls());
+        core::sync::atomic::compiler_fence(SeqCst);
+    }
+    _ = old.and_then(|d| swap_depth(Some(d)));
 }
 
 unsafe extern "C" fn on_trap(sig: i32, info: *mut SigInfo, ctx: Ptr) {

@@ -3,6 +3,7 @@
 //! between GPU kernels and the host watcher; stop the watcher before unmapping.
 use crate::ffi;
 use bpftime_attach_common::linux::tid;
+use bpftime_runtime::sys::os::atexit;
 use bpftime_runtime::{
     bpftime_global_shm_is_initialized, map_value_size, return_if, some_or_return, state_mapping,
 };
@@ -145,7 +146,7 @@ pub(crate) fn create() -> Option<Context> {
     };
     *watcher = thread::Builder::new().spawn(run).ok();
     static ONCE: Once = Once::new();
-    ONCE.call_once(|| _ = ffi::atexit(stop));
+    ONCE.call_once(|| _ = atexit(stop));
     Some(ctx)
 }
 

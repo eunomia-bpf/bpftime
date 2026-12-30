@@ -20,12 +20,6 @@ pub fn join(buf: &mut [u8], parts: &[&[u8]]) -> Option<usize> {
     })
 }
 
-fn copy_cstr(s: &CStr, out: &mut [u8]) -> Option<()> {
-    let b = s.to_bytes_with_nul();
-    out.get_mut(..b.len())?.copy_from_slice(b);
-    Some(())
-}
-
 // Compact only a partial line, so the complete fixed-width maps header
 // always fits in the first chunk, even after a short read.
 #[inline(never)]
@@ -107,16 +101,14 @@ pub fn parse(line: &[u8]) -> Option<(Vma, &[u8])> {
     let id = [number(c.next()?, 10)?, number(maj, 16)?, number(min, 16)?];
     let tail = c.next()?;
     let pos = tail.iter().position(|&b| b != b' ').unwrap_or(tail.len());
-    Some((
-        Vma {
-            lo,
-            hi,
-            offset,
-            perms,
-            id,
-        },
-        tail.get(pos..)?,
-    ))
+    let vma = Vma {
+        lo,
+        hi,
+        offset,
+        perms,
+        id,
+    };
+    Some((vma, tail.get(pos..)?))
 }
 
 /// Return the contiguous readable length from addr and the first and last
@@ -170,9 +162,8 @@ pub fn decode(path: &mut [u8]) -> Option<&CStr> {
         let mut b = path[src];
         src += 1;
         if b == b'\\' {
-            if let Some(v) = path.get(src..src + 3).and_then(|s| number(s, 8)) {
-                (b, src) = (v as u8, src + 3);
-            }
+            let oct = path.get(src..src + 3).and_then(|s| number(s, 8));
+            let _ = oct.map(|v| (b, src) = (v as u8, src + 3));
         }
         (path[dst], dst) = (b, dst + 1);
     }
@@ -225,19 +216,47 @@ pub fn scan_range(w: (u64, u64), o: &mut [u8], f: impl FnMut(&mut [u8]) -> usize
     let mut hit = None;
     let step = records(|v, u, b| {
         return_if!(u != 0 || (v.lo, v.hi) != w || !b.ends_with(b"\n"), false);
-        hit = decode(b).and_then(|s| copy_cstr(s, o).map(|()| v.id));
+        hit = decode(b).and_then(|s| join(o, &[s.to_bytes()]).map(|_| v.id));
         hit.is_some()
     });
     lines::<8192>(f, step);
     hit
 }
 
+pub fn proc_stat(data: &[u8]) -> Option<(&[u8], &[u8])> {
+    let open = data.iter().position(|&byte| byte == b'(')?;
+    let close = data.iter().rposition(|&byte| byte == b')')?;
+    Some((data.get(open + 1..close)?, data.get(close + 1..)?))
+}
+
 #[cfg(target_os = "linux")]
 mod proc_maps {
     use super::*;
     use crate::sys::abi::AT_FDCWD;
-    use crate::sys::linux::{getpid, id, stat, LongPath, OwnedFd, EXE};
+    use crate::sys::linux::{getpid, id, stat, syscalls, LongPath, OwnedFd, EXE};
     use crate::Path;
+
+    pub const TRACEPOINT_BASE: i32 = 0x4000_0000;
+    pub fn tracefs_hash(parts: &[&[u8]]) -> i32 {
+        let step = |h: u32, &b: &u8| (h ^ u32::from(b)).wrapping_mul(16777619);
+        let hash = parts.iter().flat_map(|p| p.iter()).fold(2166136261, step);
+        1024 + (hash % 100_000_000) as i32
+    }
+    pub fn syscall_nr(name: &[u8]) -> Option<i32> {
+        let key = if name == b"umount2" { b"umount" } else { name };
+        syscalls().find_map(|(entry, nr)| (entry.as_bytes() == key).then_some(nr))
+    }
+    pub fn synthetic_tracepoint(event: &[u8]) -> Option<i32> {
+        let (name, exit) = match event {
+            b"raw_syscalls/sys_enter" => return Some(TRACEPOINT_BASE),
+            b"raw_syscalls/sys_exit" => return Some(TRACEPOINT_BASE + 1),
+            _ if let Some(rest) = event.strip_prefix(b"syscalls/sys_enter_") => (rest, 0),
+            _ => (event.strip_prefix(b"syscalls/sys_exit_")?, 1),
+        };
+        let lim = (i32::MAX - TRACEPOINT_BASE) / 2 - 1;
+        let nr = syscall_nr(name).filter(|&n| (0..lim).contains(&n))?;
+        Some(TRACEPOINT_BASE + 2 * (nr + 1) + exit)
+    }
 
     fn proc_path<'a>(pid: i32, tid: i32, name: &CStr, buf: &'a mut [u8; 64]) -> Option<&'a CStr> {
         let (mut pbuf, mut tbuf) = (core::fmt::NumBuffer::new(), core::fmt::NumBuffer::new());
@@ -262,9 +281,8 @@ mod proc_maps {
         });
     }
     pub fn same_uid(pid: i32, uid: u32) -> bool {
-        let mut buf = [0; 64];
-        let dir = some_or_return!(proc_path(pid, 0, c"", &mut buf), false);
-        stat(AT_FDCWD as i32, dir).is_some_and(|meta| meta[4] as u32 == uid)
+        let ok = |dir| stat(AT_FDCWD as i32, dir).is_some_and(|meta| meta[4] as u32 == uid);
+        proc_path(pid, 0, c"", &mut [0; 64]).is_some_and(ok)
     }
 
     /// Keep the descriptor alive for exactly one scan, including early returns.
@@ -309,7 +327,7 @@ mod proc_maps {
         scan(|v, p| {
             return_if!(v.hi <= lo || v.lo >= hi, None);
             let ok = decode(p).and_then(|s| {
-                copy_cstr(s, out)?;
+                join(out, &[s.to_bytes()])?;
                 id(s).map(|[i, a, c]| v.id == [i, a, c] || v.id == [0, a, c])
             });
             Some(ok == Some(true))

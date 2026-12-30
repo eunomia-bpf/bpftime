@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: MIT
 use super::*;
-use abi::{SYS_PRCTL as PRCTL, SYS_READ as READ};
+use bpftime_runtime::sys::abi::{
+    self, O_CLOEXEC as CLOEXEC, SYS_DUP3 as DUP3, SYS_EPOLL_CREATE1 as EPOLL_CREATE1,
+    SYS_EPOLL_CTL as EPOLL_CTL, SYS_EPOLL_PWAIT as EPOLL_PWAIT, SYS_FACCESSAT as ACCESS,
+    SYS_MEMFD_CREATE as MEMFD, SYS_MMAP as MMAP, SYS_MUNMAP as MUNMAP, SYS_OPENAT as OPENAT,
+    SYS_PRCTL as PRCTL, SYS_READ as READ, SYS_READLINKAT as READLINKAT, SYS_STATX as STATX,
+};
+const AT_FDCWD: i64 = abi::AT_FDCWD as i64;
 pub(crate) const X86: bool = cfg!(target_arch = "x86_64");
 use std::{
     env,
@@ -84,7 +90,7 @@ pub(super) unsafe fn call(n: i64, args: [i64; 6]) -> i32 {
     edge(unsafe { hooks::dispatch(n, args, 0) }) as i32
 }
 pub(crate) fn release(fd: i32) {
-    let rc = unsafe { call(CLOSE, [fd.into(), 0, 0, 0, 0, 0]) };
+    let rc = unsafe { call(SYS_CLOSE, [fd.into(), 0, 0, 0, 0, 0]) };
     assert_eq!(rc, 0, "fd {fd}")
 }
 pub(crate) fn array(n: u32) -> MapAttr {
@@ -126,7 +132,7 @@ pub(super) fn backing(fd: i32) -> String {
 }
 pub(crate) fn reserved(fd: i32) {
     assert!(fd >= 3);
-    assert_eq!(io(Io::GetFd(fd)), 1);
+    assert_eq!(linux::fcntl(fd, abi::F_GETFD as usize, 0), 1);
     assert_eq!(backing(fd), "/dev/null");
     for f in fs::read_dir("/proc/self/fd").unwrap().flatten() {
         if let Ok(path) = fs::read_link(f.path()) {
@@ -141,14 +147,14 @@ pub(crate) fn uprobe(path: &CStr, pid: i32) -> i32 {
     event[8] = 16;
     let attr = event.as_mut_ptr() as i64;
     let cpu = if pid < 0 { 0 } else { -1 };
-    unsafe { call(PERF_EVENT_OPEN, [attr, pid.into(), cpu, -1, 0, 0]) }
+    unsafe { call(SYS_PERF_EVENT_OPEN, [attr, pid.into(), cpu, -1, 0, 0]) }
 }
 
 pub(crate) static PROBE: AtomicI32 = AtomicI32::new(-2);
 pub(crate) unsafe fn probe_syscall(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64 {
     let fd = PROBE.load(Relaxed);
     if fd != -2
-        && n == OPENAT
+        && n == SYS_OPENAT
         && unsafe { CStr::from_ptr(b as Name) }
             .to_bytes()
             .starts_with(b"/sys/kernel/")
@@ -156,7 +162,7 @@ pub(crate) unsafe fn probe_syscall(n: i64, a: i64, b: i64, c: i64, d: i64, e: i6
         return if fd < 0 {
             -2
         } else {
-            unsafe { crate::sys::raw_syscall(DUP, fd.into(), 0, 0, 0, 0, 0) }
+            unsafe { crate::sys::raw_syscall(SYS_DUP, fd.into(), 0, 0, 0, 0, 0) }
         };
     }
     unsafe { crate::sys::raw_syscall(n, a, b, c, d, e, f) }
@@ -166,11 +172,11 @@ static MAP_FD: AtomicI32 = AtomicI32::new(-1);
 
 // Use a real local map for the kernel's info response in the isolated child.
 unsafe extern "C" fn map_syscall(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64 {
-    if n != BPF {
+    if n != SYS_BPF {
         return unsafe { probe_syscall(n, a, b, c, d, e, f) };
     }
     KERNEL.store(false, Relaxed);
-    let rc = unsafe { hooks::dispatch(BPF, [a, b, c, 0, 0, 0], 0) };
+    let rc = unsafe { hooks::dispatch(SYS_BPF, [a, b, c, 0, 0, 0], 0) };
     KERNEL.store(true, Relaxed);
     if a == 0 {
         MAP_FD.store(rc as i32, Relaxed);
@@ -213,7 +219,7 @@ fn existing_map_returns_host_fd() {
             0,
             0,
         ];
-        let fd = unsafe { hooks::dispatch(BPF, args, 0) as i32 };
+        let fd = unsafe { hooks::dispatch(SYS_BPF, args, 0) as i32 };
         let host = MAP_FD.load(Relaxed);
         assert!(host >= 3 && is_map(host));
         assert_eq!(fd, host);

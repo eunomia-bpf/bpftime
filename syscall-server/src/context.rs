@@ -28,8 +28,8 @@ mod perf;
 
 use hooks::{Call, PerfAttr};
 
-const EFAULT: i32 = 14;
-const ENOSYS: i32 = 38;
+const EFAULT: i32 = sys::EFAULT as i32;
+const ENOSYS: i32 = sys::ENOSYS as i32;
 // init_once uses 0 for idle, -pid for setup, 1 for disabled and 2 for ready.
 static STATE: AtomicU32 = AtomicU32::new(0);
 static KERNEL: AtomicBool = AtomicBool::new(false);

@@ -92,7 +92,6 @@ impl<'a> Probe<'a> {
         wide_eq(other.input(), self.0)
     }
 }
-#[allow(unsafe_code)]
 impl<'a> View<'a, Map> {
     #[inline(always)]
     pub(crate) fn slots_valid(&self) -> bool {
@@ -104,20 +103,21 @@ impl<'a> View<'a, Map> {
     }
     #[inline(always)]
     fn buckets(&self) -> &[Bucket] {
-        unsafe { self.slice(size_of::<Map>(), self.num_buckets as usize) }.unwrap_or_default()
+        self.slice(size_of::<Map>(), self.num_buckets as usize)
+            .unwrap_or_default()
     }
     #[inline(always)]
     fn bitmap(&self) -> &[AtomicU64] {
         // SAFETY: the aligned bitmap immediately follows the fixed bucket table.
         let start = size_of::<Map>() + self.num_buckets as usize * size_of::<Bucket>();
         let words = (self.max_elements as usize).div_ceil(64);
-        unsafe { self.slice(start, words) }.unwrap_or_default()
+        self.slice(start, words).unwrap_or_default()
     }
     #[inline(always)]
     fn slot(&self, i: u32) -> Option<&Slot> {
         return_if!(i >= self.max_elements, None);
         // All callers validate the aligned slot extent before walking the chain.
-        Some(unsafe { &*self.offset(self.slot_offset(i)).cast::<Slot>() })
+        self.slice(self.slot_offset(i), 1)?.first()
     }
     fn shared_bucket(&self, key: ShmSlice) -> usize {
         self.bucket_index(hash_words(key.0.len(), key.input().blocks()))
@@ -134,7 +134,7 @@ impl<'a> View<'a, Map> {
     #[inline(always)]
     fn bytes(&self, off: usize, n: usize) -> ShmSlice<'a> {
         // All offsets follow the aligned map header and the validated slot geometry.
-        ShmSlice(unsafe { self.slice(off, n) }.unwrap_or_default())
+        ShmSlice(self.slice(off, n).unwrap_or_default())
     }
     #[inline(always)]
     fn key_of(&self, idx: u32) -> ShmSlice<'a> {
@@ -152,7 +152,8 @@ impl<'a> View<'a, Map> {
         self.bytes(off, self.key_size as usize)
     }
     fn move_tag(&self, i: u32) -> Option<&AtomicU32> {
-        unsafe { self.slice(self.slot_offset(i) + self.elem_stride - 8, 1) }?.first()
+        self.slice(self.slot_offset(i) + self.elem_stride - 8, 1)?
+            .first()
     }
     fn publish_move(&self, dest: &Bucket, i: u32, slot: &Slot) {
         return_if!(i >= self.max_elements || self.lru == 0);
@@ -345,9 +346,8 @@ pub(crate) fn init_tables(view: Option<View<'_, Map>>) -> i32 {
     0
 }
 #[cfg(test)]
-#[allow(unsafe_code)]
-pub(crate) unsafe fn count(slab: &View<'_, crate::Slab>) -> u64 {
-    let m = some_or_return!(unsafe { slab.payload::<Map>() }, 0);
+pub(crate) fn count(slab: &View<'_, crate::Slab>) -> u64 {
+    let m = some_or_return!(slab.payload::<Map>(), 0);
     return_if!(!m.slots_valid(), 0);
     (0..m.max_elements)
         .filter(|&i| m.slot(i).is_some_and(|slot| m.visible(i, slot.load())))
@@ -543,9 +543,34 @@ impl View<'_, Map> {
         -ENOENT as i32
     }
 }
-pub fn next_prime(n: usize) -> usize {
-    let prime = |&n: &usize| (2..=n.isqrt()).all(|d| !n.is_multiple_of(d));
-    (n.max(2)..=usize::MAX).find(prime).unwrap_or(usize::MAX)
+
+// Two hash blocks (24 bytes) keep successive reads on the same eight-byte alignment.
+// Jenkins lookup3: the last block is zero-padded and skips the mixing round.
+fn jhash(chunks: impl Iterator<Item = [u8; 24]>, mut len: u32, seed: u32) -> u32 {
+    let mut a = 0xdeadbeefu32.wrapping_add(len).wrapping_add(seed);
+    let (mut b, mut c) = (a, a);
+    'input: for chunk in chunks {
+        for block in chunk.as_chunks::<12>().0 {
+            let words = block.as_chunks::<4>().0;
+            a = a.wrapping_add(u32::from_le_bytes(words[0]));
+            b = b.wrapping_add(u32::from_le_bytes(words[1]));
+            c = c.wrapping_add(u32::from_le_bytes(words[2]));
+            if len <= 12 {
+                break 'input;
+            }
+            len -= 12;
+            // Each step rotates the three accumulators. Six steps restore their order.
+            for shift in [4, 6, 8, 16, 19, 4] {
+                let mixed = a.wrapping_sub(c) ^ c.rotate_left(shift);
+                (a, b, c) = (b, c.wrapping_add(b), mixed);
+            }
+        }
+    }
+    for shift in [14, 11, 25, 16, 4, 14, 24] {
+        let mixed = (c ^ b).wrapping_sub(b.rotate_left(shift));
+        (a, b, c) = (b, mixed, a);
+    }
+    b
 }
 
 pub(crate) struct BloomFilter<'a> {
@@ -556,11 +581,37 @@ pub(crate) struct BloomFilter<'a> {
 }
 
 impl BloomFilter<'_> {
+    pub(crate) fn bits_needed(entries: u32, hashes: u32) -> u64 {
+        let scaled = (entries as u64 * hashes as u64).saturating_mul(7) / 5;
+        scaled.clamp(64, 1 << 31).next_power_of_two()
+    }
     pub(crate) fn test_bit(&self, hash: u32, set: bool) -> bool {
         let byte = some_or_return!(self.bits.0.get((hash >> 3) as usize), false);
         let bit = 1 << (hash & 7);
-        _ = set.then(|| byte.fetch_or(bit, Release));
+        if set {
+            byte.fetch_or(bit, Release);
+        }
         set || byte.load(Acquire) & bit != 0
+    }
+    pub(crate) fn apply(&self, value: Input, flags: Option<u64>) -> i64 {
+        return_if!(flags.unwrap_or(0) != 0 || self.bits.0.is_empty(), -EINVAL);
+        let (len, input) = (value.len() as u32, value.snapshot::<24>());
+        for i in 0..self.nr_hashes {
+            let chunks = input.clone();
+            let hash = if self.algo != 0 {
+                jhash(chunks, len, self.seed.wrapping_add(i))
+            } else {
+                let mut h = self.seed.wrapping_add(i.wrapping_mul(0x9e3779b9));
+                for byte in chunks.flatten().take(len as usize) {
+                    h = h.wrapping_mul(33).wrapping_add(byte as u32);
+                }
+                h = (h ^ (h >> 16)).wrapping_mul(0x85ebca6b);
+                h = (h ^ (h >> 13)).wrapping_mul(0xc2b2ae35);
+                h ^ (h >> 16)
+            } & (self.bits.0.len() as u32 * 8 - 1);
+            return_if!(!self.test_bit(hash, flags.is_some()), -ENOENT);
+        }
+        0
     }
 }
 
@@ -573,13 +624,13 @@ fn claim(word: &AtomicU64, cur: u64) -> bool {
 }
 
 impl View<'_, Slab> {
-    #[allow(unsafe_code)]
     fn row(&self, key: u32) -> Option<(&AtomicU64, &[AtomicU64])> {
         let valid = self.plan.ty == crate::map::dispatch::STACK_TRACE && key < self.plan.entries;
         return_if!(!valid, None);
         let stride = 1 + self.plan.size as usize / 8;
         // Each aligned row includes its own state word.
-        unsafe { self.slice(self.offset + key as usize * stride * 8, stride) }?.split_first()
+        self.slice(self.offset + key as usize * stride * 8, stride)?
+            .split_first()
     }
     pub(crate) fn fill_row(&self, id: u32, frames: &[u64], fast: bool, reuse: bool) -> i64 {
         let (state, slot) = some_or_return!(self.row(id), -EINVAL);

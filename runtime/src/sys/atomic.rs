@@ -15,6 +15,10 @@ impl<'a> ShmSlice<'a> {
         Self(unsafe { core::slice::from_raw_parts(ptr.cast(), len) })
     }
     #[inline(always)]
+    pub fn from_mut(buf: &'a mut [u8]) -> Self {
+        Self(AtomicU8::from_mut_slice(buf))
+    }
+    #[inline(always)]
     pub fn ptr(self) -> *mut u8 {
         self.0.as_ptr().cast_mut().cast()
     }
@@ -74,7 +78,7 @@ impl<'a> Input<'a> {
         self.read(0, &mut out[..self.len().min(8)]);
         out
     }
-    pub fn blocks<const N: usize>(self) -> impl Iterator<Item = [u8; N]> + Clone + 'a {
+    pub fn blocks<const N: usize>(self) -> impl ExactSizeIterator<Item = [u8; N]> + Clone + 'a {
         (0..self.len()).step_by(N).map(move |off| {
             let mut word = [0; N];
             self.read(off, &mut word[..N.min(self.len() - off)]);
@@ -121,7 +125,7 @@ fn load_bytes(src: &[AtomicU8], dst: &mut [u8]) {
     });
 }
 #[inline(always)]
-fn store_bytes(dst: &[AtomicU8], src: Option<&[u8]>) {
+pub fn store_bytes(dst: &[AtomicU8], src: Option<&[u8]>) {
     let len = src.map_or(dst.len(), |buf| dst.len().min(buf.len()));
     for_chunks!(idx, dst, len, |word, Bytes, Int| {
         let val = src.and_then(|buf| buf.get(idx..idx + size_of::<Bytes>())?.try_into().ok());
