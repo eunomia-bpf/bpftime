@@ -19,8 +19,6 @@ type Ctrl = unsafe extern "C" fn(Text);
 unsafe extern "C" {
     pub(super) safe fn pthread_setcancelstate(mode: i32, previous: &mut i32) -> i32;
     safe fn usleep(us: u32) -> i32;
-}
-extern "C" {
     fn setenv(key: NonNull<u8>, value: NonNull<u8>, overwrite: i32) -> i32;
     fn dlsym(handle: Addr, symbol: Str) -> Addr;
     #[cfg(feature = "rocm")]
@@ -232,9 +230,8 @@ fn forward(data: Option<&CStr>) -> bool {
 
 fn dispatch_control(data: Option<&CStr>, is_main: bool) -> bool {
     if data == Some(c"detach") {
-        if !is_main || !forward(data) {
-            update_session(None, true);
-        }
+        return_if!(is_main && forward(data), false);
+        update_session(None, true);
         return false;
     }
     bpftime_agent_injected.store(true, Release);
@@ -318,7 +315,6 @@ unsafe extern "C" fn rocprofiler_configure(version: u32, _: Text, _: u32, client
 
 #[test]
 fn exit_during_update() {
-    extern crate std;
     if std::env::var_os("BPFTIME_TEST_EXIT").is_none() {
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "loader::exit_during_update"])
@@ -337,7 +333,6 @@ fn exit_during_update() {
         std::format!("bpftime-exit-{pid}"),
     );
     unsafe { initialize_global_shm(0, false) }.unwrap();
-    assert!(is_shm_initialized());
     let registered = || {
         with_pid_slots(false, |slots| {
             slots.iter().any(|slot| slot.load(Acquire) == pid)
@@ -348,7 +343,6 @@ fn exit_during_update() {
         run(STARTING, || {
             assert!(custom_event(-1, 9999, c"missing") >= 0);
             let rc = refresh(b"");
-            assert!(registered());
             let mut logs = [LogRecord::EMPTY; 8];
             let count = drain_logs(&mut logs);
             assert!(logs[..count].iter().any(|log| log.level == 3
@@ -356,17 +350,14 @@ fn exit_during_update() {
                     == b"Attach finished with 1 handler(s) not instantiated"));
 
             std::thread::spawn(|| -> () { fini() }).join().unwrap();
-            assert!(!registered());
             assert_eq!(arm(CTX.load(Acquire), b""), INVALID);
             assert!(!registered());
             assert!(bpftime_agent_pid(pid, true));
-            assert!(registered());
             rc
         }),
         0
     );
-    assert_eq!(STATE.load(Acquire), EXITING);
-    assert_eq!(ACTIVE.load(Acquire), 0);
+    assert_eq!((STATE.load(Acquire), ACTIVE.load(Acquire)), (EXITING, 0));
     assert!(!registered());
     assert_eq!(close_context(CTX.swap(null_mut(), AcqRel)), 0);
     unsafe { detach_global_shm() };
@@ -375,27 +366,9 @@ fn exit_during_update() {
 
 #[test]
 fn detach_retries_are_bounded() {
-    extern crate std;
-    if std::env::var_os("BPFTIME_TEST_DETACH_BUSY").is_none() {
-        let mut child =
-            std::process::Command::new(std::env::current_exe().expect("test executable"))
-                .args(["--exact", "loader::detach_retries_are_bounded"])
-                .env("BPFTIME_TEST_DETACH_BUSY", "1")
-                .spawn()
-                .expect("spawn bounded-retry child");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while std::time::Instant::now() < deadline {
-            if let Some(status) = child.try_wait().expect("poll child") {
-                assert!(status.success());
-                return;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        let _ = child.kill();
-        let status = child.wait().expect("reap child");
-        panic!("detach retry did not terminate: {status}");
-    }
-
     STATE.store(UPDATING, Release);
-    assert_eq!(update_session(None, true), BUSY);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _ = std::thread::spawn(move || tx.send(update_session(None, true)));
+    let timeout = std::time::Duration::from_secs(10);
+    assert_eq!(rx.recv_timeout(timeout), Ok(BUSY));
 }

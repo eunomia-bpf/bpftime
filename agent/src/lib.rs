@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-#![no_std]
+#![cfg_attr(not(test), no_std)]
 #![deny(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 #[cfg(feature = "bpftime_kernel_user_map")]
