@@ -16,12 +16,12 @@ type Fill<'a> = &'a mut dyn FnMut(&mut [u8]) -> usize;
 type Read<'a> = &'a dyn Fn(u64, &mut [u8]) -> bool;
 
 pub(super) fn task_stat(stat: &[u8]) -> Option<(u64, Meta)> {
-    let open = stat.iter().position(|&byte| byte == b'(')?;
-    let close = stat.iter().rposition(|&byte| byte == b')')?;
-    let (mut name, comm, tail) = ([0; 16], stat.get(open + 1..close)?, stat.get(close + 1..)?);
-    for (dst, &src) in name[..15].iter_mut().zip(comm) {
-        *dst = src as _;
-    }
+    let (comm, tail) = maps::proc_stat(stat)?;
+    let mut name = [0; 16];
+    name[..15]
+        .iter_mut()
+        .zip(comm)
+        .for_each(|(d, &s)| *d = s as _);
     let mut cols = core::str::from_utf8(tail).ok()?.split_ascii_whitespace();
     let mut col = |skip| number(cols.nth(skip)?.as_bytes(), 10);
     let (flags, cpu) = (u32::try_from(col(6)?).ok()?, col(4)?.wrapping_add(col(0)?));
@@ -79,7 +79,7 @@ impl Tls {
         let now = clock(1);
         return_if!(self.1.iter().any(|row| row.0 == pid && now < row.1), 0);
         let scanned = (|| {
-            let reader = |who| move |addr, dst: &mut [u8]| os::copy(who, addr, dst);
+            let reader = |who| move |addr, dst: &mut [u8]| linux::vm_read(who, addr, dst);
             let delta = tid_delta(X86, sys::tp(), sys::tid(), &reader(sys::pid()))?;
             let (mut tids, file) = (Table::EMPTY, proc_file(pid, 0, c"maps")?);
             ids(pid, |tid| tids.push(tid).is_some());

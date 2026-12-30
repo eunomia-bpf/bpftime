@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #![no_std]
 use bpftime_attach_common::UprobeRead;
+use bpftime_runtime::linux as os;
 #[cfg(any(test, trap_fixture))]
 use bpftime_runtime::with_attach_writer;
 use bpftime_runtime::{
@@ -13,7 +14,6 @@ use core::sync::atomic::{Ordering::*, *};
 use patch::{code_for, retain, Code};
 
 mod arch;
-mod os;
 mod patch;
 mod signal;
 mod state;

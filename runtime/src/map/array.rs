@@ -105,17 +105,13 @@ impl MapPlan {
         0
     }
 }
-fn decode_prog(entry: i32) -> Option<i32> {
+pub(crate) fn decode_prog(entry: i32) -> Option<i32> {
     let fd = match entry {
         -1 => -1,
         0.. => backend(false).map_or(-1, |imp| imp.prog_fd(entry as u32) as i32),
         _ => prog_entry(entry),
     };
     (fd >= 0 && (entry >= -1 || crate::is_program(fd))).then_some(fd)
-}
-pub(crate) fn prog_fd_at(slab: &View<'_, Slab>, key: u32) -> Option<i32> {
-    let slots = (key <= i32::MAX as u32).then(|| slab.descriptors(PROG_ARRAY))??;
-    decode_prog(slots.get(key as usize)?.load(Acquire))
 }
 pub(crate) fn fd_store(
     slab: &View<'_, Slab>,

@@ -18,7 +18,7 @@ def attach.UPROBE_TYPES : Array Std.I32 4 :=
   Array.make 4 [ 6, 7, 1008, 1009 ]
 
 /-- [bpftime_runtime::attach::owner::uprobe_pid]:
-    Source: 'runtime/src/attach/owner.rs', lines 66:0-69:1 -/
+    Source: 'runtime/src/attach/owner.rs', lines 61:0-64:1 -/
 def attach.owner.uprobe_pid
   (ev : shm.handler_manager.Handler) : RustM Std.I32 := do
   let s ← lift (Array.to_slice attach.UPROBE_TYPES)
@@ -52,7 +52,7 @@ def ffi.link_fits (fd : Std.I32) (ticket : Std.U64) : RustM Bool := do
   else ok false
 
 /-- [bpftime_runtime::helper::valid_buffer]:
-    Source: 'runtime/src/helper/mod.rs', lines 208:0-210:1
+    Source: 'runtime/src/helper/mod.rs', lines 212:0-214:1
     Visibility: public -/
 def helper.valid_buffer (addr : Std.U64) (len : Std.U64) : RustM Bool := do
   if len = 0
@@ -75,7 +75,7 @@ def map.dispatch.stride (size : Std.U32) : RustM Std.Usize := do
   core.num.Usize.next_multiple_of i 8
 
 /-- [bpftime_runtime::map::dispatch::{bpftime_runtime::map::MapPlan}::width]:
-    Source: 'runtime/src/map/dispatch.rs', lines 123:4-127:5 -/
+    Source: 'runtime/src/map/dispatch.rs', lines 122:4-126:5 -/
 def map.dispatch.MapPlan.width
   (self : map.MapPlan) (slots : Std.U32) : RustM Std.Usize := do
   if slots = 0
@@ -254,19 +254,19 @@ def shm.ring.DISCARD : RustM Std.U32 := 1 <<? 30
 def shm.ring.HEADER : Std.Usize := 8
 
 /-- [bpftime_runtime::sys::abi::E2BIG]
-    Source: 'sys_abi.rs', lines 16:0-16:25
+    Source: 'sys_abi.rs', lines 20:0-20:25
     Visibility: public -/
 def sys.abi.E2BIG : Std.I64 := 7
 
 /-- [bpftime_runtime::sys::align_up]:
-    Source: 'runtime/src/sys/mod.rs', lines 60:0-62:1
+    Source: 'runtime/src/sys/mod.rs', lines 61:0-63:1
     Visibility: public -/
 def sys.align_up
   (n : Std.Usize) (align : Std.Usize) : RustM (Option Std.Usize) := do
   core.num.Usize.checked_next_multiple_of n align
 
 /-- [bpftime_runtime::shm::ring::{bpftime_runtime::shm::ring::Ring}::record_size]:
-    Source: 'runtime/src/shm/ring.rs', lines 86:4-88:5
+    Source: 'runtime/src/shm/ring.rs', lines 85:4-87:5
     Visibility: public -/
 def shm.ring.Ring.record_size
   (header : Std.Usize) (payload : Std.Usize) : RustM (Option Std.Usize) := do
@@ -351,14 +351,14 @@ def shm.ring.scan
     { start := 0, «end» := i } (start, cap)
 
 /-- [bpftime_runtime::shm::ring::{bpftime_runtime::shm::ring::Ring}::new]:
-    Source: 'runtime/src/shm/ring.rs', lines 83:4-85:5
+    Source: 'runtime/src/shm/ring.rs', lines 82:4-84:5
     Visibility: public -/
 def shm.ring.Ring.new (cap : Std.Usize) : RustM (Option shm.ring.Ring) := do
   let b ← core.num.Usize.is_power_of_two cap
   core.bool.Bool.then_some b cap
 
 /-- [bpftime_runtime::shm::ring::{bpftime_runtime::shm::ring::Ring}::span]:
-    Source: 'runtime/src/shm/ring.rs', lines 89:4-92:5
+    Source: 'runtime/src/shm/ring.rs', lines 88:4-91:5
     Visibility: public -/
 def shm.ring.Ring.span
   (self : shm.ring.Ring) (pos : Std.U64) : RustM (Std.Usize × Std.Usize) := do
@@ -369,17 +369,17 @@ def shm.ring.Ring.span
   ok (offset, i2)
 
 /-- [bpftime_runtime::sys::abi::ENOSPC]
-    Source: 'sys_abi.rs', lines 23:0-23:27
+    Source: 'sys_abi.rs', lines 27:0-27:27
     Visibility: public -/
 def sys.abi.ENOSPC : Std.I64 := 28
 
 /-- [bpftime_runtime::sys::abi::EINVAL]
-    Source: 'sys_abi.rs', lines 22:0-22:27
+    Source: 'sys_abi.rs', lines 26:0-26:27
     Visibility: public -/
 def sys.abi.EINVAL : Std.I64 := 22
 
 /-- [bpftime_runtime::shm::ring::{bpftime_runtime::shm::ring::Ring}::end]:
-    Source: 'runtime/src/shm/ring.rs', lines 94:4-99:5
+    Source: 'runtime/src/shm/ring.rs', lines 93:4-98:5
     Visibility: public -/
 def shm.ring.Ring.end
   (self : shm.ring.Ring) (head : Std.U64) (tail : Std.U64) (bytes : Std.Usize)
@@ -408,7 +408,7 @@ def shm.ring.Ring.end
       Std.U64 (core.convert.FromSame Std.I64) residual
 
 /-- [bpftime_runtime::shm::ring::query]:
-    Source: 'runtime/src/shm/ring.rs', lines 110:0-119:1
+    Source: 'runtime/src/shm/ring.rs', lines 109:0-118:1
     Visibility: public -/
 def shm.ring.query
   (tail : core.sync.atomic.Atomic Std.U64 (core.sync.atomic.private.Align8
@@ -434,7 +434,7 @@ def shm.ring.query
   | _ => ok 0
 
 /-- [bpftime_runtime::shm::segment::{bpftime_runtime::shm::segment::Slab}::valid]:
-    Source: 'runtime/src/shm/segment.rs', lines 98:4-103:5 -/
+    Source: 'runtime/src/shm/segment.rs', lines 96:4-101:5 -/
 def shm.segment.Slab.valid
   (self : shm.segment.Slab) (len : Std.Usize) : RustM (Option Unit) := do
   let i ← lift (self.offset &&& 7)

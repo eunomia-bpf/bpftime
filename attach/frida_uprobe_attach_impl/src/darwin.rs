@@ -5,8 +5,6 @@ use bpftime_runtime::Str;
 type Range = [usize; 2]; // GumMemoryRange: base address, size.
 type Visit = extern "C" fn(&&Range, &mut [usize; 3]) -> i32;
 extern "C" {
-    #[cfg_attr(target_arch = "x86_64", link_name = "stat$INODE64")]
-    fn stat(path: Str, st: &mut [u64; 18]) -> i32;
     fn _dyld_image_count() -> u32;
     fn _dyld_get_image_name(index: u32) -> Str;
     fn gum_process_get_main_module() -> Option<Handle>;
@@ -24,10 +22,10 @@ unsafe fn nonempty<'a>(p: Str) -> Option<&'a CStr> {
 }
 
 fn same_file(a: &CStr, b: &CStr) -> bool {
-    // Both Darwin LP64 stat layouts have dev_t at byte 0 and ino64_t at 8.
     let id = |p: &CStr| {
-        let mut st = [0; 18];
-        (unsafe { stat(p.as_ptr(), &mut st) } == 0).then_some((st[0] as u32, st[1]))
+        bpftime_runtime::sys::os::stat(-1, p, 0)
+            .ok()
+            .map(|s| (s[0], s[1]))
     };
     a == b || id(a).is_some_and(|x| id(b) == Some(x))
 }
@@ -48,7 +46,8 @@ fn scan(target: Option<(&CStr, usize)>) -> Option<(usize, usize)> {
     let main = unsafe { gum_process_get_main_module() }?;
     let mut owned = None;
     if let Some((name, _)) = target.filter(|(n, _)| !n.is_empty()) {
-        if !same_file(name, unsafe { nonempty(gum_module_get_path(main)) }?) {
+        let main_path = unsafe { nonempty(gum_module_get_path(main)) }?;
+        if !same_file(name, main_path) {
             let ptr = name.as_ptr();
             owned = Some(unsafe { gum_module_load(ptr, None).or_else(|| find_module(ptr)) }?);
         }

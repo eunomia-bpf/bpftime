@@ -5,6 +5,7 @@
 //! unknown commands retain their original size.
 use super::*;
 use bpftime_runtime::status as or_return;
+use bpftime_runtime::sys::os::probe_read_into;
 use core::ptr::copy_nonoverlapping as copy_raw;
 mod program;
 pub(super) use program::{attach, entries, entry};
@@ -75,21 +76,21 @@ fn outer(fd: i32) -> Option<MapAttr> {
 }
 pub(super) fn release_inner(fd: i32) {
     let attr = some_or_return!(outer(fd).filter(|_| bpftime_map_refs(fd) == 1));
-    // Both cursors reuse the same key-sized storage across iterations.
     let drain = |buf: &mut [u8]| {
-        let (key, mut prev) = (buf.as_mut_ptr(), core::ptr::null());
+        let (prev_buf, next_buf) = buf.split_at_mut(buf.len() / 2);
+        let mut has_prev = false;
         loop {
             let guard = lock(&INNER_LOCK, 1);
-            return_if!(unsafe { map_apply(fd, 4, prev, key, 0, false) } != 0);
-            let old = unsafe { map_lookup(fd, key, i32::MIN, &mut 0) } as i32;
+            let prev = has_prev.then_some(&prev_buf[..]);
+            let old = some_or_return!(map_next_val(fd, prev, next_buf, false)) as i32;
+            prev_buf.copy_from_slice(next_buf);
             drop(guard);
-            prev = key;
+            has_prev = true;
             (old > 0).then(|| fd::dispose(old));
         }
     };
     let size = attr.key_size as usize;
-    return_if!(size <= 512, drain(&mut [0u8; 512][..size]));
-    let _ = linux::with_anon(size, drain);
+    let _ = bpftime_runtime::sys::os::with_scratch(size * 2, drain);
 }
 // Apply an update or delete using validated user addresses copied from a `Call` frame.
 fn change(fd: i32, key: u64, value: Option<u64>, flags: u64) -> i32 {
@@ -101,8 +102,10 @@ fn change(fd: i32, key: u64, value: Option<u64>, flags: u64) -> i32 {
         return_if!(attr.flags & 8 != 0, -1);
         return_if!(attr.ty == 12 && flags != 0, -EINVAL);
         return_if!(val_addr == 0, -EFAULT);
+        let mut raw = [0u8; 4];
+        return_if!(probe_read_into(&mut raw, val_addr as usize) != 0, -EFAULT);
         // The runtime reserves a free descriptor through our registered hook.
-        new_fd = maps_dup(unsafe { (val_addr as *const i32).read_unaligned() }, -1);
+        new_fd = maps_dup(i32::from_ne_bytes(raw), -1);
         return_if!(new_fd < 0, new_fd);
     }
     let rep = value.map_or(null_mut(), |_| core::ptr::from_mut(&mut new_fd).cast());
@@ -134,7 +137,8 @@ fn create(map: &mut Map, len: usize) -> i32 {
     let orig_ty = map.ty;
     if kernel() {
         (map.ty == GPU_KERNEL_SHARED_ARRAY_MAP).then(|| map.ty = ARRAY_MAP);
-        return fd::create(unsafe { hooks::bpf_attr(CREATE, map, len) }, |fd| {
+        let raw_fd = unsafe { hooks::bpf_attr(CREATE, map, len) };
+        return fd::create(raw_fd, |fd| {
             let info = or_return!(query(fd));
             return_if!(is_map(info.id), fd);
             map_fields!(info, attr, from);
@@ -158,7 +162,8 @@ fn info(req: &Query) -> i32 {
     if let Some((attr, name)) = handler_fields(fd, 1, |ent| (ent.attr, ent.name)) {
         return_if!(req.data == 0, -EFAULT);
         let mut out = map_fields!(fd, attr, to_info);
-        out.name = core::array::from_fn(|idx| if idx < 15 { name[idx] as u8 } else { 0 });
+        let flat = name.as_flattened();
+        out.name = core::array::from_fn(|idx| if idx < 15 { flat[idx] as u8 } else { 0 });
         let len = size_of::<MapInfo>().min(req.size as usize);
         let src = core::ptr::from_ref(&out).cast::<u8>();
         // SAFETY: `req.data` is a validated caller output buffer of `req.size` bytes.
@@ -235,14 +240,13 @@ fn batch(cmd: i32, req: &mut Batch) -> i32 {
         let mut copied = 0;
         for idx in 0..walked {
             let (key, out, val) = (key_at(idx), key_at(copied), val_at(copied));
-            match unsafe { map_apply(fd, 3, key as _, val as _, 0, true) } as i32 {
-                0 if idx != copied && key_sz != 0 => {
-                    unsafe { copy_raw::<u8>(key as _, out as _, key_sz) };
-                }
-                0 => (),
-                rc if rc == -ENOENT => continue,
-                err => return err,
+            let rc = unsafe { map_apply(fd, 3, key as _, val as _, 0, true) } as i32;
+            if rc == -ENOENT {
+                continue;
             }
+            return_if!(rc != 0, rc);
+            (idx != copied && key_sz != 0)
+                .then(|| unsafe { copy_raw::<u8>(key as _, out as _, key_sz) });
             copied += 1;
         }
         req.count = copied;
@@ -256,7 +260,7 @@ fn batch(cmd: i32, req: &mut Batch) -> i32 {
 }
 pub(super) fn handle_call(call: Call, tid: u32) -> i32 {
     let (nr, [cmd_raw, ad_raw, sz_raw, ..]) = call.parts();
-    return_if!(nr != BPF, -EINVAL);
+    return_if!(nr != SYS_BPF, -EINVAL);
     let (cmd, addr, len) = (cmd_raw as i32, ad_raw as u64, sz_raw as usize);
     let host = || call.forward(false) as i32;
     return_if!(cmd == TOKEN && tid != 0, -EINVAL);
@@ -279,7 +283,7 @@ pub(super) fn handle_call(call: Call, tid: u32) -> i32 {
         #[cfg(linux_sampler)]
         LOAD | LINK | 33 => {
             // A short selector must not silently become an unrestricted sweep.
-            let ok = size == 0 || bpftime_perf_event::os::copy(getpid(), addr, &mut buf[..size]);
+            let ok = size == 0 || linux::vm_read(getpid(), addr, &mut buf[..size]);
             return_if!(!ok, -EFAULT);
             if cmd == 33 {
                 // BPF_ITER_CREATE

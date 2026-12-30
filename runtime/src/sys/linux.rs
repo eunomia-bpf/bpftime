@@ -63,22 +63,34 @@ raw_fn! {
     /// Change protections without writing the host thread's errno.
     /// # Safety
     /// Caller owns the page-aligned range and must restore permissions before release.
-    pub unsafe fn mprotect(addr: Addr, len: usize, prot: i32) -> i32
-        => SYS_MPROTECT(addr, len, prot);
+    pub unsafe fn mprotect(addr: Addr, len: usize, prot: i32) -> i32 => SYS_MPROTECT(addr, len, prot);
     /// # Safety
     /// `arg` must satisfy the kernel ABI for `req`.
     pub unsafe fn ioctl_arg(fd: i32, req: usize, arg: usize) -> i32 => SYS_IOCTL(fd, req, arg);
     pub fn getrandom(buf: &mut [u8]) -> isize => SYS_GETRANDOM(buf.as_mut_ptr(), buf.len());
-    pub fn pwrite(fd: i32, data: &[u8], off: usize) -> isize
-        => SYS_PWRITE64(fd, data.as_ptr(), data.len(), off);
+    pub fn pwrite(fd: i32, data: &[u8], off: usize) -> isize => SYS_PWRITE64(fd, data.as_ptr(), data.len(), off);
     pub fn pidfd_send_signal(fd: i32, sig: i32) -> isize => SYS_PIDFD_SEND_SIGNAL(fd, sig);
     pub fn raise(sig: i32) -> i32 => SYS_TGKILL(pid(), tid(), sig);
-    pub fn readlink(path: &CStr, buf: &mut [u8]) -> isize
-        => SYS_READLINKAT(AT_FDCWD, path.as_ptr(), buf.as_mut_ptr(), buf.len());
+    pub fn readlink(path: &CStr, buf: &mut [u8]) -> isize => SYS_READLINKAT(AT_FDCWD, path.as_ptr(), buf.as_mut_ptr(), buf.len());
 }
-pub fn readlink_exe(buf: &mut [u8]) -> usize {
-    readlink(EXE, buf).max(0) as usize
+unsafe extern "C" {
+    safe fn bpftime_syscall_entry(
+        idx: usize,
+        len: &mut usize,
+        nr: &mut i32,
+    ) -> Option<core::ptr::NonNull<u8>>;
 }
+pub fn syscalls() -> impl Iterator<Item = (&'static str, i32)> {
+    (0..).map_while(|idx| {
+        let (mut len, mut nr) = (0, 0);
+        let ptr = bpftime_syscall_entry(idx, &mut len, &mut nr)?;
+        // SAFETY: build.rs generates static ASCII/UTF-8 names and exact
+        // lengths in libbpftime_sym.a.
+        let bytes = unsafe { core::slice::from_raw_parts(ptr.as_ptr(), len) };
+        Some((core::str::from_utf8(bytes).ok()?, nr))
+    })
+}
+
 pub fn nofile_limit() -> Option<usize> {
     let mut lim = [0usize; 2];
     let rc = unsafe { crate::sys!(SYS_PRLIMIT64, 0, RLIMIT_NOFILE, 0, lim.as_mut_ptr()) };
@@ -88,7 +100,11 @@ pub fn nofile_limit() -> Option<usize> {
 /// # Safety
 /// Local iovecs must be valid for the direction of transfer.
 pub(crate) unsafe fn vm_io(pid: i32, loc: &[[usize; 2]], rem: [usize; 2], wr: bool) -> usize {
-    let nr = [SYS_PROCESS_VM_READV, SYS_PROCESS_VM_WRITEV][usize::from(wr)];
+    let nr = if wr {
+        SYS_PROCESS_VM_WRITEV
+    } else {
+        SYS_PROCESS_VM_READV
+    };
     let (lp, rp) = (loc.as_ptr() as usize, rem.as_ptr() as usize);
     unsafe { raw(nr as usize, [pid as usize, lp, loc.len(), rp, 1, 0]) }.max(0) as usize
 }
@@ -98,7 +114,7 @@ pub fn vm_read(pid: i32, addr: u64, buf: &mut [u8]) -> bool {
 }
 pub fn fcntl(fd: i32, cmd: usize, arg: isize) -> isize {
     // Restrict to scalar commands so callers cannot pass pointer-taking fcntl ops safely.
-    let ok = [F_DUPFD_CLOEXEC, F_ADD_SEALS, F_GET_SEALS].map(|c| c as usize);
+    let ok = [F_DUPFD, F_GETFD, F_DUPFD_CLOEXEC, F_ADD_SEALS, F_GET_SEALS].map(|c| c as usize);
     return_if!(!ok.contains(&cmd), -EINVAL as isize);
     unsafe { crate::sys!(SYS_FCNTL, fd, cmd, arg) }
 }
@@ -151,7 +167,9 @@ impl OwnedFd {
     pub fn entries(&self, mut visit: impl FnMut(&CStr)) {
         let (mut buf, ro, no) = ([0u8; 4096], DIRENT64_RECLEN_OFF, DIRENT64_NAME_OFF);
         let p = buf.as_mut_ptr();
-        while let n @ 1.. = unsafe { crate::sys!(SYS_GETDENTS64, self.0, p, 4096) } {
+        loop {
+            let n = unsafe { crate::sys!(SYS_GETDENTS64, self.0, p, 4096) };
+            return_if!(n <= 0);
             let mut data = buf.get(..n as usize).unwrap_or_default();
             let mut next = || {
                 let len = u16::from_ne_bytes(data.get(ro..ro + 2)?.try_into().ok()?);
@@ -207,10 +225,10 @@ impl MappedRegion {
     /// Build a private RX executable mapping once from temporary RW storage.
     pub fn build_exec(
         size: usize,
-        fill: impl FnOnce(&mut [u8]) -> Option<usize>,
+        f: impl FnOnce(&mut [u8]) -> Option<usize>,
     ) -> Option<(Self, usize)> {
         return_if!(size == 0 || size > isize::MAX as usize, None);
-        let (region, offset) = Self::init_anon(size, fill).ok()?;
+        let (region, offset) = Self::init_anon(size, f).ok()?;
         let (base, offset) = (region.as_ptr(), offset?);
         return_if!(offset >= size, None);
         unsafe { flush_icache(base as usize, size) };
@@ -223,12 +241,6 @@ impl MappedRegion {
     pub fn leak(self) -> usize {
         core::mem::ManuallyDrop::new(self).0
     }
-    /// # Safety
-    /// Non-null `*ptr` with `*len` must come from `leak` and be reclaimed once.
-    pub unsafe fn take(ptr: &mut Addr, len: &mut usize) -> Option<Self> {
-        let addr = core::mem::replace(ptr, core::ptr::null_mut()) as usize;
-        (addr != 0).then_some(Self(addr, core::mem::replace(len, 0)))
-    }
 }
 impl Drop for MappedRegion {
     fn drop(&mut self) {
@@ -239,7 +251,8 @@ impl Drop for MappedRegion {
 pub fn read(fd: i32, buf: &mut [u8]) -> usize {
     let (p, n) = (buf.as_mut_ptr(), buf.len());
     loop {
-        match unsafe { crate::sys!(SYS_READ, fd, p, n) } {
+        let k = unsafe { crate::sys!(SYS_READ, fd, p, n) };
+        match k {
             k if k > 0 => return k as usize,
             k if k == -EINTR => continue,
             _ => return 0,
@@ -262,11 +275,16 @@ impl LongPath {
 
 /// Decoded `[dev, ino, nlink, mode, uid, size]` from target `struct stat`.
 pub fn stat_at(fd: i32, path: &CStr, flags: i32) -> Result<[u64; 6], i32> {
-    let fl = flags | [0, AT_EMPTY_PATH][usize::from(fd >= 0 && path.is_empty())];
+    let fl = if fd >= 0 && path.is_empty() {
+        flags | AT_EMPTY_PATH
+    } else {
+        flags
+    };
     let mut st = [0; STAT_WORDS];
     let rc = unsafe { crate::sys!(SYS_NEWFSTATAT, fd, path.as_ptr(), st.as_mut_ptr(), fl) };
-    let decoded = (rc == 0).then(|| super::os::decode_stat(&st));
-    decoded.ok_or(rc as i32)
+    (rc == 0)
+        .then(|| super::os::decode_stat(&st))
+        .ok_or(rc as i32)
 }
 pub fn stat(fd: i32, path: &CStr) -> Option<[u64; 6]> {
     stat_at(fd, path, 0).ok()

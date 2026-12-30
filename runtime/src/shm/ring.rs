@@ -29,8 +29,7 @@ pub(crate) fn scan(start: usize, cap: usize) -> impl Iterator<Item = (usize, boo
 impl View<'_, AsyncRing> {
     pub(crate) fn slot(&self, idx: u32) -> Option<&UnsafeCell<AsyncSlot>> {
         let cap = self.capacity as usize;
-        let slots = unsafe { self.slice::<UnsafeCell<AsyncSlot>>(size_of::<AsyncRing>(), cap) }?;
-        slots.get(idx as usize)
+        unsafe { self.slice_raw(size_of::<AsyncRing>(), cap) }?.get(idx as usize)
     }
     pub(crate) fn flags(&self, idx: u32) -> Option<(&ShmLock, &AtomicU8, &AtomicU8)> {
         let ptr = self.slot(idx)?.get();
@@ -339,14 +338,12 @@ impl RingView {
         hdr.store(bits, Release);
     }
 }
-#[allow(unsafe_code)]
-pub unsafe fn bpftime_ringbuf_submit(fd: i32, sample: Data, discard: i32) {
+pub fn bpftime_ringbuf_submit(fd: i32, sample: Data, discard: i32) {
     ring_view(fd).submit(sample.addr(), discard);
 }
 /// Drain committed records, invoking `cb` per payload. Stop at a BUSY header
 /// or negative callback and return the count or that negative error.
-#[allow(unsafe_code)]
-pub(crate) unsafe fn poll_ringbuf(fd: i32, ctx: Ptr, cb: Option<RingbufFetchCb>) -> i32 {
+pub(crate) fn poll_ringbuf(fd: i32, ctx: Ptr, cb: Option<RingbufFetchCb>) -> i32 {
     cb.map_or(INVALID, |func| ring_view(fd).consume(ctx, Some(func)))
 }
 pub fn bpftime_ready(fd: i32) -> bool {

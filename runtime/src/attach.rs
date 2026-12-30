@@ -138,8 +138,8 @@ fn with_backend(ctx: Ptr, ty: i32, run: impl FnOnce(&mut AttachGuard, &dyn Attac
     with_attach_writer(call).unwrap_or(BUSY)
 }
 pub fn attach_callback(ctx: Ptr, ty: i32, event: usize, cb: Callback) -> i32 {
-    with_backend(ctx, ty, |guard, imp| {
-        imp.attach(guard, cb, event, ty).unwrap_or_else(|err| err)
+    with_backend(ctx, ty, |g, imp| {
+        imp.attach(g, cb, event, ty).unwrap_or_else(|e| e)
     })
 }
 pub fn detach_callback(ctx: Ptr, ty: i32, id: i32) -> i32 {
@@ -329,7 +329,8 @@ impl<T: Default> Points<T> {
     }
     pub fn link_count(&self, _guard: &AttachGuard) -> usize {
         self.targets()
-            .fold(0, |sum, node| sum + node.calls.members().count())
+            .map(|node| node.calls.members().count())
+            .sum()
     }
     pub fn attach<'a>(
         &'a self,
@@ -344,10 +345,11 @@ impl<T: Default> Points<T> {
         let (node, fresh) = match self.targets().find(|node| node.key == key) {
             Some(node) => (node, None),
             None => {
-                let guard = guard_local(Target {
+                let target = Target {
                     key,
-                    ..Default::default()
-                })?;
+                    ..Target::default()
+                };
+                let guard = guard_local(target)?;
                 // SAFETY: `*guard` is uniquely owned and stays live until linked or discarded.
                 (unsafe { (*guard).as_ref() }, Some(guard))
             }

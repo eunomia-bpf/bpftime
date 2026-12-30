@@ -30,7 +30,7 @@ static PATCHES: Points<Patch> = Points::new();
 
 // Gate multi-threaded non-atomic prologues so default IH_LIVE never enters RT-signal quiesce.
 fn can_live(pc: usize) -> bool {
-    let one = linux::stat(sys::abi::AT_FDCWD as i32, c"/proc/self/task").is_some_and(|s| s[2] == 3);
+    let one = sys::os::single_threaded();
     let mut w = [0u64; 4];
     return_if!(one || !probe_read_words(pc as u64, &mut w), one);
     #[cfg(target_arch = "x86_64")]
@@ -94,9 +94,10 @@ impl Attach for InlineHook {
             let h = some_or_return!(&p.0, 0);
             return_if!(last, h.detach().err().unwrap_or(0));
             // SAFETY: disabling leave removes the return trampoline without relying on return frames.
-            if kind == TYPES[1] {
-                return unsafe { h.set_leave(false) }.err().unwrap_or(0);
-            }
+            return_if!(
+                kind == TYPES[1],
+                unsafe { h.set_leave(false) }.err().unwrap_or(0)
+            );
             0
         })
     }
@@ -116,7 +117,8 @@ pub fn reclaim_quiescent() -> i32 {
     let one = |p: &mut Patch| {
         let Some(h) = p.0.take() else { return 0 };
         // SAFETY: `reclaim_states` only calls this when the site has no links or active readers.
-        match unsafe { h.reclaim_quiescent() } {
+        let res = unsafe { h.reclaim_quiescent() };
+        match res {
             Ok(()) => (p.1 = 0, 0).1,
             Err((h, rc)) => (p.0 = Some(h), rc).1,
         }

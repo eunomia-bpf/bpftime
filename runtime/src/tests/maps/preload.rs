@@ -416,10 +416,7 @@ fixture!(
         assert!(!segment::mapped().unwrap().idle());
 
         let old = fs::File::open(shm_path()).unwrap();
-        run(
-            &mut server("load-prog").env("BPFTIME_TEST_EXPECT_FD", "4"),
-            0,
-        );
+        run(server("load-prog").env("BPFTIME_TEST_EXPECT_FD", "4"), 0);
         assert!(same_segment(&old));
 
         peer.stdin.as_mut().unwrap().write_all(b"y").unwrap();

@@ -278,12 +278,12 @@ fn reentry() {
 }
 
 fn set_sigtrap(
-    handler: extern "C" fn(i32, *mut os::SigInfo, Ptr),
-    old: Option<&mut os::SigAction>,
+    handler: extern "C" fn(i32, *mut signal::SigInfo, Ptr),
+    old: Option<&mut signal::SigAction>,
 ) {
-    let mut action = os::SigAction::default();
+    let mut action = signal::SigAction::default();
     action.sa_sigaction = handler as Ptr as usize;
-    action.sa_flags = os::SA_SIGINFO;
+    action.sa_flags = bpftime_runtime::sys::abi::SA_SIGINFO;
     signal::sigtrap(Some(&action), old).unwrap();
 }
 
@@ -291,10 +291,10 @@ fn set_sigtrap(
 fn chain_sigtrap() {
     let _guard = REGISTRY.lock().unwrap();
     static HOST: AtomicU64 = AtomicU64::new(0);
-    extern "C" fn host(_: i32, _: *mut os::SigInfo, _: Ptr) {
+    extern "C" fn host(_: i32, _: *mut signal::SigInfo, _: Ptr) {
         HOST.fetch_add(1, Relaxed);
     }
-    let mut saved = os::SigAction::default();
+    let mut saved = signal::SigAction::default();
     set_sigtrap(host, Some(&mut saved));
     HITS.store(0, Relaxed);
     let entry_id = arm(add_one as Ptr as usize, ENTRY, count);
@@ -302,14 +302,14 @@ fn chain_sigtrap() {
         (add_one(1), HITS.load(Relaxed), HOST.load(Relaxed)),
         (2, 1, 0)
     );
-    os::raise(os::SIGTRAP);
+    os::raise(bpftime_runtime::sys::abi::SIGTRAP);
     assert_eq!(
         (HOST.load(Relaxed), add_one(2), HITS.load(Relaxed)),
         (1, 3, 2)
     );
     detach(entry_id);
     assert_eq!((add_one(3), HITS.load(Relaxed)), (4, 2));
-    os::raise(os::SIGTRAP);
+    os::raise(bpftime_runtime::sys::abi::SIGTRAP);
     assert_eq!(HOST.load(Relaxed), 2);
     signal::sigtrap(Some(&saved), None).unwrap();
 }
@@ -317,7 +317,7 @@ fn chain_sigtrap() {
 #[test]
 fn empty_return_trampoline_chains_sigtrap() {
     let _guard = REGISTRY.lock().unwrap();
-    extern "C" fn host(_: i32, _: *mut os::SigInfo, _: Ptr) {
+    extern "C" fn host(_: i32, _: *mut signal::SigInfo, _: Ptr) {
         unsafe { tests::_exit(0) }
     }
     tests::in_forked_child(|| {

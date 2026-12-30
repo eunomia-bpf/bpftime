@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: MIT
 #![deny(unsafe_code)]
 // No Rust reference into a callback survives its invocation.
-use super::syscall_table::Probe;
-pub use super::syscall_table::{parse, read_id, synthetic, tracefs_available};
-use super::syscall_trace::{EXEC_EVENT, EXIT_EVENT};
+pub use super::{parse, read_id, synthetic, tracefs_available, Probe};
+use super::{EXEC_EVENT, EXIT_EVENT};
 pub use bpftime_attach_common::linux::{tid, Hook};
 use bpftime_attach_common::{linux, syscall_entry, Addr};
 use bpftime_runtime::*;

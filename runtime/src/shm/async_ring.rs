@@ -50,9 +50,6 @@ pub fn ring_stack(ring_ptr: *mut AsyncRing, idx: i32) -> *mut u8 {
     return_if!(!ok, Default::default());
     view.offset(AsyncRing::size(view.capacity as usize, 0) + idx as usize * bytes)
 }
-pub(crate) fn async_generation() -> u64 {
-    ring().map_or(0, |view| view.prog_array_gen.load(Acquire))
-}
 pub(crate) fn bump_generation() {
     let _ = ring().map_or(0, |view| view.prog_array_gen.fetch_add(1, AcqRel));
 }
