@@ -119,7 +119,7 @@ pub(super) fn load(arg: &mut Load, size: usize, host: impl FnOnce() -> i32) -> i
     if kernel() {
         let fd = if matches_not_load(name) {
             // Only the userspace copy executes the original program in this mode.
-            (arg.code, arg.count) = ((&[0xb7u64, 0x95]).as_ptr() as u64, 2);
+            (arg.code, arg.count) = ([0xb7u64, 0x95].as_ptr() as u64, 2);
             arg.debug_info.fill(0);
             unsafe { hooks::bpf_attr(LOAD, arg, size) }
         } else {
