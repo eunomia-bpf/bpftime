@@ -538,6 +538,18 @@ fn raw_tracepoint_names_are_checked() {
                 fail(bpf(RAW_TRACE, &mut request), -rc as i32);
             }
         }
+        // An unterminated matching prefix that ends at the guard page faults.
+        let ptr = guard.sub(5);
+        core::ptr::copy_nonoverlapping(b"sys_e".as_ptr(), ptr, 5);
+        let mut request = [ptr as u64, prog_fd as u64];
+        fail(bpf(RAW_TRACE, &mut request), EFAULT);
+        // A matching name across two mapped pages succeeds in two clamped reads.
+        core::ptr::copy_nonoverlapping(b"sys_".as_ptr(), guard.sub(4), 4);
+        assert_eq!(linux::mprotect(guard.cast(), page, 3), 0);
+        core::ptr::copy_nonoverlapping(b"enter\0".as_ptr(), guard, 6);
+        let ptr = guard.sub(4);
+        let mut request = [ptr as u64, prog_fd as u64];
+        release(check(bpf(RAW_TRACE, &mut request)));
         assert_eq!(linux::mprotect(guard.cast(), page, 3), 0);
         release(prog_fd);
     });

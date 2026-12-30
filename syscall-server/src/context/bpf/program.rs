@@ -220,10 +220,15 @@ pub(in crate::context) fn attach(fd: i32) -> i32 {
 pub(super) fn raw_trace(trace: &RawTrace, host: impl FnOnce() -> i32) -> i32 {
     let prog_type = some_or_return!(handler_fields(trace.prog, 3, |ent| ent.ty), host());
     return_if!(prog_type != RAW_TP, -EINVAL);
-    for (off, &expected) in b"sys_enter\0".iter().enumerate() {
-        let (mut byte, addr) = ([0], trace.name.wrapping_add(off as u64));
-        return_if!(!linux::vm_read(getpid(), addr, &mut byte), -EFAULT);
-        return_if!(byte[0] != expected, host());
+    // Page-clamped reads: a terminated shorter name must not touch the next page.
+    let (mut buf, mut off) = ([0u8; 10], 0);
+    while off < buf.len() {
+        let addr = trace.name.wrapping_add(off as u64);
+        let n = (buf.len() - off).min(4096 - (addr as usize & 4095));
+        let chunk = &mut buf[..n];
+        return_if!(!linux::vm_read(getpid(), addr, chunk), -EFAULT);
+        return_if!(chunk != &b"sys_enter\0"[off..off + chunk.len()], host());
+        off += chunk.len();
     }
     attach(create_link(-1, trace.prog, SYS_ENTER, 0, 0))
 }
