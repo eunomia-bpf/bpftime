@@ -111,7 +111,9 @@ pub(super) extern "C" fn fini() {
     // A fork child owns at most its own slot, never the parent's trace.
     let owner = OWNER.load(Acquire) == pid;
     return_if!(!owner && active != pid);
-    owner.then(|| notify_backends(None, false));
+    if owner {
+        notify_backends(None, false);
+    }
     leave_shm(pid, false);
 }
 
@@ -133,7 +135,9 @@ fn update_session(data: Option<&[u8]>, retry: bool) -> i32 {
             let rc = detach(CTX.load(Acquire));
             // Restore default Yama ptrace_scope after explicit detach.
             #[cfg(target_os = "linux")]
-            (rc == 0).then(|| unsafe { sys!(SYS_PRCTL, sys::abi::PR_SET_PTRACER, 0usize) });
+            if rc == 0 {
+                unsafe { sys!(SYS_PRCTL, sys::abi::PR_SET_PTRACER, 0usize) };
+            }
             rc
         });
         let done = !retry || rc != BUSY || data.is_some() && retries.next().is_none();
@@ -229,7 +233,9 @@ fn forward(data: Option<&CStr>) -> bool {
 
 fn dispatch_control(data: Option<&CStr>, is_main: bool) -> bool {
     if data == Some(c"detach") {
-        (!is_main || !forward(data)).then(|| update_session(None, true));
+        if !is_main || !forward(data) {
+            update_session(None, true);
+        }
         return false;
     }
     bpftime_agent_injected.store(true, Release);
@@ -264,7 +270,9 @@ fn start_agent(data: Option<&CStr>) -> bool {
     // The first force_reinit wins. Apply overrides only after admission.
     let mut parts = args.split(|byte| matches!(byte, b';' | b' ' | b'\t'));
     let reinit = parts.find_map(|tok| tok.strip_prefix(b"force_reinit="));
-    matches!(reinit, Some(b"1" | b"true" | b"yes")).then(|| update_session(Some(args), true));
+    if matches!(reinit, Some(b"1" | b"true" | b"yes")) {
+        update_session(Some(args), true);
+    }
     true
 }
 
@@ -297,7 +305,9 @@ extern "C" fn _bpftime__setup_syscall_trace_callback(hook: Option<&mut Hook>) {
 
 #[cfg(all(feature = "rocm", not(test)))]
 extern "C" fn rocm_init() -> bool {
-    (STATE.load(Acquire) == IDLE).then(|| start_preload());
+    if STATE.load(Acquire) == IDLE {
+        start_preload();
+    }
     !matches!(STATE.load(Acquire), IDLE | STARTING | EXITING)
 }
 #[cfg(all(feature = "rocm", not(test)))]

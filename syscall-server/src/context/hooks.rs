@@ -51,8 +51,12 @@ pub(super) fn initialize(pid: i32) -> Option<()> {
     #[cfg(feature = "cuda")]
     return_if!(cuInit(0) != 0, None);
     let msg = b"start_up: attaching to active syscall-server session; preserving live handlers";
-    reset.then(|| bpftime_epoch(true));
-    (!reset).then(|| message(1, msg));
+    if reset {
+        bpftime_epoch(true);
+    }
+    if !reset {
+        message(1, msg);
+    }
     unsafe { setenv(c"BPFTIME_USED".as_ptr(), c"1".as_ptr(), 0) };
     message(1, b"Set environment variable BPFTIME_USED");
     message(2, b"bpftime-syscall-server started");
@@ -204,7 +208,10 @@ fn open_stream(file: Option<&CStr>, mode: Option<&CStr>) -> Ptr {
     let run = |_, pt: Option<&CStr>| unsafe { fopen::call(raw_ptr(pt.or(file)), raw_ptr(mode)) };
     let is_wr = |ch: &u8| matches!(ch, b'w' | b'a' | b'+');
     let wr = mode.is_some_and(|st| st.to_bytes().iter().any(is_wr));
-    let deny = || (posix(rootless_map_files::EACCES), null_mut()).1;
+    let deny = || {
+        posix(rootless_map_files::EACCES);
+        null_mut()
+    };
     open_with(AT_FDCWD as i32, || file, wr, |st| !st.is_null(), run).unwrap_or_else(deny)
 }
 // A hook either finishes locally or leaves the original syscall intact.
@@ -246,7 +253,9 @@ fn dispatch_call(call: Call, tid: u32) -> i64 {
             if nr == SYS_READLINKAT {
                 let len = nm.count_bytes().min(a3 as usize);
                 return_if!(a2 == 0, -EFAULT as i64);
-                (len != 0).then(|| unsafe { copy_raw(nm.to_bytes().as_ptr(), a2 as _, len) });
+                if len != 0 {
+                    unsafe { copy_raw(nm.to_bytes().as_ptr(), a2 as _, len) };
+                }
                 return len as i64;
             }
             return Call(nr, [a0, path.as_ptr() as i64, a2, a3, a4, a5]).forward(false);
@@ -314,7 +323,10 @@ fn dispatch_call(call: Call, tid: u32) -> i64 {
             return_if!(ev.is_null(), -i64::from(EFAULT));
             // SAFETY: `ev` is non-null and writable for `max` events for the duration of the wait.
             let dst = unsafe { core::slice::from_raw_parts_mut(ev.cast(), max as usize) };
-            wait_events(id, dst, timeout, || (perf::perf_poll(false), wait(0)).1)
+            wait_events(id, dst, timeout, || {
+                perf::perf_poll(false);
+                wait(0)
+            })
         }
         SYS_MMAP => {
             let (ad, ln, pr, fl, mfd) = (a0 as Ptr, a1 as usize, a2 as i32, a3 as i32, a4 as i32);
@@ -436,7 +448,9 @@ mod rootless {
         // A single install claim protects both the config refresh and startup.
         let claim = LISTENER.compare_exchange(0, seccomp_notifier::STARTING, AcqRel, Acquire);
         return_if!(claim.is_err());
-        refresh.then(load_config);
+        if refresh {
+            load_config();
+        }
         // Complete SHM startup before any worker can re-enter dispatch.
         return_if!(active().then(seccomp_notifier::install).is_some());
         LISTENER.store(1, Release);
@@ -453,7 +467,9 @@ mod rootless {
     /// `resident`, when non-null, must be writable as an `i32` (marked resident before arming).
     #[no_mangle]
     extern "C" fn bpftime_syscall_server_main(_: Name, resident: Option<&mut MaybeUninit<i32>>) {
-        let _ = resident.map(|slot| slot.write(1));
+        if let Some(slot) = resident {
+            slot.write(1);
+        }
         arm(true)
     }
     bpftime_attach_common::preload_main!(dlsym, before = constructor());

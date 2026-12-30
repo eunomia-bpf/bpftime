@@ -148,7 +148,9 @@ impl Code {
         }
         self.dirty.set(failed);
         if failed {
-            let _ = (arm && self.armed.get()).then(|| self.write(None));
+            if arm && self.armed.get() {
+                let _ = self.write(None);
+            }
             return -EIO;
         }
         let ptr = calls.map_or(null_mut(), |cb| from_ref(cb).cast_mut());

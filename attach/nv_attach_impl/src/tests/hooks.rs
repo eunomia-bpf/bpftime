@@ -16,17 +16,25 @@ struct Dim {
 }
 
 #[inline(never)]
-extern "C" fn fake_launch(f: usize, g: Dim, b: Dim, a: usize, s: usize, st: usize) -> i32 {
+extern "C" fn fake_launch(
+    func: usize,
+    grid: Dim,
+    block: Dim,
+    args: usize,
+    shared: usize,
+    stream: usize,
+) -> i32 {
     std::hint::black_box(
-        (f + g.x as usize
-            + g.y as usize
-            + g.z as usize
-            + b.x as usize
-            + b.y as usize
-            + b.z as usize
-            + a
-            + s
-            + st) as i32,
+        (func
+            + grid.x as usize
+            + grid.y as usize
+            + grid.z as usize
+            + block.x as usize
+            + block.y as usize
+            + block.z as usize
+            + args
+            + shared
+            + stream) as i32,
     )
 }
 

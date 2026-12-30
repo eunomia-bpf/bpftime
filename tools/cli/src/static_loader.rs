@@ -106,7 +106,9 @@ fn activate(pid: i32, argc: usize, server: &CString) -> Result<Option<ExitStatus
         }
         _ = pt(pid, 5, slot, os);
     }
-    (!xs.is_empty()).then(|| pt_xstate(pid, &mut xs, true));
+    if !xs.is_empty() {
+        let _ = pt_xstate(pid, &mut xs, true);
+    }
     // Restore initial exec-stop registers (including FS_BASE=0) and XSTATE before resuming.
     _ = pt_regs(pid, true, &mut orig);
     _ = pt(pid, 17, 0, fwd); // PTRACE_DETACH

@@ -134,7 +134,11 @@ fn range(val: &OsStr, min: u32, name: &str) -> Result<i32> {
 
 #[cfg(feature = "cli")]
 fn tool_usage(bin: &str, sub: &str) -> String {
-    let tail = ["run", "run,run-on-cuda"][usize::from(cfg!(feature = "cuda"))];
+    let tail = if cfg!(feature = "cuda") {
+        "run,run-on-cuda"
+    } else {
+        "run"
+    };
     match sub {
         "run" => "Usage: run [--repeat N] [--type JIT|AOT|INTERPRET] ID DATA\n".into(),
         "remove" => "Usage: remove [--prog ID]\n".into(),

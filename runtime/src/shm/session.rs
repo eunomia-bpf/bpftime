@@ -18,7 +18,11 @@ pub fn path<'a>(buf: &'a mut [u8; 265], name: &[u8]) -> Result<&'a CStr, i32> {
     let name = name.strip_prefix(b"/").unwrap_or(name);
     let invalid = matches!(name, b"" | b"." | b"..") || name.contains(&b'/') || name.len() > 255;
     return_if!(invalid, Err(INVALID));
-    let pre = [b"/" as &[u8], b"/dev/shm/"][cfg!(target_os = "linux") as usize];
+    let pre = if cfg!(target_os = "linux") {
+        b"/dev/shm/"
+    } else {
+        b"/" as &[u8]
+    };
     crate::maps::join(buf, &[pre, name]).ok_or(INVALID)?;
     CStr::from_bytes_until_nul(buf).map_err(|_| INVALID)
 }
@@ -156,7 +160,11 @@ pub fn add_pid(slots: &[AtomicI32], pid: i32) -> bool {
 #[cfg(test)]
 pub(crate) fn update_pid(slots: &[AtomicI32], pid: i32, insert: bool) -> bool {
     return_if!(pid <= 0, false);
-    [remove_pid, add_pid][usize::from(insert)](slots, pid)
+    if insert {
+        add_pid(slots, pid)
+    } else {
+        remove_pid(slots, pid)
+    }
 }
 // All process-local config state zero-inits in .bss (`MODE_BIAS` = 2 - mode).
 static BOOT: Bss<MaybeUninit<BootstrapConfig>> = Bss::new(MaybeUninit::zeroed());
@@ -247,7 +255,9 @@ pub unsafe fn open_server_shm(pid: i32, external_btf: bool) -> Result<bool, i32>
         hdr = segment::mapped().ok_or(INVALID)?;
     }
     return_if!(!add_pid(&hdr.servers, pid), Err(-ENOSPC as i32));
-    hdr.created.then(|| hdr.managed.store(true, Release));
+    if hdr.created {
+        hdr.managed.store(true, Release);
+    }
     Ok(reset)
 }
 #[allow(unsafe_code)]
@@ -255,7 +265,9 @@ pub unsafe fn detach_global_shm() -> bool {
     // Keep the mapping alive until an in-flight drain has finished copying.
     return_if!(!bind_log_ring(false), false);
     if INITIALIZED.swap(false, AcqRel) {
-        _ = crate::map::dispatch::backend(true).map(|dev| dev.before_unmap());
+        if let Some(dev) = crate::map::dispatch::backend(true) {
+            dev.before_unmap();
+        }
         unsafe { segment::SESSION.close() };
     }
     MODE_BIAS.store(2, Release);

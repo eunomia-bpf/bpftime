@@ -68,7 +68,9 @@ impl<F> core::ops::Deref for Fixture<'_, F> {
     }
 }
 fn trace<R, F: Fn(usize, &[u8]) -> R>(callback: &F) -> Fixture<'_, F> {
-    let _lock = WRITER_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+    let _lock = WRITER_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     Fixture {
         trace: Trace::new(),
         next: Cell::new(0),
@@ -306,7 +308,9 @@ fn reentry_detach_and_trampoline_teardown() {
             thread::spawn(check).join().unwrap();
         }
     };
-    let _lock = WRITER_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+    let _lock = WRITER_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     assert!(!ACTIVE.load(Acquire));
     fn make_cb<F: Fn(usize, &[u8])>(cb: &F) -> Callback {
         fn run<F: Fn(usize, &[u8])>(data: usize, buf: &mut [u8]) -> Result<u64, i32> {

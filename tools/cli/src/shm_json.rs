@@ -209,7 +209,9 @@ fn encode(fd: i32, info: &impl Fn(std::fmt::Arguments)) -> Result<String> {
                     8 | 9 => format!(r#""addr": {val}{I3}"ref_ctr_off": {aux}{I3}"#),
                     _ => format!(r#""offset": {val}{I3}"pid": {id}{I3}"ref_ctr_off": {aux}{I3}"#),
                 };
-                let _ = key.map(|col| write!(at, r#""{col}": {}{I3}"#, quote(&label)));
+                if let Some(col) = key {
+                    let _ = write!(at, r#""{col}": {}{I3}"#, quote(&label));
+                }
                 _ = write!(at, r#""data_type": "{dt}"{I3}"#);
             }
             let en = format!(r#"{I2}"enabled": {}"#, hdr.enabled.into_inner());

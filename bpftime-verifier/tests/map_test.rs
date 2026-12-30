@@ -26,10 +26,11 @@ fn map_lookup() {
     reject(&code, "exit: Invalid map fd: 2333");
     for (ty, err) in [(6, Some("Unsupported map type")), (1, None)] {
         set_maps(vec![[2333, ty, 8, 4, 8192].into()]);
-        err.map_or_else(
-            || verify(&code, c"uprobe/read").unwrap(),
-            |m| reject(&code, m),
-        );
+        if let Some(msg) = err {
+            reject(&code, msg);
+        } else {
+            verify(&code, c"uprobe/read").unwrap();
+        }
     }
     reject(
         &prog(&lookup, &[0x61, 0x95]),

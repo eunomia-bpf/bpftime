@@ -16,7 +16,9 @@ pub fn headers(ptx: &str, keep_first: bool) -> String {
             .iter()
             .position(|prefix| line.starts_with(prefix))
             .is_some_and(|idx| std::mem::replace(&mut seen[idx], true));
-        (!dup).then(|| _ = writeln!(out, "{line}"));
+        if !dup {
+            let _ = writeln!(out, "{line}");
+        }
     }
     out
 }
@@ -121,7 +123,9 @@ unsafe extern "C" fn ptx_pass(
         process(id, text(ptx, ptx_len)?, text(target, target_len)?, code)
     })();
     res.map_or(-1, |(body, changed)| {
-        changed.then(|| unsafe { write(out, buf(body.as_bytes()), body.len()) });
+        if changed {
+            unsafe { write(out, buf(body.as_bytes()), body.len()) };
+        }
         i32::from(changed)
     })
 }

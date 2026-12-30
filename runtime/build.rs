@@ -87,7 +87,11 @@ fn probe_abi_and_symbols(dir: &Path, is_linux: bool) {
         fs::write(&src, code).unwrap();
         let mut cc = Command::new(&cc_cmd);
         if target != host && target.contains("apple-darwin") {
-            let a = ["x86_64", "arm64"][usize::from(target.starts_with("aarch64"))];
+            let a = if target.starts_with("aarch64") {
+                "arm64"
+            } else {
+                "x86_64"
+            };
             cc.args(["-arch", a]);
         }
         run(cc.args(["-c", "-o"]).arg(&obj).args(flags).arg(&src));
@@ -129,7 +133,11 @@ fn probe_abi_and_symbols(dir: &Path, is_linux: bool) {
     let word = |i| to_u64(raw[base + i * 8..base + i * 8 + 8].try_into().unwrap());
     let mut rs = String::from("pub type Mutex = [u64; MUTEX_WORDS];\npub type MutexAttr = [u64; MUTEXATTR_WORDS];\npub type StatBuf = [u64; STAT_WORDS];\n");
     for (i, (n, t)) in items.iter().enumerate() {
-        let val = [word(i) as i128, word(i) as i64 as i128][usize::from(t.starts_with('i'))];
+        let val = if t.starts_with('i') {
+            word(i) as i64 as i128
+        } else {
+            word(i) as i128
+        };
         let _ = writeln!(rs, "pub const {n}: {t} = {val};");
     }
     let _ = write!(rs, "pub const STAT_FIELDS: [(usize, usize); 6] = [");

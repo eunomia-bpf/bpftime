@@ -42,14 +42,19 @@ fn in_segment(vars: &[(&str, &str)], run: impl FnOnce()) {
     };
     // Avoid exhausting /dev/shm with parallel 16 MiB segments.
     static SEGMENT: Mutex<()> = Mutex::new(());
-    let _guard = SEGMENT.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = SEGMENT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let name = format!("bpftime-maps-{}", process::id());
     cmd.env("BPFTIME_GLOBAL_SHM_NAME", &name)
         .env("BPFTIME_SHM_MEMORY_MB", "16")
         .envs(vars.iter().copied());
     let status = cmd.status();
     let _ = std::fs::remove_file(format!("/dev/shm/{name}"));
-    assert!(status.as_ref().is_ok_and(|s| s.success()), "{status:?}");
+    assert!(
+        status.as_ref().is_ok_and(process::ExitStatus::success),
+        "{status:?}"
+    );
 }
 fn create(fd: i32, a: MapAttr) {
     assert_eq!(unsafe { bpftime_maps_create(fd, c"map".as_ptr(), a) }, fd);

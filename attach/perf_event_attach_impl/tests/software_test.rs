@@ -509,7 +509,9 @@ fn kernel_samples_timestamps_throttle_and_idle_cleanup() {
             assert_eq!(get(out, 0), frozen);
         }
     }
-    let _ = [stack, pages].map(|key| env::remove_var(key));
+    for key in [stack, pages] {
+        env::remove_var(key);
+    }
 }
 
 #[test]

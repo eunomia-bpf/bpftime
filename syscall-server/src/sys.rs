@@ -14,8 +14,21 @@ pub(super) use core::{mem::MaybeUninit, ptr::from_mut};
 #[cfg(native_tests)]
 pub(super) use crate::context::tests::probe_syscall as raw;
 #[cfg(not(target_os = "macos"))]
-pub(super) unsafe fn raw_syscall(nr: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64 {
-    unsafe { bpftime_runtime::sys::raw(nr as usize, [a, b, c, d, e, f].map(|v| v as usize)) as i64 }
+pub(super) unsafe fn raw_syscall(
+    nr: i64,
+    arg0: i64,
+    arg1: i64,
+    arg2: i64,
+    arg3: i64,
+    arg4: i64,
+    arg5: i64,
+) -> i64 {
+    unsafe {
+        bpftime_runtime::sys::raw(
+            nr as usize,
+            [arg0, arg1, arg2, arg3, arg4, arg5].map(|v| v as usize),
+        ) as i64
+    }
 }
 #[cfg(all(not(target_os = "macos"), not(native_tests)))]
 pub(super) use self::raw_syscall as raw;
@@ -127,7 +140,9 @@ pub(super) fn wait_events(ep: u64, out: &mut [Ev], ms: i32, host: impl Fn() -> i
         let rc = unsafe { pselect(0, 0, 0, 0, &[0, 1_000_000], mask) };
         return_if!(rc < 0, native(rc));
     })();
-    let _ = mask.map(|saved| pthread_sigmask(2, Some(saved), None));
+    if let Some(saved) = mask {
+        let _ = pthread_sigmask(2, Some(saved), None);
+    }
     rc
 }
 /// # Safety

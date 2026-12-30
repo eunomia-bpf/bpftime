@@ -83,7 +83,9 @@ pub(super) fn open_mapped(mode: i32, name: &[u8], cfg: RuntimeConfig) -> Result<
         }
         let ok = unsafe { seg.attach_queue(seg.ring.load(Acquire), valid_queue) };
         return_if!(!ok, None);
-        seg.created.then(|| seg.magic.store(MAGIC, Release));
+        if seg.created {
+            seg.magic.store(MAGIC, Release);
+        }
         Some(seg)
     };
     shm::or_unlink(path, created, build())

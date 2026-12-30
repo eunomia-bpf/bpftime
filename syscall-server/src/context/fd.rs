@@ -33,7 +33,9 @@ pub(super) fn reserve(min: i32) -> i32 {
 pub(super) fn create(fd: i32, make: impl FnOnce(i32) -> i32) -> i32 {
     return_if!(fd < 0, fd);
     let rc = make(fd);
-    (rc < 0).then(|| release(fd));
+    if rc < 0 {
+        release(fd);
+    }
     rc
 }
 #[cfg(linux_sampler)]
@@ -86,7 +88,9 @@ pub(super) fn close_handle(fd: i32, worker: bool) -> i32 {
     dispose(fd);
     return_if!(!detach && !program, 0);
     fence(SeqCst);
-    detach.then(|| reap(true));
+    if detach {
+        reap(true);
+    }
     reap(false);
     0
 }
@@ -116,7 +120,9 @@ fn host_dup3(fd: i32, to: i32, flags: i32, ring: Ptr) -> i32 {
     let rc = io(Io::Dup3(fd, to, flags)) as i32;
     return_if!(rc < 0, rc);
     local_epoll::on_replace(to, ring as usize);
-    (!kernel() && is_map(to)).then(|| bpftime_unpublish(to));
+    if !kernel() && is_map(to) {
+        bpftime_unpublish(to);
+    }
     rc
 }
 pub(super) fn dup3(fd: i32, to: i32, flags: i32) -> i32 {
