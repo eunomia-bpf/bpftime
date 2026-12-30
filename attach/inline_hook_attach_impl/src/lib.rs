@@ -9,8 +9,6 @@
 use bpftime_attach_common::{Addr, UprobeRead};
 use bpftime_runtime::{UPROBE_TYPES as TYPES, *};
 use verihook::{self as vh, engine::patch, strip_pac, Context, Hook, HookConfig};
-const ENTRY: i32 = 6;
-const LEAVE: i32 = 7;
 
 pub fn register(ctx: Addr) -> i32 {
     register_attach(ctx, &TYPES, &InlineHook)
@@ -22,10 +20,10 @@ pub fn register(ctx: Addr) -> i32 {
 struct Patch(Option<Hook<Patch, Dispatch>>, i32);
 impl vh::Handler<Dispatch> for Patch {
     fn on_entry(c: &mut Context, site: &'static Dispatch) {
-        dispatch(c, site, ENTRY);
+        dispatch(c, site, TYPES[0]);
     }
     fn on_leave(c: &mut Context, site: &'static Dispatch) {
-        dispatch(c, site, LEAVE);
+        dispatch(c, site, TYPES[1]);
     }
 }
 static PATCHES: Points<Patch> = Points::new();
@@ -78,9 +76,8 @@ struct InlineHook;
 
 impl UprobeRead for InlineHook {
     fn read_uprobe(arg: Option<u32>) -> Option<u64> {
-        let get =
-            |ctx: &Context| arg.map_or(Some(ctx.retval), |idx| ctx.args.get(idx as usize).copied());
-        with_callback_context(get).flatten()
+        let idx = arg.map(|i| i as usize);
+        with_callback_context(|c: &Context| idx.map_or(Some(c.retval), |i| c.args.get(i).copied()))?
     }
 }
 
@@ -88,7 +85,7 @@ impl Attach for InlineHook {
     fn attach(&self, g: &mut AttachGuard, cb: Callback, pc: usize, kind: i32) -> Result<i32, i32> {
         return_if!(pc == 0 || !TYPES.contains(&kind), Err(-22));
         PATCHES.attach(g, (pc, 0), kind, cb, |p, calls, prev| {
-            arm(p, calls, prev.is_none(), pc, kind == LEAVE)
+            arm(p, calls, prev.is_none(), pc, kind == TYPES[1])
         })
     }
     #[allow(unsafe_code)]
@@ -97,7 +94,7 @@ impl Attach for InlineHook {
             let h = some_or_return!(&p.0, 0);
             return_if!(last, h.detach().err().unwrap_or(0));
             // SAFETY: disabling leave removes the return trampoline without relying on return frames.
-            if kind == LEAVE {
+            if kind == TYPES[1] {
                 return unsafe { h.set_leave(false) }.err().unwrap_or(0);
             }
             0
@@ -129,28 +126,31 @@ pub fn reclaim_quiescent() -> i32 {
 
 // bpftime_pt_regs.h. Synthesize Linux user selectors and EL0t mode.
 #[cfg(target_arch = "x86_64")]
-fn registers(c: &Context, _: bool) -> [u64; 21] {
+fn registers(c: &Context, _: bool, pc: Option<u64>) -> [u64; 21] {
     let (g, a) = (&c.gpr, &c.args);
+    let (ip, sp) = pc.map_or((c.ip, c.sp), |p| (p, c.sp.wrapping_add(8)));
     [
         g[15], g[14], g[13], g[12], g[6], g[1], g[11], g[10], a[5], a[4], c.retval, a[3], a[2],
-        a[1], a[0], 0, c.ip, 0x33, c.flags, c.sp, 0x2b,
+        a[1], a[0], 0, ip, 0x33, c.flags, sp, 0x2b,
     ]
 }
 #[cfg(target_arch = "aarch64")]
-fn registers(c: &Context, leave: bool) -> [u64; 34] {
+fn registers(c: &Context, leave: bool, pc: Option<u64>) -> [u64; 34] {
     let mut r = [0; 34];
     r[0] = if leave { c.retval } else { c.args[0] };
     r[1..8].copy_from_slice(&c.args[1..]);
     r[8..31].copy_from_slice(&c.gpr[8..31]);
-    r[31..].copy_from_slice(&[c.sp, c.ip, c.flags & !0xf]);
+    r[31..].copy_from_slice(&[c.sp, pc.unwrap_or(c.ip), c.flags & !0xf]);
     r
 }
 
 fn dispatch(c: &mut Context, site: &Dispatch, kind: i32) {
-    let reg = |c: &Context| registers(c, kind == LEAVE);
-    if let Some(v) = site.invoke_scoped(c, reg, kind, c.ip as _, true).1 {
-        c.set_override(v);
-    }
+    let (leave, mut cur) = (kind == TYPES[1], usize::MAX);
+    let pc = leave.then(|| vh::resolve_return_pc(vh::saved_return_pc(), c.sp as _, &mut cur));
+    let pc = pc.map(|raw| strip_pac(raw as u64)).filter(|&pc| pc != 0);
+    let reg = |c: &Context| registers(c, leave, pc);
+    let v = some_or_return!(site.invoke_scoped(c, reg, kind, c.ip as _, true).1);
+    c.set_override(v);
 }
 
 // At entry and after the callee's epilogue, rbp/x29 is the caller's FP.
@@ -181,9 +181,8 @@ fn walk_stack(c: &Context, frames: &mut [u64], read: impl Fn(u64, &mut [u64]) ->
         (*frame, n) = (pc, n + 1);
         return_if!(n == cap || !step(&mut min_sp, fp, &mut rec), n as i32);
         // Under IH_STACK_FRAME, skip the trampoline's synthetic [saved_fp, return_pc] frame.
-        if pc != strip_pac(raw) && strip_pac(rec[1]) == pc && !step(&mut min_sp, rec[0], &mut rec) {
-            return n as i32;
-        }
+        let synth = pc != strip_pac(raw) && strip_pac(rec[1]) == pc;
+        return_if!(synth && !step(&mut min_sp, rec[0], &mut rec), n as i32);
     }
     n as i32
 }
