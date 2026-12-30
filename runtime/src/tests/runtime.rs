@@ -45,7 +45,10 @@ pub(crate) fn with_segment(unlink: bool, run: impl FnOnce()) {
             .env("BPFTIME_SHM_MEMORY_MB", "16")
             .status();
         let _ = std::fs::remove_file(std::format!("/dev/shm/{name}"));
-        return assert!(ok.as_ref().is_ok_and(|s| s.success()), "{ok:?}");
+        return assert!(
+            ok.as_ref().is_ok_and(std::process::ExitStatus::success),
+            "{ok:?}"
+        );
     }
     unsafe {
         bpftime_initialize_global_shm(0);

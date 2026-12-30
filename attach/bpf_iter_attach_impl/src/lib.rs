@@ -162,8 +162,12 @@ extern "C" fn task_pt_regs(task_addr: u64, _: u64, _: u64, _: u64, _: u64) -> u6
         let map = [[14, 13, 12, 7, 9, 8, 19, 16], [0, 1, 2, 3, 4, 5, 31, 32]][IS_ARM64];
         let x86_extra = [(15, reg[0]), (17, 0x33), (20, 0x2b)];
         let arm_extra = [(34, reg[1]), (35, reg[0] as u32 as u64), (33, 0)];
-        let _ = [0, 1, 2, 3, 4, 5, 6, 7].map(|idx| words[map[idx]] = reg[idx + 1].to_ne_bytes());
-        let _ = [x86_extra, arm_extra][IS_ARM64].map(|(idx, val)| words[idx] = val.to_ne_bytes());
+        for idx in [0, 1, 2, 3, 4, 5, 6, 7] {
+            words[map[idx]] = reg[idx + 1].to_ne_bytes();
+        }
+        for (idx, val) in [x86_extra, arm_extra][IS_ARM64] {
+            words[idx] = val.to_ne_bytes();
+        }
         slot.as_ptr() as u64
     })
     .unwrap_or(0)
@@ -375,7 +379,9 @@ fn pidfd(fd: u32) -> Result<i32, i32> {
     // Retry EINTR once. ENOSYS is reserved for forwarding unsupported links.
     let probe = |call: fn(i32) -> isize| {
         let mut ret = call(fd);
-        (ret == -4).then(|| ret = call(fd));
+        if ret == -4 {
+            ret = call(fd);
+        }
         return_if!(ret == -38, -95);
         ret as i32
     };

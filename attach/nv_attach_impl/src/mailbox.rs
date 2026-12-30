@@ -77,10 +77,9 @@ extern "C" fn stop() {
     let mut watcher = WATCHER.lock().unwrap();
     STOP.store(true, Release);
     let cur = thread::current().id();
-    watcher
-        .take()
-        .filter(|item| item.thread().id() != cur)
-        .map(thread::JoinHandle::join);
+    if let Some(handle) = watcher.take().filter(|item| item.thread().id() != cur) {
+        let _ = handle.join();
+    }
 }
 
 fn bytes_at<const N: usize>(buf: &[AtomicU8], off: usize) -> [u8; N] {
@@ -114,7 +113,9 @@ fn serve(mb: &Mailbox) {
         501 => {
             let iter = mb.key[..10000].iter().map(|byte| byte.load(Relaxed));
             let text: Vec<u8> = iter.take_while(|&byte| byte != 0).collect();
-            (text.len() < 10000).then(|| ffi::log(2, &String::from_utf8_lossy(&text)));
+            if text.len() < 10000 {
+                ffi::log(2, &String::from_utf8_lossy(&text));
+            }
             0
         }
         _ => 0,
@@ -133,7 +134,9 @@ pub(crate) fn create() -> Option<Context> {
         _pinned: Arc::clone(&pinned),
         device,
     };
-    bpftime_global_shm_is_initialized().then(register);
+    if bpftime_global_shm_is_initialized() {
+        register();
+    }
     let mut watcher = WATCHER.lock().unwrap();
     return_if!(watcher.is_some(), Some(ctx));
     // Only this watcher services this mailbox until `Context::drop` joins it.
@@ -155,7 +158,9 @@ pub(crate) fn quiesce() {
     stop();
     crate::device::release_views();
     let _guard = REGISTER_LOCK.lock().unwrap();
-    (DEVICE_BASE.swap(UNSET, AcqRel) != UNSET).then(|| ffi::shm_pin(false));
+    if DEVICE_BASE.swap(UNSET, AcqRel) != UNSET {
+        let _ = ffi::shm_pin(false);
+    }
 }
 
 #[cfg(test)]

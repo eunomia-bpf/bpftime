@@ -126,7 +126,10 @@ pub(crate) fn offload(
             u32::from(ok) * dst.len() as u32
         });
         #[cfg(not(target_os = "linux"))]
-        let copied_stack = (0u32, stack_buf).0;
+        let copied_stack = {
+            let _ = stack_buf;
+            0u32
+        };
         (frame.ctx_len, frame.stack_rsp, frame.stack_len) = (len as u32, stack_rsp, copied_stack);
         (frame.tail_call_depth, frame.target_prog_fd) = (tail_depth, prog.fd);
         (frame.target_ticket, frame.pid, frame.tid) = (prog.ticket, (id >> 32) as i32, id as i32);

@@ -23,7 +23,11 @@ fn pack(lo: u32, hi: u32) -> u64 {
     u64::from(lo) | (u64::from(hi) << 32)
 }
 fn retry_eagain(cmd: usize, mut step: impl FnMut() -> i32) -> i32 {
-    let tries = [1, 5][usize::from(matches!(cmd, 0 | 5 | 13 | 14 | 18))];
+    let tries = if matches!(cmd, 0 | 5 | 13 | 14 | 18) {
+        5
+    } else {
+        1
+    };
     let mut iter = (0..tries).map(|_| step());
     iter.find(|&ret| ret != -11).unwrap_or(-11)
 }
@@ -271,9 +275,9 @@ impl Local {
         self.meta.store(0, Relaxed);
         let fd = (packed as u32 - 1) as i32;
         // A host may have reused the descriptor number.
-        query(fd)
-            .is_some_and(|i| i[1] == (packed >> 32) as u32)
-            .then(|| close(fd));
+        if query(fd).is_some_and(|i| i[1] == (packed >> 32) as u32) {
+            let _ = close(fd);
+        }
     }
     fn get_or_open(&self, id: i32, make: impl FnOnce() -> Result<Fd, i32>) -> Result<i32, i32> {
         let cur = self.handle.load(SeqCst);
@@ -304,7 +308,9 @@ impl Map {
     fn local(&self) -> Result<(Pin, i32), i32> {
         let idx = self.slot as usize;
         let local = LOCAL.get(idx).ok_or(-ENOSPC)?;
-        (idx >= LOCAL_END.load(Relaxed)).then(|| LOCAL_END.fetch_max(idx + 1, Relaxed));
+        if idx >= LOCAL_END.load(Relaxed) {
+            LOCAL_END.fetch_max(idx + 1, Relaxed);
+        }
         let inc = |cnt| (cnt < RETIRED - 1).then_some(cnt + 1);
         let pinned = local.users.try_update(SeqCst, Acquire, inc).is_ok();
         return_if!(!pinned, Err(-EBUSY));
@@ -365,7 +371,11 @@ impl MapBackend for KernelMaps {
         let Some(ent) = header(map_ref.storage) else {
             return (key as usize, value as usize);
         };
-        let val = [ent.value_size as usize, ent.width][usize::from(map_ref.ty == PERCPU)];
+        let val = if map_ref.ty == PERCPU {
+            ent.width
+        } else {
+            ent.value_size as usize
+        };
         (ent.key_size as usize, val)
     }
     fn access<'a>(&self, map: MapRef<'a>, key: Option<&[u8]>, mut op: MapOp<'_>) -> MapResult<'a> {
@@ -422,7 +432,11 @@ impl MapBackend for KernelMaps {
                 (4, key_addr.unwrap_or(0), out.as_mut_ptr() as u64, 0)
             }
             MapOp::Update(val, flags) => {
-                let need = [elem as usize, ent.width][usize::from(ty == PERCPU)];
+                let need = if ty == PERCPU {
+                    ent.width
+                } else {
+                    elem as usize
+                };
                 let src = val.filter(|buf| buf.len() >= need).ok_or(EINV)?.as_ptr();
                 (2, key_addr.ok_or(EINV)?, src as u64, flags)
             }

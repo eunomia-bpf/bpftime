@@ -299,8 +299,12 @@ pub fn suppress_callbacks(value: bool) -> bool {
 /// Called only by the child fork handler while the child is single-threaded.
 pub(crate) unsafe fn reset_identity() {
     // The survivor keeps its active callback, execution scope and pinned frames.
-    let _ = [&PROCESS.pid, &PROCESS.host_pid].map(|atom| atom.store(0, Relaxed));
-    let _ = [&PROCESS.cgroup, &PROCESS.ino, &PROCESS.dev].map(|atom| atom.store(0, Relaxed));
+    for atom in [&PROCESS.pid, &PROCESS.host_pid] {
+        atom.store(0, Relaxed);
+    }
+    for atom in [&PROCESS.cgroup, &PROCESS.ino, &PROCESS.dev] {
+        atom.store(0, Relaxed);
+    }
     PROCESS.comm.store(Default::default(), Relaxed);
     PROCESS.fork_gen.fetch_add(1, Relaxed);
     // Do not claim a parent's slot just to discard it.

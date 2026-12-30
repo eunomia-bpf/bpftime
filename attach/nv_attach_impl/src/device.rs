@@ -32,10 +32,14 @@ impl Drop for View {
         return_if!(cfg!(all(test, not(native))));
         // Only a successful push needs a pop; a failed push still allows teardown.
         let guard = self.ctx.and_then(CudaCtx::push);
-        let _ = self.mapping.get_mut().map(std::mem::take);
+        if let Ok(slot) = self.mapping.get_mut() {
+            *slot = None;
+        }
         self.buf = None;
         drop(guard);
-        (self.retained != 0).then(|| cuDevicePrimaryCtxRelease_v2(self.retained - 1));
+        if self.retained != 0 {
+            let _ = cuDevicePrimaryCtxRelease_v2(self.retained - 1);
+        }
     }
 }
 
@@ -131,7 +135,10 @@ pub(crate) fn allocate(map: &mut Map) -> bool {
         let mut entry = VIEWS[slot].lock().unwrap();
         if matches!(*entry, SlotState::Empty) {
             (map.slot, *entry) = (slot, SlotState::Device(map.token, Arc::new(view)));
-            return (HIGH_SLOT.fetch_max(slot + 1, Release), true).1;
+            return {
+                HIGH_SLOT.fetch_max(slot + 1, Release);
+                true
+            };
         }
     }
     false
@@ -148,7 +155,10 @@ pub(crate) fn with_view<T>(map: &Map, import: bool, action: impl FnOnce(&View) -
         _ if !import => return None,
         entry => {
             HIGH_SLOT.fetch_max(map.slot + 1, Release);
-            (*entry = SlotState::Busy(token), None).1
+            {
+                *entry = SlotState::Busy(token);
+                None
+            }
         }
     };
     let view = existing.or_else(|| {
@@ -172,7 +182,10 @@ pub(crate) fn with_kernel<T>(map: &Map, action: impl FnOnce(&KernelMap) -> T) ->
         entry => {
             let fresh = Arc::new(KernelMap::open(map.id, map.stride, map.entries)?);
             HIGH_SLOT.fetch_max(map.slot + 1, Release);
-            (*entry = SlotState::Kernel(token, Arc::clone(&fresh)), fresh).1
+            {
+                *entry = SlotState::Kernel(token, Arc::clone(&fresh));
+                fresh
+            }
         }
     };
     Ok(action(&view))
@@ -213,7 +226,9 @@ fn dev0() -> Option<i32> {
 // Lazily retain and bind the primary context of the preferred device when none is current.
 pub(crate) fn ensure_context() {
     return_if!(CudaCtx::current().is_some() || cuInit(0) != 0);
-    primary(preferred_device().unwrap_or(0)).map(|(_, ctx)| CudaCtx::set(Some(ctx)));
+    if let Some((_, ctx)) = primary(preferred_device().unwrap_or(0)) {
+        CudaCtx::set(Some(ctx));
+    }
 }
 
 // Keep a dedicated context for map allocations created before a user context exists.

@@ -105,7 +105,11 @@ impl Images {
     pub(crate) fn scan() -> Self {
         let mut images = Self::default();
         ffi::for_each_module(|module, name| {
-            let path = [name, c"/proc/self/exe"][usize::from(name.is_empty())];
+            let path = if name.is_empty() {
+                c"/proc/self/exe"
+            } else {
+                name
+            };
             let file = File::open(OsStr::from_bytes(path.to_bytes())).ok();
             let mut elf = some_or_return!(file.and_then(open), false);
             elf.symbols(|sym| images.symbols.extend(symbol(module.bias, sym)));

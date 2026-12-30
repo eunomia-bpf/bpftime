@@ -14,7 +14,7 @@ fixture!(
     in_shm,
     inline_values_are_distinct_stable_and_shared,
     || unsafe {
-        let (a, b) = (ip(32, [10, 0, 0, 1]), ip(32, [10, 0, 0, 2]));
+        let (key_a, key_b) = (ip(32, [10, 0, 0, 1]), ip(32, [10, 0, 0, 2]));
         let maps = [1, 64, 256, 2048].map(|n| attr(LPM_TRIE, 8, n, 64));
         each_map(maps, |map| {
             let size = map.value_size;
@@ -23,18 +23,18 @@ fixture!(
                 assert_put_any(FD, key, &bytes[..], false);
                 bytes
             };
-            let (va, vb) = (store(&a, 7), store(&b, 99));
-            let first = lookup(FD, &a, false);
-            let second = lookup(FD, &b, false);
+            let (va, vb) = (store(&key_a, 7), store(&key_b, 99));
+            let first = lookup(FD, &key_a, false);
+            let second = lookup(FD, &key_b, false);
             assert!(!first.is_null() && !second.is_null());
             assert_ne!(first, second);
-            let bytes = |p| core::slice::from_raw_parts(p, size as usize);
+            let bytes = |ptr| core::slice::from_raw_parts(ptr, size as usize);
             assert_eq!(bytes(first), va);
             assert_eq!(bytes(second), vb);
-            assert_eq!(first, lookup(FD, &a, false));
-            let other = thread::spawn(move || lookup(FD, &a, false) as usize);
+            assert_eq!(first, lookup(FD, &key_a, false));
+            let other = thread::spawn(move || lookup(FD, &key_a, false) as usize);
             assert_eq!(other.join().unwrap(), first as usize);
-            let updated = store(&a, 55);
+            let updated = store(&key_a, 55);
             assert_eq!(bytes(first), updated);
         });
         create(FD, attr(LPM_TRIE, 8, 32, 64));

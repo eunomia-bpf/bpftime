@@ -146,7 +146,9 @@ pub(crate) fn render(
         let prec = (trace && fmt.next_if_eq(&b'.').is_some()).then(|| decimal(&mut fmt, 256));
         let prec = prec.transpose()?;
         let length = fmt.next_if(|b| matches!(b, b'l' | b'z'));
-        (length == Some(b'l')).then(|| fmt.next_if_eq(&b'l'));
+        if length == Some(b'l') {
+            let _ = fmt.next_if_eq(&b'l');
+        }
         let spec = fmt.next().ok_or(-EINVAL)?;
         let (long, octal, hex) = (length.is_some(), spec == b'o', matches!(spec, b'x' | b'X'));
         return_if!(alt && !hex && !octal, Err(-EINVAL));

@@ -212,7 +212,9 @@ pub(super) fn setup(target: &[u8], minimum: i32, standalone: bool) {
         (out.staged, out.kind, out.standalone, out.minimum) = (0, 0, standalone, minimum);
         let enabled = out.setup(target).is_some();
         ENABLED.store(enabled, Release);
-        (enabled && standalone).then(|| atexit(finish));
+        if enabled && standalone {
+            let _ = atexit(finish);
+        }
     });
 }
 #[cfg(all(test, native_tests))]

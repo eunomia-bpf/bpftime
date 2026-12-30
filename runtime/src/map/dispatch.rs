@@ -161,7 +161,10 @@ pub(crate) fn value_size(t: i32, size: u32, ncpu: u32, gpu_threads: u64) -> Resu
 struct Slot(AtomicU32, Bss<Option<&'static dyn MapBackend>>);
 impl Slot {
     fn install(&self, imp: &'static dyn MapBackend) -> bool {
-        let put = || (unsafe { *self.1 .0.get() = Some(imp) }, true).1;
+        let put = || {
+            unsafe { *self.1 .0.get() = Some(imp) };
+            true
+        };
         init_once(&self.0, || false, put);
         self.get().is_some_and(|cur| core::ptr::addr_eq(cur, imp))
     }
@@ -231,8 +234,9 @@ pub(crate) fn create(header: &segment::Mapped, hdr: &mut Handler, fd: i32) -> Re
         let raw = unsafe { base.cast::<Slab>().as_mut() };
         (raw.refs, raw.offset, raw.locks) = (1.into(), offset, locks);
         raw.plan = MapPlan { bytes, ..plan };
-        (plan.backend == BLOOM_FILTER && hdr.attr.flags & 64 == 0)
-            .then(|| raw.seed = sys::bloom_seed());
+        if plan.backend == BLOOM_FILTER && hdr.attr.flags & 64 == 0 {
+            raw.seed = sys::bloom_seed();
+        }
         // End the exclusive header borrow before projecting the trailing locks.
         let view = unsafe { View::<Slab>::from_region(base, len, 0) }.ok_or(oom)?;
         if view.locks().iter().any(|lock| !unsafe { lock.init() }) {
@@ -285,7 +289,9 @@ pub(crate) fn create(header: &segment::Mapped, hdr: &mut Handler, fd: i32) -> Re
     Err(rc)
 }
 fn release_ref(refs: &AtomicU32, destroy: impl FnOnce()) {
-    (refs.fetch_sub(1, AcqRel) == 1).then(destroy);
+    if refs.fetch_sub(1, AcqRel) == 1 {
+        destroy();
+    }
 }
 pub(crate) fn release_map(slab: View<'_, Slab>) {
     // The final reference exclusively owns the backend allocation and its locks.
@@ -359,7 +365,9 @@ impl<'a> View<'a, Slab> {
             1 => with_bytes(val, |vs| imp.access(map, ks, MapOp::Update(vs, fl))),
             4 => sys::os::with_scratch(out.map_or(0, |dst| dst.0.len()), |buf| {
                 let slice = imp.access(map, ks, MapOp::NextKey(buf))?;
-                let _ = out.map(|dst| dst.store(buf));
+                if let Some(dst) = out {
+                    dst.store(buf);
+                }
                 Ok(slice)
             })
             .map_err(i64::from)?,

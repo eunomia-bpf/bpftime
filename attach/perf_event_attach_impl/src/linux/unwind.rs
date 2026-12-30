@@ -50,7 +50,11 @@ fn valid_tls(delta: i64, tp: u64, list: u64, mut raw: &[u8], read: Read<'_>) -> 
 fn tid_delta(x86: bool, base: u64, tid: i32, read: Read<'_>) -> Option<i64> {
     return_if!(base < 4096 || base & 15 != 0 || tid <= 0, None);
     let (expected, mut raw) = (tid.to_ne_bytes(), [0u8; 20]);
-    let (hint, lo, hi) = [(-0x680i64, 0x110, 0x1010), (0x2c0, 0xf0, 0x5f0)][x86 as usize];
+    let (hint, lo, hi) = if x86 {
+        (0x2c0, 0xf0, 0x5f0)
+    } else {
+        (-0x680i64, 0x110, 0x1010)
+    };
     let range = (lo..=hi).step_by(8).map(|off| hint.signum() * off);
     core::iter::once(hint).chain(range).find(|&delta| {
         let list = some_or_return!(base.checked_add_signed(delta), false);
@@ -103,7 +107,11 @@ impl Tls {
                 return_if!(skip || !valid_tls(delta, tp, list, raw, read), None);
                 queue.push(list);
                 let key = |row: &(i32, i32, u64)| (row.0, row.1);
-                live.then(|| self.0.insert((pid, tid, tp), key).map(|row| row.2 = tp));
+                if live {
+                    if let Some(row) = self.0.insert((pid, tid, tp), key) {
+                        row.2 = tp;
+                    }
+                }
                 Some(())
             };
             maps::headers::<8192>(fill, |lo, hi, perms, line| {
@@ -121,7 +129,9 @@ impl Tls {
                 for link in load::<2>(list, read).into_iter().flatten() {
                     if link >= 4096 && link & 7 == 0 && !queue.contains(&link) {
                         hops += 1;
-                        read(link, &mut raw).then(|| record(&mut queue, link, &raw, false));
+                        if read(link, &mut raw) {
+                            record(&mut queue, link, &raw, false);
+                        }
                     }
                 }
             }

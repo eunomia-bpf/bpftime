@@ -77,7 +77,9 @@ extern "C" fn worker(_: usize) -> usize {
             (resp.flags, resp.error) = (0, -38);
             rc = send(&mut resp);
         }
-        (!matches!(rc, 0 | -2)).then(|| message(4, b"seccomp response SEND failed"));
+        if !matches!(rc, 0 | -2) {
+            message(4, b"seccomp response SEND failed");
+        }
     }
 }
 
@@ -90,7 +92,11 @@ const fn eq(value: i64, yes: u8, no: u8) -> Insn {
 const CHECK: u8 = u8::MAX;
 const NOTIFY: Insn = Insn::classic(6, 0, 0, 0x7fc00000);
 const ALLOW: Insn = Insn::classic(6, 0, 0, 0x7fff0000);
-const ARCH: i64 = [0xc00000b7, 0xc000003e][cfg!(target_arch = "x86_64") as usize];
+const ARCH: i64 = if cfg!(target_arch = "x86_64") {
+    0xc000003e
+} else {
+    0xc00000b7
+};
 // Only notification candidates need the instruction pointer check. Other
 // syscalls keep the kernel's unconditional-allow fast path.
 macro_rules! filter {

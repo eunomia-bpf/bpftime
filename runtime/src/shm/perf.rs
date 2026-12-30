@@ -43,7 +43,9 @@ pub(crate) fn finish_event(idx: i32, rc: i32, release: impl FnOnce(i32)) -> i32 
     // After installation, reset owns the spill cell and may already
     // have handed it to another event. Only undo a private reservation.
     return_if!(rc == -ECANCELED, -EBUSY as i32);
-    (rc < 0 && idx >= 0).then(|| release(idx));
+    if rc < 0 && idx >= 0 {
+        release(idx);
+    }
     rc
 }
 #[test]
@@ -135,7 +137,9 @@ impl PerfRing<'_> {
         // Subtract only the losses we successfully published.
         let pending = lost.load(Acquire);
         let lost_rec = |len| encode_hdr::<32>(2, len, 16, &pending.to_ne_bytes());
-        (pending != 0 && self.append(lost_rec, &[]) == 0).then(|| lost.fetch_sub(pending, AcqRel));
+        if pending != 0 && self.append(lost_rec, &[]) == 0 {
+            let _ = lost.fetch_sub(pending, AcqRel);
+        }
         // Oversize is a caller error. Other failures count as dropped samples.
         let rc = self.append(sample_bytes, payload);
         return_if!(rc == 0 || rc == -E2BIG as i32, rc);

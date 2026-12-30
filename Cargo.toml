@@ -53,6 +53,13 @@ unexpected_cfgs = { level = "warn", check-cfg = [
     'cfg(feature, values("notifier", "context"))',
 ] }
 
+[workspace.lints.clippy]
+match_bool = "warn"
+many_single_char_names = "warn"
+manual_let_else = "warn"
+multi_assignments = "warn"
+redundant_closure_for_method_calls = "warn"
+
 [profile.dev]
 panic = "abort"
 

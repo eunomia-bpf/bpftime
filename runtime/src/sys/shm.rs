@@ -106,7 +106,9 @@ impl<H: 'static, S: 'static, Q: 'static> LiveSlot<H, S, Q> {
     pub(crate) unsafe fn close(&self) {
         ACTIVE.store(Default::default(), Release);
         let ptr = self.1.swap(Default::default(), AcqRel);
-        (!ptr.is_null()).then(|| unsafe { ptr.drop_in_place() });
+        if !ptr.is_null() {
+            unsafe { ptr.drop_in_place() };
+        }
     }
 }
 pub(crate) struct Region<H: 'static, S: 'static, Q: 'static> {
@@ -192,13 +194,17 @@ impl<H: 'static, S: 'static, Q: 'static> Region<H, S, Q> {
 }
 pub(crate) fn or_unlink<T>(path: &CStr, created: bool, res: Option<T>) -> Result<T, i32> {
     res.ok_or_else(|| {
-        _ = created.then(|| unlink(path));
+        if created {
+            let _ = unlink(path);
+        }
         -super::EINVAL as i32
     })
 }
 // Open and size a POSIX shared-memory mapping without interpreting its payload.
 pub(crate) fn open(path: &CStr, mode: i32, cap: usize, min: usize) -> Result<(Mapping, bool), i32> {
-    _ = (mode == 0).then(|| unlink(path));
+    if mode == 0 {
+        let _ = unlink(path);
+    }
     // Only the exclusive creator sizes or rolls back a mapping.
     let excl = mode != 1;
     let (fd, created) = match segment(path, excl, false) {
@@ -226,7 +232,9 @@ unsafe extern "C" {
 pub(crate) struct Fd(pub(crate) i32);
 impl Drop for Fd {
     fn drop(&mut self) {
-        _ = (self.0 >= 0).then(|| close(self.0));
+        if self.0 >= 0 {
+            let _ = close(self.0);
+        }
     }
 }
 #[derive(Debug, PartialEq)]
@@ -277,8 +285,13 @@ pub(crate) fn map(file: Fd, create: usize, min: usize) -> Result<Mapping, i32> {
 // Decision: runtime only opens/closes /dev/shm/<name>; no /tmp lock files.
 #[cfg(target_os = "linux")]
 pub fn segment(path: &CStr, create: bool, ro: bool) -> i32 {
-    let base = [O_RDWR, O_RDONLY][ro as usize];
-    let flags = [base, O_CREAT | O_EXCL | O_RDWR][create as usize] | O_CLOEXEC | O_NOFOLLOW;
+    let base = if ro { O_RDONLY } else { O_RDWR };
+    let flags = (if create {
+        O_CREAT | O_EXCL | O_RDWR
+    } else {
+        base
+    }) | O_CLOEXEC
+        | O_NOFOLLOW;
     unsafe { crate::sys!(SYS_OPENAT, AT_FDCWD, path.as_ptr(), flags, 0o600) as i32 }
 }
 // EPERM still denotes a live PID. Only ESRCH permits reclamation.
@@ -292,8 +305,12 @@ pub fn dead(pid: i32) -> bool {
 }
 #[cfg(target_os = "macos")]
 pub fn segment(path: &CStr, create: bool, ro: bool) -> i32 {
-    let base = [O_RDWR, O_RDONLY][ro as usize];
-    let flags = [base, O_CREAT | O_EXCL | O_RDWR][create as usize];
+    let base = if ro { O_RDONLY } else { O_RDWR };
+    let flags = if create {
+        O_CREAT | O_EXCL | O_RDWR
+    } else {
+        base
+    };
     let fd = unsafe { shm_open(path.as_ptr().cast(), flags, 0o600u32) };
     return_if!(fd < 0, -super::host_errno());
     return_if!(unsafe { fcntl(fd, F_SETFD, FD_CLOEXEC) } >= 0, fd);

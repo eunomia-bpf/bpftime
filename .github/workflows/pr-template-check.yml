@@ -28,8 +28,8 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Install markdown-it-py
-        run: python3 -m pip install --quiet markdown-it-py==3.0.0
+      - name: Install AST check dependencies
+        run: python3 -m pip install --quiet markdown-it-py==3.0.0 tree-sitter==0.23.2 tree-sitter-rust==0.23.2
 
       - name: Validate PR description against template
         run: |
@@ -38,3 +38,8 @@ jobs:
             --decisions DECISIONS.md \
             --diff-base "${{ github.event.pull_request.base.sha }}" \
             --github-event "$GITHUB_EVENT_PATH"
+
+      - name: Check Rust sources for line-golf patterns (AST)
+        run: |
+          python3 .github/scripts/check_rust_style.py --self-test
+          python3 .github/scripts/check_rust_style.py

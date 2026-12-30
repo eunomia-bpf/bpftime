@@ -127,7 +127,9 @@ fn trap(sig: i32, info: Option<&SigInfo>, ctx: Option<&mut UContext>, fwd: impl 
         state::release(tls());
         core::sync::atomic::compiler_fence(SeqCst);
     }
-    _ = old.and_then(|d| swap_depth(Some(d)));
+    if let Some(depth) = old {
+        let _ = swap_depth(Some(depth));
+    }
 }
 
 unsafe extern "C" fn on_trap(sig: i32, info: *mut SigInfo, ctx: Ptr) {

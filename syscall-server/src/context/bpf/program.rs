@@ -43,12 +43,16 @@ fn verify_program(kind: i32, code: &[u8]) -> Result<(), i32> {
             on.then(|| helper_entries(grp).get(idx)).flatten(),
             core::ptr::null()
         );
-        let _ = out.map(|slot| slot.write(ent.id as i32));
+        if let Some(slot) = out {
+            slot.write(ent.id as i32);
+        }
         ent.name.as_ptr()
     }
     extern "C" fn map(fd: i32, out: Option<&mut MaybeUninit<[u32; 4]>>) -> bool {
         let at = some_or_return!(handler_fields(fd, 1, |ent| ent.attr), false);
-        let _ = out.map(|dst| dst.write([at.ty as u32, at.key_size, at.value_size, at.max_ents]));
+        if let Some(dst) = out {
+            dst.write([at.ty as u32, at.key_size, at.value_size, at.max_ents]);
+        }
         true
     }
     unsafe extern "C" fn report(ptr: *const u8, len: usize) {
@@ -160,13 +164,16 @@ pub(super) fn test(req: &Run, out: impl Fn(usize, u32)) -> Option<i32> {
     let ctx = req.ctx_len != 0;
     let unused = if ctx { req.data_out } else { req.ctx_out };
     return_if!(req.flags != 0 || unused != 0, Some(-EINVAL));
-    let (src, len, dst, cap) = match ctx {
-        true => (req.ctx, req.ctx_len, req.ctx_out, req.ctx_capacity),
-        false => (req.data, req.data_len, req.data_out, req.data_capacity),
+    let (src, len, dst, cap) = if ctx {
+        (req.ctx, req.ctx_len, req.ctx_out, req.ctx_capacity)
+    } else {
+        (req.data, req.data_len, req.data_out, req.data_capacity)
     };
     return_if!(src == 0 && len != 0, Some(-EFAULT));
     let run = |buf: &mut [u8]| {
-        (!buf.is_empty()).then(|| unsafe { copy_raw(src as _, buf.as_mut_ptr(), buf.len()) });
+        if !buf.is_empty() {
+            unsafe { copy_raw(src as _, buf.as_mut_ptr(), buf.len()) };
+        }
         // A zero-size request must still pass a null pointer to the VM.
         let res = unsafe { run_program(req.fd, buf, req.repeat.max(1), RUN_MODE) };
         let (rv, time) =
@@ -175,7 +182,9 @@ pub(super) fn test(req: &Run, out: impl Fn(usize, u32)) -> Option<i32> {
         out(36, time.min(u32::MAX as u64) as u32);
         return_if!(ctx && dst == 0, Some(0));
         let copied = if !ctx && cap == 0 { len } else { len.min(cap) };
-        (dst != 0 && copied != 0).then(|| unsafe { copy_raw(buf.as_ptr(), dst as _, copied as _) });
+        if dst != 0 && copied != 0 {
+            unsafe { copy_raw(buf.as_ptr(), dst as _, copied as _) };
+        }
         out(if ctx { 44 } else { 12 }, len);
         Some(if copied < len { -ENOSPC } else { 0 })
     };
@@ -204,7 +213,9 @@ pub(in crate::context) fn entries() -> impl Iterator<Item = (i32, i32)> {
     (3..=LAST_ENTRY.load(Acquire)).filter_map(entry)
 }
 pub(in crate::context) fn attach(fd: i32) -> i32 {
-    (fd >= 0 && entry(fd).is_some()).then(|| LAST_ENTRY.fetch_max(fd, Release));
+    if fd >= 0 && entry(fd).is_some() {
+        LAST_ENTRY.fetch_max(fd, Release);
+    }
     fd
 }
 pub(super) fn raw_trace(trace: &RawTrace, host: impl FnOnce() -> i32) -> i32 {

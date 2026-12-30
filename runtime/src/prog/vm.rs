@@ -29,7 +29,9 @@ impl ProgState {
     pub fn init_vm(&mut self, name: &[u8], code: &mut [Insn], backend: Option<&CStr>) {
         (self.cuda, self.rocm) = crate::device_program(name, self.cuda, self.rocm);
         (self.fd, self.ticket) = (-1, 0);
-        (!code.is_empty()).then(|| audit::neutralize(code));
+        if !code.is_empty() {
+            audit::neutralize(code);
+        }
         self.vm = backend.and_then(VmHandle::create);
         if let Some(vm) = self.vm.as_deref_mut() {
             unsafe { vm.set_data_bounds_check(Some(in_segment)) };
@@ -38,7 +40,9 @@ impl ProgState {
     }
     pub fn reset(&mut self, aot: bool) {
         self.signal_ready.store(false, Release);
-        (!aot).then(|| (self.aot_mask, self.aot_map) = (0, None));
+        if !aot {
+            (self.aot_mask, self.aot_map) = (0, None);
+        }
         (self.aot, self.async_bits) = (aot, 0);
         self.async_cache.store(0, Relaxed);
     }
@@ -155,7 +159,9 @@ fn run_reps(fd: i32, buf: &mut [u8], rep: u32, mode: u8) -> Result<(u64, u64), i
     let insns = sys::Input::Shared(hdr.insns().ok_or(-sys::EFAULT as i32)?);
     let mut prog = StandaloneProg::alloc(fd, hdr.label_cstr().to_bytes(), insns, mode & 12)?;
     let state = prog.state_mut();
-    (kind != 3).then(|| state.register_groups([true, true, false]));
+    if kind != 3 {
+        state.register_groups([true, true, false]);
+    }
     // Borrow AOT bytes only after standalone VM setup; all modes share one unload.
     let aot_load = |obj: sys::ShmSlice<'_>| aot::load_input(state, obj.input());
     let rc = match kind {
@@ -173,7 +179,9 @@ fn run_reps(fd: i32, buf: &mut [u8], rep: u32, mode: u8) -> Result<(u64, u64), i
         run()
     };
     let ns = clock(1).wrapping_sub(start) / u64::from(rep.max(1));
-    let _ = outer.map(sys::platform::Tls::leave);
+    if let Some(tls) = outer {
+        tls.leave();
+    }
     ok.then_some((ret, ns))
         .ok_or(if test_run { INVALID } else { -sys::abi::EIO })
 }
@@ -427,7 +435,9 @@ fn exec_loop(
             Err(fd) => rc = attached_program(fd, run_one).unwrap_or(-1),
             Ok(ptr) => {
                 rc = run_one(unsafe { ptr.as_ref() });
-                (hop_index.is_some() && uncached).then(|| drop(StandaloneProg(ptr)));
+                if hop_index.is_some() && uncached {
+                    drop(StandaloneProg(ptr));
+                }
             }
         }
         let Some(st) = thread.filter(|_| rc == 0 && pending.target.get().is_some()) else {
@@ -440,7 +450,9 @@ fn exec_loop(
     if let Some(st) = thread {
         st.depth.set(depth);
     }
-    outer.then(|| cpu.leave());
+    if outer {
+        cpu.leave();
+    }
     cpu.tail.set(saved_tail);
     cpu.entry.set(saved);
     rc

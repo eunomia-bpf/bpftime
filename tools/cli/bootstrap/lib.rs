@@ -66,7 +66,9 @@ fn dispatch(raw: Option<&CStr>, stay: Option<&mut i32>) -> Option<()> {
         let envp = dec(env_str)?;
         unsafe { __environ = envp };
         let found = open(&body[split + 1..], 2, c"bpftime_syscall_server_main").1;
-        let _ = found.zip(slot).map(|(val, ptr)| unsafe { ptr.write(val.addr().get()) });
+        if let Some((val, ptr)) = found.zip(slot) {
+            unsafe { ptr.write(val.addr().get()) };
+        }
         return Some(());
     }
     // Leave the terminating NUL in the argument, even when it is empty.
@@ -88,7 +90,9 @@ fn dispatch(raw: Option<&CStr>, stay: Option<&mut i32>) -> Option<()> {
         _ => {}
     }
     // Release the handle on lookup failure or when the entry declines residency.
-    let _ = handle.filter(|_| res == 0).map(|lib| unsafe { dlclose(lib) });
+    if let Some(lib) = handle.filter(|_| res == 0) {
+        unsafe { dlclose(lib) };
+    }
     None
 }
 

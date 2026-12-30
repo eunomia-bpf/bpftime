@@ -162,8 +162,9 @@ pub fn decode(path: &mut [u8]) -> Option<&CStr> {
         let mut b = path[src];
         src += 1;
         if b == b'\\' {
-            let oct = path.get(src..src + 3).and_then(|s| number(s, 8));
-            let _ = oct.map(|v| (b, src) = (v as u8, src + 3));
+            if let Some(val) = path.get(src..src + 3).and_then(|s| number(s, 8)) {
+                (b, src) = (val as u8, src + 3);
+            }
         }
         (path[dst], dst) = (b, dst + 1);
     }
@@ -428,7 +429,9 @@ pub use proc_maps::*;
 #[test]
 fn maps_window_handles_short_reads_and_long_paths() {
     let mut input = [b'x'; 1610];
-    let _ = [4, 1545, 1609].map(|i| input[i] = b'\n');
+    for i in [4, 1545, 1609] {
+        input[i] = b'\n';
+    }
     let (mut rem, mut lens, mut line) = (&input[..], [0; 3], 0);
     lines::<512>(
         |dst| {

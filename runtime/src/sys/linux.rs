@@ -19,19 +19,19 @@ pub use super::{errno_slot, host_errno as errno};
 /// # Safety
 /// Arguments and pointed-to storage must satisfy the selected syscall's ABI.
 #[inline(always)]
-pub unsafe fn raw(nr: usize, [a, b, c, d, e, f]: [usize; 6]) -> isize {
+pub unsafe fn raw(nr: usize, [arg0, arg1, arg2, arg3, arg4, arg5]: [usize; 6]) -> isize {
     let rc: isize;
     unsafe {
         #[cfg(target_arch = "x86_64")]
-        core::arch::asm!("syscall", inlateout("rax") nr => rc, in("rdi") a,
-            in("rsi") b, in("rdx") c, in("r10") d, in("r8") e, in("r9") f,
+        core::arch::asm!("syscall", inlateout("rax") nr => rc, in("rdi") arg0,
+            in("rsi") arg1, in("rdx") arg2, in("r10") arg3, in("r8") arg4, in("r9") arg5,
             lateout("rcx") _, lateout("r11") _);
         #[cfg(target_arch = "aarch64")]
-        core::arch::asm!("svc #0", in("x8") nr, inlateout("x0") a => rc,
-            in("x1") b, in("x2") c, in("x3") d, in("x4") e, in("x5") f);
+        core::arch::asm!("svc #0", in("x8") nr, inlateout("x0") arg0 => rc,
+            in("x1") arg1, in("x2") arg2, in("x3") arg3, in("x4") arg4, in("x5") arg5);
         #[cfg(target_arch = "riscv64")]
-        core::arch::asm!("ecall", in("a7") nr, inlateout("a0") a => rc,
-            in("a1") b, in("a2") c, in("a3") d, in("a4") e, in("a5") f);
+        core::arch::asm!("ecall", in("a7") nr, inlateout("a0") arg0 => rc,
+            in("a1") arg1, in("a2") arg2, in("a3") arg3, in("a4") arg4, in("a5") arg5);
     }
     rc
 }

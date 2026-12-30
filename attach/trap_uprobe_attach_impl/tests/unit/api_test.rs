@@ -195,33 +195,33 @@ fn attach_and_revert() {
 #[test]
 fn mixed_and_independent() {
     let _guard = REGISTRY.lock().unwrap();
-    let p = trap_add as Ptr;
-    let m = Manager::default();
-    let [a, b] = <[Rc<Capture>; 2]>::default();
-    let one = a.watch(&m, p, ENTRY);
-    let two = b.watch(&m, p, RETURN);
+    let target = trap_add as Ptr;
+    let mgr = Manager::default();
+    let [cap_a, cap_b] = <[Rc<Capture>; 2]>::default();
+    let one = cap_a.watch(&mgr, target, ENTRY);
+    let two = cap_b.watch(&mgr, target, RETURN);
     assert_ne!(one, two);
     // Repeatable 10 by 10 input matrix, including both endpoints.
-    let mut n = 0;
+    let mut count = 0;
     let inputs = [0, 1, 17, 98, 233, 348, 555, 666, 999, 1000];
-    for x in inputs {
-        for y in inputs {
-            assert_eq!(trap_add(x, y), 2 * x + y);
-            n += 1;
-            a.check(ENTRY, n, x, y);
-            b.check(RETURN, n, x, y);
+    for lhs in inputs {
+        for rhs in inputs {
+            assert_eq!(trap_add(lhs, rhs), 2 * lhs + rhs);
+            count += 1;
+            cap_a.check(ENTRY, count, lhs, rhs);
+            cap_b.check(RETURN, count, lhs, rhs);
         }
     }
-    m.remove(two);
+    mgr.remove(two);
     let other = Manager::default();
-    b.watch(&other, p, ENTRY);
+    cap_b.watch(&other, target, ENTRY);
     trap_add(1, 2);
-    a.check(ENTRY, 101, 1, 2);
-    b.check(ENTRY, 101, 1, 2);
+    cap_a.check(ENTRY, 101, 1, 2);
+    cap_b.check(ENTRY, 101, 1, 2);
     drop(other);
     trap_add(1, 2);
-    a.check(ENTRY, 102, 1, 2);
-    b.check(ENTRY, 101, 1, 2);
+    cap_a.check(ENTRY, 102, 1, 2);
+    cap_b.check(ENTRY, 101, 1, 2);
 }
 
 #[test]

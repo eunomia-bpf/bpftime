@@ -198,12 +198,16 @@ impl Probe {
                 let p = &*(ctx as *const Probe);
                 let words = if cfg!(target_arch = "x86_64") { 21 } else { 34 };
                 return_if!(buf.len() != words * 8, Err(-22));
-                (p.remove != 0).then(|| assert_eq!(try_detach(p.remove), -16));
+                if p.remove != 0 {
+                    assert_eq!(try_detach(p.remove), -16);
+                }
                 *p.regs.lock().unwrap() =
                     core::slice::from_raw_parts(buf.as_ptr().cast(), buf.len() / 8).to_vec();
                 p.calls.fetch_add(1, Release);
                 wait_while(|| p.hold.load(Acquire));
-                p.zero.load(Relaxed).then(|| assert_eq!(set_override(0), 0));
+                if p.zero.load(Relaxed) {
+                    assert_eq!(set_override(0), 0);
+                }
                 Ok(42)
             }
         }
