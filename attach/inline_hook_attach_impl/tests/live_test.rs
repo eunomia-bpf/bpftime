@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 extern crate std;
 use super::*;
+const ENTRY: i32 = TYPES[0];
+const LEAVE: i32 = TYPES[1];
 use bpftime_attach_common::uprobe;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering::*};
 use std::{ffi::CString, format, thread, vec::Vec};
@@ -257,8 +259,17 @@ fn shared_site_arguments_filters_and_detach() {
     #[cfg(target_arch = "aarch64")]
     let (args, ip, sp) = ([0, 1, 2, 3, 4, 5], 32, 31);
     assert_eq!(args.map(|i| entry[i]), [1, 2, 3, 4, 5, 6]);
-    let (ip_v, sp_v) = (inline_sum as Addr as u64, leave.reg(sp));
-    assert_eq!((leave.reg(RET), entry[ip], entry[sp]), (21, ip_v, sp_v));
+    let ip_v = inline_sum as Addr as u64;
+    let leave_sp = if cfg!(target_arch = "x86_64") {
+        entry[sp].wrapping_add(8)
+    } else {
+        entry[sp]
+    };
+    assert_eq!(
+        (leave.reg(RET), entry[ip], leave.reg(sp)),
+        (21, ip_v, leave_sp)
+    );
+    assert_ne!(leave.reg(ip), ip_v);
     #[cfg(target_arch = "x86_64")]
     assert_eq!([entry[17], entry[20]], [0x33, 0x2b]);
     #[cfg(target_arch = "aarch64")]
@@ -480,14 +491,17 @@ fn stack_helpers_follow_the_probed_callers() {
     const FD: i32 = 7;
     type Frames = [u64; 7];
     const USER: u64 = 256;
-    type Capture = (Frames, i64, i64);
+    const IP_REG: usize = if cfg!(target_arch = "x86_64") { 16 } else { 32 };
+    type Capture = (Frames, i64, i64, u64);
     fn run(data: usize, buf: &mut [u8]) -> Result<u64, i32> {
         unsafe {
             let mut frames = Frames::default();
             let (dst, regs) = (frames.as_mut_ptr() as u64, buf.as_ptr() as u64);
             let bytes = bpftime_get_stack(regs, dst, size_of::<Frames>(), USER, 0);
             let id = get_stackid(regs, FD as u64, USER, 0, 0);
-            (*(data as *mut Vec<Capture>)).push((frames, bytes, id));
+            let reg_ip =
+                core::slice::from_raw_parts(buf.as_ptr().cast::<u64>(), buf.len() / 8)[IP_REG];
+            (*(data as *mut Vec<Capture>)).push((frames, bytes, id, reg_ip));
         }
         Ok(0)
     }
@@ -527,7 +541,9 @@ fn stack_helpers_follow_the_probed_callers() {
                 expected[1..1 + level].fill(stack_recursive as Addr as u64);
                 expected[level + 1] = stack_inner as Addr as u64;
                 expected[level + 2] = stack_outer as Addr as u64;
-                for &(frames, bytes, id) in [entry, leave] {
+                assert_eq!(entry.3, pc as u64);
+                assert_eq!(leave.3, expected[1]);
+                for &(frames, bytes, id, _) in [entry, leave] {
                     assert_eq!((bytes, frames), (((level + 3) * 8) as i64, expected));
                     assert!(id >= 0, "stack ID {id}");
                     let key = id as u32;
