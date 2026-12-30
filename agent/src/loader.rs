@@ -139,8 +139,7 @@ fn update_session(data: Option<&[u8]>, retry: bool) -> i32 {
             (rc == 0).then(|| unsafe { sys!(SYS_PRCTL, 0x5961_6d61, 0usize) });
             rc
         });
-        let done = !retry || rc != BUSY || data.is_some() && retries.next().is_none();
-        return_if!(done, rc);
+        return_if!(!retry || rc != BUSY || retries.next().is_none(), rc);
         usleep(10000);
     }
 }
@@ -372,4 +371,31 @@ fn exit_during_update() {
     assert_eq!(close_context(CTX.swap(null_mut(), AcqRel)), 0);
     unsafe { detach_global_shm() };
     remove_global_shm();
+}
+
+#[test]
+fn detach_retries_are_bounded() {
+    extern crate std;
+    if std::env::var_os("BPFTIME_TEST_DETACH_BUSY").is_none() {
+        let mut child =
+            std::process::Command::new(std::env::current_exe().expect("test executable"))
+                .args(["--exact", "loader::detach_retries_are_bounded"])
+                .env("BPFTIME_TEST_DETACH_BUSY", "1")
+                .spawn()
+                .expect("spawn bounded-retry child");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            if let Some(status) = child.try_wait().expect("poll child") {
+                assert!(status.success());
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let _ = child.kill();
+        let status = child.wait().expect("reap child");
+        panic!("detach retry did not terminate: {status}");
+    }
+
+    STATE.store(UPDATING, Release);
+    assert_eq!(update_session(None, true), BUSY);
 }
