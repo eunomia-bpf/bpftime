@@ -40,7 +40,7 @@ impl Insn {
         let [code, regs] = op.to_ne_bytes();
         insn(code, regs, i16::from_ne_bytes([jt, jf]), k as i32)
     }
-    pub(crate) const fn from_bytes([code, regs, o0, o1, i0, i1, i2, i3]: [u8; 8]) -> Self {
+    pub const fn from_bytes([code, regs, o0, o1, i0, i1, i2, i3]: [u8; 8]) -> Self {
         let off = i16::from_ne_bytes([o0, o1]);
         insn(code, regs, off, i32::from_ne_bytes([i0, i1, i2, i3]))
     }

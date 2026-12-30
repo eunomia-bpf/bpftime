@@ -35,8 +35,7 @@ fn mapped_external_kernel_lookup_returns_region_pointer() {
         .unwrap();
     file.write_all(&[1, 2, 3, 4, 5, 6, 7, 8, 11, 12, 13, 14, 15, 16, 17, 18])
         .unwrap();
-    let fd: std::os::fd::OwnedFd = file.into();
-    let (view, base) = KernelMap::from_fd_for_test(fd, 4096).unwrap();
+    let (view, base) = KernelMap::from_file_for_test(file, 4096).unwrap();
     let _ = std::fs::remove_file("/tmp/bpftime_kv_test");
     let scratch = [const { std::sync::atomic::AtomicU8::new(0xAA) }; 8];
     let read = |slice: &[std::sync::atomic::AtomicU8]| {

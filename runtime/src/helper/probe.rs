@@ -128,8 +128,8 @@ fn probe_plan(dst: usize, len: usize, src: usize, stub: &mut [u8]) -> Result<Pla
         let sample = thr.with_sample(|ev| (ev.pid, ev.stack_data, ev.stack_rsp, ev.stack_len));
         if let Some((pid, data, rsp, size)) = sample.filter(|ev| ev.0 > 0) {
             let addr = (!data.is_null() && has(rsp, size)).then(|| data as usize + (src - rsp));
-            return Ok(addr.map_or(Plan::Copy(pid, src, true), |ptr| {
-                Plan::Copy(0, ptr, CHECKED_READ)
+            return Ok(addr.map_or(Plan::Copy(pid, src, true), |p| {
+                Plan::Copy(0, p, CHECKED_READ)
             }));
         }
         if CHECKED_READ {
@@ -328,8 +328,7 @@ unsafe fn format_output(dst: u64, size: u64, fmt: u64, data: u64, len: u64, trac
     let lim = some_or_return!(format_limit(dst, size, fmt, data, len, trace), -EINVAL);
     let out = (!trace && size != 0).then(|| unsafe { ShmSlice::new(dst as Key, size as usize) });
     let (fb, arg) = unsafe { (words(fmt as Key, lim), words(data as Key, len as usize / 8)) };
-    let raw =
-        |addr, buf: &mut [u8]| unsafe { copy_str(buf.as_mut_ptr(), addr as Key, buf.len() - 1) };
+    let raw = |a, b: &mut [u8]| unsafe { copy_str(b.as_mut_ptr(), a as Key, b.len() - 1) };
     let dst_sl = out.unwrap_or_default();
     format_buf(dst_sl, (fmt, data, len, trace), fb, arg, raw)
 }

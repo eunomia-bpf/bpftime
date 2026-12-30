@@ -6,6 +6,17 @@ use core::cell::UnsafeCell;
 use core::sync::atomic::{Ordering::*, *};
 use core::{ffi::CStr, mem::MaybeUninit, ops::Range, ptr, ptr::NonNull, slice::from_raw_parts};
 
+/// # Safety
+/// Implementors must be `Sync` and allow arbitrary initialized bit patterns in shared memory.
+pub(crate) unsafe trait ShmPod: Sized + Sync {}
+unsafe impl ShmPod for AtomicU8 {}
+unsafe impl ShmPod for AtomicI32 {}
+unsafe impl ShmPod for AtomicU32 {}
+unsafe impl ShmPod for AtomicU64 {}
+unsafe impl ShmPod for super::lock::RawLock {}
+#[cfg(test)]
+unsafe impl ShmPod for u64 {}
+
 /// Check a typed range before doing pointer arithmetic. The caller owns
 /// initialization, publication and the lifetime of the resulting borrow.
 #[inline(always)]
@@ -27,11 +38,20 @@ impl<'a, T> View<'a, T> {
     /// The caller guarantees that an in-bounds range contains initialized
     /// elements that may be shared for the view's lifetime.
     #[inline(always)]
-    pub(crate) unsafe fn slice<U>(&self, off: usize, len: usize) -> Option<&'a [U]> {
+    pub(crate) unsafe fn slice_raw<U>(&self, off: usize, len: usize) -> Option<&'a [U]> {
         let bytes = (off >= size_of::<T>()).then(|| len.checked_mul(size_of::<U>()))??;
         // An empty trailing array still requires U alignment but occupies no bytes.
         let ptr = span::<[U; 0]>(self.1, self.2, off, bytes)?.cast::<U>();
         Some(unsafe { from_raw_parts(ptr.as_ptr(), len) })
+    }
+    #[inline(always)]
+    pub(crate) fn slice<U: ShmPod>(&self, off: usize, len: usize) -> Option<&'a [U]> {
+        unsafe { self.slice_raw(off, len) }
+    }
+    #[inline(always)]
+    pub(crate) fn subview<U: ShmPod>(&self, off: usize, len: usize) -> Option<View<'a, U>> {
+        let hdr = span::<U>(self.1, self.2, off, len)?;
+        Some(View(unsafe { hdr.as_ref() }, hdr.cast(), len))
     }
     #[inline(always)]
     pub(crate) fn offset(&self, bytes: usize) -> *mut u8 {
@@ -195,7 +215,6 @@ pub(crate) fn open(path: &CStr, mode: i32, cap: usize, min: usize) -> Result<(Ma
 pub use super::linux::{close, munmap, unlink};
 #[cfg(target_os = "macos")]
 unsafe extern "C" {
-    safe fn kill(pid: i32, sig: i32) -> i32;
     fn fcntl(fd: i32, cmd: i32, ...) -> i32;
     fn shm_open(path: *const u8, flags: i32, ...) -> i32;
     fn shm_unlink(path: *const u8) -> i32;
@@ -215,13 +234,6 @@ pub(crate) struct Mapping {
     pub(crate) ptr: NonNull<u8>,
     pub(crate) len: usize,
     pub(crate) identity: (u64, u64),
-}
-impl Mapping {
-    /// View the mapped header as `&H`; openers may already read `magic`.
-    /// # Safety: `H` is zero-valid on creation and fits within `self.len`.
-    pub(crate) unsafe fn header<H>(&self) -> &H {
-        unsafe { self.ptr.cast::<H>().as_ref() }
-    }
 }
 impl Drop for Mapping {
     fn drop(&mut self) {
@@ -262,14 +274,11 @@ pub(crate) fn map(file: Fd, create: usize, min: usize) -> Result<Mapping, i32> {
     let ptr = NonNull::new(raw).filter(ok).ok_or(MAP_FAILED)?;
     Ok(Mapping { ptr, len, identity })
 }
-fn open_flags(create: bool, ro: bool) -> i32 {
-    return_if!(create, O_CREAT | O_EXCL | O_RDWR);
-    [O_RDWR, O_RDONLY][usize::from(ro)]
-}
 // Decision: runtime only opens/closes /dev/shm/<name>; no /tmp lock files.
 #[cfg(target_os = "linux")]
 pub fn segment(path: &CStr, create: bool, ro: bool) -> i32 {
-    let flags = open_flags(create, ro) | O_CLOEXEC | O_NOFOLLOW;
+    let base = [O_RDWR, O_RDONLY][ro as usize];
+    let flags = [base, O_CREAT | O_EXCL | O_RDWR][create as usize] | O_CLOEXEC | O_NOFOLLOW;
     unsafe { crate::sys!(SYS_OPENAT, AT_FDCWD, path.as_ptr(), flags, 0o600) as i32 }
 }
 // EPERM still denotes a live PID. Only ESRCH permits reclamation.
@@ -279,11 +288,13 @@ pub fn dead(pid: i32) -> bool {
 }
 #[cfg(target_os = "macos")]
 pub fn dead(pid: i32) -> bool {
-    kill(pid, 0) < 0 && super::host_errno() == ESRCH
+    super::os::kill(pid, 0) < 0 && super::host_errno() == ESRCH
 }
 #[cfg(target_os = "macos")]
 pub fn segment(path: &CStr, create: bool, ro: bool) -> i32 {
-    let fd = unsafe { shm_open(path.as_ptr().cast(), open_flags(create, ro), 0o600u32) };
+    let base = [O_RDWR, O_RDONLY][ro as usize];
+    let flags = [base, O_CREAT | O_EXCL | O_RDWR][create as usize];
+    let fd = unsafe { shm_open(path.as_ptr().cast(), flags, 0o600u32) };
     return_if!(fd < 0, -super::host_errno());
     return_if!(unsafe { fcntl(fd, F_SETFD, FD_CLOEXEC) } >= 0, fd);
     let err = -super::host_errno();
@@ -324,7 +335,7 @@ fn reject_unsized_shm_before_mapping() -> Result<(), i32> {
         for (off, count) in [(8, 3), (9, 1), (8, usize::MAX)] {
             assert!(view.slice::<u64>(off, count).is_none());
         }
-        assert!(view.slice::<u8>(usize::MAX, 0).is_none());
+        assert!(view.slice::<AtomicU8>(usize::MAX, 0).is_none());
         #[cfg(target_os = "linux")]
         {
             let high = crate::sys!(SYS_FCNTL, ro, F_DUPFD_CLOEXEC, 128) as i32;

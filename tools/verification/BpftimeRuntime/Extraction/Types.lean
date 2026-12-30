@@ -24,7 +24,7 @@ structure bpftime_vm.patch.Insn where
   imm : Std.I32
 
 /-- [bpftime_runtime::map::MapAttr]
-    Source: 'runtime/src/lib.rs', lines 119:8-119:49; this code is generated from a macro invocation at: 'runtime/src/map/mod.rs', lines 64:0-68:25
+    Source: 'runtime/src/lib.rs', lines 119:8-119:49; this code is generated from a macro invocation at: 'runtime/src/map/mod.rs', lines 63:0-67:25
     Visibility: public -/
 structure map.MapAttr where
   ty : Std.I32
@@ -42,7 +42,7 @@ structure map.MapAttr where
   gpu_thread_count : Std.U64
 
 /-- [bpftime_runtime::shm::handler_manager::Handler]
-    Source: 'runtime/src/lib.rs', lines 119:8-119:49; this code is generated from a macro invocation at: 'runtime/src/shm/handler_manager.rs', lines 24:0-28:3
+    Source: 'runtime/src/lib.rs', lines 119:8-119:49; this code is generated from a macro invocation at: 'runtime/src/shm/handler_manager.rs', lines 25:0-29:12
     Visibility: public -/
 structure shm.handler_manager.Handler where
   kind : Std.I32
@@ -58,12 +58,12 @@ structure shm.handler_manager.Handler where
     Std.U8)
   custom : Bool
   has_cookie : Bool
-  «name» : Array Std.I8 72
+  «name» : Array (Array Std.I8 24) 3
   aot_len : Std.U64
   attr : map.MapAttr
 
 /-- [bpftime_runtime::map::MapPlan]
-    Source: 'runtime/src/lib.rs', lines 119:8-119:49; this code is generated from a macro invocation at: 'runtime/src/map/mod.rs', lines 69:0-72:25
+    Source: 'runtime/src/lib.rs', lines 119:8-119:49; this code is generated from a macro invocation at: 'runtime/src/map/mod.rs', lines 68:0-71:25
     Visibility: public -/
 structure map.MapPlan where
   ty : Std.I32
@@ -102,12 +102,12 @@ def shm.lock.try_lease_slot.closure := Slice sys.lock.RawLock
 def shm.ring.scan.closure := Std.Usize × Std.Usize
 
 /-- [bpftime_runtime::shm::ring::Ring]
-    Source: 'runtime/src/shm/ring.rs', lines 81:0-81:30 -/
+    Source: 'runtime/src/shm/ring.rs', lines 80:0-80:30 -/
 @[reducible]
 def shm.ring.Ring := Std.Usize
 
 /-- [bpftime_runtime::shm::segment::Slab]
-    Source: 'runtime/src/lib.rs', lines 119:8-119:49; this code is generated from a macro invocation at: 'runtime/src/shm/segment.rs', lines 93:0-95:12
+    Source: 'runtime/src/lib.rs', lines 119:8-119:49; this code is generated from a macro invocation at: 'runtime/src/shm/segment.rs', lines 91:0-93:12
     Visibility: public -/
 structure shm.segment.Slab where
   refs : core.sync.atomic.Atomic Std.U32 (core.sync.atomic.private.Align4

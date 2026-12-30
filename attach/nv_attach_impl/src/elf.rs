@@ -3,8 +3,7 @@
 //! Debug sections and embedded device images dwarf the host symtab, so never read whole files.
 use crate::ffi;
 use bpftime_attach_common::elf::{self as host, word};
-use bpftime_attach_common::linux::{pid, vm_read};
-use bpftime_runtime::{return_if, some_or_return};
+use bpftime_runtime::{copy_into, return_if, some_or_return};
 use std::borrow::Cow;
 use std::ffi::{CStr, CString, OsStr};
 use std::io::{Read, Seek, SeekFrom};
@@ -63,13 +62,13 @@ pub(crate) fn read_exact(addr: usize, len: usize) -> Option<Vec<u8>> {
     let mut buf = Vec::new();
     buf.try_reserve_exact(len).ok()?;
     buf.resize(len, 0);
-    vm_read(pid(), addr as u64, &mut buf).then_some(buf)
+    (copy_into(&mut buf, addr) == 0).then_some(buf)
 }
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub(crate) fn read_word(addr: usize, idx: usize) -> Option<usize> {
     let mut bytes = [0u8; size_of::<usize>()];
     let pos = addr.checked_add(idx.checked_mul(bytes.len())?)?;
-    (pos != 0 && vm_read(pid(), pos as u64, &mut bytes)).then(|| usize::from_ne_bytes(bytes))
+    (pos != 0 && copy_into(&mut bytes, pos) == 0).then(|| usize::from_ne_bytes(bytes))
 }
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub(crate) fn read_cstr(addr: usize, max: usize) -> Option<CString> {
@@ -78,20 +77,21 @@ pub(crate) fn read_cstr(addr: usize, max: usize) -> Option<CString> {
     while addr != 0 && out.len() < max {
         let (cur, start) = (addr.checked_add(out.len())?, out.len());
         out.resize(start + (4096 - (cur & 4095)).min(max - start), 0);
-        return_if!(!vm_read(pid(), cur as u64, &mut out[start..]), None);
+        return_if!(copy_into(&mut out[start..], cur) != 0, None);
         if let Some(nul) = out[start..].iter().position(|&byte| byte == 0) {
-            return (out.truncate(start + nul), CString::new(out).ok()).1;
+            out.truncate(start + nul);
+            return CString::new(out).ok();
         }
     }
     None
 }
 pub(crate) fn read_fatbin(addr: usize, max: usize) -> Option<Vec<u8>> {
     return_if!(addr == 0, None);
-    let total = fatbin_len(max, |off, hdr| {
+    let read = |off, hdr: &mut [u8; 16]| {
         addr.checked_add(off)
-            .is_some_and(|pos| vm_read(pid(), pos as u64, hdr))
-    })?;
-    read_exact(addr, total)
+            .is_some_and(|p| copy_into(hdr, p) == 0)
+    };
+    read_exact(addr, fatbin_len(max, read)?)
 }
 
 #[derive(Default)]

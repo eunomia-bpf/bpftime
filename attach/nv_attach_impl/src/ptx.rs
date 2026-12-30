@@ -42,11 +42,8 @@ fn replace(ptx: &mut Vec<u8>, directive: &[u8], value: &[u8]) -> Option<()> {
 pub(crate) fn rewrite(mut ptx: Vec<u8>, sm: &[u8]) -> Vec<u8> {
     return_if!(sm.is_empty(), ptx);
     let suffix = sm.strip_prefix(b"sm_").unwrap_or_default();
-    let digits = suffix.iter().take_while(|d| d.is_ascii_digit());
-    let arch = digits.fold(0u32, |n, d| {
-        n.saturating_mul(10).saturating_add((d - b'0') as u32)
-    });
-    let ver: Option<&[u8]> = match arch {
+    let end = suffix.iter().take_while(|d| d.is_ascii_digit()).count();
+    let ver: Option<&[u8]> = match bpftime_runtime::maps::decimal(&suffix[..end]).unwrap_or(0) {
         120.. => Some(b"8.7"),
         103.. => Some(b"8.8"),
         100.. => Some(b"8.5"),
@@ -85,7 +82,7 @@ fn dir_entries(dir: &Path) -> impl Iterator<Item = fs::DirEntry> {
     fs::read_dir(dir).into_iter().flatten().flatten()
 }
 
-fn cuobjdump() -> PathBuf {
+pub fn cuobjdump() -> PathBuf {
     let over = setting("BPFTIME_CUOBJDUMP");
     if let Some(bin) = over.filter(|path| !path.contains('/') || Path::new(path).exists()) {
         return bin.into();
@@ -145,8 +142,7 @@ pub(crate) fn extract(bytes: &[u8]) -> Sources {
     let result = if ok {
         sources(&dir)
     } else {
-        ffi::log(4, "PTX extraction failed");
-        Sources::new()
+        (ffi::log(4, "PTX extraction failed"), Sources::new()).1
     };
     (!debug()).then(|| fs::remove_dir_all(dir));
     result
@@ -252,7 +248,7 @@ pub(crate) fn compile(
             };
             debug_dir
                 .as_ref()
-                .map(|dir| fs::write(dir.join(format!("patched.{name}")), &text));
+                .map(|d| fs::write(d.join(format!("patched.{name}")), &text));
             let elf = ffi::compile_cubin(&rewrite(text, arch.as_bytes()), &arch, true);
             results.lock().unwrap().insert(name, (elf, kernels));
         }

@@ -2,7 +2,13 @@
 extern crate std;
 
 use super::*;
-use crate::syscall_table::*;
+use crate::{parse, read_id, synthetic, tracefs_available, Probe, DEFAULT};
+use bpftime_runtime::linux::syscalls;
+use bpftime_runtime::sys::abi::{SYS_ACCEPT, SYS_CLONE, SYS_EXIT, SYS_EXIT_GROUP};
+const ACCEPT: i32 = SYS_ACCEPT as i32;
+const CLONE: i32 = SYS_CLONE as i32;
+const EXIT: i32 = SYS_EXIT as i32;
+const EXIT_GROUP: i32 = SYS_EXIT_GROUP as i32;
 use core::cell::Cell;
 use std::{cell::RefCell, ffi::CString, format, string::ToString, thread, vec::Vec};
 
@@ -14,12 +20,7 @@ fn event(name: &str) -> Probe {
 
 #[test]
 fn resolve_tracepoints_and_probes() {
-    let table = include_str!(concat!(env!("OUT_DIR"), "/syscall_id_list.h"));
-    let number = |name: &str| {
-        let mut calls = table.lines().filter_map(|s| s.split_once(' '));
-        let (_, nr) = calls.find(|&(key, _)| key == name).unwrap();
-        nr.parse::<i32>().unwrap()
-    };
+    let number = |name: &str| syscalls().find(|&(k, _)| k == name).unwrap().1;
     let read = number("read");
     for (name, nr, enter, kind) in [
         ("raw_syscalls/sys_enter", -1, true, 0),

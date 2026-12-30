@@ -109,7 +109,8 @@ vm_helper!(pub(crate) csum_diff(from: Key, from_size: i32, to: Key, to_size: i32
 vm_helper!(pub(crate) strncmp(a: Key, size: u64, b: Key) -> i64 => {
     return_if!(a.is_null() || b.is_null(), -EINVAL);
     // A byte past the first NUL can belong to an unmapped page.
-    for (x, y) in unsafe { words::<u8>(a, size as usize).zip(words::<u8>(b, size as usize)) } {
+    let pairs = unsafe { words::<u8>(a, size as usize).zip(words::<u8>(b, size as usize)) };
+    for (x, y) in pairs {
         return_if!(x == 0 || x != y, x as i64 - y as i64);
     }
     0
@@ -142,8 +143,7 @@ fn pid_tgid(translate: bool) -> u64 {
             _owner.load(Relaxed) as u32
         };
         return_if!(!translate, pair(pid, native()));
-        let root = unsafe { &*(&raw const (*agent_config()).host_procfs).cast::<[u8; 1024]>() };
-        let read = |suffix| helper::identity::nspid(root, suffix);
+        let read = |suffix| helper::identity::nspid(&boot_config().host_procfs, suffix);
         let pid = cached_id(&PROCESS.host_pid, || read(b"/self/status").unwrap_or(pid));
         let tid = cached_id(host, || read(b"/thread-self/status").unwrap_or_else(native));
         pair(pid, tid)
@@ -155,11 +155,7 @@ vm_helper!(get_current_task => current_task());
 
 // Publish a basename inside BSS once per image. The base itself means
 // "initializing": concurrent callers use their own stack without waiting.
-fn read_comm(buf: Option<(u64, usize)>, write: impl FnOnce(&[u8])) -> i64 {
-    if let Some((dst, len)) = buf {
-        return_if!(dst == 0 || !valid_buffer(dst, len as u64), -EFAULT);
-        return_if!(len == 0, -EINVAL);
-    }
+fn read_comm(write: impl FnOnce(&[u8])) -> i64 {
     let cache = &PROCESS.comm;
     let replay = sample(|ev| ev.comm).filter(|ptr| !ptr.is_null());
     let mut name = replay.map_or_else(|| cache.load(Acquire), |ptr| ptr.cast_mut());
@@ -183,8 +179,8 @@ fn read_comm(buf: Option<(u64, usize)>, write: impl FnOnce(&[u8])) -> i64 {
         }
         if name == path {
             let mut buf = [0u8; 31];
-            let open = sys::os::procfs::proc_reader(c"/proc/self/comm");
-            let got = open.map_or(0, |mut read| read(&mut buf));
+            let got = sys::linux::OwnedFd::open(c"/proc/self/comm", O_NONBLOCK)
+                .map_or(0, |file| file.read(&mut buf));
             let text = buf.get(..got).unwrap_or(&[]);
             write(text.strip_suffix(b"\n").unwrap_or(text));
             return if got == 0 { -sys::ENOENT } else { 0 };
@@ -196,27 +192,21 @@ fn read_comm(buf: Option<(u64, usize)>, write: impl FnOnce(&[u8])) -> i64 {
     -sys::ENOENT
 }
 
-// Copy the current task or replay sample comm into a validated raw output buffer.
-pub(crate) unsafe fn comm(dst: *mut c_char, len: usize) -> i64 {
-    read_comm(Some((dst as u64, len)), |src| unsafe {
-        copy_padded(dst.cast(), len, src.as_ptr(), src.len().min(len - 1));
-    })
-}
-// Safe slice variant used by async tail-call frame construction without raw pointers.
-pub(crate) fn comm_slice(out: &mut [c_char]) {
-    let _ = read_comm(None, |bytes| {
-        let take = bytes.len().min(out.len().saturating_sub(1));
-        for (dst, &src) in out[..take].iter_mut().zip(bytes) {
-            *dst = src as c_char;
-        }
-        out[take..].fill(0);
+// Safe 16-byte NUL-terminated task comm snapshot for synthetic task_struct and async frames.
+pub(crate) fn comm_bytes() -> [u8; 16] {
+    let mut out = [0u8; 16];
+    let _ = read_comm(|bytes| {
+        let take = bytes.len().min(out.len() - 1);
+        out[..take].copy_from_slice(&bytes[..take]);
     });
+    out
 }
 
 vm_helper!(pub(crate) get_current_comm(dst, len, _, _, _) => {
     return_if!(dst == 0 || !valid_buffer(dst, len), -EFAULT as u64);
     return_if!(len == 0, -EINVAL as u64);
-    (unsafe { comm(dst as *mut c_char, len as usize) }) as u64
+    let size = len as usize;
+    read_comm(|src| unsafe { copy_padded(dst as Data, size, src.as_ptr(), src.len().min(size - 1)) }) as u64
 });
 
 vm_helper!(get_func_ip => callback(true).unwrap_or(0));
@@ -255,7 +245,7 @@ unsafe fn adjust(p: Packet, d: i32, tail: bool) -> i64 {
     0
 }
 
-record! { HelperEntry { id: u32, name: Name, func: *const () } }
+record! { HelperEntry { id: u32, name: &'static CStr, func: *const () } }
 
 fn map_status(rc: i64) -> u64 {
     // Only legacy backends signal an error via -1 and host errno.
@@ -289,15 +279,19 @@ vm_helper!(pub bpf_perf_event_output(_, m, _, d, sz) => {
     // The BPF helper exposes only success or -1, even for detailed runtime errors.
     let result = |rc: i32| u64::from(rc < 0).wrapping_neg();
     map::with_slab(fd, |slab| {
+        let buf = if size != 0 {
+            unsafe { core::slice::from_raw_parts(data, size) }
+        } else {
+            &[]
+        };
         #[cfg(target_os = "linux")]
         if slab.plan.ty == 1004 {
-            let buf = (size != 0).then(|| unsafe { core::slice::from_raw_parts(data, size) });
-            return result(shared_perf_event_output(fd, buf.unwrap_or(&[])));
+            return result(shared_perf_event_output(fd, buf));
         }
         let slots = some_or_return!(slab.descriptors(map::dispatch::PERF_EVENT_ARRAY), u64::MAX);
         let cpu = bpftime_get_perf_output_cpu() as usize;
         let event = some_or_return!(slots.get(cpu), u64::MAX).load(Acquire);
-        result(unsafe { bpftime_perf_event_output(event, data, size) })
+        result(perf_output(event, buf))
     })
     .unwrap_or(u64::MAX)
 });
@@ -321,8 +315,8 @@ fn commit(data: u64, discard: i32) -> u64 {
     let hdr = data.wrapping_sub(HEADER as u64);
     let ok = hdr.is_multiple_of(8) && shm::segment::bounds(hdr, HEADER as u64);
     return_if!(!ok, INVALID as u64);
-    let (ptr, raw) = ((hdr as *mut i32).wrapping_add(1), data as Data);
-    unsafe { bpftime_ringbuf_submit(AtomicI32::from_ptr(ptr).load(Relaxed), raw, discard) };
+    let fd = unsafe { AtomicI32::from_ptr((hdr as *mut i32).wrapping_add(1)).load(Relaxed) };
+    bpftime_ringbuf_submit(fd, data as Data, discard);
     0
 }
 

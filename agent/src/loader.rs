@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT
 #![allow(unsafe_code)]
 use super::*;
+#[cfg(all(target_os = "linux", not(test)))]
+use bpftime_attach_common::raw::dlsym;
+use bpftime_attach_common::raw::dlsym_scope as sym;
 pub(super) use bpftime_runtime::sys::os::getpid;
 #[cfg(target_os = "linux")]
 use bpftime_syscall_trace::{bpftime_trace_register, install_syscall_hook, syscall_ffi::Hook};
@@ -13,6 +16,7 @@ bpftime_attach_common::preload_main!(dlsym, main = MAIN, skip_agent, start_prelo
 
 #[cfg(all(feature = "rocm", not(test)))]
 type RocmInit = extern "C" fn() -> bool;
+#[cfg(all(feature = "rocm", not(test)))]
 type Sym = Option<NonNull<c_void>>;
 type Text = Option<NonNull<c_char>>;
 type Ctrl = unsafe extern "C" fn(Text);
@@ -21,19 +25,12 @@ unsafe extern "C" {
     safe fn usleep(us: u32) -> i32;
 }
 extern "C" {
-    fn setenv(key: NonNull<u8>, value: NonNull<u8>, overwrite: i32) -> i32;
-    fn dlsym(handle: Addr, symbol: Str) -> Addr;
     #[cfg(feature = "rocm")]
     fn bpftime_rocm_register(ctx: Addr) -> i32;
     #[cfg(all(feature = "rocm", not(test)))]
     fn configure_rocm_profiler(_: u32, _: Sym, _: RocmInit, _: extern "C" fn()) -> Sym;
     #[cfg(target_os = "linux")]
     static program_invocation_short_name: Text;
-}
-
-fn sym(next: bool, name: &CStr) -> Sym {
-    let handle = without_provenance_mut(if next { usize::MAX } else { 0 });
-    NonNull::new(unsafe { dlsym(handle, name.as_ptr()) })
 }
 
 fn skip_agent(argv: Option<&CStr>) -> bool {
@@ -45,7 +42,7 @@ fn skip_agent(argv: Option<&CStr>) -> bool {
     #[cfg(target_os = "linux")]
     let (mut buf, fallback) = ([0u8; 4096], unsafe { program_invocation_short_name });
     #[cfg(target_os = "linux")]
-    let len = linux::readlink_exe(&mut buf);
+    let len = linux::readlink(linux::EXE, &mut buf).max(0) as usize;
     #[cfg(target_os = "macos")]
     let (buf, len, fallback) = ([0u8; 0], 0, NonNull::new(sys::os::getprogname().cast_mut()));
     let alt = || fallback.map(|ptr| unsafe { CStr::from_ptr(ptr.as_ptr()) });
@@ -136,7 +133,7 @@ fn update_session(data: Option<&[u8]>, retry: bool) -> i32 {
             let rc = detach(CTX.load(Acquire));
             // Restore default Yama ptrace_scope after explicit detach.
             #[cfg(target_os = "linux")]
-            (rc == 0).then(|| unsafe { sys!(SYS_PRCTL, 0x5961_6d61, 0usize) });
+            (rc == 0).then(|| unsafe { sys!(SYS_PRCTL, sys::abi::PR_SET_PTRACER, 0usize) });
             rc
         });
         let done = !retry || rc != BUSY || data.is_some() && retries.next().is_none();
@@ -188,8 +185,7 @@ fn initialize(ctx: Addr, args: &[u8]) -> bool {
     notify_backends(None, true);
     // Only mutate process environment during single-threaded preload startup.
     if !bpftime_agent_injected.load(Acquire) {
-        let cstr = |txt: &CStr| NonNull::from(txt.to_bytes_with_nul()).cast();
-        unsafe { setenv(cstr(c"BPFTIME_USED"), cstr(c"1"), 0) };
+        unsafe { sys::os::setenv(c"BPFTIME_USED".as_ptr(), c"1".as_ptr(), 0) };
     }
     true
 }
@@ -233,9 +229,7 @@ fn forward(data: Option<&CStr>) -> bool {
 
 fn dispatch_control(data: Option<&CStr>, is_main: bool) -> bool {
     if data == Some(c"detach") {
-        if !is_main || !forward(data) {
-            update_session(None, true);
-        }
+        (!is_main || !forward(data)).then(|| update_session(None, true));
         return false;
     }
     bpftime_agent_injected.store(true, Release);

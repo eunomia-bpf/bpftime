@@ -1,6 +1,16 @@
 // SPDX-License-Identifier: MIT
 #![allow(unsafe_code)]
 
+use core::{ffi::*, ptr::*};
+
+extern "C" {
+    pub fn dlsym(handle: crate::Addr, name: crate::Str) -> crate::Addr;
+}
+pub fn dlsym_scope(next: bool, name: &CStr) -> Option<NonNull<c_void>> {
+    let handle = without_provenance_mut(usize::from(next).wrapping_neg());
+    NonNull::new(unsafe { dlsym(handle, name.as_ptr()) })
+}
+
 #[cfg(target_os = "linux")]
 mod linux_raw {
     use crate::{elf, Addr, Str};
@@ -44,9 +54,9 @@ mod linux_raw {
         }
         fn set(&self, pair: [Option<usize>; 2], disp: Option<&Dispatch>) {
             let ptr = disp.map_or(without_provenance_mut(0), |item| from_ref(item).cast_mut());
-            for idx in pair.into_iter().flatten() {
-                self.1[idx].store(ptr, Release);
-            }
+            pair.into_iter()
+                .flatten()
+                .for_each(|i| self.1[i].store(ptr, Release));
         }
         pub fn attach(
             &self,
@@ -93,10 +103,32 @@ mod linux_raw {
     extern "C" {
         pub fn dlopen(path: Str, flags: i32) -> Addr;
         pub fn dlmopen(ns: isize, path: Str, flags: i32) -> Addr;
-        pub fn dlsym(handle: Addr, name: Str) -> Addr;
         fn dlclose(handle: Addr) -> i32;
         pub fn dladdr(addr: Addr, info: &mut elf::DlInfo) -> i32;
         pub fn dl_iterate_phdr(visit: PhdrCb, data: Addr) -> i32;
+    }
+    // Visit loaded shared objects under the loader lock; returning `true` stops iteration.
+    pub fn for_each_module<F: FnMut(&elf::Module, &CStr) -> bool>(mut cb: F) {
+        extern "C" fn visit<F: FnMut(&elf::Module, &CStr) -> bool>(
+            item: &elf::Module,
+            _: usize,
+            data: Addr,
+        ) -> i32 {
+            // The loader supplies a NUL-terminated name or a null/empty main image.
+            let path =
+                unsafe { item.name.as_ref().map(|_| CStr::from_ptr(item.name)) }.unwrap_or(c"");
+            i32::from(unsafe { &mut *data.cast::<F>() }(item, path))
+        }
+        unsafe { dl_iterate_phdr(visit::<F>, NonNull::from(&mut cb).as_ptr().cast()) };
+    }
+    // Copy loader-owned storage before taking the runtime lock.
+    pub fn with_dynamic_symbol<T>(addr: usize, read: impl FnOnce(&CStr) -> T) -> Option<T> {
+        let (raw, mut info) = (with_exposed_provenance_mut(addr), elf::DlInfo::default());
+        // dladdr fills info and owns the returned NUL-terminated name.
+        let ok = addr != 0 && unsafe { dladdr(raw, &mut info) } != 0;
+        crate::return_if!(!ok || info.addr != raw || info.name.is_null(), None);
+        let name = unsafe { CStr::from_ptr(info.name) };
+        (!name.is_empty()).then(|| read(name))
     }
 
     /// Rust cannot dereference a null pointer, even when page zero is mapped.
@@ -120,6 +152,9 @@ mod linux_raw {
         }
         pub fn as_raw(&self) -> Addr {
             with_exposed_provenance_mut(self.0.get())
+        }
+        pub fn sym(&self, name: &CStr) -> Option<NonNull<c_void>> {
+            NonNull::new(unsafe { super::dlsym(self.as_raw(), name.as_ptr()) })
         }
     }
     impl Drop for DlHandle {

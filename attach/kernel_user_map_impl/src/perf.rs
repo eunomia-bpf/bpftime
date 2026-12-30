@@ -2,7 +2,6 @@
 #![forbid(unsafe_code)]
 use bpftime_vm::{insn as op, Insn};
 
-pub(super) const EPERM: i32 = 1;
 pub(super) const PAYLOAD: i32 = 448;
 
 pub(super) fn ring_attr(map_id: i32) -> [u64; 6] {

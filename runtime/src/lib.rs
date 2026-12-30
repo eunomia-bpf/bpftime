@@ -162,7 +162,7 @@ pub use helper::{adapters::*, valid_buffer};
 pub(crate) use logger::log_named;
 pub use logger::{level as log_threshold, log_level, LogRecord, LogRing, LOG_LEVELS};
 pub use map::dispatch::{is_gpu as map_is_gpu, ARRAY as ARRAY_MAP};
-pub use map::hash::{hash_bytes, next_prime as hash_next_prime};
+pub use map::hash::hash_bytes;
 pub use map::*;
 pub use prog::vm::*;
 pub use shm::{
@@ -207,13 +207,7 @@ pub fn device_program(n: &[u8], cuda: bool, rocm: bool) -> (bool, bool) {
 }
 pub const INVALID: i32 = -sys::EINVAL as i32;
 const MISSING: i32 = -sys::ENOENT as i32;
-// Consume each value before the next getenv. As in C, callers must keep
-// the environment stable during startup/reload.
-#[allow(unsafe_code)]
-pub fn env<T>(key: &CStr, read: impl FnOnce(Option<&[u8]>) -> T) -> T {
-    let p = unsafe { sys::os::getenv(key.as_ptr()) };
-    read((!p.is_null()).then(|| unsafe { CStr::from_ptr(p).to_bytes() }))
-}
+pub use sys::os::env;
 #[allow(unsafe_code)]
 pub(crate) unsafe fn name_bytes<'a>(p: Name) -> &'a [u8] {
     return_if!(p.is_null(), &[]);
@@ -227,15 +221,12 @@ pub(crate) unsafe fn name_bytes<'a>(p: Name) -> &'a [u8] {
 static START: extern "C" fn() = startup;
 #[allow(unsafe_code)]
 extern "C" fn startup() {
-    extern "C" {
-        fn pthread_atfork(_: extern "C" fn(), _: extern "C" fn(), _: extern "C" fn()) -> i32;
-    }
     #[cfg(target_os = "linux")]
     for (slot, addr) in sys::os::VDSO.iter().zip(elf::vdso()) {
         slot.store(addr, Release);
     }
     unsafe { defaults(false) };
-    let rc = unsafe { pthread_atfork(before_fork, parent_fork, after_fork) };
+    let rc = sys::os::pthread_atfork(before_fork, parent_fork, after_fork);
     PROCESS.fork_ready.store(rc == 0, Release);
 }
 

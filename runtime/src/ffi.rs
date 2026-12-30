@@ -128,7 +128,7 @@ export!(unsafe fn bpftime_map_update_elem(
 export!(fn bpftime_close(fd: i32) => unpublish(fd, true, None));
 export!(unsafe fn bpftime_poll_from_ringbuf(
     fd: i32, ctx: Ptr, cb: Option<RingbufFetchCb>,
-) -> i32 => unsafe { poll_ringbuf(fd, ctx, cb) });
+) -> i32 => poll_ringbuf(fd, ctx, cb));
 export!(unsafe fn bpftime_attach_ctx_register_ops(
     ctx: Ptr, types: *const i32, count: usize, ops: Option<&COps>, obj: Ptr,
 ) -> i32 => {

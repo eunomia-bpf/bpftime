@@ -23,6 +23,10 @@ use std::{
 const ANY: u64 = 0;
 const NOEXIST: u64 = 1;
 const EXIST: u64 = 2;
+#[cfg(target_os = "linux")]
+pub(crate) unsafe fn map_slab(fd: i32) -> Option<View<'static, Slab>> {
+    segment::mapped()?.entry(fd).map(|(_, slab)| slab)
+}
 const FD: i32 = 7;
 const FD_LIMIT: (&str, &str) = ("BPFTIME_MAX_FD_COUNT", "128");
 const SMALL: &[(&str, &str)] = &[("BPFTIME_SHM_MEMORY_MB", "4"), FD_LIMIT];
@@ -521,8 +525,9 @@ mod native;
 // Keep the program and its instruction buffer live until all executions finish.
 fn program(name: &CStr, code: &[u64], run: impl FnOnce(&mut ProgState)) {
     let bytes: Vec<u8> = code.iter().flat_map(|word| word.to_ne_bytes()).collect();
-    let prog = StandaloneProg::alloc(-1, name.to_bytes(), &bytes, 0).unwrap();
-    run(unsafe { &mut *prog.0 });
+    let mut prog =
+        StandaloneProg::alloc(-1, name.to_bytes(), sys::Input::Local(&bytes), 0).unwrap();
+    run(prog.state_mut());
 }
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -671,7 +676,7 @@ fn external_backend(backend: &'static dyn MapBackend) {
     register_extension_backend(2000, backend);
 }
 
-fixture! { in_shm, reserved_slot_reclaimed_after_disposal, || unsafe {
+fixture! { in_shm, reserved_slot_reclaimed_after_disposal, || {
     use crate::shm::handler_manager as hm;
     use core::sync::atomic::AtomicI32;
     static REUSE: AtomicI32 = AtomicI32::new(0);

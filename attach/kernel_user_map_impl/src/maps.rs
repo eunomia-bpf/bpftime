@@ -1,10 +1,15 @@
 // SPDX-License-Identifier: MIT
-use crate::perf::{self, Btf, EPERM};
+use crate::perf::{self, Btf};
 #[cfg(not(test))]
 use bpftime_runtime::bpftime_possible_cpus as possible_cpus;
 use bpftime_runtime::{
     linux::{OwnedFd as Fd, *},
-    return_if, some_or_return, sys, Alloc, MapAttr as Attr, MapBackend, MapOp, MapRef, MapResult,
+    return_if, some_or_return, sys,
+    sys::abi::{
+        EPERM, PERF_EVENT_IOC_DISABLE, PERF_EVENT_IOC_ENABLE, PERF_EVENT_IOC_SET_BPF,
+        SC_NPROCESSORS_CONF,
+    },
+    Alloc, MapAttr as Attr, MapBackend, MapOp, MapRef, MapResult,
 };
 use core::ptr::from_ref;
 use core::slice::{from_raw_parts, from_raw_parts_mut};
@@ -45,7 +50,11 @@ fn open(id: i32) -> Result<Fd, i32> {
     unsafe { bpf_fd(14, &mut [u64::from(id as u32), 0]) }
 }
 fn perf_ioctl(fd: i32, req: usize, arg: usize) -> i32 {
-    return_if!(!matches!(req, 0x2400 | 0x2401 | 0x40042408), -EINVAL);
+    let ok = matches!(
+        req,
+        PERF_EVENT_IOC_ENABLE | PERF_EVENT_IOC_DISABLE | PERF_EVENT_IOC_SET_BPF
+    );
+    return_if!(!ok, -EINVAL);
     unsafe { ioctl_arg(fd, req, arg) }
 }
 static DAEMONS: [AtomicU64; 65536] = [const { AtomicU64::new(0) }; 65536];
@@ -69,8 +78,8 @@ fn perf_setup(slot: u32, map_id: i32) -> Option<i32> {
     attr[7] = u64::from_ne_bytes(*b"ter\0\0\0\0\0");
     attr[9..].copy_from_slice(&[pack(btf.as_raw() as u32, 8), info.as_ptr() as u64, 2]);
     let prog = unsafe { bpf_fd(5, &mut attr) }.ok()?;
-    let ok = |req, arg| perf_ioctl(ev.as_raw(), req, arg) >= 0;
-    let set = ok(0x40042408, prog.as_raw() as usize) && ok(0x2400, 0);
+    let set = perf_ioctl(ev.as_raw(), PERF_EVENT_IOC_SET_BPF, prog.as_raw() as usize) >= 0
+        && perf_ioctl(ev.as_raw(), PERF_EVENT_IOC_ENABLE, 0) >= 0;
     return_if!(!set, None);
     // PERF_EVENT_IOC_SET_BPF holds its own program reference until the event closes.
     daemon.store(pack(ev.into_raw() as u32, getpid() as u32), Release);
@@ -93,7 +102,7 @@ impl RingSlot {
         }
     }
     fn claim(table: &[Self], ring_id: i32) -> Result<&Self, i32> {
-        return_if!(ring_id <= 0, Err(-EPERM));
+        return_if!(ring_id <= 0, Err(-EPERM as i32));
         for slot in table {
             let old = slot.id.load(Acquire);
             let win = || slot.id.compare_exchange(0, ring_id, AcqRel, Acquire);
@@ -114,15 +123,14 @@ impl RingSlot {
         let span = double_cap.checked_add(page).ok_or(-7)?;
         let cons = MappedRegion::shared(&fd, page, 1, 0)?;
         let prod = MappedRegion::shared(&fd, span, 3, page)?;
-        for (idx, val) in [prod.leak(), page, cap - 1].into_iter().enumerate() {
-            self.meta[idx + 1].store(val, Relaxed);
+        for (dst, val) in self.meta[1..].iter().zip([prod.leak(), page, cap - 1]) {
+            dst.store(val, Relaxed);
         }
         self.meta[0].store(cons.leak(), Release);
         Ok(())
     }
     fn write_record(&self, data: &[u8]) -> Result<(), i32> {
-        let [cons_addr, prod_addr, page, mask] =
-            self.meta.each_ref().map(|slot| slot.load(Relaxed));
+        let [cons_addr, prod_addr, page, mask] = self.meta.each_ref().map(|s| s.load(Relaxed));
         let (rec_len, max_size) = ((data.len() + 8) as u32, mask + 1);
         let total = ((rec_len as usize) + 15) & !7;
         return_if!(rec_len & 0xc000_0000 != 0 || total > max_size, Err(-7));
@@ -205,7 +213,8 @@ fn map(slot: u32, attr: Attr) -> Map {
     let (id, mut state) = (attr.kernel_bpf_map_id as i32, Map::default());
     (state.ty, state.id, state.slot) = (attr.ty, id, slot);
     if attr.ty == PERF {
-        (state.max_entries, state.cpus) = (sysconf(84) as u32, perf_setup(slot, id).unwrap_or(-1));
+        let cpus = sysconf(SC_NPROCESSORS_CONF) as u32;
+        (state.max_entries, state.cpus) = (cpus, perf_setup(slot, id).unwrap_or(-1));
         return state;
     }
     let (width, copies, cpus) = layout(attr);
@@ -262,9 +271,9 @@ impl Local {
         self.meta.store(0, Relaxed);
         let fd = (packed as u32 - 1) as i32;
         // A host may have reused the descriptor number.
-        if query(fd).is_some_and(|info| info[1] == (packed >> 32) as u32) {
-            close(fd);
-        }
+        query(fd)
+            .is_some_and(|i| i[1] == (packed >> 32) as u32)
+            .then(|| close(fd));
     }
     fn get_or_open(&self, id: i32, make: impl FnOnce() -> Result<Fd, i32>) -> Result<i32, i32> {
         let cur = self.handle.load(SeqCst);
@@ -309,8 +318,7 @@ impl Map {
                 let ok = |&nb: &usize| (1..=isize::MAX as usize).contains(&nb);
                 let len = stride(sz).checked_mul(cnt as usize).filter(ok);
                 let reg = len.and_then(|nb| MappedRegion::shared(&fd, nb, prot, 0).ok());
-                let non_null = reg.filter(|item| !item.as_ptr().is_null());
-                let base = non_null.map_or(0, MappedRegion::leak);
+                let base = reg.map_or(0, MappedRegion::leak);
                 let tagged = base | usize::from(base != 0 && ro);
                 local.base.store(tagged, Relaxed);
                 local.meta.store(pack(sz, cnt), Relaxed);
@@ -348,7 +356,7 @@ impl MapBackend for KernelMaps {
         let packed = some_or_return!(DAEMONS.get(slot)).swap(0, AcqRel);
         return_if!(packed == 0);
         if (packed >> 32) as i32 == getpid() {
-            perf_ioctl(packed as i32, 0x2401, 0);
+            perf_ioctl(packed as i32, PERF_EVENT_IOC_DISABLE, 0);
         }
         close(packed as i32);
     }
@@ -383,14 +391,12 @@ impl MapBackend for KernelMaps {
             let slot = slice.get(off..end).ok_or(EINV)?;
             let src = match &op {
                 MapOp::Lookup => return Ok(slot),
-                _ if ro => return Err(-EPERM as i64),
-                MapOp::Update(Some(val), _) if val.len() >= slot.len() => Some(*val),
+                _ if ro => return Err(-EPERM),
+                MapOp::Update(Some(val), _) if val.len() >= slot.len() => Some(&val[..slot.len()]),
                 MapOp::Update(..) => return Err(EINV),
                 _ => None,
             };
-            for (pos, dst) in slot.iter().enumerate() {
-                dst.store(src.map_or(0, |val| val[pos]), Relaxed);
-            }
+            bpftime_runtime::sys::store_bytes(slot, src);
             Ok(&[][..])
         };
         let vals = &storage[size_of::<Map>()..];
@@ -408,8 +414,7 @@ impl MapBackend for KernelMaps {
             return dense(mapped, elem, count, step, raw & 1 != 0);
         }
         let (ksz, raw_fd) = (ent.key_size as usize, u64::from(fd as u32));
-        let ok_key = key.filter(|buf| buf.len() >= ksz);
-        let key_addr = ok_key.map(|buf| buf.as_ptr() as u64);
+        let key_addr = key.filter(|b| b.len() >= ksz).map(|b| b.as_ptr() as u64);
         let (cmd, key_arg, val_arg, flags) = match op {
             MapOp::NextKey(out) => {
                 return_if!(out.is_empty() || out.len() < ksz, Err(EINV));

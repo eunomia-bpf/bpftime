@@ -4,8 +4,9 @@
 //! stores only export handles, slots, and generations.
 use crate::ffi::*;
 use crate::maps::{Map, PER_THREAD};
-use crate::{gdr::Mapping, ptx, OnDrop};
-use bpftime_runtime::{return_if, some_or_return};
+use crate::ptx;
+use bpftime_runtime::{return_if, some_or_return, with_config};
+use core::mem::DropGuard;
 use std::sync::atomic::{fence, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Mutex};
 
@@ -20,7 +21,9 @@ pub(crate) struct View {
     buf: Option<CudaBuf>,
     ctx: Option<CudaCtx>,
     retained: i32,
-    mapping: Mutex<Mapping>,
+    // Optional GDRCopy read path. Each device view owns its mapping exclusively,
+    // lazily caching the BAR mapping attempt (None = unattempted, Some(None) = unavailable).
+    mapping: Mutex<Option<Option<GdrRegion>>>,
 }
 
 // Tear down GDRCopy mapping, IPC/device allocation (with stream), and retained primary context.
@@ -44,7 +47,7 @@ impl View {
         let per_thread = map.kind == PER_THREAD;
         return_if!(!per_thread && cuInit(0) != 0, None);
         let prev = CudaCtx::current();
-        let _restore = OnDrop(|| _ = CudaCtx::set(prev));
+        let _restore = DropGuard::new(prev, |prev| _ = CudaCtx::set(prev));
         let open = || CudaBuf::open_ipc(map.handle, total, !per_thread);
         let mut view = Self::default();
         view.ctx = prev;
@@ -52,7 +55,12 @@ impl View {
         if view.buf.is_none() && !per_thread {
             view.ctx = None;
             let pref = preferred_device();
-            let count = query(cuDeviceGetCount).unwrap_or(0).max(1);
+            let mut count = 0;
+            let count = if cuDeviceGetCount(&mut count) == 0 {
+                count.max(1)
+            } else {
+                1
+            };
             let rest = (0..count).filter(|&idx| Some(idx) != pref);
             for (dev, ctx) in pref.into_iter().chain(rest).filter_map(primary) {
                 if let Some(buf) = CudaCtx::set(Some(ctx)).then(open).flatten() {
@@ -69,8 +77,19 @@ impl View {
     // Copy one entry between GPU memory and a validated host slice, using GDRCopy when enabled.
     pub(crate) fn transfer(&self, off: usize, src: Option<&[u8]>, dst: &mut [u8]) -> bool {
         let buf = some_or_return!(self.buf.as_ref(), false);
-        if src.is_none() && option_env!("NV_GDRCOPY") == Some("1") {
-            return_if!(self.mapping.lock().unwrap().copy(buf, off, dst), true);
+        let gdr_ok = |cfg: &bpftime_runtime::RuntimeConfig| {
+            let lim = cfg.gpu_gdrcopy_max_per_key_bytes;
+            cfg.enable_gpu_gdrcopy && (lim == 0 || dst.len() as u64 <= lim)
+        };
+        let gdr = src.is_none() && option_env!("NV_GDRCOPY") == Some("1") && with_config(gdr_ok);
+        if gdr {
+            // Lazily pin and map `buf`, then copy `dst.len()` bytes from `off` into `dst`.
+            let mut slot = self.mapping.lock().unwrap();
+            let reg = slot.get_or_insert_with(|| GdrRegion::open(buf));
+            return_if!(
+                reg.as_ref().is_some_and(|region| region.copy(off, dst)),
+                true
+            );
         }
         let _ctx = self.ctx.and_then(CudaCtx::push);
         return_if!(self.ctx.is_some() && _ctx.is_none(), false);
@@ -83,8 +102,10 @@ impl View {
 pub(crate) const SLOTS: usize = 1 << 20;
 
 // A zero discriminant keeps the unified descriptor table in zero-fill `.bss` (`NOBITS`).
+#[derive(Default)]
 #[repr(u8)]
 enum SlotState {
+    #[default]
     Empty,
     Busy(u64),
     Device(u64, Arc<View>),
@@ -165,26 +186,21 @@ pub(crate) fn release(slot: usize, token: u64) {
         SlotState::Busy(tok) | SlotState::Device(tok, _) | SlotState::Kernel(tok, _) => tok,
         SlotState::Empty => 0,
     };
-    let old = (tok == token).then(|| std::mem::replace(&mut *entry, SlotState::Empty));
+    let old = (tok == token).then(|| std::mem::take(&mut *entry));
     drop((entry, old));
 }
 
 // Drain populated slots on SHM teardown before unmapping host memory without faulting unused pages.
 pub(crate) fn release_views() {
     for slot in &VIEWS[..HIGH_SLOT.load(Acquire).min(SLOTS)] {
-        drop(std::mem::replace(
-            &mut *slot.lock().unwrap(),
-            SlotState::Empty,
-        ));
+        drop(std::mem::take(&mut *slot.lock().unwrap()));
     }
 }
 
 // Optional device index override when importing IPC handles without an active CUDA context.
 fn preferred_device() -> Option<i32> {
-    ptx::setting("BPFTIME_CUDA_DEVICE")?
-        .parse()
-        .ok()
-        .filter(|&id| id >= 0)
+    let raw = ptx::setting("BPFTIME_CUDA_DEVICE")?;
+    raw.parse().ok().filter(|&id| id >= 0)
 }
 fn primary(index: i32) -> Option<(i32, CudaCtx)> {
     let dev = output(|out| cuDeviceGet(out, index))?;
@@ -212,7 +228,10 @@ pub(crate) fn map_context() {
 
 // CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR (75) and MINOR (76).
 pub(crate) fn compute_capability() -> Option<i32> {
-    let dev = query(cuCtxGetDevice).or_else(dev0)?;
+    let mut dev = 0;
+    let dev = (cuCtxGetDevice(&mut dev) == 0)
+        .then_some(dev)
+        .or_else(dev0)?;
     let attr = |key| output(|out| cuDeviceGetAttribute(out, key, dev));
     Some(10 * attr(75)? + attr(76)?)
 }

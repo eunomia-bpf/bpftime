@@ -97,18 +97,18 @@ pub(super) fn open(call: Call) -> i32 {
 pub(super) fn control(call: Call) -> i32 {
     return_if!(!active(), call.forward(false) as i32);
     let (_, [fd, req, arg, ..]) = call.parts();
-    let (fd, req, perf) = (fd as i32, req as u64, is_perf_event(fd as i32));
+    let (fd, req, perf) = (fd as i32, req as usize, is_perf_event(fd as i32));
     let dummy = || handler_fields(fd, 4, |item| item.ty == 1 && item.value == 9) == Some(true);
     match req {
-        0x2400 | 0x2401 if !kernel() || perf => {
-            let rc = set_event_enabled(fd, req == 0x2400);
+        PERF_EVENT_IOC_ENABLE | PERF_EVENT_IOC_DISABLE if !kernel() || perf => {
+            let rc = set_event_enabled(fd, req == PERF_EVENT_IOC_ENABLE);
             return_if!(rc >= 0, rc);
         }
-        0x2403 | 0x40042409 if perf && dummy() => return 0,
-        0x40042408 if perf => {
+        PERF_EVENT_IOC_RESET | PERF_EVENT_IOC_PAUSE_OUTPUT if perf && dummy() => return 0,
+        PERF_EVENT_IOC_SET_BPF if perf => {
             return bpf::attach(attach_link(-1, fd, arg as i32, None, getpid())).min(0);
         }
-        0x80082407 if !bpftime_perf_data(fd).is_null() => return call.write_perf_id(fd as u64),
+        PERF_EVENT_IOC_ID if perf_data(fd).is_some() => return call.write_perf_id(fd as u64),
         _ => {}
     }
     call.forward(false) as i32

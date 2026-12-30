@@ -6,7 +6,7 @@ use std::{ffi::CString, fs};
 
 unsafe fn bpf<T>(cmd: i32, attr: &mut T) -> i32 {
     let arg = ptr(attr) as i64;
-    unsafe { call(BPF, [cmd.into(), arg, size_of::<T>() as i64, 0, 0, 0]) }
+    unsafe { call(SYS_BPF, [cmd.into(), arg, size_of::<T>() as i64, 0, 0, 0]) }
 }
 const EXIT: Insn = ins(0x95, 0, 0, 0);
 fn prog(ty: i32, code: &[Insn]) -> i32 {
@@ -144,7 +144,7 @@ fn uprobe_links() {
         assert!(handler_fields(fd, 4, |h| h.spill).unwrap() >= 0);
         assert!(handler_fields(fd, 4, |handler| handler.label_cstr() == path.as_c_str()).unwrap());
         let count = fd_count();
-        let attach = |prog: i32| call(IOCTL, [fd.into(), 0x40042408, prog.into(), 0, 0, 0]);
+        let attach = |prog: i32| call(SYS_IOCTL, [fd.into(), 0x40042408, prog.into(), 0, 0, 0]);
         fail(attach(-1), ENOENT);
         assert_eq!(fd_count(), count);
         assert_eq!(attach(p), 0);
@@ -181,7 +181,7 @@ fn low_fds_and_startup_failure() {
                 ..zeroed()
             };
             let arg = ptr(&mut attr) as i64;
-            let rc = raw(BPF, 0, arg, size_of::<Map>() as i64, 0, 0, 0);
+            let rc = raw(SYS_BPF, 0, arg, size_of::<Map>() as i64, 0, 0, 0);
             assert!(rc < 0);
             fail(bpf(CREATE, &mut attr), -rc as i32);
             assert!(!active());
@@ -197,23 +197,23 @@ fn low_fds_and_startup_failure() {
         let m = bpftime_maps_create(-1, c"low".as_ptr(), array(1));
         assert!(m >= 3);
         release(m);
-        let fd = call(MEMFD, [c"low".as_ptr() as i64, 0, 0, 0, 0, 0]);
+        let fd = call(SYS_MEMFD_CREATE, [c"low".as_ptr() as i64, 0, 0, 0, 0, 0]);
         assert!(fd >= 3 && fcntl(fd, 1) >= 0);
         assert!(backing(fd).contains("memfd:"));
         release(fd);
-        deny_syscall(PERF_EVENT_OPEN);
+        deny_syscall(SYS_PERF_EVENT_OPEN);
         let open_sw = |cfg| {
             let mut attr = [0u64; 16];
             (attr[0], attr[1]) = (1 | (128 << 32), cfg);
             let args = [attr.as_ptr() as i64, 0, -1, -1, 0, 0];
-            check(call(PERF_EVENT_OPEN, args))
+            check(call(SYS_PERF_EVENT_OPEN, args))
         };
         let (dummy, clk) = (open_sw(9), open_sw(0));
         assert!(dummy >= 3 && is_perf_event(dummy) && clk >= 3 && is_perf_event(clk));
         for (req, arg) in [(0x2403, 0), (0x2403, 1), (0x40042409, 0), (0x40042409, 1)] {
-            assert_eq!(call(IOCTL, [dummy.into(), req, arg, 0, 0, 0]), 0);
+            assert_eq!(call(SYS_IOCTL, [dummy.into(), req, arg, 0, 0, 0]), 0);
         }
-        assert!(call(IOCTL, [clk.into(), 0x2403, 0, 0, 0, 0]) < 0);
+        assert!(call(SYS_IOCTL, [clk.into(), 0x2403, 0, 0, 0, 0]) < 0);
         [dummy, clk].into_iter().for_each(release);
         std::process::exit(0)
     })
@@ -441,9 +441,9 @@ fn syscall_entry_layouts() {
                 } else {
                     let mut event = [0u64; 16];
                     event[0] = 2;
-                    event[1] = 0x40000000 + 2 * (BPF as u64 + 1);
+                    event[1] = 0x40000000 + 2 * (SYS_BPF as u64 + 1);
                     let perf = check(call(
-                        PERF_EVENT_OPEN,
+                        SYS_PERF_EVENT_OPEN,
                         [event.as_mut_ptr() as i64, -1, 0, -1, 0, 0],
                     ));
                     link(p, perf)

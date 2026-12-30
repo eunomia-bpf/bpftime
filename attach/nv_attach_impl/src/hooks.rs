@@ -120,7 +120,7 @@ pub(crate) mod imp {
             4 | 5 | 18 | 19 => {
                 let (write, sym) = (kind < 18, arg(ctx, usize::from(kind >= 18)));
                 runtime::write(|rt| {
-                    (!rt.session.loaded).then(|| rt.bootstrap(elf::Images::scan()));
+                    _ = (!rt.session.loaded).then(|| rt.bootstrap(elf::Images::scan()))
                 });
                 let rc = runtime::read_symbol(sym, |rt, name| {
                     rt.global(sym, name)
@@ -179,7 +179,10 @@ pub(crate) mod imp {
                 let handle = some_or_return!(elf::read_word(out, 0));
                 if kind == 7 {
                     let sym = some_or_return!(elf::read_cstr(name, 65536));
-                    return rt.driver_function(image, handle, &sym);
+                    let mods = some_or_return!(rt.session.driver_modules.get(&image));
+                    let dst = mods.iter().find_map(|m| m.function(&sym));
+                    rt.session.driver_functions.insert(handle, (image, dst));
+                    return;
                 }
                 let magic = some_or_return!(elf::read_exact(image, 4));
                 let src = match magic.as_slice() {
@@ -190,7 +193,13 @@ pub(crate) mod imp {
                         .filter(|text| ptx::find(text.as_bytes(), b".version").is_some())
                         .map(|text| ptx::Sources::from([("module.ptx".into(), text.into_bytes())])),
                 };
-                rt.driver_load(handle, some_or_return!(src));
+                // Driver handles own their patched copies, including module globals.
+                // Never reuse a module across independent dynamic loads.
+                // Keep an empty entry even on failure to suppress static fallback.
+                let src = some_or_return!(src);
+                rt.driver_unload(handle);
+                let mods = rt.load_modules(src).unwrap_or_default();
+                rt.session.driver_modules.insert(handle, mods);
             });
         }
     }

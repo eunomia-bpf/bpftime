@@ -10,16 +10,11 @@ use core::ptr::{from_mut, from_ref, without_provenance, without_provenance_mut, 
 use core::sync::atomic::{Ordering::*, *};
 use core::{cell::Cell, fmt::NumBuffer, marker::PhantomData, slice};
 use shm::segment;
-use sys::platform;
 pub use sys::task::{with_active_iter, with_iter_buf, IterSlot};
+use sys::{platform, Input};
 #[cfg(test)]
 use sys::{EFAULT, ENOTSUP};
 type Entry = (u64, Handler);
-
-// Private program allocation: `ProgState` at offset 0 followed by its NUL-terminated label.
-#[repr(C)]
-struct ProgAlloc(ProgState, [u8; 40]);
-const _: () = assert!(size_of::<ProgAlloc>() == size_of::<ProgState>() + 40);
 
 // Process-wide attach coordination and zero-initialized .bss tables.
 pub(super) struct Context {
@@ -48,7 +43,7 @@ pub static ACTIVE_PRELOAD_PID: AtomicI32 = AtomicI32::new(0);
 
 // `link`: [prog_fd|(ev_fd<<32), prog_tk, ev_tk, cookie, (pid<<32)|(idx+1)|(has_cookie<<7)|0x100].
 struct Slot {
-    published: AtomicPtr<ProgAlloc>,
+    published: AtomicPtr<ProgState>,
     ticket: AtomicU64,
     link: [AtomicU64; 5],
     owner: Cell<Owner>,
@@ -58,7 +53,7 @@ struct Slot {
 #[derive(Clone, Copy)]
 enum Owner {
     Empty(i32) = 0,
-    Program(Program),
+    Program(NonNull<ProgState>),
     Event(&'static dyn Attach, u8, usize),
     Link(&'static dyn Attach, i32),
 }
@@ -162,9 +157,11 @@ fn prepare(guard: &mut AttachGuard, fd: i32, ent: &Entry, late: bool) -> Result<
     }
     return_if!(!matches!(owner, Empty(_)), Ok(owner));
     let result = match hdr.kind {
-        3 => load_handler(fd, ent)
-            .inspect(|&prog| slot.published.store(prog.cast(), Release))
-            .map(Owner::Program),
+        3 => load_handler(fd, ent).map(|prog| {
+            let ptr = prog.into_raw();
+            slot.published.store(ptr.as_ptr(), Release);
+            Owner::Program(ptr)
+        }),
         4 if wrong_pid(uprobe_pid(hdr)) => Ok(Empty(0)),
         4 if hdr.ty != 1 => backend(hdr.ty).ok_or(MISSING).and_then(|(idx, imp)| {
             parse_event(imp, hdr, late).map(|data| Event(imp, idx as u8, data))
@@ -186,7 +183,7 @@ impl Context {
         // Either the writer or a reader lease pins this mapping.
         unsafe { slice::from_raw_parts(SLOTS.load(Acquire), count) }
     }
-    fn program(&self, fd: i32) -> Option<&ProgAlloc> {
+    fn program(&self, fd: i32) -> Option<&ProgState> {
         let ptr = self.slots().get(fd as usize)?.published.load(SeqCst);
         unsafe { ptr.as_ref() }
     }
@@ -194,7 +191,7 @@ impl Context {
         let len = BACKEND_LEN.load(SeqCst).min(BACKENDS.len());
         BACKENDS[..len]
             .iter()
-            .map(|slot| unsafe { *(*slot.0.get()).assume_init_ref() })
+            .map(|s| unsafe { *(*s.0.get()).assume_init_ref() })
     }
 }
 
@@ -209,8 +206,8 @@ fn bind_link(guard: &mut AttachGuard, fd: i32, ent: &Entry, late: bool) -> Resul
         return Err(MISSING);
     };
     return_if!(prog.0 != fd_ticket(info.ty), Err(MISSING));
-    let prog_alloc = CTX.program(info.ty).ok_or(MISSING)?;
-    let (ty, prog_ref, flags) = (ev.1.ty, &prog_alloc.0, imp.flags());
+    let prog_ref = CTX.program(info.ty).ok_or(MISSING)?;
+    let (ty, flags) = (ev.1.ty, imp.flags());
     let is_dev = flags & ATTACH_DEVICE != 0;
     // Finish signal compilation before handing the link to the backend.
     return_if!(is_dev != prog_ref.is_device(), Err(INVALID));
@@ -228,12 +225,11 @@ fn bind_link(guard: &mut AttachGuard, fd: i32, ent: &Entry, late: bool) -> Resul
     }
     // Failed attach retains no callback. Success transfers ownership to the slot.
     let rc = if is_dev {
-        let name = CStr::from_bytes_until_nul(&prog_alloc.1).unwrap_or(c"");
         let (data_raw, count) = prog_ref.data.map_or((core::ptr::dangling(), 0), |ptr| {
             (ptr.as_ptr(), prog_ref.count)
         });
         let code = unsafe { slice::from_raw_parts(data_raw.cast(), count) };
-        imp.attach_device(guard, data, name, code, ty)
+        imp.attach_device(guard, data, prog_ref.label_cstr(), code, ty)
     } else {
         imp.attach(guard, Callback::Link(fd, *ticket), data, ty)
     }
@@ -264,14 +260,9 @@ pub unsafe fn exec_sample<T>(fd: i32, ticket: u64, sample: &PerfSample, data: &m
 }
 pub(crate) fn attached_program<T>(fd: i32, run: impl FnOnce(&ProgState) -> T) -> Option<T> {
     CTX.readers.with_lease(|| {
-        let prog = &CTX.program(fd)?.0;
+        let prog = CTX.program(fd)?;
         (prog.ticket == fd_ticket(fd)).then(|| run(prog))
     })
-}
-/// # Safety
-/// `prog` must be null or a uniquely owned allocation returned by `load`.
-pub(crate) unsafe fn destroy_program(prog: Program) {
-    let _ = (!prog.is_null()).then(|| StandaloneProg(prog));
 }
 // Snapshot the handler before callbacks can release or reuse its descriptor.
 fn handler(fd: i32, kind: i32) -> Result<Entry, i32> {
@@ -280,63 +271,75 @@ fn handler(fd: i32, kind: i32) -> Result<Entry, i32> {
     let ok = matches!(snap.kind, 2..=4) && ticket != 0 && ticket == fd_ticket(fd);
     ok.then_some((ticket, snap)).ok_or(MISSING)
 }
-fn load_handler(fd: i32, (ticket, hdr): &Entry) -> Result<Program, i32> {
-    let code = hdr.insns().ok_or(INVALID)?;
+fn load_handler(fd: i32, (ticket, hdr): &Entry) -> Result<StandaloneProg, i32> {
+    let code = sys::Input::Shared(hdr.insns().ok_or(INVALID)?);
     let prog = StandaloneProg::load(fd, hdr.label_cstr().to_bytes(), code, None)?;
     return_if!(*ticket != fd_ticket(fd), Err(MISSING));
-    Ok(ManuallyDrop::new(prog).0)
+    Ok(prog)
 }
 /// Standalone compiled program registered with one backend's `Attach::helpers()`.
-pub struct StandaloneProg(pub(crate) Program);
+pub struct StandaloneProg(pub(crate) NonNull<ProgState>);
 impl Drop for StandaloneProg {
     fn drop(&mut self) {
-        let prog = some_or_return!(self.state_mut());
-        let len = size_of::<ProgAlloc>() + prog.count * 8;
-        rs_prog_unload(prog, true);
-        unsafe { sys::shm::munmap(self.0.cast(), len) };
+        let mut cur = Some(self.0);
+        while let Some(mut ptr) = cur {
+            let prog = unsafe { ptr.as_mut() };
+            cur = prog.next.take().map(Self::into_raw);
+            let len = size_of::<ProgState>() + prog.count * 8;
+            rs_prog_unload(prog, true);
+            unsafe { sys::shm::munmap(ptr.as_ptr().cast(), len) };
+        }
     }
 }
 impl StandaloneProg {
-    fn state_mut(&mut self) -> Option<&mut ProgState> {
-        // SAFETY: `StandaloneProg` holds unique ownership of its private `ProgAlloc` mapping.
+    pub(crate) fn into_raw(self) -> NonNull<ProgState> {
+        ManuallyDrop::new(self).0
+    }
+    pub(crate) fn state_mut(&mut self) -> &mut ProgState {
+        // SAFETY: `StandaloneProg` holds unique ownership of its private mapping.
         unsafe { self.0.as_mut() }
     }
     /// Compile a private bytecode copy with `attach`'s helpers before publishing.
     pub fn prepare(fd: i32, name: &CStr, code: &[u8], attach: &dyn Attach) -> Result<Self, i32> {
-        Self::load(fd, name.to_bytes(), code, Some(attach))
+        Self::load(fd, name.to_bytes(), sys::Input::Local(code), Some(attach))
     }
     /// # Safety
     /// `ctx` must be valid for `size_of::<T>()` and match the program's expected context.
     pub unsafe fn exec<T>(&self, ctx: &mut T) -> i32 {
         let buf = unsafe { slice::from_raw_parts_mut(from_mut(ctx).cast(), size_of::<T>()) };
-        unsafe { self.0.as_ref() }.map_or(INVALID, |st| unsafe { rs_exec(st, buf, &mut 0, false) })
+        unsafe { rs_exec(self.0.as_ref(), buf, &mut 0, false) }
     }
-    pub(crate) fn alloc(fd: i32, name: &[u8], code: &[u8], dev: u8) -> Result<Self, i32> {
+    pub(crate) fn alloc(fd: i32, name: &[u8], code: sys::Input<'_>, dev: u8) -> Result<Self, i32> {
         let (bytes, count) = (code.len(), code.len() / 8);
         let bad = bytes == 0 || !bytes.is_multiple_of(8) || bytes > u32::MAX as usize;
         return_if!(bad, Err(INVALID));
         // The VM may relocate instructions. Never modify the shared handler.
-        let raw = local_bytes::<ProgAlloc>(size_of::<ProgAlloc>() + bytes)?.as_ptr();
-        let (owned, tail) = (Self(raw.cast()), raw.wrapping_add(1).cast::<u8>());
+        let ptr = local_bytes::<ProgState>(size_of::<ProgState>() + bytes)?;
+        let (mut owned, tail) = (Self(ptr), ptr.as_ptr().wrapping_add(1).cast::<u8>());
         // Both sources cover the copy. Only this fresh private mapping is writable.
-        unsafe { slice::from_raw_parts_mut(tail, bytes) }.copy_from_slice(code);
-        let (alloc, insns) = unsafe { (&mut *raw, slice::from_raw_parts_mut(tail.cast(), count)) };
+        code.read(0, unsafe { slice::from_raw_parts_mut(tail, bytes) });
+        let insns = unsafe { slice::from_raw_parts_mut(tail.cast(), count) };
+        let prog = owned.state_mut();
         let name_len = name.len().min(39);
-        alloc.1[..name_len].copy_from_slice(&name[..name_len]);
-        let prog = &mut alloc.0;
-        (prog.name, prog.count) = (NonNull::new(alloc.1.as_mut_ptr().cast()), count);
-        (prog.data, prog.cuda, prog.rocm) = (NonNull::new(tail), dev & 4 != 0, dev & 8 != 0);
+        prog.label.as_flattened_mut()[..name_len].copy_from_slice(&name[..name_len]);
+        (prog.count, prog.data, prog.cuda, prog.rocm) =
+            (count, NonNull::new(tail), dev & 4 != 0, dev & 8 != 0);
         let vm_buf = with_config(|cfg| cfg.vm_name.map(|ch| ch as u8));
         let vm = CStr::from_bytes_until_nul(&vm_buf).ok();
         prog.init_vm(&name[..name_len], insns, vm);
         prog.fd = fd;
         Ok(owned)
     }
-    fn load(fd: i32, name: &[u8], code: &[u8], extra: Option<&dyn Attach>) -> Result<Self, i32> {
+    fn load(
+        fd: i32,
+        name: &[u8],
+        code: Input<'_>,
+        extra: Option<&dyn Attach>,
+    ) -> Result<Self, i32> {
         let is_dev = extra.is_none() && CTX.backends().any(|imp| imp.flags() & ATTACH_DEVICE != 0);
         let mut prog = Self::alloc(fd, name, code, u8::from(is_dev) * 4)?;
         // Helpers borrow the unpublished VM synchronously.
-        let state = some_or_return!(prog.state_mut(), Err(INVALID));
+        let state = prog.state_mut();
         let one = extra.map_or(&[][..], Attach::helpers);
         let rest = CTX.backends().filter(|_| extra.is_none());
         for &(id, hname, func) in one.iter().chain(rest.flat_map(Attach::helpers)) {
@@ -348,9 +351,9 @@ impl StandaloneProg {
         Ok(prog)
     }
 }
-pub(crate) fn create_program(fd: i32) -> Program {
-    let make = || handler(fd, 3).and_then(|ent| load_handler(fd, &ent));
-    CTX.readers.with_lease(|| make().unwrap_or_default())
+pub(crate) fn create_program(fd: i32) -> Option<StandaloneProg> {
+    let make = || handler(fd, 3).and_then(|ent| load_handler(fd, &ent)).ok();
+    CTX.readers.with_lease(make)
 }
 pub(crate) fn run_link(fd: i32, ticket: u64, mem: &mut [u8]) -> Result<u64, i32> {
     return_if!(CTX.frozen.load(Relaxed), Err(MISSING));
@@ -365,7 +368,7 @@ pub(crate) fn run_link(fd: i32, ticket: u64, mem: &mut [u8]) -> Result<u64, i32>
         let ok = !wrong_pid((meta >> 32) as i32) && ticket == fd_ticket(fd);
         let live = ok && prog_tk == fd_ticket(prog_fd) && ev_tk == fd_ticket(ev_fd);
         return_if!(!live, Err(MISSING));
-        let prog = &CTX.program(prog_fd).ok_or(MISSING)?.0;
+        let prog = CTX.program(prog_fd).ok_or(MISSING)?;
         return_if!(prog.ticket != prog_tk, Err(MISSING));
         let (signal, mut out) = (imp.flags() & ATTACH_SIGNAL != 0, 0u64);
         let tls_cpu = platform::tls().ok_or(-sys::ENOSPC as i32)?;
@@ -531,11 +534,8 @@ fn uprobe_parser_receives_module_and_offset() {
             Ok(1)
         }
     }
-    let mut handler: Handler = unsafe { core::mem::zeroed() };
-    (handler.ty, handler.spill, handler.value) = (6, -1, 123);
-    for (dst, &byte) in handler.name.iter_mut().zip(b"/proc/self/exe") {
-        *dst = byte as c_char;
-    }
+    let mut handler = Handler::new(4, b"/proc/self/exe");
+    (handler.ty, handler.value) = (6, 123);
     assert_eq!(parse_event(&TestAttach, &handler, false), Ok(1));
 }
 
