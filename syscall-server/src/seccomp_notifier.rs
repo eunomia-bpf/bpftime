@@ -58,23 +58,25 @@ extern "C" fn worker(_: usize) -> usize {
             _ => {}
         }
         // Children inherit the filter, not the parent's address space or fd table.
-        let mut resp = Response {
-            id: req.id,
-            ..Response::default()
+        let same_process = sc(SYS_TGKILL, owner, req.pid.into(), 0) == 0;
+        let ordinary_wait = matches!(i64::from(req.nr), SYS_EPOLL_WAIT | SYS_EPOLL_PWAIT)
+            && local_epoll::owner(req.args[0] as i32).is_none();
+        let mut resp = Response::default();
+        (resp.id, resp.flags) = (req.id, u32::from(!same_process || ordinary_wait));
+        let serve = || match unsafe { dispatch(req.nr.into(), req.args, req.pid) } {
+            rc @ -4095..=-1 => (0, rc as i32),
+            rc => (rc, 0),
         };
-        if sc(SYS_TGKILL, owner, req.pid.into(), 0) != 0 {
-            resp.flags = CONTINUE;
-        } else {
-            let rc = unsafe { dispatch(req.nr.into(), req.args, req.pid) };
-            match rc {
-                -4095..=-1 => resp.error = rc as i32,
-                _ => resp.val = rc,
-            }
+        if same_process && !ordinary_wait {
+            (resp.val, resp.error) = serve();
         }
         let mut rc = send(&mut resp);
         // Pre-5.5 kernels reject CONTINUE. Always answer the caller.
         if rc == -22 && resp.flags == CONTINUE {
             (resp.flags, resp.error) = (0, -38);
+            if same_process && ordinary_wait {
+                (resp.val, resp.error) = serve();
+            }
             rc = send(&mut resp);
         }
         if !matches!(rc, 0 | -2) {

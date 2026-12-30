@@ -57,12 +57,7 @@ pub(super) unsafe fn raw(nr: i64, a0: i64, a1: i64, a2: i64, a3: i64, a4: i64, a
                 )
             };
             assert_eq!(fields(&code[0]), (0x20, [0, 0], 4));
-            let arch = if cfg!(target_arch = "x86_64") {
-                0xc000003e
-            } else {
-                0xc00000b7
-            };
-            assert_eq!(fields(&code[1]), (0x15, [1, 0], arch));
+            assert_eq!(fields(&code[1]), (0x15, [1, 0], ARCH as u32));
             for rule in [&code[2], &code[code.len() - 1]] {
                 assert_eq!(fields(rule), (6, [0, 0], 0x7fff0000))
             }
@@ -106,22 +101,7 @@ pub(super) unsafe fn raw(nr: i64, a0: i64, a1: i64, a2: i64, a3: i64, a4: i64, a
 #[test]
 fn dup_without_f_dupfd() {
     crate::context::tests::session(|| {
-        let deny = Insn::classic(6, 0, 0, 0x50001); // SECCOMP_RET_ERRNO | EPERM
-        let rules = [
-            load(0),
-            eq(SYS_FCNTL, 0, 3),
-            load(24),
-            eq(0, 0, 1),
-            deny,
-            ALLOW,
-        ];
-        let prog = Program {
-            len: rules.len() as u16,
-            filter: rules.as_ptr() as u64,
-        };
-        assert_eq!(unsafe { sys::raw(SYS_PRCTL, 38, 1, 0, 0, 0, 0) }, 0);
-        let filter = &raw const prog as i64;
-        assert_eq!(unsafe { sys::raw(SYS_SECCOMP, 1, 0, filter, 0, 0, 0) }, 0);
+        crate::context::tests::deny_syscall(SYS_FCNTL);
         let args = [2, 0, 0, 0, 0, 0];
         let direct = |nr| unsafe { context::hooks::dispatch(nr, args, 0) };
         assert_eq!(direct(SYS_FCNTL), -1);
