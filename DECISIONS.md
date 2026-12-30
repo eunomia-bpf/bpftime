@@ -15,16 +15,6 @@ Newest first. Read before starting a change. A pull request that reverses an
 entry is a design problem until a maintainer decides again. Every entry quotes
 the maintainer verbatim; changing a decision means adding a new entry.
 
-- **2026-12-30: surface syscall-server warning and error logs on stderr by default** (amends CLAUDE.md host-process invariant 3).
-  > Please go ahead on the bpftime side: surface the dropped-handler count without requiring `BPFTIME_LOG_OUTPUT` and add the regression test you described. Two notes from the code:
-  >
-  > - The cap and the `-ENOSPC` path are in `third_party/bpftime-inline-hook/src/engine/registry.rs` (`CAPACITY = 1024`); the caller-side count and log lines are in `runtime/src/attach/owner.rs` `initialize` and `agent/src/loader.rs` (the ring is silent unless `BPFTIME_LOG_OUTPUT` is set).
-  > - Keep the upstream capacity change in verihook#74 separate from the bpftime visibility change, as you proposed. #2062 documented the cap; `verihook#74` tracks lifting it.
-
-  - Source: https://github.com/eunomia-bpf/bpftime/issues/2061#issuecomment-8223901688 (2026-12-30).
-  - When `BPFTIME_LOG_OUTPUT` is unset/empty and no `DEFAULT_LOGGER_OUTPUT_PATH` is compiled in, `libbpftime-syscall-server.so` prints warning, error and critical records (levels 3-5) from the shared log ring to the loader process's stderr. Info/debug records and raw `bpf_trace_printk` text stay silent in that default. Setting `BPFTIME_LOG_OUTPUT=console` or a path keeps the full log stream.
-  - This partially supersedes the "preloaded hot paths must remain silent by default: zero `stdout`/`stderr` writes" sentence in the 2026-12-20 bounded-diagnostics entry, for the syscall-server process only. The agent and runtime injected into the traced host still write nothing to host streams.
-
 - **2026-12-28: keep `perf_event` on-CPU only** (supersedes 2026-12-19 #1356).
   > bpftime perf 启动 on cpu 的时候不应该采集 off cpu 的吧? off cpu 应该是 bpf iter 来做的?
   > wall 这个应该单独开一个 PR 删掉, 并且应该要支持在 bpf iter 的时候采样? 说说是吧?

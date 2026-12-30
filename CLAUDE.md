@@ -161,13 +161,7 @@ the tracking entry and the regression coverage in the same pull request.
    behavior (or skip the affected probe) instead of failing the host call.
 3. **Leave host standard streams untouched.** Do not write to, close,
    redirect, or flush the host's stdin, stdout, or stderr unless the user
-   explicitly selected console output (`BPFTIME_LOG_OUTPUT=console`).
-   Exception: when `BPFTIME_LOG_OUTPUT` and `DEFAULT_LOGGER_OUTPUT_PATH` are
-   both empty, the syscall server (`syscall-server/src/log_output.rs`) prints
-   warning and error records (levels 3-5) from the shared log ring to the
-   loader process's stderr; info/debug and raw `bpf_trace_printk` records stay
-   silent, and the agent/runtime in the traced host still writes nothing to
-   host streams (see `DECISIONS.md`, 2026-12-30). Route
+   explicitly selected console output (`BPFTIME_LOG_OUTPUT=console`). Route
    diagnostics and `bpf_trace_printk` through the configured bpftime sink;
    a sink setup failure falls back to a silent sink. A residual
    initialization-logging path is tracked under issue #692. When stdout is
