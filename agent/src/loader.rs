@@ -140,8 +140,7 @@ fn update_session(data: Option<&[u8]>, retry: bool) -> i32 {
             }
             rc
         });
-        let done = !retry || rc != BUSY || data.is_some() && retries.next().is_none();
-        return_if!(done, rc);
+        return_if!(!retry || rc != BUSY || retries.next().is_none(), rc);
         usleep(10000);
     }
 }
@@ -376,4 +375,16 @@ fn exit_during_update() {
     assert_eq!(close_context(CTX.swap(null_mut(), AcqRel)), 0);
     unsafe { detach_global_shm() };
     remove_global_shm();
+}
+
+#[test]
+fn detach_retries_are_bounded() {
+    extern crate std;
+    STATE.store(UPDATING, Release);
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || sender.send(update_session(None, true)));
+    let result = receiver.recv_timeout(std::time::Duration::from_secs(10));
+    STATE.store(IDLE, Release);
+    let _ = worker.join();
+    assert_eq!(result, Ok(BUSY));
 }
