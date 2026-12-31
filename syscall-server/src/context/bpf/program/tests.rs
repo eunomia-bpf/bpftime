@@ -526,7 +526,7 @@ fn raw_tracepoint_names_are_checked() {
                 release(check(bpf(RAW_TRACE, &mut request)));
             } else {
                 let rc = crate::sys::raw_syscall(
-                    BPF,
+                    SYS_BPF,
                     RAW_TRACE.into(),
                     request.as_ptr() as i64,
                     16,
