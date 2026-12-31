@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 use super::{open_event, page, PERF_SIZES, SP};
 use crate::support::*;
-use bpftime_runtime::linux::tid as gettid;
+use bpftime_runtime::linux::{tid as gettid, MappedRegion};
 use bpftime_runtime::*;
 use std::sync::{atomic::Ordering::Acquire, Barrier, Mutex, MutexGuard};
 use std::{collections::BTreeSet, io::Error};
@@ -50,7 +50,7 @@ fn buffer(fd: i32, len: usize, expected: i32) -> Ptr {
     p
 }
 fn perf(fd: i32) -> &'static PerfData {
-    perf_data(fd).unwrap()
+    perf_data(fd).expect("perf data")
 }
 fn emit(fd: i32, data: &[u8]) -> i32 {
     perf_output(fd, data)
@@ -107,14 +107,14 @@ fn concurrent_nonblocking_producers_and_size_limit() {
         start.wait();
         for j in 0..256 {
             match write(fd, i as u32, j) {
-                0 => _ = accepted.lock().unwrap().insert((i as u32, j)),
+                0 => _ = accepted.lock().expect("lock").insert((i as u32, j)),
                 -16 => {}
                 rc => panic!("write: {rc}"),
             }
         }
     };
     with_workers(3, run, || run(3));
-    let accepted = accepted.into_inner().unwrap();
+    let accepted = accepted.into_inner().expect("accepted set");
     let lost_records = &perf(fd).lost_records;
     let pending = lost_records.load(Acquire);
     let (samples, lost) = records(p, 1 << 20);
@@ -150,11 +150,11 @@ fn wrapped_and_shared_mappings() {
     assert_eq!(meta.mapping.len.load(Acquire), 0);
     let p = buffer(fd, 2 * page(), 0);
     assert_eq!(p as usize % page(), 0);
-    let name = env::var("BPFTIME_GLOBAL_SHM_NAME").unwrap();
-    let path = CString::new(format!("/dev/shm/{name}")).unwrap();
-    let file = bpftime_runtime::linux::OwnedFd::open(&path, 2).unwrap();
+    let name = env::var("BPFTIME_GLOBAL_SHM_NAME").expect("name");
+    let path = CString::new(format!("/dev/shm/{name}")).expect("path");
+    let file = bpftime_runtime::linux::OwnedFd::open(&path, 2).expect("open");
     let offset = meta.mapping.offset.load(Acquire);
-    let alias = bpftime_runtime::linux::MappedRegion::shared(&file, 3 * page(), 3, offset).unwrap();
+    let alias = MappedRegion::shared(&file, 3 * page(), 3, offset).expect("map");
     set_meta(p, 0, 99);
     assert_eq!(head_tail(alias.as_ptr())[0], 99);
     set_meta(alias.as_ptr(), 8, 77);
@@ -184,7 +184,7 @@ fn fork_skips_contention_and_recovers_dead_writer() {
     let _session = session();
     let fd = event(0);
     let (p, perf) = (buffer(fd, 65536, 0), perf(fd));
-    let acquire = || perf.write_lock.acquire().unwrap();
+    let acquire = || perf.write_lock.acquire().expect("write lock");
     let (guard, before) = (acquire(), bpftime_shm_lock_trylock_skips());
     assert_eq!(preserves_errno(|| write(fd, 0, 0)), -16);
     assert_eq!(bpftime_shm_lock_trylock_skips() - before, 1);
@@ -247,7 +247,7 @@ fn helper_preserves_affinity_and_errno() {
         put(fd, i as i32, pe);
     }
     assert_eq!(output(fd, 65535), u64::MAX);
-    let guard = perf(pe).write_lock.acquire().unwrap();
+    let guard = perf(pe).write_lock.acquire().expect("write lock");
     assert_eq!(output(fd, 1), u64::MAX);
     drop(guard);
     assert_eq!(output(fd, 4), 0);
@@ -290,7 +290,7 @@ fn sample_routes_task_stack_and_remote_memory_helpers() {
         let dst = text.as_mut_ptr() as usize;
         let n = bpf_probe_read_str(dst, text.len(), target.as_ptr() as u64, 0, 0);
         assert_eq!(n, target.count_bytes() as i64 + 1);
-        assert_eq!(CStr::from_bytes_until_nul(&text).unwrap(), target);
+        assert_eq!(CStr::from_bytes_until_nul(&text).expect("cstr"), target);
     });
     let (out, mut host) = (map(2, 3), 0x1122334455667788u64);
     let addr = (&raw mut host) as usize;
@@ -321,30 +321,30 @@ fn thread_bases_in_anonymous_and_named_mappings() {
     let _session = session();
     use std::os::unix::net::UnixDatagram;
     fn name_mapping(fs: usize) -> bool {
-        let maps = std::fs::read("/proc/self/maps").unwrap();
+        let maps = std::fs::read("/proc/self/maps").expect("read maps");
         bpftime_runtime::maps::find(&maps, fs).is_some_and(|(v, _)| unsafe {
             let name = c"tls test".as_ptr();
             bpftime_runtime::sys!(SYS_PRCTL, 0x53564d41, 0, v.lo, v.hi - v.lo, name) == 0
         })
     }
     for (workers, named) in [(16, false), (4, true)] {
-        let (rx, tx) = UnixDatagram::pair().unwrap();
+        let (rx, tx) = UnixDatagram::pair().expect("socket");
         let child = Child::start(|| {
             let report = || {
                 let fs = bpftime_runtime::linux::tp() as usize;
                 let ok = !named || name_mapping(fs);
-                let pair = [gettid() as u64, if ok { fs as u64 } else { 0 }];
-                tx.send(pair.map(u64::to_ne_bytes).as_flattened()).unwrap();
+                let pair = [gettid() as u64, if ok { fs as u64 } else { 0 }].map(u64::to_ne_bytes);
+                tx.send(pair.as_flattened()).expect("send");
                 thread::park();
             };
             with_workers(workers, |_| report(), report);
         });
-        rx.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        Result::expect(rx.set_read_timeout(Some(Duration::new(10, 0))), "timeout");
         // Resolve only after every worker has published its mapping. The
         // sampler caches the whole process scan on the first lookup.
         let mut threads = vec![[[0; 8]; 2]; workers + 1];
         for msg in &mut threads {
-            assert_eq!(rx.recv(msg.as_flattened_mut()).unwrap(), 16);
+            assert_eq!(rx.recv(msg.as_flattened_mut()).expect("recv"), 16);
         }
         let c = Collector::default();
         for msg in threads {
@@ -521,7 +521,7 @@ fn mmapable_array_uses_kernel_stride() {
     let err = owner.as_ref().err().and_then(Error::raw_os_error);
     let unavailable = matches!(err, Some(1 | 13 | 19 | 38));
     return_if!(unavailable, eprintln!("BPF map unavailable"));
-    let owner = owner.unwrap();
+    let owner = owner.expect("kernel map");
     let fd = owner.as_raw_fd();
     let map = map_with_id(1002, 8, kernel_map_id(&owner));
     for k in 0..8 {

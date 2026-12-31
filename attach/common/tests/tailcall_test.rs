@@ -3,12 +3,7 @@
 use bpftime_perf_event::support::*;
 use bpftime_runtime::*;
 use std::sync::atomic::Ordering::*;
-use std::{
-    env,
-    ffi::CStr,
-    ptr::{null, null_mut},
-    thread,
-};
+use std::{env, ffi::CStr, thread};
 
 // User callers pass a raw handle. Async eligibility needs a map relocation.
 fn caller(mut prefix: Vec<u64>, pa: i32, relocation: Option<i32>) -> i32 {
@@ -141,7 +136,7 @@ fn kernel_target() {
             eprintln!("kernel map unavailable: {e}");
             return;
         }
-        result => result.unwrap(),
+        result => result.expect("map"),
     };
     let pair = |key, value| {
         let mut code = vec![ins(0x61, 2, 1, 0, 0), ins(0x63, 10, 2, key, 0)];
@@ -210,7 +205,7 @@ fn pipeline(n: i32) -> (i32, i32, i32, i32) {
 fn queued(ring: &AsyncRing) -> impl Iterator<Item = &AsyncFrame> {
     let ptr = std::ptr::from_ref(ring).cast_mut();
     (0..ring.capacity)
-        .map(move |i| unsafe { &ring_slot(ptr, i as i32).as_ref().unwrap().frame })
+        .map(move |i| unsafe { &ring_slot(ptr, i as i32).as_ref().expect("slot").frame })
         .filter(|f| f.ready.load(Acquire) != 0)
 }
 
@@ -384,7 +379,8 @@ fn fork_and_owner_death() {
     assert_eq!((c.poll(true), get(out, 0)), (1, 1234));
     let lock = |i| {
         let slot = ring_slot(bpftime_async_ring(), i);
-        (slot, unsafe { slot.as_ref() }.unwrap().lock.take().unwrap())
+        let entry = unsafe { slot.as_ref() }.expect("slot");
+        (slot, entry.lock.take().expect("lock"))
     };
     drop(Child::stopped(|| {
         reopen();
@@ -394,7 +390,7 @@ fn fork_and_owner_death() {
     // Leave the mutex owned when the worker exits.
     thread::spawn(move || std::mem::forget(lock(1)))
         .join()
-        .unwrap();
+        .expect("join");
     [0, 1].into_iter().for_each(|i| drop(lock(i)));
     let prepare = |frame: &mut AsyncFrame, executing| {
         frame.ctx_len = 8;

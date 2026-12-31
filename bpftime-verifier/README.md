@@ -16,7 +16,7 @@ use bpftime_verifier::{set_helpers, set_maps, verify};
 
 set_helpers([(1, None)]); // Linux map lookup
 set_maps(vec![[2333, 1, 8, 4, 8192].into()]); // fd, type, key size, value size, entries
-verify(&[0x2000000b7, 0x95], c"uprobe/read").unwrap();
+verify(&[0x2000000b7, 0x95], c"uprobe/read").expect("valid verifier input");
 ```
 
 Use `Some(Prototype { ... })` for a custom helper. Each setter replaces the

@@ -64,7 +64,7 @@ fn translate(addr: usize, host: usize, len: usize, device: usize) -> Option<u64>
 static REGISTER_LOCK: Mutex<()> = Mutex::new(());
 // Fault and pin the SHM segment once so GPU kernels can dereference host-backed maps.
 pub(crate) fn register() -> bool {
-    let _guard = REGISTER_LOCK.lock().unwrap();
+    let _guard = crate::unpoison(REGISTER_LOCK.lock());
     return_if!(DEVICE_BASE.load(Acquire) != UNSET, true);
     DEVICE_BASE.store(some_or_return!(ffi::shm_pin(true), false), Release);
     true
@@ -74,7 +74,7 @@ static STOP: AtomicBool = AtomicBool::new(false);
 static WATCHER: Mutex<Option<thread::JoinHandle<()>>> = Mutex::new(None);
 
 extern "C" fn stop() {
-    let mut watcher = WATCHER.lock().unwrap();
+    let mut watcher = crate::unpoison(WATCHER.lock());
     STOP.store(true, Release);
     let cur = thread::current().id();
     if let Some(handle) = watcher.take().filter(|item| item.thread().id() != cur) {
@@ -137,7 +137,7 @@ pub(crate) fn create() -> Option<Context> {
     if bpftime_global_shm_is_initialized() {
         register();
     }
-    let mut watcher = WATCHER.lock().unwrap();
+    let mut watcher = crate::unpoison(WATCHER.lock());
     return_if!(watcher.is_some(), Some(ctx));
     // Only this watcher services this mailbox until `Context::drop` joins it.
     STOP.store(false, Release);
@@ -157,7 +157,7 @@ pub(crate) fn create() -> Option<Context> {
 pub(crate) fn quiesce() {
     stop();
     crate::device::release_views();
-    let _guard = REGISTER_LOCK.lock().unwrap();
+    let _guard = crate::unpoison(REGISTER_LOCK.lock());
     if DEVICE_BASE.swap(UNSET, AcqRel) != UNSET {
         let _ = ffi::shm_pin(false);
     }

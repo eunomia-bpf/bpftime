@@ -258,13 +258,13 @@ fn concurrent_init_waits_for_setup() {
                 let state = &state;
                 scope.spawn(move || {
                     let contended = || {
-                        tx.send(None).unwrap();
+                        tx.send(None).expect("send");
                         false
                     };
                     let result = init_once(state, contended, || panic!("duplicate setup"));
-                    tx.send(Some(result)).unwrap();
+                    tx.send(Some(result)).expect("send");
                 });
-                assert_eq!(rx.recv().unwrap(), None);
+                assert_eq!(rx.recv().expect("recv"), None);
                 assert_eq!(
                     rx.recv_timeout(Duration::from_millis(50)),
                     Err(mpsc::RecvTimeoutError::Timeout)
@@ -272,7 +272,7 @@ fn concurrent_init_waits_for_setup() {
                 ready
             };
             assert_eq!(init_once(&state, || false, setup), ready);
-            assert_eq!(rx.recv().unwrap(), Some(ready));
+            assert_eq!(rx.recv().expect("recv"), Some(ready));
         });
     }
 }

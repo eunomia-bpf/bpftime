@@ -15,12 +15,12 @@ use std::{cell::RefCell, ffi::CString, format, string::ToString, thread, vec::Ve
 fn event(name: &str) -> Probe {
     let id = synthetic(name);
     assert!(id > 0);
-    parse(&id.to_string()).unwrap()
+    parse(&id.to_string()).expect("event")
 }
 
 #[test]
 fn resolve_tracepoints_and_probes() {
-    let number = |name: &str| syscalls().find(|&(k, _)| k == name).unwrap().1;
+    let number = |name: &str| syscalls().find(|&(k, _)| k == name).expect("syscall").1;
     let read = number("read");
     for (name, nr, enter, kind) in [
         ("raw_syscalls/sys_enter", -1, true, 0),
@@ -36,8 +36,9 @@ fn resolve_tracepoints_and_probes() {
             let p = event(name);
             assert_eq!((p.nr, p.enter), (nr, enter));
         }
-        let path = CString::new(format!("/sys/kernel/tracing/events/{name}/id")).unwrap();
-        let p = parse(&read_id(&path, tracefs_available()).unwrap().to_string()).unwrap();
+        let path = CString::new(format!("/sys/kernel/tracing/events/{name}/id")).expect("path");
+        let id = read_id(&path, tracefs_available()).expect("read");
+        let p = parse(&id.to_string()).expect("event");
         assert_eq!((p.nr, p.enter, p.event), (nr, enter, kind));
     }
     for (name, abi) in [
@@ -46,8 +47,8 @@ fn resolve_tracepoints_and_probes() {
         ("__sys_connect", 3),
         ("__sys_accept4", 4),
     ] {
-        let p = parse(name).unwrap();
-        let call = name.rsplit('_').next().unwrap();
+        let p = parse(name).expect("event");
+        let call = name.rsplit('_').next().expect("name");
         assert_eq!((p.nr, p.abi), (number(call), abi));
     }
     let bad = ["", "not-a-tracepoint", "123suffix"];
@@ -72,7 +73,7 @@ fn trace<R, F: Fn(usize, &[u8]) -> R>(callback: &F) -> Fixture<'_, F> {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     Fixture {
-        trace: Trace::new(),
+        trace: Trace(linux::SlotTable::empty()),
         next: Cell::new(0),
         links: (0..=CAPACITY).map(|idx| (idx, callback)).collect(),
         _lock,
@@ -150,7 +151,7 @@ fn direct_arguments_and_accept_alias() {
     #[cfg(target_arch = "aarch64")]
     let (args, rv, len) = ([0, 1, 2, 3, 4], 0, 34);
     for name in ["do_mmap", "__sys_connect", "__sys_accept4"] {
-        let p = parse(name).unwrap();
+        let p = parse(name).expect("event");
         let frames = RefCell::new(Vec::new());
         let record = |i, b: &[u8]| frames.borrow_mut().push((i, words(b)));
         let t = trace(&record);
@@ -164,7 +165,7 @@ fn direct_arguments_and_accept_alias() {
             });
             assert_eq!((result, originals), (i as i64 + 1, result));
             let frames = frames.take();
-            let [(enter, r), (exit, ret)] = frames.as_array::<2>().unwrap();
+            let [(enter, r), (exit, ret)] = frames.as_array::<2>().expect("frames");
             assert_eq!((*enter, *exit), (0, 1));
             assert_eq!((r.len(), ret.len()), (len, len));
             assert_eq!(ret[rv], result);
@@ -258,17 +259,17 @@ fn detach_reports_busy_while_callback_is_pinned() {
     let (entered, start) = mpsc::sync_channel(0);
     let (checked, release) = mpsc::sync_channel(0);
     let record = |_, _: &[u8]| {
-        entered.send(()).unwrap();
-        release.recv().unwrap();
+        entered.send(()).expect("send");
+        release.recv().expect("recv");
     };
     let t = trace(&record);
     let id = attach(&t, 2, DEFAULT);
     let slots = &t.trace;
     thread::scope(|scope| {
         scope.spawn(move || {
-            start.recv().unwrap();
+            start.recv().expect("recv");
             assert_eq!(slots.detach(id), -linux::EBUSY);
-            checked.send(()).unwrap();
+            checked.send(()).expect("send");
         });
         t.dispatch(&call(11), || 0);
     });
@@ -295,7 +296,7 @@ fn reentry_detach_and_trampoline_teardown() {
     }
     let mut hook: Hook = Some(original);
     install_syscall_hook(&mut hook);
-    let dispatch = || hook.unwrap()(11, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    let dispatch = || hook.expect("hook")(11, 0, 0, 0, 0, 0, 0, 0, 0, 0);
     let nested = RefCell::new(Vec::new());
     let id = Cell::new(0);
     let record = |_, _: &[u8]| {
@@ -305,7 +306,7 @@ fn reentry_detach_and_trampoline_teardown() {
             let key = id.get();
             let check = move || assert_eq!(INSTANCE.detach(key), -linux::EBUSY);
             check();
-            thread::spawn(check).join().unwrap();
+            thread::spawn(check).join().expect("join");
         }
     };
     let _lock = WRITER_LOCK

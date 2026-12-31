@@ -43,6 +43,11 @@ fn call(a: u64, b: u64) -> u64 {
     std::hint::black_box(probe_target as extern "C" fn(u64, u64) -> u64)(a, b)
 }
 const TARGET: Ptr = probe_target as Ptr;
+static HITS: AtomicUsize = AtomicUsize::new(0);
+fn count(_: usize, _: &mut [u8]) -> Result<u64, i32> {
+    HITS.fetch_add(1, Relaxed);
+    Ok(0)
+}
 
 fn main() {
     exit_with_workers();
@@ -74,7 +79,7 @@ fn capture(p: usize, regs: &mut [u8]) -> Result<u64, i32> {
     unsafe {
         let c = some_or_return!((p as *mut Capture).as_mut(), Err(-22));
         return_if!(regs.is_empty(), Err(-22));
-        let tls = bpftime_callback_state().as_ref().unwrap();
+        let tls = bpftime_callback_state().as_ref().expect("state");
         assert_ne!(tls.ip, 0);
         type Cpu = [u64; if cfg!(target_arch = "x86_64") { 17 } else { 34 }];
         c.stack = with_callback_context::<Cpu, _>(|_| true).unwrap_or(false);
@@ -109,9 +114,9 @@ fn observe() {
     assert_eq!(m.detach(1234567), Err(-2));
     for (kind, by_id) in [(6, true), (7, true), (7, false)] {
         let [mut a, mut b] = [Capture::default(), Capture::default()];
-        let first = watch(&mut m, kind, &mut a).unwrap();
+        let first = watch(&mut m, kind, &mut a).expect("attach");
         assert_eq!(call(1, 2), 4);
-        let second = watch(&mut m, kind, &mut b).unwrap();
+        let second = watch(&mut m, kind, &mut b).expect("attach");
         assert_eq!((call(2333, 6666), a.hits, b.hits), (11332, 2, 1));
         for c in [&a, &b] {
             let ok =
@@ -121,18 +126,18 @@ fn observe() {
         assert_eq!(watch(&mut m, 1008, &mut a), Err(-17));
         if by_id {
             for id in [first, second] {
-                m.detach(id).unwrap();
+                m.detach(id).expect("detach");
                 assert_eq!((call(1, 2), a.hits, b.hits), (4, 2, 2));
             }
         } else {
-            m.detach_address(TARGET).unwrap();
+            m.detach_address(TARGET).expect("detach");
             assert_eq!((call(1, 2), a.hits, b.hits), (4, 2, 1));
         }
     }
     let [mut a, mut b] = [Capture::default(), Capture::default()];
-    let id = watch(&mut m, 6, &mut a).unwrap();
-    let leave = watch(&mut m, 7, &mut b).unwrap();
-    let gen = move || unsafe { state.as_ref() }.unwrap().generation;
+    let id = watch(&mut m, 6, &mut a).expect("attach");
+    let leave = watch(&mut m, 7, &mut b).expect("attach");
+    let gen = move || unsafe { state.as_ref() }.expect("state").generation;
     let before = gen();
     for i in 0..100 {
         let j = 100 - i;
@@ -144,15 +149,15 @@ fn observe() {
     assert!(with_callback((), |()| ()).is_err() && call(3, 4) == 10);
     process_attach_callbacks_suppressed.store(false, Relaxed);
     assert_eq!((a.hits, b.hits), (100, 100));
-    m.detach(leave).unwrap();
+    m.detach(leave).expect("detach");
     let before = gen();
     assert_eq!((call(1, 2), gen()), (4, before + 1));
 
     // Keep a single pointer for the callback and setup reborrows.
     let owner = &raw mut m;
     unsafe {
-        attach(&mut *owner, TARGET, 6, detach, owner.cast()).unwrap();
-        watch(&mut *owner, 6, &mut a).unwrap();
+        attach(&mut *owner, TARGET, 6, detach, owner.cast()).expect("attach");
+        watch(&mut *owner, 6, &mut a).expect("attach");
     }
     assert_eq!((call(1, 2), call(2, 3)), (4, 7));
     assert_eq!((a.hits, b.hits, m.detach(id)), (102, 100, Err(-2)));
@@ -163,11 +168,6 @@ extern "C" fn suppress() {
 }
 
 fn exit_with_workers() {
-    static HITS: AtomicUsize = AtomicUsize::new(0);
-    fn count(_: usize, _: &mut [u8]) -> Result<u64, i32> {
-        HITS.fetch_add(1, Relaxed);
-        Ok(0)
-    }
     let (pid, mut status) = (unsafe { fork() }, 0);
     assert!(pid >= 0);
     return_if!(
@@ -178,7 +178,7 @@ fn exit_with_workers() {
     let mut m = Manager::new(false);
     [6, 7]
         .into_iter()
-        .for_each(|k| _ = attach(&mut m, TARGET, k, count, null_mut()).unwrap());
+        .for_each(|k| _ = attach(&mut m, TARGET, k, count, null_mut()).expect("attach"));
     assert_eq!(atexit(suppress), 0);
     (0..4).for_each(|i| {
         _ = thread::spawn(move || loop {
@@ -192,10 +192,12 @@ fn exit_with_workers() {
 }
 
 fn overrides() {
-    let helper = |id| helper_entries(1).iter().find(|h| h.id == id).unwrap();
+    let entries = helper_entries(1);
+    let helper = |id| entries.iter().find(|h| h.id == id).expect("helper");
     // Helper 58 has a two-argument native signature.
     extern "C" fn replace(v: u64, _: u64, _: u64, _: u64, _: u64) -> u64 {
-        let h = helper_entries(1).iter().find(|h| h.id == 58).unwrap();
+        let entries = helper_entries(1);
+        let h = entries.iter().find(|h| h.id == 58).expect("helper");
         unsafe {
             let f: unsafe extern "C" fn(u64, u64) -> u64 = std::mem::transmute(h.func);
             f(0, v)
@@ -230,7 +232,7 @@ fn overrides() {
     };
     fn replacement(p: usize, _: &mut [u8]) -> Result<u64, i32> {
         unsafe {
-            assert_eq!(bpftime_callback_state().as_ref().unwrap().ip, 0);
+            assert_eq!(bpftime_callback_state().as_ref().expect("state").ip, 0);
         }
         if p == 0 {
             Err(-1)
@@ -240,12 +242,13 @@ fn overrides() {
     }
     let mut m = Manager::new(false);
     for (p, want) in [(null_mut(), 4), (TARGET, 42)] {
-        let id = attach(&mut m, TARGET, 1009, replacement, p).unwrap();
+        let id = attach(&mut m, TARGET, 1009, replacement, p).expect("attach");
         assert_eq!(call(1, 2), want);
-        m.detach(id).unwrap();
+        m.detach(id).expect("detach");
     }
     for by_id in [false, true] {
-        let id = attach(&mut m, TARGET, 1008, filter, cbs.as_ptr().cast_mut().cast()).unwrap();
+        let data = cbs.as_ptr().cast_mut().cast();
+        let id = attach(&mut m, TARGET, 1008, filter, data).expect("attach");
         invoke(1, 2, 4);
         unsafe {
             *__errno_location() = 2;
@@ -260,9 +263,9 @@ fn overrides() {
             }
         });
         if by_id {
-            m.detach(id).unwrap();
+            m.detach(id).expect("detach");
         } else {
-            m.detach_address(TARGET).unwrap();
+            m.detach_address(TARGET).expect("detach");
         }
         assert_eq!((apply(set, 3), call(4, 5)), (-22, 13));
     }
@@ -284,7 +287,7 @@ std::arch::global_asm!(".text", ".balign 4", "tiny:", "add x0,x0,#1", "ret");
 
 fn short_target(m: &mut Manager) {
     let mut hit = Capture::default();
-    let id = watch(m, 6, &mut hit).unwrap();
+    let id = watch(m, 6, &mut hit).expect("attach");
     assert!(call(1, 2) == 4 && hit.regs[..2] == [1, 2]);
     #[cfg(target_os = "linux")]
     {
@@ -302,17 +305,17 @@ fn short_target(m: &mut Manager) {
             empty_marker();
         }
         match attach(m, tiny as Ptr, 6, capture, (&raw mut hit).cast()) {
-            Ok(other) => m.detach(other).unwrap(),
+            Ok(other) => m.detach(other).expect("detach"),
             rc => assert_eq!(rc, Err(-22)),
         }
     }
     assert_eq!((hit.hits, call(1, 2)), (1, 4));
-    m.detach(id).unwrap();
+    m.detach(id).expect("detach");
     assert_eq!((call(1, 2), hit.hits), (4, 2));
 }
 
 fn parse(spec: impl Into<Vec<u8>>) -> (i32, usize) {
-    let spec = CString::new(spec).unwrap();
+    let spec = CString::new(spec).expect("CString");
     match bpftime_frida::parse(&spec) {
         Ok(addr) => (0, addr),
         Err(rc) => (rc, 0),
@@ -333,22 +336,22 @@ fn resolve() {
     assert_eq!(parse(target.to_string()), (0, target));
     short_target(&mut m);
     #[cfg(target_os = "linux")]
-    let exe = env::current_exe().unwrap();
+    let exe = env::current_exe().expect("exe");
     #[cfg(target_os = "linux")]
     let (base, end, modules, handle) = {
         let base = uprobe::module_base(c"");
-        let path = CString::new(exe.as_os_str().as_encoded_bytes()).unwrap();
+        let path = CString::new(exe.as_os_str().as_encoded_bytes()).expect("CString");
         assert_eq!(symbol(&path, base, c"probe_target"), Some(target));
         (
             base,
             maps::ranges(c"", None),
-            ["", "/proc/self/exe", exe.to_str().unwrap()],
+            ["", "/proc/self/exe", exe.to_str().expect("UTF-8")],
             null_mut(),
         )
     };
     #[cfg(target_os = "macos")]
     let (base, end, modules, handle) = {
-        let (base, end) = m.main_range().unwrap();
+        let (base, end) = m.main_range().expect("range");
         (base, end, [""], -2isize as Ptr)
     };
     unsafe {
@@ -366,11 +369,6 @@ fn resolve() {
 
 #[cfg(target_os = "linux")]
 fn small_stack() {
-    static HITS: AtomicUsize = AtomicUsize::new(0);
-    fn count(_: usize, _: &mut [u8]) -> Result<u64, i32> {
-        HITS.fetch_add(1, Relaxed);
-        Ok(0)
-    }
     #[inline(never)]
     fn worker() {
         let mut pad = [0u8; 2048];
@@ -382,12 +380,12 @@ fn small_stack() {
         }
     }
     let mut m = Manager::new(false);
-    let ids = [6, 7].map(|k| attach(&mut m, malloc as Ptr, k, count, null_mut()).unwrap());
+    let ids = [6, 7].map(|k| attach(&mut m, malloc as Ptr, k, count, null_mut()).expect("attach"));
     // _SC_THREAD_STACK_MIN (75) is 16 KiB on x86_64 and 128 KiB on aarch64 glibc.
     let spawn = || thread::Builder::new().stack_size(16 * 1024);
-    let threads = [(); 8].map(|()| spawn().spawn(worker).unwrap());
-    threads.into_iter().for_each(|t| t.join().unwrap());
-    ids.into_iter().for_each(|id| m.detach(id).unwrap());
+    let threads = [(); 8].map(|()| spawn().spawn(worker).expect("spawn"));
+    threads.into_iter().for_each(|t| t.join().expect("join"));
+    ids.into_iter().for_each(|id| m.detach(id).expect("detach"));
     assert!(HITS.load(Relaxed) >= 8 * 16 * 2);
 }
 
@@ -415,11 +413,11 @@ fn mappings() {
     let pid = std::process::id();
     let root = format!("/tmp/attach-{pid}");
     let dir = format!("{root}/{}", format!("{}/", "a".repeat(200)).repeat(5));
-    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(&dir).expect("mkdir");
     let path = format!("{dir}module.so");
-    let file = std::fs::File::create_new(&path).unwrap();
-    file.set_len((2 * n) as u64).unwrap();
-    let name = CString::new(path.as_str()).unwrap();
+    let file = std::fs::File::create_new(&path).expect("create");
+    file.set_len((2 * n) as u64).expect("truncate");
+    let name = CString::new(path.as_str()).expect("CString");
     let map = |len, prot, off| unsafe { mmap(null_mut(), len, prot, 2, file.as_raw_fd(), off) };
     let (ro, rx) = (map(2 * n, 1, 0), map(n, 5, n));
     assert!([ro, rx].iter().all(|&p| p as isize != -1));
@@ -428,15 +426,16 @@ fn mappings() {
     assert_eq!(unsafe { mprotect(ro.byte_add(n), n, 0) }, 0);
     let ((lo, hi), mut buf) = ((ro as usize, ro as usize + 2 * n), [0; 4096]);
     assert!(maps::resolve(lo as u64, hi as u64, &mut buf));
-    assert_eq!(CStr::from_bytes_until_nul(&buf).unwrap(), name.as_c_str());
+    let module = CStr::from_bytes_until_nul(&buf).expect("CStr");
+    assert_eq!(module, name.as_c_str());
     let spec = format!("/proc/{pid}/map_files/{lo:x}-{hi:x}:{offset}");
     let w = thread::Builder::new()
         .stack_size(16 * 1024)
         .spawn(move || parse(spec))
-        .unwrap();
-    assert_eq!(w.join().unwrap(), (0, expected));
+        .expect("spawn");
+    assert_eq!(w.join().expect("join"), (0, expected));
     assert_eq!(unsafe { (munmap(ro, 2 * n), munmap(rx, n)) }, (0, 0));
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(root).expect("remove");
 }
 
 type Chain = unsafe extern "C" fn(u64) -> u64;
@@ -459,7 +458,7 @@ fn trace(target: Ptr, chain: Chain, fuzzy: bool) -> usize {
     };
     let data = &raw mut w;
     unsafe {
-        attach(&mut (*data).manager, target, 6, walk, data.cast()).unwrap();
+        attach(&mut (*data).manager, target, 6, walk, data.cast()).expect("attach");
         assert_eq!(chain(5), 20);
     }
     let frames = &w.frames[..w.n];
@@ -490,7 +489,7 @@ fn trace(target: Ptr, chain: Chain, fuzzy: bool) -> usize {
 
 fn backtrace(skip_symbol_test: bool) {
     let path = format!("{}/fixture{}", env!("OUT_DIR"), env::consts::DLL_SUFFIX);
-    let name = CString::new(path.as_str()).unwrap();
+    let name = CString::new(path.as_str()).expect("CString");
     #[cfg(target_os = "linux")]
     {
         assert_eq!(
@@ -498,7 +497,7 @@ fn backtrace(skip_symbol_test: bool) {
             (-2, -2)
         );
         assert!(!std::fs::read_to_string("/proc/self/maps")
-            .unwrap()
+            .expect("maps")
             .contains(&path));
     }
     let (h, leaf, chain) = unsafe {
@@ -539,7 +538,7 @@ fn failures() {
     };
     let name = format!("attach-{}", std::process::id());
     env::set_var("BPFTIME_GLOBAL_SHM_NAME", &name);
-    let name = CString::new(name).unwrap();
+    let name = CString::new(name).expect("CString");
     for (prog, first) in [(c"prog", 0xb7u64), (c"bad", 99999 << 32 | 0x85)] {
         let code = [first, 0x95];
         unsafe {

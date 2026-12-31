@@ -73,7 +73,8 @@ fn activate(pid: i32, argc: usize, server: &CString) -> Result<Option<ExitStatus
     let both = |at| Some((at, peek(pid, 2, code)?, peek(pid, 2, at)?));
     if let Some((slot, oc, os)) = sp.and_then(both) {
         let pre = format!("@{}:{slot}:", orig[19].saturating_add((argc + 2) * 8));
-        let req = CString::new([pre.as_bytes(), server.as_bytes()].concat()).unwrap();
+        let req = CString::new([pre.as_bytes(), server.as_bytes()].concat())
+            .map_err(|_| "static loader request contains NUL")?;
         _ = pt(pid, 5, slot, 0);
         ACTIVE_PID.store(pid, Ordering::Release);
         let res = frida_inject(pid, bootstrap_bytes(), &req, true);
@@ -142,8 +143,10 @@ pub(crate) fn run(mut cmd: Command, keep: bool, server: CString, mut vars: Vars)
         let wait = || child.wait().map_err(|_| "cannot wait for application");
         Ok(exit_code(ex.map_or_else(wait, Ok)?))
     };
-    frida_on_main(work).unwrap_or_else(|err| {
-        warn(err);
-        1
-    })
+    frida_on_main(work)
+        .and_then(|res| res)
+        .unwrap_or_else(|err| {
+            warn(err);
+            1
+        })
 }

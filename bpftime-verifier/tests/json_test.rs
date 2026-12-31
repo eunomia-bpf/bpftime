@@ -28,7 +28,7 @@ fn descriptor_batch() {
     set_maps(vec![original]);
     FAIL_ALLOC.set(true);
     assert!(snapshot_maps(&rows).is_err());
-    let pending = snapshot_maps(&rows).unwrap();
+    let pending = snapshot_maps(&rows).expect("maps");
     assert_eq!(maps(), [original]);
     set_maps(pending);
     assert_eq!(maps(), [rows[1].into(), rows[0].into()]);

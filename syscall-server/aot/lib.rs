@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: MIT
+#![deny(clippy::unwrap_used)]
+#![cfg_attr(not(test), deny(clippy::expect_used))]
 //! Static compiler entry for the server's optional backend module.
 #![cfg(feature = "llvmbpf-compiler")]
 
@@ -43,12 +45,12 @@ unsafe extern "C" fn bpftime_compile_prog(code: Bytes, len: usize, ctx: *mut c_v
 ))]
 fn reject_invalid_helper_relocation() {
     let code = [0x0000_000e_0000_0085u64, 0x95];
-    let mut bytes = compile(&code.map(u64::to_le_bytes).concat()).unwrap();
+    let mut bytes = compile(&code.map(u64::to_le_bytes).concat()).expect("ok");
     let name = b"_bpf_helper_ext_0014";
-    let pos = bytes.windows(name.len()).position(|s| s == name).unwrap();
+    let pos = bytes.windows(name.len()).position(|s| s == name).expect("ok");
     bytes[pos] = b'?';
     assert!(elf::Object::parse(&bytes)
-        .unwrap()
+        .expect("ok")
         .relocate(|_, _, _| Some(()))
         .is_none());
 }

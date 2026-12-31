@@ -12,8 +12,6 @@ include!("standalone.rs");
 #[cfg(all(any(test, feature = "context"), target_os = "linux"))]
 #[macro_use]
 mod context;
-#[cfg(all(target_os = "linux", any(test, feature = "context")))]
-mod rootless_map_files;
 #[cfg(all(linux_sampler, feature = "notifier"))]
 #[cfg(any(all(not(test), feature = "preload"), all(test, native_tests)))]
 mod seccomp_notifier;

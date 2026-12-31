@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#![cfg_attr(not(test), deny(clippy::expect_used))]
 #![deny(unsafe_code)]
 #![no_std]
 #![cfg(all(

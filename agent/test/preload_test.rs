@@ -23,7 +23,7 @@ extern "C" {
 }
 
 fn with_symbol(path: &str, name: &CStr, run: impl FnOnce(Ptr)) {
-    let path = CString::new(path).unwrap();
+    let path = CString::new(path).expect("cstr");
     let handle = unsafe { dlopen(path.as_ptr(), 2) }; // RTLD_NOW
     assert!(!handle.is_null(), "{path:?}");
     let _library = DropGuard::new(handle, |h| assert_eq!(unsafe { dlclose(h) }, 0));
@@ -74,7 +74,7 @@ fn process_filter_shell() {
             .env("BPFTIME_LOG_OUTPUT", &log)
             .args(["-c", "echo process-filter-e2e-ok"])
             .output()
-            .unwrap();
+            .expect("ok");
         assert!(output.status.success(), "{output:?}");
         assert_eq!(output.stdout, b"process-filter-e2e-ok\n");
         assert!(output.stderr.is_empty(), "{output:?}");
@@ -86,8 +86,8 @@ fn process_filter_shell() {
 #[test]
 fn process_filter_keeps_syscall_hook() {
     bpftime_attach_common::syscall_entry! { original(_args) { 0 } }
-    let exe = env::current_exe().unwrap();
-    env::set_var(DENY, exe.file_name().unwrap());
+    let exe = env::current_exe().expect("exe");
+    env::set_var(DENY, exe.file_name().expect("name"));
     env::remove_var(ALLOW);
     let callback = c"_bpftime__setup_syscall_trace_callback";
     with_symbol(PRELOAD, callback, |symbol| {

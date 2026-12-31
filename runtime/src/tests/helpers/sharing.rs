@@ -77,7 +77,7 @@ fixture!(
     busy_destroy_preserves_tail_target_and_detach_retry,
     |ctx, points| {
         // Link 7 detaches first. Keep link 8 active through both reset paths.
-        let target = points.targets().find(|p| p.key.1 == 9).unwrap();
+        let target = points.targets().find(|p| p.key.1 == 9).expect("find");
         target.calls.with_lease(|| {
             assert_eq!(ctx_run(ctx, 5, -1), -EBUSY as i32);
             assert_eq!(close_context(ctx), -EBUSY as i32);
@@ -286,13 +286,13 @@ fixture!(
         assert_eq!(p.fd, 7);
         p.ticket = fd_ticket(7);
         p.label.as_flattened_mut()[..4].copy_from_slice(b"tail");
-        let exec = execution_tls().unwrap();
+        let exec = execution_tls().expect("ok");
         assert!(exec.enter(true));
         let enqueue = || crate::prog::tail::offload(&p, b"tail", &code.to_ne_bytes(), Some(1), 4);
         assert!(enqueue());
         let frame = &ring_slot(bpftime_async_ring(), exec.slot.get())
             .as_ref()
-            .unwrap()
+            .expect("ok")
             .frame;
         assert_eq!(frame.target_ticket, p.ticket);
         exec.leave();
@@ -304,7 +304,7 @@ fixture!(
             attach_cookie: 123,
             ..Default::default()
         };
-        let state = thread_state().unwrap();
+        let state = thread_state().expect("ok");
         state.sample.set(&sample);
         assert!(exec.enter(true));
         assert!(!enqueue());
@@ -394,7 +394,7 @@ mod linux {
         assert!(with_pid_slots(false, |slots| {
             slots.iter().any(|slot| slot.load(Acquire) == getpid())
         })
-        .unwrap());
+        .expect("ok"));
         assert!(bpftime_agent_pid(getpid(), false));
     });
 
@@ -416,7 +416,7 @@ mod linux {
                 let region = &*p.cast::<Region>();
                 let lock = &region.lock;
                 assert!(lock.init());
-                let (rx, tx) = std::io::pipe().unwrap();
+                let (rx, tx) = std::io::pipe().expect("pipe");
                 let pid = fork();
                 if pid == 0 {
                     drop(rx);
@@ -458,7 +458,7 @@ mod linux {
                 drop(tx);
                 use std::io::Read;
                 let mut ready = [0];
-                (&rx).read_exact(&mut ready).unwrap();
+                (&rx).read_exact(&mut ready).expect("ok");
                 if ready == *b"s" {
                     assert_eq!(wait(pid), 0);
                     std::eprintln!("CLONE_NEWPID unavailable, skipping live namespace case");
@@ -502,7 +502,7 @@ fixture!(shared, fork_excludes_writers, || unsafe {
             && !bpftime_global_shm_is_initialized()
             && create_context().is_null()
     };
-    thread::spawn(move || child(inert)).join().unwrap();
+    thread::spawn(move || child(inert)).join().expect("join");
     assert!(CTX.writer.busy());
     parent_fork();
     assert!(!CTX.writer.busy());
@@ -616,7 +616,7 @@ fixture!(isolated, destroy_excludes_attached_program, || {
     assert_eq!(register_attach(ctx, &[2], &CHECK), 0);
     CTX.readers.with_lease(|| {
         let close = || bpftime_attach_ctx_destroy(context());
-        assert_eq!(thread::spawn(close).join().unwrap(), -EBUSY as i32);
+        assert_eq!(thread::spawn(close).join().expect("join"), -EBUSY as i32);
         close_context(ctx);
         assert_eq!(context(), ctx);
         assert_eq!(CTX.backends().count(), 1);

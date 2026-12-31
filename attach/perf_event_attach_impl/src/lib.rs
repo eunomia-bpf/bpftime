@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#![cfg_attr(not(test), deny(clippy::expect_used))]
 #![cfg_attr(not(any(test, feature = "native-tests")), no_std)]
 
 #[cfg(all(feature = "native-tests", target_os = "linux"))]

@@ -5,10 +5,13 @@ const ENTRY: i32 = TYPES[0];
 const LEAVE: i32 = TYPES[1];
 use bpftime_attach_common::uprobe;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering::*};
-use std::{ffi::CString, format, thread, vec::Vec};
+use std::{ffi::CString, format, sync::MutexGuard, thread, vec::Vec};
 const FILTER: i32 = 1008;
 const REPLACE: i32 = 1009;
 static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+fn serial() -> MutexGuard<'static, ()> {
+    SERIAL.lock().expect("serial lock")
+}
 
 // Keep aligned patch windows on a page with no unrelated code. The jump
 // round trip stays entirely in assembly so no Rust frame is abandoned.
@@ -201,7 +204,7 @@ impl Probe {
                 if p.remove != 0 {
                     assert_eq!(try_detach(p.remove), -16);
                 }
-                *p.regs.lock().unwrap() =
+                *p.regs.lock().expect("probe regs") =
                     core::slice::from_raw_parts(buf.as_ptr().cast(), buf.len() / 8).to_vec();
                 p.calls.fetch_add(1, Release);
                 wait_while(|| p.hold.load(Acquire));
@@ -223,7 +226,7 @@ impl Probe {
         self.calls.load(Acquire)
     }
     fn reg(&self, i: usize) -> u64 {
-        self.regs.lock().unwrap()[i]
+        self.regs.lock().expect("probe regs")[i]
     }
 }
 fn try_attach(pc: Addr, kind: i32, cb: Callback) -> i32 {
@@ -248,8 +251,7 @@ const RET: usize = if cfg!(target_arch = "x86_64") { 10 } else { 0 };
 
 #[test]
 fn shared_site_arguments_filters_and_detach() {
-    let _guard = SERIAL.lock().unwrap();
-    let [a, b, leave, filter, replace] = <[Probe; 5]>::default();
+    let (_guard, [a, b, leave, filter, replace]) = (serial(), <[Probe; 5]>::default());
     let (first, second, last) = (a.add(ENTRY), b.add(ENTRY), leave.add(LEAVE));
     unsafe {
         *__errno_location() = 33;
@@ -257,7 +259,7 @@ fn shared_site_arguments_filters_and_detach() {
         assert_eq!(*__errno_location(), 33);
     }
     assert_eq!([a.count(), b.count(), leave.count()], [1, 1, 1]);
-    let entry = a.regs.lock().unwrap();
+    let entry = a.regs.lock().expect("entry regs");
     #[cfg(target_arch = "x86_64")]
     let (args, ip, sp) = ([14, 13, 12, 11, 9, 8], 16, 19);
     #[cfg(target_arch = "aarch64")]
@@ -295,7 +297,7 @@ fn shared_site_arguments_filters_and_detach() {
 
 #[test]
 fn entry_only_allows_unwind_and_longjmp() {
-    let _guard = SERIAL.lock().unwrap();
+    let _guard = serial();
     extern "C-unwind" fn unwind() {
         std::panic::panic_any(42);
     }
@@ -315,7 +317,7 @@ fn entry_only_allows_unwind_and_longjmp() {
         core::hint::black_box(1)
     }
     let exits = || {
-        let err = std::panic::catch_unwind(|| inline_invoke(unwind)).unwrap_err();
+        let err = std::panic::catch_unwind(|| inline_invoke(unwind)).expect_err("unwind");
         assert_eq!(err.downcast_ref::<i32>(), Some(&42));
         assert_eq!(jump_test(), 1);
     };
@@ -336,7 +338,7 @@ fn entry_only_allows_unwind_and_longjmp() {
 
 #[test]
 fn direct_call_stack_arg_fails_closed() {
-    let _guard = SERIAL.lock().unwrap();
+    let _guard = serial();
     let ok = |c: &[u8], a| vh::engine::stack_args::register_only(c, 0, a);
     // verihook#26 counterexamples (x86 call+ret, call+ud2; arm64 bl) fail closed.
     assert!(!ok(b"\xe8\x01\0\0\0\xc3\x48\x8b\x44\x24\x10\xc3", false));
@@ -358,8 +360,7 @@ fn direct_call_stack_arg_fails_closed() {
 
 #[test]
 fn recursive_returns_and_reclaim_while_another_site_is_live() {
-    let _guard = SERIAL.lock().unwrap();
-    let [mut busy, entry, leave, other] = <[Probe; 4]>::default();
+    let (_guard, [mut busy, entry, leave, other]) = (serial(), <[Probe; 4]>::default());
 
     let nested = |depth| assert_eq!(unsafe { inline_nested(depth) }, depth);
     let pc = inline_nested as Addr;
@@ -395,21 +396,19 @@ fn recursive_returns_and_reclaim_while_another_site_is_live() {
 
 #[test]
 fn map_files_and_self_resolution() {
-    let pc = inline_sum as Addr;
-    let maps = std::fs::read("/proc/self/maps").unwrap();
-    let (v, _) = bpftime_attach_common::maps::find(&maps, pc as usize).unwrap();
+    let maps = std::fs::read("/proc/self/maps").expect("maps");
+    let (v, _) = bpftime_attach_common::maps::find(&maps, inline_sum as usize).expect("mapping");
     let path = |p: &dyn core::fmt::Display| format!("/proc/{p}/map_files/{:x}-{:x}", v.lo, v.hi);
     for module in ["", &path(&"self"), &path(&std::process::id())] {
-        assert!(module.is_empty() || uprobe::is_module_mapped(&CString::new(module).unwrap()));
-        let spec = CString::new(format!("{module}:inline_sum")).unwrap();
-        assert_eq!(uprobe::parse(&spec), Ok(pc as usize));
+        assert!(module.is_empty() || uprobe::is_module_mapped(&CString::new(module).expect("NUL")));
+        let spec = CString::new(format!("{module}:inline_sum")).expect("spec cstring");
+        assert_eq!(uprobe::parse(&spec), Ok(inline_sum as usize));
     }
 }
 
 #[test]
 fn append_fork_and_detach_during_dispatch() {
-    let _guard = SERIAL.lock().unwrap();
-    let [a, b] = <[Probe; 2]>::default();
+    let (_guard, [a, b]) = (serial(), <[Probe; 2]>::default());
     a.hold.store(true, Release);
     let first = a.add(ENTRY);
     let worker = thread::spawn(sum);
@@ -422,7 +421,7 @@ fn append_fork_and_detach_during_dispatch() {
     });
     let rc = try_detach(first);
     a.hold.store(false, Release);
-    assert_eq!((worker.join().unwrap(), passed, rc), (21, true, -16));
+    assert_eq!((worker.join().expect("join"), passed, rc), (21, true, -16));
     assert_eq!(([a.count(), b.count()], sum()), ([1, 0], 21));
     assert_eq!([a.count(), b.count()], [2, 1]);
     unlink(&[first, second]);
@@ -432,7 +431,7 @@ fn append_fork_and_detach_during_dispatch() {
 
 #[test]
 fn live_over_64_sites() {
-    let _guard = SERIAL.lock().unwrap();
+    let _guard = serial();
     // Each x86 site starts with a five-byte mov, followed by ret and padding.
     let probe = Probe::default();
     let base = (&raw mut inline_sites).cast::<[u8; 8]>();
@@ -449,7 +448,7 @@ fn live_over_64_sites() {
 #[cfg(target_arch = "x86_64")]
 #[test]
 fn live_mid_function_preserves_flags() {
-    let _guard = SERIAL.lock().unwrap();
+    let _guard = serial();
     // Probe between cmp and sete. Both the callback and host need the zero flag.
     let probe = Probe::default();
     let id = probe.link(inline_offset as Addr, ENTRY);
@@ -464,7 +463,7 @@ fn live_mid_function_preserves_flags() {
 #[cfg(target_arch = "x86_64")]
 #[test]
 fn live_short_prologue() {
-    let _guard = SERIAL.lock().unwrap();
+    let _guard = serial();
     // Multi-threaded non-atomic prologues must fail -EOPNOTSUPP instead of RT-signal parking.
     let state = core::sync::atomic::AtomicU8::new(0);
     thread::scope(|s| {
@@ -491,7 +490,7 @@ fn live_short_prologue() {
 
 #[test]
 fn stack_helpers_follow_the_probed_callers() {
-    let _guard = SERIAL.lock().unwrap();
+    let _guard = serial();
     const FD: i32 = 7;
     type Frames = [u64; 7];
     const USER: u64 = 256;

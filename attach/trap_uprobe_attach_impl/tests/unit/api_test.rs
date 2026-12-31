@@ -26,7 +26,7 @@ fn run(data: usize, buf: &mut [u8]) -> Result<u64, i32> {
         let regs = some_or_return!(buf.as_ptr().cast::<arch::Regs>().as_ref(), Err(-os::EINVAL));
         let hook = some_or_return!(probe.hook.borrow().clone(), Err(-os::ENOENT));
         ACTIVE.with(|s| s.set(data as Ptr));
-        let arg = |i| arch::arg(regs, i).unwrap();
+        let arg = |i| arch::arg(regs, i).expect("argument");
         let mut out = 0u64;
         let rc = hook(
             arg(0),
@@ -162,7 +162,7 @@ impl Capture {
 
 #[test]
 fn attach_and_revert() {
-    let _guard = REGISTRY.lock().unwrap();
+    let _guard = registry();
     let p = trap_add as Ptr;
     for kind in [ENTRY, RETURN] {
         for by_id in [true, false] {
@@ -194,7 +194,7 @@ fn attach_and_revert() {
 
 #[test]
 fn mixed_and_independent() {
-    let _guard = REGISTRY.lock().unwrap();
+    let _guard = registry();
     let target = trap_add as Ptr;
     let mgr = Manager::default();
     let [cap_a, cap_b] = <[Rc<Capture>; 2]>::default();
@@ -235,7 +235,7 @@ fn recursive_returns() {
             n + std::hint::black_box(recurse as extern "C" fn(u64) -> u64)(n - 1)
         }
     }
-    let _guard = REGISTRY.lock().unwrap();
+    let _guard = registry();
     let (m, [a, b]) = (Manager::default(), <[Rc<Capture>; 2]>::default());
     a.watch(&m, recurse as Ptr, ENTRY);
     b.watch(&m, recurse as Ptr, RETURN);
@@ -249,7 +249,7 @@ fn noop(_: u64, _: u64, _: u64, _: usize, _: Option<&mut u64>) -> i32 {
 
 #[test]
 fn override_and_conflicts() {
-    let _guard = REGISTRY.lock().unwrap();
+    let _guard = registry();
     let m = Manager::default();
     let p = trap_filter as Ptr;
     let (a, b) = (0xabce, 0x1234);
@@ -288,7 +288,7 @@ fn override_and_conflicts() {
     assert_eq!(trap_filter(1, 1), 1 << 32 | 1);
     let id = m.attach(p, OVERRIDE, Some(c""), |a, b, _, _, out| {
         let value = a * 1000 + b;
-        *out.unwrap() = value;
+        *out.expect("override pointer") = value;
         set_result(value) as i32
     });
     assert!(id > 0 && trap_filter(7, 9) == 7009);
@@ -302,11 +302,11 @@ fn parse(spec: &CStr) -> Result<usize, i32> {
 
 #[test]
 fn unified_interface() {
-    let _guard = REGISTRY.lock().unwrap();
+    let _guard = registry();
     let m = Manager::default();
     let p = sum as Ptr;
-    let spec = CString::new((p as usize).to_string()).unwrap();
-    assert_eq!(parse(&spec).unwrap(), p as usize);
+    let spec = CString::new((p as usize).to_string()).expect("valid C string");
+    assert_eq!(parse(&spec).expect("parse target"), p as usize);
     for kind in [ENTRY, RETURN, REPLACE] {
         let seen = Rc::new(Cell::new(0));
         let hits = seen.clone();
@@ -322,7 +322,7 @@ fn unified_interface() {
                 ENTRY => (a, b, n) == (1, 2, 8 * words),
                 RETURN => rc == 3,
                 _ => {
-                    *out.unwrap() = 42;
+                    *out.expect("override pointer") = 42;
                     true
                 }
             };
@@ -342,7 +342,7 @@ fn unified_interface() {
 
 #[test]
 fn manager_lifetime() {
-    let _guard = REGISTRY.lock().unwrap();
+    let _guard = registry();
     let p = sum as Ptr;
     let m = Rc::<Manager>::default();
     assert!([ENTRY, RETURN, OVERRIDE]
@@ -353,8 +353,8 @@ fn manager_lifetime() {
     let result = Rc::new(Cell::new(0));
     let error = result.clone();
     let id = m.probe(p, ENTRY, move |_, _, _| {
-        let m = owner.upgrade().unwrap();
-        let id = m.probes.borrow().last().unwrap().id.get();
+        let m = owner.upgrade().expect("live manager");
+        let id = m.probes.borrow().last().expect("last probe").id.get();
         error.set(m.remove_id(id));
     });
     assert_eq!((sum(41, 1), result.get()), (42, -95));
@@ -369,7 +369,7 @@ fn manager_lifetime() {
 #[test]
 fn callback_errors_and_self_teardown() {
     use super::probes::add_one as target;
-    let _guard = REGISTRY.lock().unwrap();
+    let _guard = registry();
     let addr = target as Ptr;
     let errors = || FAILURES.load(Relaxed);
     let before = errors();
@@ -405,25 +405,25 @@ fn callback_errors_and_self_teardown() {
 
 #[test]
 fn targets_and_symbols() {
-    let _guard = REGISTRY.lock().unwrap();
-    let exe = std::env::current_exe().unwrap();
-    let path = exe.to_str().unwrap();
-    let name = CString::new(path).unwrap();
-    assert_eq!(parse(c"123456").unwrap(), 123456);
+    let _guard = registry();
+    let exe = std::env::current_exe().expect("test executable");
+    let path = exe.to_str().expect("UTF-8 path");
+    let name = CString::new(path).expect("valid C string");
+    assert_eq!(parse(c"123456").expect("parse address"), 123456);
     for (spec, err) in [
         (c"/bin/ls:", -22),
         (c"not-a-number", -22),
         (c"/proc/1/map_files/0-0:1", -2),
         (c"/proc/1/map_files/1000-2000:1", -2),
     ] {
-        assert_eq!(parse(spec).unwrap_err(), err);
+        assert_eq!(parse(spec).expect_err("invalid spec"), err);
     }
     let base = uprobe::module_base(c"");
     assert_ne!(base, 0);
     assert_eq!(uprobe::module_base(&name), base);
     let addr = trap_add as Ptr as usize;
-    let spec = CString::new(format!("{path}:{}", addr - base)).unwrap();
-    assert_eq!(parse(&spec).unwrap(), addr);
+    let spec = CString::new(format!("{path}:{}", addr - base)).expect("valid C string");
+    assert_eq!(parse(&spec).expect("parse target"), addr);
     assert_eq!(symbol(&name, base, c"trap_add"), Some(addr));
     assert_eq!(symbol(&name, base, c"__trap_does_not_exist"), None);
     let alloc = c"malloc";

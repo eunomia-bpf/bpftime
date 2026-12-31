@@ -41,13 +41,13 @@ struct State {
 }
 impl State {
     fn new() -> Self {
-        let guard = SHM.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = crate::unpoison(SHM.lock());
         let name = format!("bpftime_nv_test_{}", std::process::id());
         std::env::set_var("BPFTIME_GLOBAL_SHM_NAME", &name);
         unsafe { bpftime_initialize_global_shm(0) };
         assert!(bpftime_global_shm_is_initialized());
         Self {
-            name: CString::new(name).unwrap(),
+            name: CString::new(name).expect("create SHM name"),
             _guard: guard,
         }
     }
@@ -69,7 +69,7 @@ fn compiler_recovers_from_invalid_input() {
     for src in [SIMPLE, c"invalid", SIMPLE] {
         let elf = ffi::compile_cubin(src.to_bytes(), "sm_75", false);
         if src == SIMPLE {
-            let bytes = elf.unwrap();
+            let bytes = elf.expect("compile valid PTX");
             assert!(bytes.len() >= MAGIC.len());
             assert_eq!(&bytes[..MAGIC.len()], MAGIC);
         } else {
@@ -97,8 +97,8 @@ fn compile_map_lookup_program() {
         0xb7,
         0x95,
     ];
-    let code = ptx::direct(&words, "sm_75").unwrap();
-    let ptx = std::str::from_utf8(&code).unwrap();
+    let code = ptx::direct(&words, "sm_75").expect("generate PTX");
+    let ptx = std::str::from_utf8(&code).expect("read generated PTX");
     assert!(ptx.contains(".visible .entry bpf_main"));
     assert!(!ptx.contains(".visible .func bpf_main"));
     assert!(ffi::compile_cubin(&code, "sm_75", false).is_some());
@@ -136,7 +136,7 @@ unsafe_shm_test!(host_array_reopen_and_reuse, state, {
     let prefix = state.name.as_bytes();
     let objects = || {
         std::fs::read_dir("/dev/shm")
-            .unwrap()
+            .expect("open SHM directory")
             .flatten()
             .filter(|f| f.file_name().as_encoded_bytes().starts_with(prefix))
             .count()
@@ -167,7 +167,7 @@ unsafe_shm_test!(host_array_reopen_and_reuse, state, {
         assert_eq!(*p, 0);
         assert_eq!(update(42), 0);
         assert_eq!(*p, 42);
-        let (base, _) = state_mapping().unwrap();
+        let (base, _) = state_mapping().expect("map SHM state");
         let pid = fork();
         assert!(pid >= 0);
         if pid == 0 {
@@ -177,7 +177,7 @@ unsafe_shm_test!(host_array_reopen_and_reuse, state, {
             }
             bpftime_initialize_global_shm(1);
             let v = lookup(7);
-            if v.is_null() || *v != 42 || state_mapping().unwrap().0 == base {
+            if v.is_null() || *v != 42 || state_mapping().expect("remap SHM").0 == base {
                 _exit(2)
             }
             _exit(if update(43) == 0 { 0 } else { 3 });
@@ -244,7 +244,7 @@ fn live(addr: u64) -> bool {
     ffi::has_cuda_ctx(addr)
 }
 unsafe_shm_test!(gpu_watcher_stops_before_unmap, _state, {
-    let ctx = crate::mailbox::create().unwrap();
+    let ctx = crate::mailbox::create().expect("create GPU mailbox");
     let host = ctx.mailbox();
     host.op.store(14, Relaxed);
     host.request.store(1, Release);
@@ -307,7 +307,7 @@ fn gpu_import_lives_until_final_close() {
         let _state = if importer {
             bpftime_initialize_global_shm(1);
             assert_eq!(ffi::cuInit(0), 0);
-            let primary = ffi::CudaCtx::open(0, true).unwrap();
+            let primary = ffi::CudaCtx::open(0, true).expect("open CUDA context");
             assert!(ffi::CudaCtx::set(Some(primary)));
             None
         } else {
@@ -330,7 +330,7 @@ fn gpu_import_lives_until_final_close() {
             .args(["--exact", "native::gpu_import_lives_until_final_close"])
             .env("BPFTIME_TEST_IMPORT", "1")
             .status()
-            .unwrap()
+            .expect("run importer child")
             .success());
         assert!(live(p));
         bpftime_destroy_global_shm();
@@ -353,7 +353,7 @@ unsafe_shm_test!(gpu_retirement_invalidates_cached_address, _state, {
 fn bundled_passes_select_and_patch_only_matching_kernels() {
     use ptx::{Probe, Probes};
     let mut probes = Probes::new();
-    let select = |ty, name| ptx::select(ty, name).unwrap();
+    let select = |ty, name| ptx::select(ty, name).expect("select PTX pass");
     let (entry, ret, capture) = (select(8, "k"), select(9, "k"), select(8, "__memcapture"));
     assert_ne!(entry, capture);
     assert_ne!(entry, ret);
@@ -379,7 +379,7 @@ fn bundled_passes_select_and_patch_only_matching_kernels() {
     };
     for (pass, function) in [(entry, "__probe_func__k"), (ret, "__retprobe_func__k")] {
         assert!(run(pass, "missing", vec![u64::MAX]).is_none());
-        let (text, changed) = run(pass, "k", vec![0xb7, 0x95]).unwrap();
+        let (text, changed) = run(pass, "k", vec![0xb7, 0x95]).expect("patch probe PTX");
         assert!(changed.contains("k") && text.contains(&format!("call {function}")));
     }
     for (words, reads) in [
@@ -388,8 +388,8 @@ fn bundled_passes_select_and_patch_only_matching_kernels() {
         (vec![0x7000001b7, 0x10bf, 0x95], false),
         (vec![0x10215, 0x7000001b7, 0x10bf, 0x95], true),
     ] {
-        let (text, _) = run(capture, "k", words).unwrap();
-        let body = text.split_once("__memcapture__1").unwrap().1;
+        let (text, _) = run(capture, "k", words).expect("patch capture PTX");
+        let body = text.split_once("__memcapture__1").expect("find capture").1;
         assert!(body.contains("call __memcapture__1;"));
         assert_eq!(
             body.lines()

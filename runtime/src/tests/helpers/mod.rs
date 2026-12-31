@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 #![allow(unsafe_code)]
-// A fixture failure should fail the test with its source location.
-#![allow(clippy::unwrap_used)]
 extern crate std;
 use super::*;
 use crate::{
@@ -30,7 +28,7 @@ unsafe fn child(body: impl FnOnce() -> bool) -> i32 {
 // image. Keep the parent's parallel tests out of the fork/atfork paths.
 fn isolated(body: impl FnOnce()) {
     if let Some(mut cmd) = crate::tests::reexec() {
-        let status = cmd.env_remove("BPFTIME_HOST_PROCFS").status().unwrap();
+        let status = cmd.env_remove("BPFTIME_HOST_PROCFS").status().expect("rm");
         assert!(status.success(), "{status}");
         return;
     }

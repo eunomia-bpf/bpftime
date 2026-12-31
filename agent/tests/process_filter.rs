@@ -52,16 +52,16 @@ fn process_filter() {
         build.args(["--features", "preload"]);
     }
     build.arg("--target-dir").arg(target);
-    assert!(build.status().unwrap().success());
+    assert!(build.status().expect("status").success());
     let preload = target.join("debug/libbpftime-agent.so");
-    let exe = env::current_exe().unwrap();
-    let resolved = exe.file_name().unwrap().to_str().unwrap();
+    let exe = env::current_exe().expect("exe");
+    let resolved = exe.file_name().expect("utf8").to_str().expect("utf8");
     let name = format!("bpftime-filter-{}", std::process::id());
     let dir = env::temp_dir().join(&name);
-    fs::create_dir(&dir).unwrap();
+    fs::create_dir(&dir).expect("create");
     let link = dir.join("python3");
-    std::os::unix::fs::symlink(&exe, &link).unwrap();
-    let invoked = link.to_str().unwrap();
+    std::os::unix::fs::symlink(&exe, &link).expect("link");
+    let invoked = link.to_str().expect("utf8");
     env::set_var("BPFTIME_GLOBAL_SHM_NAME", name);
     let _session = Session(dir);
     unsafe {
@@ -85,7 +85,7 @@ fn process_filter() {
             .env("BPFTIME_AGENT_DENY_PROCESS", deny)
             .env("BPFTIME_TEST_ADMITTED", expected)
             .output()
-            .unwrap();
+            .expect("ok");
         assert!(output.status.success(), "{argv} {allow} {deny}: {output:?}");
     }
 }

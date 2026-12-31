@@ -179,7 +179,7 @@ fn mapping_ignores_pathname_continuations() {
     input[512..512 + tail.len()].copy_from_slice(tail);
     let mut bytes = &input[..];
     assert_eq!(
-        maps::readable(0x1000, 4, |buf| bytes.read(buf).unwrap()),
+        maps::readable(0x1000, 4, |buf| bytes.read(buf).expect("read")),
         Some(([0, 0], 0))
     );
 }
@@ -188,7 +188,7 @@ fn mapping_ignores_pathname_continuations() {
 fn decode_at_unreadable_boundary() {
     unsafe {
         let size = os::getpagesize() as usize;
-        let pages = MappedRegion::writable(2 * size).unwrap();
+        let pages = MappedRegion::writable(2 * size).expect("mmap");
         let ptr = pages.as_ptr().cast::<core::ffi::c_void>();
         let end = ptr.add(size);
         assert_eq!(mprotect(end, size, 0), 0);
@@ -198,7 +198,7 @@ fn decode_at_unreadable_boundary() {
 
         // The second page is now readable but belongs to a different mapping.
         assert_eq!(mprotect(end, size, PROT_READ), 0);
-        let (prot, readable) = maps::readable(end as usize - 1, 4, maps::reader()).unwrap();
+        let (prot, readable) = maps::readable(end as usize - 1, 4, maps::reader()).expect("read");
         assert!(readable > size);
         assert_eq!(prot, [PROT_READ | PROT_WRITE, PROT_READ]);
     }

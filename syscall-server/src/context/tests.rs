@@ -46,27 +46,29 @@ pub(crate) fn isolated(modes: &[&str], run: impl FnOnce(&str)) {
         run(&mode);
         return;
     }
-    let name = format!("syscall-{}-{:?}", getpid(), thread::current().id());
+    let cur = thread::current();
+    let test_name = cur.name().expect("name");
+    let name = format!("syscall-{}-{:?}", getpid(), cur.id());
     for mode in modes {
-        let result = Command::new(env::current_exe().unwrap())
-            .args(["--exact", thread::current().name().unwrap(), "--nocapture"])
+        let result = Command::new(env::current_exe().expect("exe"))
+            .args(["--exact", test_name, "--nocapture"])
             .env(CASE, mode)
             .env("BPFTIME_GLOBAL_SHM_NAME", &name)
             .env_remove("BPFTIME_RUN_WITH_KERNEL")
             .env_remove("BPFTIME_LOG_OUTPUT")
             .output()
-            .unwrap();
+            .expect("ok");
         let _ = fs::remove_file(format!("/dev/shm/{name}"));
         if *mode == "default-term" {
             assert_eq!(result.status.signal(), Some(15), "{result:?}");
         } else {
             assert!(result.status.success(), "{mode}: {result:?}");
             if *mode == "directory" {
-                let stderr = String::from_utf8(result.stderr).unwrap();
+                let stderr = String::from_utf8(result.stderr).expect("utf8");
                 let dir = stderr
                     .lines()
                     .find(|s| s.contains("bpftime-synthetic-fs-"))
-                    .unwrap();
+                    .expect("ok");
                 assert!(!std::path::Path::new(dir).exists(), "{dir}");
             }
         }
@@ -113,7 +115,7 @@ pub(crate) fn ring() -> i32 {
     })
 }
 pub(crate) fn fd_count() -> usize {
-    fs::read_dir("/proc/self/fd").unwrap().count()
+    fs::read_dir("/proc/self/fd").expect("dir").count()
 }
 pub(crate) fn deny_syscall(nr: i64) {
     let eq = (nr as u64) << 32 | 0x100_0015;
@@ -125,16 +127,16 @@ pub(crate) fn deny_syscall(nr: i64) {
 }
 pub(super) fn backing(fd: i32) -> String {
     fs::read_link(format!("/proc/self/fd/{fd}"))
-        .unwrap()
+        .expect("ok")
         .into_os_string()
         .into_string()
-        .unwrap()
+        .expect("ok")
 }
 pub(crate) fn reserved(fd: i32) {
     assert!(fd >= 3);
     assert_eq!(linux::fcntl(fd, abi::F_GETFD as usize, 0), 1);
     assert_eq!(backing(fd), "/dev/null");
-    for f in fs::read_dir("/proc/self/fd").unwrap().flatten() {
+    for f in fs::read_dir("/proc/self/fd").expect("dir").flatten() {
         if let Ok(path) = fs::read_link(f.path()) {
             assert!(!path.to_string_lossy().contains("bpftime-mock."))
         }

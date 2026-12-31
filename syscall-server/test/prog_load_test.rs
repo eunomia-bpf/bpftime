@@ -45,7 +45,7 @@ fn main() {
                 .env("BPFTIME_AOT_FD", fd.to_string())
                 .env_remove("LD_PRELOAD")
                 .status()
-                .unwrap()
+                .expect("ok")
                 .success());
         }
         drop(OwnedFd::from_raw_fd(fd as i32));
@@ -65,7 +65,7 @@ fn check_dup() {
     };
     let src = map(1);
     let fd = src.as_raw_fd();
-    let null = File::options().write(true).open("/dev/null").unwrap();
+    let null = File::options().write(true).open("/dev/null").expect("write");
     unsafe {
         // Outside the 128-slot table. A replacement with the read-only
         // map placeholder would also change the file status flags.

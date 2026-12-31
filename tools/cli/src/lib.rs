@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #![deny(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::expect_used))]
 //! Library backing `bpftimetool`, shared CLI helpers, and C ABI JSON exports (`libbpftimetool.a`).
 
 macro_rules! ensure {
@@ -191,8 +192,8 @@ fn tool_cmd(bin: &str, args: &[impl AsRef<OsStr>]) -> Result<i32> {
         ("export", [fh]) => shm(false, &|| shm_json::export(fh, info)),
         ("import", [fh]) => shm(true, &|| shm_json::import_file(fh)),
         ("load", [fd, js]) => {
-            let fd = range(fd, 0, "id")?;
-            shm(true, &|| shm_json::import_one(fd, js))
+            let (fd, js) = (range(fd, 0, "id")?, js.to_str().ok_or("invalid JSON")?);
+            shm(true, &|| shm_json::import(js, Some(fd)))
         }
         ("remove", []) => {
             let Some(fd) = fd else {

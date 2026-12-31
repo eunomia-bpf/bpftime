@@ -65,8 +65,8 @@ fn active() -> Option<(impl Drop, Arc<Backend>)> {
     Some((enter()?, ACTIVE.lock().ok()?.clone()?))
 }
 fn with_rt<T>(run: impl FnOnce(&mut Runtime) -> Result<T, i32>) -> Result<T, i32> {
-    let owner = ACTIVE.lock().unwrap().clone().ok_or(-19)?;
-    let mut guard = owner.write().unwrap();
+    let owner = crate::unpoison(ACTIVE.lock()).clone().ok_or(-19)?;
+    let mut guard = crate::unpoison(owner.write());
     run(guard.as_mut().ok_or(-19)?)
 }
 pub fn read_symbol<T>(
@@ -82,7 +82,7 @@ pub fn read_symbol<T>(
 }
 pub fn write(run: impl FnOnce(&mut Runtime)) {
     let (_guard, owner) = some_or_return!(active());
-    let mut guard = owner.write().unwrap();
+    let mut guard = crate::unpoison(owner.write());
     if let Some(rt) = guard.as_mut().filter(|item| !item.probes.is_empty()) {
         run(rt);
     }
@@ -103,7 +103,7 @@ fn missing<'a>(
 
 impl Runtime {
     fn drain(&mut self) {
-        let events = self.session.events.get_mut().unwrap();
+        let events = crate::unpoison(self.session.events.get_mut());
         return_if!(events.is_empty());
         device::ensure_context();
         let start = Instant::now();
@@ -226,10 +226,8 @@ impl Attach for CudaAttach {
         with_rt(|rt| {
             let id = rt.next_id as usize;
             rt.next_id += 1;
-            {
-                rt.parsed.insert(id, names);
-                Ok(id)
-            }
+            rt.parsed.insert(id, names);
+            Ok(id)
         })
     }
     fn free_event(&self, event: usize) {
@@ -284,13 +282,13 @@ impl Attach for CudaAttach {
         .unwrap_or_else(|err| err)
     }
     fn destroy(&self, _: &mut AttachGuard, close: bool) {
-        let mut active = ACTIVE.lock().unwrap();
+        let mut active = crate::unpoison(ACTIVE.lock());
         let owner = if close { active.take() } else { active.clone() };
         if close {
             HAS_PROBES.store(false, Ordering::Release);
         }
         drop(active);
-        if let Some(rt) = some_or_return!(owner).write().unwrap().as_mut() {
+        if let Some(rt) = crate::unpoison(some_or_return!(owner).write()).as_mut() {
             if close {
                 rt.clear();
             }
@@ -321,16 +319,14 @@ pub fn factory(ctx: Addr) -> i32 {
     if ready.is_none() {
         ffi::log(4, "CUDA backend unavailable");
     }
-    let prev = ACTIVE.lock().unwrap().replace(Arc::new(RwLock::new(ready)));
+    let prev = crate::unpoison(ACTIVE.lock()).replace(Arc::new(RwLock::new(ready)));
     let rc = register_attach(ctx, &[8, 9], &CudaAttach);
     if rc < 0 {
-        *ACTIVE.lock().unwrap() = prev;
+        *crate::unpoison(ACTIVE.lock()) = prev;
         return rc;
     }
-    {
-        HAS_PROBES.store(false, Ordering::Release);
-        0
-    }
+    HAS_PROBES.store(false, Ordering::Release);
+    0
 }
 
 #[cfg(test)]

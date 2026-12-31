@@ -122,7 +122,7 @@ fn empty_input() {
 fn whitespace_only() {
     for s in ["", "   ", "\n\t\r", "  \n\t  \r\n  "] {
         assert_eq!(
-            process(ENTRY, s, "foo", &[EXIT]).unwrap(),
+            process(ENTRY, s, "foo", &[EXIT]).expect("process whitespace-only PTX"),
             (s.into(), false)
         );
     }
@@ -182,7 +182,7 @@ fn ptx_pass_direct_roundtrip() {
         )
     };
     assert_eq!(rc, 1);
-    let text = std::str::from_utf8(&out).unwrap();
+    let text = std::str::from_utf8(&out).expect("read UTF-8");
     assert!(text.contains("call __probe_func__foo;"));
 }
 
@@ -200,7 +200,7 @@ fn ptx_compile_direct_roundtrip() {
         )
     };
     assert!(ok);
-    let text = std::str::from_utf8(&out).unwrap();
+    let text = std::str::from_utf8(&out).expect("read UTF-8");
     assert!(text.contains(".visible .entry bpf_main()") && text.contains("ret;"));
     unsafe {
         assert!(!ptx_compile(
@@ -234,7 +234,7 @@ fn strip_all_headers() {
 
 #[test]
 fn kernel_boundaries() {
-    let s = &PTX[kernel(PTX, "foo").unwrap()];
+    let s = &PTX[kernel(PTX, "foo").expect("find foo kernel")];
     assert!(s.starts_with(".visible .entry foo()") && s.ends_with('}'));
     assert!(s.contains("mov.u32") && s.contains("ret;"));
     assert!(kernel(PTX, "missing").is_none());
@@ -245,7 +245,7 @@ fn kernel_boundaries() {
 fn missing_kernel_skips_compilation() {
     for id in [ENTRY, RET] {
         assert_eq!(
-            process(id, PTX, "missing", &[u64::MAX]).unwrap(),
+            process(id, PTX, "missing", &[u64::MAX]).expect("skip missing kernel"),
             (PTX.into(), false)
         );
     }
@@ -253,18 +253,18 @@ fn missing_kernel_skips_compilation() {
 
 #[test]
 fn compile_probe() {
-    let (out, modified) = process(ENTRY, PTX, "foo", &[EXIT]).unwrap();
+    let (out, modified) = process(ENTRY, PTX, "foo", &[EXIT]).expect("compile probe PTX");
     assert!(
         modified && out.contains("call __probe_func__foo;") && out.matches("ret;").count() >= 2
     );
     // r1 = map_fd(42); call map_lookup; exit
-    let (map, _) = process(ENTRY, PTX, "foo", &[0x2a00001118, 0, 0x100000085, EXIT]).unwrap();
+    let (map, _) = process(ENTRY, PTX, "foo", &[0x2a00001118, 0, 0x100000085, EXIT]).expect("PTX");
     assert!(map.contains(".func __probe_func__foo()"));
     assert!(map.contains("_bpf_helper_ext_0001"));
     assert!(!map.contains("__llvmbpf_pseudo_"));
     let stub = "call.uni __bpftime_cuda__kernel_trace;";
     assert!(process(ENTRY, stub, "foo", &[EXIT])
-        .unwrap()
+        .expect("compile stub probe")
         .0
         .contains("call.uni __probe_func__foo;"));
 }
@@ -272,7 +272,7 @@ fn compile_probe() {
 #[test]
 fn transform_stats() {
     let input = PTX.replace("ret;", "$L0: @%p1 exit;\n    ret;");
-    let (out, modified) = process(RET, &input, "foo", &[EXIT]).unwrap();
+    let (out, modified) = process(RET, &input, "foo", &[EXIT]).expect("transform stats");
     let matches = out.matches("call __retprobe_func__foo;").count();
     assert!(modified && out.len() > input.len());
     assert_eq!(matches, 2);
@@ -286,7 +286,7 @@ fn return_instruction_boundaries() {
         "ret;",
         "bra my_ret; my_ret: { }ret;\n/* epilogue */ret;\n{ }exit;\ncall foo.ret;",
     );
-    let (out, modified) = process(RET, &input, "foo", &[EXIT]).unwrap();
+    let (out, modified) = process(RET, &input, "foo", &[EXIT]).expect("patch return instructions");
     assert!(modified);
     assert_eq!(out.matches("call __retprobe_func__foo;").count(), 3);
     assert!(out.contains("}call __retprobe_func__foo;\nret;"));
@@ -297,14 +297,14 @@ fn return_instruction_boundaries() {
 #[test]
 fn empty_program() {
     assert_eq!(
-        process(ENTRY, PTX, "foo", &[]).unwrap(),
+        process(ENTRY, PTX, "foo", &[]).expect("process empty PTX"),
         (PTX.into(), false)
     );
 }
 
 #[test]
 fn exit_only() {
-    let s = compile(&[EXIT], c"sm_60", c"bpf_main", "").unwrap();
+    let s = compile(&[EXIT], c"sm_60", c"bpf_main", "").expect("compile exit-only PTX");
     assert!(s.contains(".visible .entry bpf_main()"));
     assert!(s.contains("ret;") && !s.contains(".version") && !s.contains(".target"));
 }
@@ -312,7 +312,7 @@ fn exit_only() {
 #[test]
 fn return_probe_preserves_parameters() {
     let input = PTX.replace("foo()", "foo(\n.param .b64 a,\n.param .b64 b\n)");
-    let (out, modified) = process(RET, &input, "foo", &[0x100000085, EXIT]).unwrap();
+    let (out, modified) = process(RET, &input, "foo", &[0x100000085, EXIT]).expect("return params");
     assert!(modified && out.contains(".func __retprobe_func__foo()"));
     assert!(out.ends_with(&input.replace("ret;", "call __retprobe_func__foo;\n\n    ret;")));
 }
@@ -338,7 +338,7 @@ fn memcapture_text() {
         "ld.param.u64 %rd1, [param];\n    ld.global.u32 %r1, [%rd1];",
     );
     for op in [0xb7, 0x1071] {
-        let (out, modified) = process(MEM, &input, "foo", &[op, EXIT]).unwrap();
+        let (out, modified) = process(MEM, &input, "foo", &[op, EXIT]).expect("memory capture");
         assert!(modified);
         assert_eq!(out.matches(".version").count(), 1);
         for i in 1..=2 {
@@ -355,6 +355,6 @@ fn memcapture_text() {
 
 #[test]
 fn memcapture_skips_when_no_memory_ops() {
-    let (out, modified) = process(MEM, PTX, "foo", &[EXIT]).unwrap();
+    let (out, modified) = process(MEM, PTX, "foo", &[EXIT]).expect("process PTX");
     assert!(!modified && out == PTX);
 }

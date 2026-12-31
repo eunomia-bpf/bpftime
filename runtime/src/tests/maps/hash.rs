@@ -5,7 +5,7 @@ fn hash(k: u32) -> u64 {
     hash_bytes(&k.to_ne_bytes())
 }
 fn count() -> u64 {
-    crate::map::hash::count(&unsafe { map_slab(FD) }.unwrap())
+    crate::map::hash::count(&unsafe { map_slab(FD) }.expect("ok"))
 }
 fn encode(k: u32, phase: u32) -> u64 {
     let (hi, lo) = if phase == 0 {
@@ -20,7 +20,7 @@ fixture!(in_shm, fixed_capacity_flags_and_large_keys, || unsafe {
     let n = (10usize.saturating_add(1).next_power_of_two()) as u64;
     assert!(n > 10);
     create(FD, attr(HASH, 4, 8, 10));
-    let k = (0..).find(|&k| hash(k) % n == n - 1).unwrap();
+    let k = (0..).find(|&k| hash(k) % n == n - 1).expect("find");
     assert_put_any(FD, &k, &0x123456789abcdef0u64, false);
     let mut first = 0u32;
     assert_eq!(next_key(FD, null(), out(&mut first)), 0);
@@ -99,7 +99,7 @@ fixture!(
         create(FD, attr(HASH, 8, 8, 1));
         let update = |v: u64| put(FD, &1u64, &v, ANY, false);
         let rc = with_map_lock(FD, 0, |lock| {
-            let _held = lock.take().unwrap();
+            let _held = lock.take().expect("lock");
             update(0)
         });
         assert_eq!(rc, Some(-EBUSY));
@@ -134,8 +134,8 @@ fixture!(
         bpftime_close(FD);
         each_map([HASH, LRU_HASH].map(|ty| attr(ty, 4, size, 65)), |_| {
             let mut collisions = (0..).filter(|&k| hash(k).is_multiple_of(128));
-            let first = collisions.next().unwrap();
-            let second = collisions.next().unwrap();
+            let first = collisions.next().expect("item");
+            let second = collisions.next().expect("item");
             insert(first);
             insert(second);
             fault(ptr(&first), false);
@@ -144,7 +144,7 @@ fixture!(
             assert_eq!(core::slice::from_raw_parts(saved, value.len()), value);
             fault(ptr(&first), true);
             for _ in 0..66 {
-                fault(ptr(&collisions.next().unwrap()), false);
+                fault(ptr(&collisions.next().expect("item")), false);
             }
             assert_eq!(count(), 2);
             assert_eq!(keys(FD, 2).len(), 2);
@@ -225,10 +225,10 @@ fixture!(
         let update = |k: u32, f, sys| put(FD, &k, &value[..], f, sys);
         let seed = |k| assert_eq!(update(k, ANY, true), 0);
         let victims = (0..).filter(|&k| hash(k) & 63 == 0).take(63);
-        let writer = victims.clone().next().unwrap();
-        let last = victims.inspect(|&k| seed(k)).last().unwrap();
+        let writer = victims.clone().next().expect("write");
+        let last = victims.inspect(|&k| seed(k)).last().expect("item");
         let mut stream = (last + 1..).filter(|&k| hash(k) & 63 == 1);
-        seed(stream.next().unwrap());
+        seed(stream.next().expect("item"));
         let started = AtomicBool::new(false);
         let contend = |_| {
             update(writer, EXIST, true);
@@ -251,7 +251,7 @@ fixture!(
     per_cpu_lru_preserves_slices_and_reuses_storage,
     || unsafe {
         create(FD, attr(LRU_PERCPU_HASH, 4, 3, 2));
-        let n = map_value_size(FD).unwrap() as usize / 8;
+        let n = map_value_size(FD).expect("ok") as usize / 8;
         assert!(n > 0);
         let buf = vec![u64::MAX; n];
         let update = |k: u32, f| put(FD, &k, &buf[..], f, true);
