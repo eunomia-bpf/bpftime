@@ -9,7 +9,6 @@ type Text = Option<NonNull<c_char>>;
 type Handle = Option<NonNull<c_void>>;
 type Entry = unsafe extern "C" fn(NonNull<u8>, &mut i32);
 type Ctrl = unsafe extern "C" fn(NonNull<u8>);
-type Req<'a> = (usize, Option<NonNull<usize>>, &'a [u8]);
 
 #[link(name = "dl")]
 #[link(name = "c")]
@@ -50,10 +49,10 @@ fn open(path: &[u8], flags: i32, name: &CStr) -> (Handle, Handle) {
     (lib, lib.and_then(|obj| lookup(Some(obj), name)))
 }
 
-// Dispatch dynamic agent injection (`<len>:<path><arg>`) or parse static ELF server
+// Dispatch dynamic agent injection (`<len>:<path><arg>`) or static ELF server
 // bootstrap (`@<envp>:<slot>:<server_path>`) through one TLS-free entrypoint.
 // Never write to target stdout/stderr from injected bootstrap code.
-fn dispatch<'a>(raw: Option<&'a CStr>, stay: Option<&mut i32>) -> Option<Req<'a>> {
+fn dispatch(raw: Option<&CStr>, stay: Option<&mut i32>) -> Option<()> {
     let stay = stay?;
     *stay = 0;
     let bytes = raw?.to_bytes_with_nul();
@@ -63,8 +62,14 @@ fn dispatch<'a>(raw: Option<&'a CStr>, stay: Option<&mut i32>) -> Option<Req<'a>
     if let Some(env_str) = head.strip_prefix(b"@") {
         *stay = 1;
         let split = body.iter().position(|&byte| byte == b':')?;
-        let slot = NonNull::new(core::ptr::with_exposed_provenance_mut(dec(&body[..split])?));
-        return Some((dec(env_str)?, slot, &body[split + 1..]));
+        let slot = NonNull::new(core::ptr::with_exposed_provenance_mut::<usize>(dec(&body[..split])?));
+        let envp = dec(env_str)?;
+        unsafe { __environ = envp };
+        let found = open(&body[split + 1..], 2, c"bpftime_syscall_server_main").1;
+        if let Some((val, ptr)) = found.zip(slot) {
+            unsafe { ptr.write(val.addr().get()) };
+        }
+        return Some(());
     }
     // Leave the terminating NUL in the argument, even when it is empty.
     let len = dec(head).filter(|&num| num > 0 && num < 4096 && num < body.len())?;
@@ -96,12 +101,5 @@ fn dispatch<'a>(raw: Option<&'a CStr>, stay: Option<&mut i32>) -> Option<Req<'a>
 /// addresses when prefixed with `@`) and `stay` must be NULL or writable.
 #[no_mangle]
 unsafe extern "C" fn bpftime_frida_bootstrap(data: Text, stay: Option<&mut i32>) {
-    let _req = dispatch(data.map(|ptr| unsafe { CStr::from_ptr(ptr.as_ptr()) }), stay);
-    #[cfg(target_arch = "x86_64")]
-    if let Some((envp, dst, srv)) = _req {
-        unsafe { __environ = envp };
-        if let Some((val, ptr)) = open(srv, 2, c"bpftime_syscall_server_main").1.zip(dst) {
-            unsafe { ptr.write(val.addr().get()) };
-        }
-    }
+    dispatch(data.map(|ptr| unsafe { CStr::from_ptr(ptr.as_ptr()) }), stay);
 }

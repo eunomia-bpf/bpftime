@@ -3,15 +3,11 @@
 //! BPF program loading, verifier/AOT policy, test execution, and raw-tracepoint/link dispatch.
 //! Callers pass copied attributes from a validated `Call` frame.
 use super::*;
+use bpftime_runtime::sys::os::probe_read_cstr_into;
 use core::slice::from_raw_parts;
 
 const SRC_SHIFT: u8 = if cfg!(target_endian = "little") { 4 } else { 0 };
 
-unsafe extern "C" {
-    fn regcomp(re: &mut [u64; 32], pattern: Name, flags: i32) -> i32;
-    fn regexec(re: &mut [u64; 32], text: Name, cnt: usize, mat: &mut [i32; 2], flags: i32) -> i32;
-    fn regfree(re: &mut [u64; 32]);
-}
 // Optional providers live beside the preload library. Resolve them only when
 // a request actually needs a compiler or a verifier.
 #[cfg(any(feature = "llvm-aot", feature = "verifier"))]
@@ -43,14 +39,20 @@ fn verify_program(kind: i32, code: &[u8]) -> Result<(), i32> {
     extern "C" fn helper(grp: u32, idx: usize, out: Option<&mut MaybeUninit<i32>>) -> Name {
         let on =
             with_config(|cfg| helper_groups(cfg).get(grp.wrapping_sub(1) as usize) == Some(&true));
-        let hit = on.then(|| helper_entries(grp).get(idx)).flatten();
-        let ent = some_or_return!(hit, core::ptr::null());
-        let _ = out.map(|slot| slot.write(ent.id as i32));
-        ent.name
+        let ent = some_or_return!(
+            on.then(|| helper_entries(grp).get(idx)).flatten(),
+            core::ptr::null()
+        );
+        if let Some(slot) = out {
+            slot.write(ent.id as i32);
+        }
+        ent.name.as_ptr()
     }
     extern "C" fn map(fd: i32, out: Option<&mut MaybeUninit<[u32; 4]>>) -> bool {
         let at = some_or_return!(handler_fields(fd, 1, |ent| ent.attr), false);
-        let _ = out.map(|dst| dst.write([at.ty as u32, at.key_size, at.value_size, at.max_ents]));
+        if let Some(dst) = out {
+            dst.write([at.ty as u32, at.key_size, at.value_size, at.max_ents]);
+        }
         true
     }
     unsafe extern "C" fn report(ptr: *const u8, len: usize) {
@@ -58,27 +60,14 @@ fn verify_program(kind: i32, code: &[u8]) -> Result<(), i32> {
         log_output::message(lvl, unsafe { from_raw_parts(ptr, len) });
     }
     let sym = provider(c"bpftime_verify_program");
-    let Some(vf) = (unsafe { symbol!(sym, (*const u64, usize, Name, Hf, Mf, Rf) -> bool) }) else {
+    let vf = unsafe { symbol!(sym, (*const u64, usize, Name, Hf, Mf, Rf) -> bool) };
+    let Some(vf) = vf else {
         log_output::message(4, b"Verifier unavailable");
         return Err(-ENOSYS);
     };
-    let (ptr, cnt, sp) = (code.as_ptr().cast(), code.len() / 8, sec.as_ptr());
-    let ok = unsafe { vf(ptr, cnt, sp, helper, map, report) };
+    let (ptr, cnt, name) = (code.as_ptr().cast(), code.len() / 8, sec.as_ptr());
+    let ok = unsafe { vf(ptr, cnt, name, helper, map, report) };
     (ok || mode != 1).then_some(()).ok_or(-EINVAL)
-}
-// Match the complete program name against BPFTIME_NOT_LOAD_PATTERN.
-// The regex storage stays on the stack; libc owns its compiled state until regfree.
-fn matches_not_load(name: &CStr) -> bool {
-    let mut buf = [0u8; 4096];
-    let ok = env(c"BPFTIME_NOT_LOAD_PATTERN", |val| join(&mut buf, &[val?]));
-    let pat = some_or_return!(ok.and_then(|_| cstr(&buf)), false);
-    return_if!(pat.is_empty(), false);
-    let (mut storage, mut mat) = ([0u64; 32], [0; 2]);
-    let rc = unsafe { regcomp(&mut storage, pat.as_ptr(), 1) };
-    return_if!(rc != 0, false);
-    let rc = unsafe { regexec(&mut storage, name.as_ptr(), 1, &mut mat, 0) };
-    unsafe { regfree(&mut storage) };
-    rc == 0 && mat == [0, name.count_bytes() as i32]
 }
 // Compile through the optional LLVM AOT provider when enabled, or publish directly.
 fn store_prog(fd: i32, code: &[u8], name: &CStr, ty: i32) -> i32 {
@@ -118,8 +107,11 @@ pub(super) fn load(arg: &mut Load, size: usize, host: impl FnOnce() -> i32) -> i
     let bytes = (len != 0).then(read).unwrap_or(&[]);
     let imm = |word: &[u8; 8]| i32::from_ne_bytes([word[4], word[5], word[6], word[7]]);
     if kernel() {
-        let stub = [0xb7u64, 0x95];
-        let fd = if matches_not_load(name) {
+        let (stub, mut pat) = ([0xb7u64, 0x95], [0u8; 4096]);
+        let skip = env(c"BPFTIME_NOT_LOAD_PATTERN", |val| join(&mut pat, &[val?]))
+            .and_then(|_| cstr(&pat))
+            .is_some_and(|re| !re.is_empty() && sys::regex_full_match(re, name));
+        let fd = if skip {
             // Only the userspace copy executes the original program in this mode.
             (arg.code, arg.count) = (stub.as_ptr() as u64, 2);
             arg.debug_info.fill(0);
@@ -172,13 +164,16 @@ pub(super) fn test(req: &Run, out: impl Fn(usize, u32)) -> Option<i32> {
     let ctx = req.ctx_len != 0;
     let unused = if ctx { req.data_out } else { req.ctx_out };
     return_if!(req.flags != 0 || unused != 0, Some(-EINVAL));
-    let (src, len, dst, cap) = match ctx {
-        true => (req.ctx, req.ctx_len, req.ctx_out, req.ctx_capacity),
-        false => (req.data, req.data_len, req.data_out, req.data_capacity),
+    let (src, len, dst, cap) = if ctx {
+        (req.ctx, req.ctx_len, req.ctx_out, req.ctx_capacity)
+    } else {
+        (req.data, req.data_len, req.data_out, req.data_capacity)
     };
     return_if!(src == 0 && len != 0, Some(-EFAULT));
     let run = |buf: &mut [u8]| {
-        (!buf.is_empty()).then(|| unsafe { copy_raw(src as _, buf.as_mut_ptr(), buf.len()) });
+        if !buf.is_empty() {
+            unsafe { copy_raw(src as _, buf.as_mut_ptr(), buf.len()) };
+        }
         // A zero-size request must still pass a null pointer to the VM.
         let res = unsafe { run_program(req.fd, buf, req.repeat.max(1), RUN_MODE) };
         let (rv, time) =
@@ -187,8 +182,9 @@ pub(super) fn test(req: &Run, out: impl Fn(usize, u32)) -> Option<i32> {
         out(36, time.min(u32::MAX as u64) as u32);
         return_if!(ctx && dst == 0, Some(0));
         let copied = if !ctx && cap == 0 { len } else { len.min(cap) };
-        (dst != 0 && copied != 0)
-            .then(|| unsafe { copy_raw(buf.as_ptr(), dst as _, copied as usize) });
+        if dst != 0 && copied != 0 {
+            unsafe { copy_raw(buf.as_ptr(), dst as _, copied as _) };
+        }
         out(if ctx { 44 } else { 12 }, len);
         Some(if copied < len { -ENOSPC } else { 0 })
     };
@@ -217,14 +213,17 @@ pub(in crate::context) fn entries() -> impl Iterator<Item = (i32, i32)> {
     (3..=LAST_ENTRY.load(Acquire)).filter_map(entry)
 }
 pub(in crate::context) fn attach(fd: i32) -> i32 {
-    (fd >= 0 && entry(fd).is_some()).then(|| LAST_ENTRY.fetch_max(fd, Release));
+    if fd >= 0 && entry(fd).is_some() {
+        LAST_ENTRY.fetch_max(fd, Release);
+    }
     fd
 }
 pub(super) fn raw_trace(trace: &RawTrace, host: impl FnOnce() -> i32) -> i32 {
-    let name = (trace.name != 0).then(|| unsafe { CStr::from_ptr(trace.name as _) });
-    return_if!(name != Some(c"sys_enter"), host());
-    let ty = handler_fields(trace.prog, 3, |ent| ent.ty);
-    return_if!(ty != Some(RAW_TP), -EINVAL);
+    let prog_type = some_or_return!(handler_fields(trace.prog, 3, |ent| ent.ty), host());
+    return_if!(prog_type != RAW_TP, -EINVAL);
+    let mut buf = [0u8; 16];
+    let len = some_or_return!(probe_read_cstr_into(&mut buf, trace.name as _), -EFAULT);
+    return_if!(&buf[..len] != b"sys_enter", host());
     attach(create_link(-1, trace.prog, SYS_ENTER, 0, 0))
 }
 pub(super) fn enter(cmd: i32, addr: u64, size: usize, tid: u32) {
@@ -240,7 +239,7 @@ pub(super) fn enter(cmd: i32, addr: u64, size: usize, tid: u32) {
             continue;
         }
         let sp = u64::from(raw_tp) * (ZERO_STACK.as_ptr() as u64 + 4096);
-        let mut ctx = [sp, BPF as _, cmd as _, addr, size as _, 0, 0, 0].map(u64::to_ne_bytes);
+        let mut ctx = [sp, SYS_BPF as _, cmd as _, addr, size as _, 0, 0, 0].map(u64::to_ne_bytes);
         let len = if raw_tp { 16 } else { 64 };
         let _ = unsafe { run_program(prog, &mut ctx.as_flattened_mut()[..len], 1, RUN_MODE) };
     }

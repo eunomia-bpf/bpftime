@@ -5,6 +5,7 @@
 //! unknown commands retain their original size.
 use super::*;
 use bpftime_runtime::status as or_return;
+use bpftime_runtime::sys::os::probe_read_into;
 use core::ptr::copy_nonoverlapping as copy_raw;
 mod program;
 pub(super) use program::{attach, entries, entry};
@@ -75,21 +76,23 @@ fn outer(fd: i32) -> Option<MapAttr> {
 }
 pub(super) fn release_inner(fd: i32) {
     let attr = some_or_return!(outer(fd).filter(|_| bpftime_map_refs(fd) == 1));
-    // Both cursors reuse the same key-sized storage across iterations.
     let drain = |buf: &mut [u8]| {
-        let (key, mut prev) = (buf.as_mut_ptr(), core::ptr::null());
+        let (prev_buf, next_buf) = buf.split_at_mut(buf.len() / 2);
+        let mut has_prev = false;
         loop {
             let guard = lock(&INNER_LOCK, 1);
-            return_if!(unsafe { map_apply(fd, 4, prev, key, 0, false) } != 0);
-            let old = unsafe { map_lookup(fd, key, i32::MIN, &mut 0) } as i32;
+            let prev = has_prev.then_some(&prev_buf[..]);
+            let old = some_or_return!(map_next_val(fd, prev, next_buf, false)) as i32;
+            prev_buf.copy_from_slice(next_buf);
             drop(guard);
-            prev = key;
-            (old > 0).then(|| fd::dispose(old));
+            has_prev = true;
+            if old > 0 {
+                fd::dispose(old);
+            }
         }
     };
     let size = attr.key_size as usize;
-    return_if!(size <= 512, drain(&mut [0u8; 512][..size]));
-    let _ = linux::with_anon(size, drain);
+    let _ = bpftime_runtime::sys::os::with_scratch(size * 2, drain);
 }
 // Apply an update or delete using validated user addresses copied from a `Call` frame.
 fn change(fd: i32, key: u64, value: Option<u64>, flags: u64) -> i32 {
@@ -101,8 +104,10 @@ fn change(fd: i32, key: u64, value: Option<u64>, flags: u64) -> i32 {
         return_if!(attr.flags & 8 != 0, -1);
         return_if!(attr.ty == 12 && flags != 0, -EINVAL);
         return_if!(val_addr == 0, -EFAULT);
+        let mut raw = [0u8; 4];
+        return_if!(probe_read_into(&mut raw, val_addr as usize) != 0, -EFAULT);
         // The runtime reserves a free descriptor through our registered hook.
-        new_fd = maps_dup(unsafe { (val_addr as *const i32).read_unaligned() }, -1);
+        new_fd = maps_dup(i32::from_ne_bytes(raw), -1);
         return_if!(new_fd < 0, new_fd);
     }
     let rep = value.map_or(null_mut(), |_| core::ptr::from_mut(&mut new_fd).cast());
@@ -111,7 +116,9 @@ fn change(fd: i32, key: u64, value: Option<u64>, flags: u64) -> i32 {
     let rc = run(rep);
     drop(guard);
     let stale = if rc < 0 { new_fd } else { old };
-    (stale > 0).then(|| fd::dispose(stale));
+    if stale > 0 {
+        fd::dispose(stale);
+    }
     rc
 }
 // Pair the two UAPI layouts with the same runtime fields in both directions.
@@ -133,8 +140,11 @@ fn create(map: &mut Map, len: usize) -> i32 {
     let make = |fd, nm: &[u8; 16], at| create_map(fd, cstr(nm).map_or(nm, CStr::to_bytes), at);
     let orig_ty = map.ty;
     if kernel() {
-        (map.ty == GPU_KERNEL_SHARED_ARRAY_MAP).then(|| map.ty = ARRAY_MAP);
-        return fd::create(unsafe { hooks::bpf_attr(CREATE, map, len) }, |fd| {
+        if map.ty == GPU_KERNEL_SHARED_ARRAY_MAP {
+            map.ty = ARRAY_MAP;
+        }
+        let raw_fd = unsafe { hooks::bpf_attr(CREATE, map, len) };
+        return fd::create(raw_fd, |fd| {
             let info = or_return!(query(fd));
             return_if!(is_map(info.id), fd);
             map_fields!(info, attr, from);
@@ -158,11 +168,14 @@ fn info(req: &Query) -> i32 {
     if let Some((attr, name)) = handler_fields(fd, 1, |ent| (ent.attr, ent.name)) {
         return_if!(req.data == 0, -EFAULT);
         let mut out = map_fields!(fd, attr, to_info);
-        out.name = core::array::from_fn(|idx| if idx < 15 { name[idx] as u8 } else { 0 });
+        let flat = name.as_flattened();
+        out.name = core::array::from_fn(|idx| if idx < 15 { flat[idx] as u8 } else { 0 });
         let len = size_of::<MapInfo>().min(req.size as usize);
         let src = core::ptr::from_ref(&out).cast::<u8>();
         // SAFETY: `req.data` is a validated caller output buffer of `req.size` bytes.
-        (len != 0).then(|| unsafe { copy_raw(src, req.data as _, len) });
+        if len != 0 {
+            unsafe { copy_raw(src, req.data as _, len) };
+        }
     } else if is_program(fd) && req.size >= 8 {
         return_if!(req.data == 0, -EFAULT);
         // SAFETY: `req.data` holds at least 8 writable bytes for the program id at offset 4.
@@ -235,13 +248,13 @@ fn batch(cmd: i32, req: &mut Batch) -> i32 {
         let mut copied = 0;
         for idx in 0..walked {
             let (key, out, val) = (key_at(idx), key_at(copied), val_at(copied));
-            match unsafe { map_apply(fd, 3, key as _, val as _, 0, true) } as i32 {
-                0 if idx != copied && key_sz != 0 => {
-                    unsafe { copy_raw::<u8>(key as _, out as _, key_sz) };
-                }
-                0 => (),
-                rc if rc == -ENOENT => continue,
-                err => return err,
+            let rc = unsafe { map_apply(fd, 3, key as _, val as _, 0, true) } as i32;
+            if rc == -ENOENT {
+                continue;
+            }
+            return_if!(rc != 0, rc);
+            if idx != copied && key_sz != 0 {
+                unsafe { copy_raw::<u8>(key as _, out as _, key_sz) };
             }
             copied += 1;
         }
@@ -251,19 +264,23 @@ fn batch(cmd: i32, req: &mut Batch) -> i32 {
     req.count = walked;
     return_if!(walked == 0, end);
     return_if!(req.output == 0, -EFAULT);
-    (key_sz != 0).then(|| unsafe { core::ptr::copy::<u8>(prev as _, req.output as _, key_sz) });
+    if key_sz != 0 {
+        unsafe { core::ptr::copy::<u8>(prev as _, req.output as _, key_sz) };
+    }
     end
 }
 pub(super) fn handle_call(call: Call, tid: u32) -> i32 {
     let (nr, [cmd_raw, ad_raw, sz_raw, ..]) = call.parts();
-    return_if!(nr != BPF, -EINVAL);
+    return_if!(nr != SYS_BPF, -EINVAL);
     let (cmd, addr, len) = (cmd_raw as i32, ad_raw as u64, sz_raw as usize);
     let host = || call.forward(false) as i32;
     return_if!(cmd == TOKEN && tid != 0, -EINVAL);
     return_if!(!active(), host());
     return_if!(cmd == LINK && tid == 0 && fd::pass_through(), host());
     let mirror = kernel();
-    (!mirror).then(|| program::enter(cmd, addr, len, tid));
+    if !mirror {
+        program::enter(cmd, addr, len, tid);
+    }
     // A failed feature probe must not leave its errno on the next BPF request.
     errno_slot().set(0);
     return_if!(addr == 0 && len != 0, -EFAULT);
@@ -279,7 +296,7 @@ pub(super) fn handle_call(call: Call, tid: u32) -> i32 {
         #[cfg(linux_sampler)]
         LOAD | LINK | 33 => {
             // A short selector must not silently become an unrestricted sweep.
-            let ok = size == 0 || bpftime_perf_event::os::copy(getpid(), addr, &mut buf[..size]);
+            let ok = size == 0 || linux::vm_read(getpid(), addr, &mut buf[..size]);
             return_if!(!ok, -EFAULT);
             if cmd == 33 {
                 // BPF_ITER_CREATE
@@ -290,14 +307,18 @@ pub(super) fn handle_call(call: Call, tid: u32) -> i32 {
         }
         CREATE..=LOAD | ATTACH | TEST_RUN | INFO | RAW_TRACE | POP | LOOKUP_BATCH..=LINK => {
             // Short inputs keep their zero tail; unaligned caller addresses are allowed.
-            (size != 0).then(|| unsafe { copy_raw(addr as _, buf.as_mut_ptr(), size) });
+            if size != 0 {
+                unsafe { copy_raw(addr as _, buf.as_mut_ptr(), size) };
+            }
         }
         _ => return host(),
     }
     // Write validated u32 output fields back into the caller's bpf_attr buffer.
     let out = |off: usize, val: u32| {
         let dst = addr.wrapping_add(off as u64) as *mut u32;
-        (size >= off + 4).then(|| unsafe { dst.write_unaligned(val) });
+        if size >= off + 4 {
+            unsafe { dst.write_unaligned(val) };
+        }
     };
     // The selected layout fits the zero-filled plain-data storage.
     match cmd {
@@ -312,7 +333,9 @@ pub(super) fn handle_call(call: Call, tid: u32) -> i32 {
         LOAD => {
             let fd = program::load(&mut from_buf(&buf), size, host);
             // Loading the compiler can change errno on a successful request.
-            (fd >= 0).then(|| errno_slot().set(0));
+            if fd >= 0 {
+                errno_slot().set(0);
+            }
             fd
         }
         INFO => info(&from_buf(&buf)),

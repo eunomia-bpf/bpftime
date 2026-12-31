@@ -265,8 +265,9 @@ impl Vm {
             }
             let (mut err, bytes) = (None, size_of_val(words) as u32);
             let rc = unsafe { ubpf_load(self.raw, NonNull::from(&*words).cast(), bytes, &mut err) };
-            out.zip(err)
-                .map(|(slot, msg)| slot.write(Some(ManuallyDrop::new(msg).0)));
+            if let Some((slot, msg)) = out.zip(err) {
+                slot.write(Some(ManuallyDrop::new(msg).0));
+            }
             rc
         })
     }

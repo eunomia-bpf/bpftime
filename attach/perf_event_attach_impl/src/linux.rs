@@ -22,12 +22,17 @@ type Comm = [c_char; 16];
 type Meta = (u32, u32, Comm); // (task_flags, nr_threads, comm)
 
 fn nonzero<T: From<u8> + Eq>(value: T, default: T) -> T {
-    return_if!(value == 0.into(), default);
-    value
+    if value == T::from(0) {
+        default
+    } else {
+        value
+    }
 }
 
 fn run_sample<T>(fd: i32, ticket: u64, mut sample: PerfSample, comm: &Comm, data: &mut [T]) {
-    (comm[0] != 0).then(|| sample.comm = comm.as_ptr());
+    if comm[0] != 0 {
+        sample.comm = comm.as_ptr();
+    }
     unsafe { exec_sample(fd, ticket, &sample, data) };
 }
 
@@ -112,7 +117,9 @@ impl Sampler {
         return_if!(self.0.swap(true, AcqRel), T::default());
         // Only the thread that acquired busy may borrow the collector state.
         let out = run(unsafe { &mut *self.1 .0.get() });
-        (!hold).then(|| self.0.swap(false, AcqRel));
+        if !hold {
+            self.0.swap(false, AcqRel);
+        }
         out
     }
 
@@ -136,10 +143,6 @@ impl Sampler {
     }
 }
 
-pub mod os {
-    pub use bpftime_runtime::linux::vm_read as copy;
-}
-
 // Private collector tables retain capacity between scans. Mapping failure
 // skips the new item without losing live descriptors or existing samples.
 // All-zero EMPTY keeps static Sampler in .bss NOBITS (zero .data bytes).
@@ -160,9 +163,8 @@ impl<T: Default> Drop for Table<T> {
 impl<T: Default> Table<T> {
     const EMPTY: Self = Self(None, 0, 0, PhantomData);
     fn base(&self) -> ptr::NonNull<T> {
-        let raw = self.0.as_ref().map(MappedRegion::as_ptr);
-        let ptr = raw.and_then(ptr::NonNull::new);
-        ptr.map_or(ptr::NonNull::dangling(), ptr::NonNull::cast)
+        let raw = self.0.as_ref().and_then(|m| ptr::NonNull::new(m.as_ptr()));
+        raw.map_or(ptr::NonNull::dangling(), ptr::NonNull::cast)
     }
     fn items_mut(&mut self) -> &mut [T] {
         unsafe { core::slice::from_raw_parts_mut(self.base().as_ptr(), self.1) }
@@ -265,7 +267,7 @@ impl State {
         let link = |fd| {
             let (event, prog) = handler_fields(fd, 2, |hdr| (hdr.id, hdr.ty))?;
             enabled_event_target(event)?;
-            let sw = unsafe { bpftime_perf_data(event).as_ref() }?;
+            let sw = perf_data(event)?;
             let freq = sw.is_freq.load(Acquire);
             let raw = sw.sample_period_or_freq.load(Acquire);
             matches!(sw.config, 0 | 1).then_some(Task {
@@ -286,7 +288,9 @@ impl State {
             let mut reconcile = |slots: &[AtomicI32]| self.reconcile(&specs, slots, now);
             with_pid_slots(false, &mut reconcile).unwrap_or_else(|| reconcile(&[]));
         }
-        (!empty).then(|| self.drain());
+        if !empty {
+            self.drain();
+        }
         count
     }
 

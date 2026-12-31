@@ -2,7 +2,6 @@
 #![forbid(unsafe_code)]
 use super::vm::{resolve_tail, with_pending};
 use crate::{map::array, sys::platform, *};
-#[cfg(target_os = "linux")]
 use core::sync::atomic::Ordering::*;
 use core::{cell::Cell, ptr::NonNull};
 
@@ -23,7 +22,8 @@ pub(crate) struct Pending {
 /// Keeps `tail.rs` free of `unsafe` while preserving the fast in-process copy path.
 pub(crate) fn run(ctx: u64, map: i32, index: i32, copy: impl FnOnce(&mut [u8])) -> i64 {
     let fd = map::with_slab(map, |slab| {
-        (slab.plan.ty == PROG_ARRAY).then(|| array::prog_fd_at(&slab, index as u32))?
+        let slots = (index >= 0).then(|| slab.descriptors(PROG_ARRAY))??;
+        array::decode_prog(slots.get(index as usize)?.load(Acquire))
     });
     let fd = some_or_return!(fd.flatten(), -1);
     let (user, cpu) = (is_program(fd), some_or_return!(platform::tls(), -1));
@@ -126,13 +126,16 @@ pub(crate) fn offload(
             u32::from(ok) * dst.len() as u32
         });
         #[cfg(not(target_os = "linux"))]
-        let copied_stack = (0u32, stack_buf).0;
+        let copied_stack = {
+            let _ = stack_buf;
+            0u32
+        };
         (frame.ctx_len, frame.stack_rsp, frame.stack_len) = (len as u32, stack_rsp, copied_stack);
         (frame.tail_call_depth, frame.target_prog_fd) = (tail_depth, prog.fd);
         (frame.target_ticket, frame.pid, frame.tid) = (prog.ticket, (id >> 32) as i32, id as i32);
         (frame.ktime_ns, frame.func_ip, frame.fsbase) = (ktime, func_ip, fsbase);
         (frame.attach_cookie, frame.has_cookie) = (cookie.unwrap_or(0), u8::from(cookie.is_some()));
-        comm_slice(&mut frame.comm);
+        frame.comm = comm_bytes().map(|byte| byte as c_char);
         prog.ticket == fd_ticket(prog.fd)
     });
     state.pushing.set(false);

@@ -3,6 +3,7 @@
 //! Linux x86-64 startup for the launcher's own static child (no PT_INTERP).
 use super::*;
 use bpftime_runtime::elf;
+use bpftime_runtime::sys::abi::{O_NOCTTY, O_NONBLOCK, SIGTRAP};
 use bpftimetool::ffi::*;
 use std::{io::Read, result::Result, sync::atomic::Ordering};
 
@@ -27,7 +28,7 @@ fn wait_child(pid: i32) -> Result<ExitStatus, &'static str> {
 pub(crate) fn images(cmd: &Command, server: &Path) -> Option<CString> {
     // O_NONBLOCK | O_NOCTTY: never stall on FIFOs or device nodes.
     let mut opt = fs::File::options();
-    opt.read(true).custom_flags(0o4400);
+    opt.read(true).custom_flags(O_NONBLOCK | O_NOCTTY);
     let reg = |it: &Path| {
         opt.open(it)
             .ok()
@@ -96,7 +97,7 @@ fn activate(pid: i32, argc: usize, server: &CString) -> Result<Option<ExitStatus
                 if pt_siginfo(pid, &mut info) && info[2] <= 0 {
                     fwd = sig as usize;
                 }
-                let ok = sig == 5 && fwd == 0 && pt_regs(pid, false, &mut after);
+                let ok = sig == SIGTRAP && fwd == 0 && pt_regs(pid, false, &mut after);
                 if !ok || after[16] != entry + 1 {
                     warn("static loader entry did not return normally");
                 }
@@ -105,7 +106,9 @@ fn activate(pid: i32, argc: usize, server: &CString) -> Result<Option<ExitStatus
         }
         _ = pt(pid, 5, slot, os);
     }
-    (!xs.is_empty()).then(|| pt_xstate(pid, &mut xs, true));
+    if !xs.is_empty() {
+        let _ = pt_xstate(pid, &mut xs, true);
+    }
     // Restore initial exec-stop registers (including FS_BASE=0) and XSTATE before resuming.
     _ = pt_regs(pid, true, &mut orig);
     _ = pt(pid, 17, 0, fwd); // PTRACE_DETACH

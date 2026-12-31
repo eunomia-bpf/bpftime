@@ -6,8 +6,8 @@ use crate::sys::task::{slot_index, tp, MAX_THREADS, SUPPORTED, ZERO_STACK};
 use crate::sys::ENOSPC;
 use crate::sys::{lock::Bss, EBUSY};
 use crate::{apply_config, bind_log_ring, bootstrap, AsyncRule, BootstrapConfig};
-use crate::{Name, RuntimeConfig, INVALID};
-use core::ffi::{c_char, CStr};
+use crate::{RuntimeConfig, INVALID};
+use core::ffi::CStr;
 use core::mem::MaybeUninit;
 use core::ptr::{from_mut, from_ref};
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering::*};
@@ -16,16 +16,15 @@ pub static INITIALIZED: AtomicBool = AtomicBool::new(false);
 // Decision: runtime only names /dev/shm/<name>; no /tmp lock files.
 pub fn path<'a>(buf: &'a mut [u8; 265], name: &[u8]) -> Result<&'a CStr, i32> {
     let name = name.strip_prefix(b"/").unwrap_or(name);
-    let invalid = matches!(name, b"" | b"." | b"..") || name.contains(&b'/');
-    return_if!(invalid || name.len() > 255, Err(crate::INVALID));
-    let pre: &[u8] = if cfg!(target_os = "linux") {
+    let invalid = matches!(name, b"" | b"." | b"..") || name.contains(&b'/') || name.len() > 255;
+    return_if!(invalid, Err(INVALID));
+    let pre = if cfg!(target_os = "linux") {
         b"/dev/shm/"
     } else {
-        b"/"
+        b"/" as &[u8]
     };
-    let bytes = pre.iter().chain(name).chain(&[0]);
-    buf.iter_mut().zip(bytes).for_each(|(dst, src)| *dst = *src);
-    CStr::from_bytes_until_nul(buf).map_err(|_| crate::INVALID)
+    crate::maps::join(buf, &[pre, name]).ok_or(INVALID)?;
+    CStr::from_bytes_until_nul(buf).map_err(|_| INVALID)
 }
 pub fn shm_status(name: &[u8]) -> i32 {
     let fd = crate::sys::shm::segment(status!(path(&mut [0; 265], name)), false, true);
@@ -54,7 +53,7 @@ pub fn rules(spec: &[u8]) -> impl Iterator<Item = AsyncRule> + '_ {
             return_if!(pattern.is_empty(), None);
             let mut rule = AsyncRule {
                 prog_index: -1,
-                ..Default::default()
+                ..AsyncRule::default()
             };
             for dig in digits.iter().filter(|dig| dig.is_ascii_digit()) {
                 let cur = rule.nth.saturating_mul(10).saturating_add(dig - b'0');
@@ -126,7 +125,7 @@ pub fn in_shm(ptr: *const core::ffi::c_void) -> bool {
 pub fn live_pids(slots: &[AtomicI32]) -> impl Iterator<Item = i32> + '_ {
     slots
         .iter()
-        .filter_map(|slot| Some(slot.load(Acquire)).filter(|&pid| pid > 0))
+        .filter_map(|s| Some(s.load(Acquire)).filter(|&pid| pid > 0))
 }
 // Racing inserts and removals can transiently leave more than one match.
 pub fn remove_pid(slots: &[AtomicI32], pid: i32) -> bool {
@@ -161,7 +160,11 @@ pub fn add_pid(slots: &[AtomicI32], pid: i32) -> bool {
 #[cfg(test)]
 pub(crate) fn update_pid(slots: &[AtomicI32], pid: i32, insert: bool) -> bool {
     return_if!(pid <= 0, false);
-    [remove_pid, add_pid][usize::from(insert)](slots, pid)
+    if insert {
+        add_pid(slots, pid)
+    } else {
+        remove_pid(slots, pid)
+    }
 }
 // All process-local config state zero-inits in .bss (`MODE_BIAS` = 2 - mode).
 static BOOT: Bss<MaybeUninit<BootstrapConfig>> = Bss::new(MaybeUninit::zeroed());
@@ -206,7 +209,7 @@ pub unsafe fn initialize_global_shm(mode: i32, external_btf: bool) -> Result<(),
     if mode != 2 {
         let cfg = unsafe { LOCAL.0.get().cast::<RuntimeConfig>().read() };
         let seg = with_shm_name(|name| segment::open_mapped(mode, name, cfg))?;
-        let _ = unsafe { segment::SESSION.publish(seg) };
+        unsafe { segment::SESSION.publish(seg) };
         bind_log_ring(true);
     }
     MODE_BIAS.store(2 - mode, Release);
@@ -252,21 +255,19 @@ pub unsafe fn open_server_shm(pid: i32, external_btf: bool) -> Result<bool, i32>
         hdr = segment::mapped().ok_or(INVALID)?;
     }
     return_if!(!add_pid(&hdr.servers, pid), Err(-ENOSPC as i32));
-    hdr.created.then(|| hdr.managed.store(true, Release));
+    if hdr.created {
+        hdr.managed.store(true, Release);
+    }
     Ok(reset)
-}
-#[allow(unsafe_code)]
-pub unsafe fn open_shm() -> Result<Name, i32> {
-    unsafe { initialize_global_shm(1, false)? };
-    let hdr = segment::mapped().ok_or(INVALID)?;
-    Ok(hdr.config().logger_output_path.as_ptr())
 }
 #[allow(unsafe_code)]
 pub unsafe fn detach_global_shm() -> bool {
     // Keep the mapping alive until an in-flight drain has finished copying.
     return_if!(!bind_log_ring(false), false);
     if INITIALIZED.swap(false, AcqRel) {
-        _ = crate::map::dispatch::backend(true).map(|dev| dev.before_unmap());
+        if let Some(dev) = crate::map::dispatch::backend(true) {
+            dev.before_unmap();
+        }
         unsafe { segment::SESSION.close() };
     }
     MODE_BIAS.store(2, Release);
@@ -279,11 +280,11 @@ pub(crate) static TASK_BUFS: [Bss<MaybeUninit<TaskBuf>>; MAX_THREADS] =
     [const { Bss::new(MaybeUninit::zeroed()) }; MAX_THREADS];
 #[cfg(target_os = "linux")]
 pub(crate) fn in_task_buf(src: usize, len: usize) -> bool {
-    let slot = some_or_return!(slot_index().and_then(|idx| TASK_BUFS.get(idx)), false);
+    let slot = some_or_return!(slot_index().and_then(|i| TASK_BUFS.get(i)), false);
     let base = slot.0.get() as usize;
     let sig = base + core::mem::offset_of!(TaskBuf, 1);
-    let has = |lo, sz| src >= lo && src.checked_add(len).is_some_and(|hi| hi <= lo + sz);
-    has(base, size_of::<TaskStruct>()) || has(sig, size_of::<SignalStruct>())
+    crate::helper::contains(base, size_of::<TaskStruct>(), src, len)
+        || crate::helper::contains(sig, size_of::<SignalStruct>(), src, len)
 }
 #[allow(unsafe_code)]
 pub fn current_task() -> u64 {
@@ -300,10 +301,6 @@ pub fn current_task() -> u64 {
     (task.thread.fsbase, task.thread.uw.tp_value) = (base, base);
     (task.stack, task.group_leader) = (ZERO_STACK.as_ptr() as usize, from_mut(task) as usize);
     task.signal = usize::from(threads != 0) * (from_ref(signal) as usize);
-    let mut name = [0 as c_char; 16];
-    crate::comm_slice(&mut name);
-    for (dst, src) in task.comm.iter_mut().zip(name) {
-        *dst = src as u8;
-    }
+    task.comm = crate::comm_bytes();
     task.group_leader as u64
 }

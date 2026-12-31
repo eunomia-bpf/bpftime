@@ -35,21 +35,25 @@ fn kernel_map_id(fd: &KernelMap) -> u32 {
 }
 fn event(cpu: i32) -> i32 {
     let fd = probe_event(-1, cpu, b"", 0, 1, 0);
-    assert!(fd >= 0 && !bpftime_perf_data(fd).is_null());
+    assert!(fd >= 0 && perf_data(fd).is_some());
     fd
 }
 fn buffer(fd: i32, len: usize, expected: i32) -> Ptr {
-    let mapped = preserves_errno(|| unsafe { perf_mapping(bpftime_perf_data(fd), page() + len) });
+    let mapped = preserves_errno(|| {
+        perf_data(fd)
+            .ok_or(-sys::EINVAL)?
+            .ensure_mapping(page() + len)
+    });
     assert_eq!(mapped.err().unwrap_or(0), i64::from(expected));
     let p = mapped.unwrap_or(null_mut());
     assert_eq!(p.is_null(), expected != 0);
     p
 }
 fn perf(fd: i32) -> &'static PerfData {
-    unsafe { &*bpftime_perf_data(fd) }
+    perf_data(fd).unwrap()
 }
 fn emit(fd: i32, data: &[u8]) -> i32 {
-    unsafe { bpftime_perf_event_output(fd, data.as_ptr(), data.len()) }
+    perf_output(fd, data)
 }
 fn write(fd: i32, a: u32, b: u32) -> i32 {
     emit(fd, [a, b].map(u32::to_ne_bytes).as_flattened())
@@ -505,7 +509,9 @@ fn kernel_samples_timestamps_throttle_and_idle_cleanup() {
             assert_eq!(get(out, 0), frozen);
         }
     }
-    let _ = [stack, pages].map(|key| env::remove_var(key));
+    for key in [stack, pages] {
+        env::remove_var(key);
+    }
 }
 
 #[test]

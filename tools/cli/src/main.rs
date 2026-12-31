@@ -194,7 +194,9 @@ fn parse(input: &[OsString]) -> CliResult<Options<'_>> {
             let cur = if short.is_empty() { &raw_b[1..] } else { short };
             let (&ch, rest) = cur.split_first().ok_or_else(unk)?;
             short = rest;
-            (!short.is_empty()).then(|| args.push_front(raw));
+            if !short.is_empty() {
+                args.push_front(raw);
+            }
             match ch {
                 b'h' => "--help",
                 b'v' => "--version",
@@ -343,7 +345,9 @@ fn main() {
         std::process::exit(bpftimetool::run_tool(&prog, rest));
     }
     let tstp = if cfg!(target_os = "macos") { 18 } else { 20 };
-    _ = [2, 15, tstp].map(|sig| set_signal(sig, false, Some(forward)));
+    for sig in [2, 15, tstp] {
+        let _ = set_signal(sig, false, Some(forward));
+    }
     let res = parse(&args).and_then(|opt| run(opt, !args.is_empty()));
     std::process::exit(res.unwrap_or_else(|err| {
         log!(LOG_ERR, "{err}");

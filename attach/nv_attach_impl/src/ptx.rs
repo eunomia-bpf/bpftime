@@ -42,17 +42,16 @@ fn replace(ptx: &mut Vec<u8>, directive: &[u8], value: &[u8]) -> Option<()> {
 pub(crate) fn rewrite(mut ptx: Vec<u8>, sm: &[u8]) -> Vec<u8> {
     return_if!(sm.is_empty(), ptx);
     let suffix = sm.strip_prefix(b"sm_").unwrap_or_default();
-    let digits = suffix.iter().take_while(|d| d.is_ascii_digit());
-    let arch = digits.fold(0u32, |n, d| {
-        n.saturating_mul(10).saturating_add((d - b'0') as u32)
-    });
-    let ver: Option<&[u8]> = match arch {
+    let end = suffix.iter().take_while(|d| d.is_ascii_digit()).count();
+    let ver: Option<&[u8]> = match bpftime_runtime::maps::decimal(&suffix[..end]).unwrap_or(0) {
         120.. => Some(b"8.7"),
         103.. => Some(b"8.8"),
         100.. => Some(b"8.5"),
         _ => None,
     };
-    ver.map(|val| replace(&mut ptx, b".version", val));
+    if let Some(val) = ver {
+        replace(&mut ptx, b".version", val);
+    }
     replace(&mut ptx, b".target", sm);
     ptx
 }
@@ -61,9 +60,9 @@ pub fn set_late_ptx(dir: Option<&[u8]>, disable_cuobjdump: bool) {
     let dir = dir
         .filter(|val| !val.is_empty())
         .map(|val| PathBuf::from(OsStr::from_bytes(val)));
-    let _ = LATE_PTX
-        .lock()
-        .map(|mut guard| *guard = (dir, disable_cuobjdump));
+    if let Ok(mut guard) = LATE_PTX.lock() {
+        *guard = (dir, disable_cuobjdump);
+    }
 }
 
 pub(crate) fn arch() -> String {
@@ -85,7 +84,7 @@ fn dir_entries(dir: &Path) -> impl Iterator<Item = fs::DirEntry> {
     fs::read_dir(dir).into_iter().flatten().flatten()
 }
 
-fn cuobjdump() -> PathBuf {
+pub fn cuobjdump() -> PathBuf {
     let over = setting("BPFTIME_CUOBJDUMP");
     if let Some(bin) = over.filter(|path| !path.contains('/') || Path::new(path).exists()) {
         return bin.into();
@@ -145,10 +144,14 @@ pub(crate) fn extract(bytes: &[u8]) -> Sources {
     let result = if ok {
         sources(&dir)
     } else {
-        ffi::log(4, "PTX extraction failed");
-        Sources::new()
+        {
+            ffi::log(4, "PTX extraction failed");
+            Sources::new()
+        }
     };
-    (!debug()).then(|| fs::remove_dir_all(dir));
+    if !debug() {
+        let _ = fs::remove_dir_all(dir);
+    }
     result
 }
 
@@ -194,7 +197,9 @@ fn trampoline(body: &str) -> String {
             .iter()
             .position(|p| line.starts_with(p))
             .is_some_and(|i| std::mem::replace(&mut seen[i], true));
-        (!dup).then(|| out.extend([line, "\n"]));
+        if !dup {
+            out.extend([line, "\n"]);
+        }
     }
     out
 }
@@ -213,7 +218,9 @@ pub(crate) fn select(ty: i32, kernel: &str) -> Option<usize> {
 pub(crate) fn direct(words: &[u64], sm: &str) -> Option<Vec<u8>> {
     let body = ffi::compile_ptx(words, &CString::new(sm).ok()?, c"bpf_main")?;
     let code = rewrite(trampoline(&body).into_bytes(), sm.as_bytes());
-    debug().then(|| fs::write("/tmp/directly-run.ptx", &code));
+    if debug() {
+        let _ = fs::write("/tmp/directly-run.ptx", &code);
+    }
     Some(code)
 }
 
@@ -223,7 +230,10 @@ pub(crate) fn patch(probes: &Probes, mut input: String) -> Option<(String, HashS
     for probe in probes.values() {
         for kern in &probe.kernels {
             let Some(res) = ffi::run_pass(probe.pass, &input, kern, &probe.words) else {
-                return (ffi::log(4, &format!("PTX pass failed for {kern}")), None).1;
+                return {
+                    ffi::log(4, &format!("PTX pass failed for {kern}"));
+                    None
+                };
             };
             if let Some(out) = res {
                 changed.insert(kern.clone());
@@ -250,9 +260,9 @@ pub(crate) fn compile(
             let Some((text, kernels)) = transform(bytes, |src| patch(probes, src)) else {
                 continue;
             };
-            debug_dir
-                .as_ref()
-                .map(|dir| fs::write(dir.join(format!("patched.{name}")), &text));
+            if let Some(dir) = debug_dir.as_ref() {
+                let _ = fs::write(dir.join(format!("patched.{name}")), &text);
+            }
             let elf = ffi::compile_cubin(&rewrite(text, arch.as_bytes()), &arch, true);
             results.lock().unwrap().insert(name, (elf, kernels));
         }
@@ -268,7 +278,11 @@ pub(crate) fn compile(
         worker();
     });
     let vals = results.into_inner().unwrap().into_values();
-    vals.map(|(elf, ks)| (changed.extend(ks), elf).1).collect()
+    vals.map(|(elf, ks)| {
+        changed.extend(ks);
+        elf
+    })
+    .collect()
 }
 
 #[test]

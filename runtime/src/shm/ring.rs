@@ -29,8 +29,7 @@ pub(crate) fn scan(start: usize, cap: usize) -> impl Iterator<Item = (usize, boo
 impl View<'_, AsyncRing> {
     pub(crate) fn slot(&self, idx: u32) -> Option<&UnsafeCell<AsyncSlot>> {
         let cap = self.capacity as usize;
-        let slots = unsafe { self.slice::<UnsafeCell<AsyncSlot>>(size_of::<AsyncRing>(), cap) }?;
-        slots.get(idx as usize)
+        unsafe { self.slice_raw(size_of::<AsyncRing>(), cap) }?.get(idx as usize)
     }
     pub(crate) fn flags(&self, idx: u32) -> Option<(&ShmLock, &AtomicU8, &AtomicU8)> {
         let ptr = self.slot(idx)?.get();
@@ -56,7 +55,9 @@ impl View<'_, AsyncRing> {
             exec.store(0, Relaxed);
             ready.swap(1, AcqRel);
             // Either reset cleared ready or our swap invalidated this old target.
-            (!ok).then(|| ready.store(0, Release));
+            if !ok {
+                ready.store(0, Release);
+            }
             self.enqueued.fetch_add(1, Relaxed);
             tls.slot.set(saved);
             return true;
@@ -104,7 +105,9 @@ impl Ring {
         let (off, first) = self.span(pos);
         let (head, tail) = src.split_at(src.len().min(first));
         base.range(off, head.len()).store(head);
-        (!tail.is_empty()).then(|| base.range(0, tail.len()).store(tail));
+        if !tail.is_empty() {
+            base.range(0, tail.len()).store(tail);
+        }
     }
 }
 pub fn query(tail: &AtomicU64, head: &AtomicU64, capacity: u32, flags: u64) -> u64 {
@@ -254,7 +257,9 @@ impl RingView {
         };
         let start = claim.start.load(Relaxed);
         let (first, remaining) = ring.span(start);
-        (start < slot.start).then(|| publish(first, (remaining - HEADER) as u32 | DISCARD));
+        if start < slot.start {
+            publish(first, (remaining - HEADER) as u32 | DISCARD);
+        }
         let off = ring.span(slot.start).0;
         #[cfg(target_os = "linux")]
         if size != 0 {
@@ -266,7 +271,9 @@ impl RingView {
         // Publish directly when there is no gap. Otherwise leave a ready end tag.
         let same = head.load(Acquire) == start;
         let dst = same.then_some(head).or_else(|| self.slot_ref(first, true));
-        _ = dst.map(|word| word.store(slot.end, Release));
+        if let Some(word) = dst {
+            word.store(slot.end, Release);
+        }
         claim.owner.store(0, Release);
         self.advance(&ring, head, claims);
         Ok(self.data.wrapping_add(off + HEADER))
@@ -339,14 +346,12 @@ impl RingView {
         hdr.store(bits, Release);
     }
 }
-#[allow(unsafe_code)]
-pub unsafe fn bpftime_ringbuf_submit(fd: i32, sample: Data, discard: i32) {
+pub fn bpftime_ringbuf_submit(fd: i32, sample: Data, discard: i32) {
     ring_view(fd).submit(sample.addr(), discard);
 }
 /// Drain committed records, invoking `cb` per payload. Stop at a BUSY header
 /// or negative callback and return the count or that negative error.
-#[allow(unsafe_code)]
-pub(crate) unsafe fn poll_ringbuf(fd: i32, ctx: Ptr, cb: Option<RingbufFetchCb>) -> i32 {
+pub(crate) fn poll_ringbuf(fd: i32, ctx: Ptr, cb: Option<RingbufFetchCb>) -> i32 {
     cb.map_or(INVALID, |func| ring_view(fd).consume(ctx, Some(func)))
 }
 pub fn bpftime_ready(fd: i32) -> bool {
@@ -398,7 +403,9 @@ impl crate::sys::View<'_, crate::Slab> {
             out.copy(row.input());
         }
         let next = (next_cnt as u64) << 32 | index(advance.into());
-        (!matches!(op, 0 | 6)).then(|| self.state.store(next, Release));
+        if !matches!(op, 0 | 6) {
+            self.state.store(next, Release);
+        }
         Ok(row.ptr())
     }
 }
@@ -451,7 +458,9 @@ impl LogRing {
             let next = pos.wrapping_add(STRIDE as u64);
             let cas = self.tail.compare_exchange(pos, next, AcqRel, Relaxed);
             return_if!(cas.is_err(), count);
-            (len <= MAX as u64).then(|| (*record, count) = (copy, count + 1));
+            if len <= MAX as u64 {
+                (*record, count) = (copy, count + 1);
+            }
         }
         count
     }

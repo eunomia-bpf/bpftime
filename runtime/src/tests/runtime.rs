@@ -45,7 +45,10 @@ pub(crate) fn with_segment(unlink: bool, run: impl FnOnce()) {
             .env("BPFTIME_SHM_MEMORY_MB", "16")
             .status();
         let _ = std::fs::remove_file(std::format!("/dev/shm/{name}"));
-        return assert!(ok.as_ref().is_ok_and(|s| s.success()), "{ok:?}");
+        return assert!(
+            ok.as_ref().is_ok_and(std::process::ExitStatus::success),
+            "{ok:?}"
+        );
     }
     unsafe {
         bpftime_initialize_global_shm(0);
@@ -493,9 +496,9 @@ unsafe fn load_tail_prog(
     jit: bool,
 ) -> StandaloneProg {
     let bytes: std::vec::Vec<u8> = code.iter().flat_map(|word| word.to_ne_bytes()).collect();
-    let prog = StandaloneProg::alloc(fd, name.to_bytes(), &bytes, 0)
+    let mut prog = StandaloneProg::alloc(fd, name.to_bytes(), sys::Input::Local(&bytes), 0)
         .unwrap_or_else(|err| panic!("alloc prog: {err}"));
-    let state = unsafe { &mut *prog.0 };
+    let state = prog.state_mut();
     state.ticket = fd_ticket(fd);
     state.register_groups([true, true, false]);
     assert_eq!(load_prog(Ok(state), jit), 0);
@@ -554,7 +557,7 @@ fn iterative_128_hop_tail_call_fits_small_stack() {
             };
             assert_eq!(rc, 0, "apply update failed: {rc}");
             let prog = unsafe { load_tail_prog(c"chain", &code, fd, jit) };
-            let prog_addr = prog.0 as usize;
+            let prog_addr = prog.0.addr().get();
             let handle = std::thread::Builder::new()
                 .stack_size(128 * 1024)
                 .spawn(move || {
@@ -628,7 +631,7 @@ fn tail_call_error_logs_failing_target_and_keeps_preexec_fallback() {
         };
         assert!(cfd >= 0 && bfd >= 0);
         let caller = unsafe { load_tail_prog(c"caller", &caller_code, cfd, false) };
-        let caller_ref = unsafe { &*caller.0 };
+        let caller_ref = unsafe { caller.0.as_ref() };
         let mut ctx = [0u8; 80];
         let mut out = 0u64;
         // Pre-execution failure (empty PROG_ARRAY slot) resumes caller with r0 = 42.
@@ -715,8 +718,9 @@ fn aot_host() {
         .iter()
         .flat_map(|word| word.to_ne_bytes())
         .collect();
-    let dev_owned = StandaloneProg::alloc(-1, b"cuda__probe", &dev_code, 4).unwrap();
-    let dev = unsafe { &mut *dev_owned.0 };
+    let mut dev_owned =
+        StandaloneProg::alloc(-1, b"cuda__probe", sys::Input::Local(&dev_code), 4).unwrap();
+    let dev = dev_owned.state_mut();
     assert_eq!(load_program(dev), 0);
     assert!(dev.loaded && dev.native.load(core::sync::atomic::Ordering::Acquire) == 0 && !dev.aot);
     let first_word = unsafe { dev.data.unwrap().as_ptr().cast::<u64>().read_unaligned() };
@@ -730,8 +734,9 @@ fn aot_host() {
     drop(dev_owned);
 
     // A name alone must not bypass host helper resolution.
-    let host_owned = StandaloneProg::alloc(-1, b"cuda__probe", &dev_code, 0).unwrap();
-    let host = unsafe { &mut *host_owned.0 };
+    let mut host_owned =
+        StandaloneProg::alloc(-1, b"cuda__probe", sys::Input::Local(&dev_code), 0).unwrap();
+    let host = host_owned.state_mut();
     assert_eq!(load_program(host), INVALID);
     drop(host_owned);
 
@@ -746,10 +751,10 @@ fn aot_host() {
     );
     permissions(elf_ptr as usize, Some("rw-s"));
     assert_eq!(hdr.len, 16);
-    let insns = hdr.insns().unwrap().to_vec();
+    let insns = hdr.insns().unwrap();
 
-    let prog_owned = StandaloneProg::alloc(fd, b"test", &insns, 0).unwrap();
-    let prog = unsafe { &mut *prog_owned.0 };
+    let mut prog_owned = StandaloneProg::alloc(fd, b"test", sys::Input::Shared(insns), 0).unwrap();
+    let prog = prog_owned.state_mut();
     assert_eq!(load_program(prog), 0);
     assert!(prog.aot);
     let entry = prog.native.load(core::sync::atomic::Ordering::Acquire);

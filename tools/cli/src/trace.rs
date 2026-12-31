@@ -143,10 +143,14 @@ mod linux {
         };
         let mut up = || {
             let live = matches!(child.try_wait(), Ok(None));
-            (!live).then(|| CHILD.store(0, Relaxed));
+            if !live {
+                CHILD.store(0, Relaxed);
+            }
             live
         };
-        _ = [2, 15].map(|sig| set_signal(sig, false, Some(interrupt)));
+        for sig in [2, 15] {
+            let _ = set_signal(sig, false, Some(interrupt));
+        }
         let mut ticks = 0..60;
         while ticks.next().is_some() && up() && !ready() {
             std::thread::sleep(Duration::from_millis(50));
@@ -171,26 +175,6 @@ mod cuda {
     use super::*;
     use std::os::unix::fs::{chown, DirBuilderExt};
 
-    fn extractor() -> PathBuf {
-        let get = |key| env::var_os(key).filter(|val| !val.is_empty());
-        let ok = |val: &OsString| !val.as_bytes().contains(&b'/') || Path::new(val).exists();
-        if let Some(val) = get("BPFTIME_CUOBJDUMP").filter(ok) {
-            return val.into();
-        }
-        let roots = "BPFTIME_CUDA_ROOT CUDA_HOME CUDA_PATH LLVMBPF_CUDA_PATH CUDAToolkit_ROOT";
-        let local = dir_entries(Path::new("/usr/local")).filter_map(|ent| {
-            let nm = ent.file_name();
-            (nm == "cuda" || nm.as_bytes().starts_with(b"cuda-")).then(|| ent.path())
-        });
-        roots
-            .split_whitespace()
-            .filter_map(|key| get(key).map(PathBuf::from))
-            .chain(local)
-            .map(|dir| dir.join("bin/cuobjdump"))
-            .find(|bin| bin.exists())
-            .unwrap_or_else(|| "cuobjdump".into())
-    }
-
     pub fn extract(pid: i32, ids: Option<(u32, u32)>) -> Option<DropGuard<PathBuf, fn(PathBuf)>> {
         let exe = fs::read_link(format!("/proc/{pid}/exe")).ok()?;
         let argv = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
@@ -203,7 +187,7 @@ mod cuda {
         if let Some((uid, gid)) = ids {
             chown(&*dir, Some(uid), Some(gid)).ok()?;
         }
-        let ext = extractor();
+        let ext = bpftime_nv_attach_impl::cuobjdump();
         let ok = |ent: &fs::DirEntry| {
             let nm = ent.file_name();
             nm != ".ptx" && nm.as_bytes().ends_with(b".ptx") && ent.path().is_file()

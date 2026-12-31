@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: MIT
 #![forbid(unsafe_code)]
 use super::*;
-use bpftime_runtime::{linux::OwnedFd, maps::decimal as parse_decimal};
+use bpftime_runtime::{
+    linux::OwnedFd,
+    maps::{decimal as parse_decimal, synthetic_tracepoint, tracefs_hash, TRACEPOINT_BASE},
+};
 use core::fmt::NumBuffer;
 use core::sync::atomic::{AtomicI32, Ordering::*};
 
@@ -35,7 +38,11 @@ impl Pmu {
         Self(p, f, AtomicI32::new(-1))
     }
     fn prefix(&self) -> &'static [u8] {
-        [&b""[..], b"config:"][usize::from(self.0.to_bytes().ends_with(b"/retprobe"))]
+        if self.0.to_bytes().ends_with(b"/retprobe") {
+            b"config:"
+        } else {
+            &b""[..]
+        }
     }
     pub(super) fn read(&self) -> i32 {
         let Self(name, fallback, cached) = self;
@@ -59,8 +66,8 @@ const PMUS: [&Pmu; 4] = [&UPROBE, &URET, &KPROBE, &KRET];
 
 const TRACE: &[u8] = b"/sys/kernel/tracing/";
 const DEBUG: &[u8] = b"/sys/kernel/debug/tracing/";
-const BASE: u32 = 0x40000000;
-pub(super) const BPF_ENTRY: u32 = BASE + 2 * (BPF as u32 + 1);
+const BASE: u32 = TRACEPOINT_BASE as u32;
+pub(super) const BPF_ENTRY: u32 = BASE + 2 * (SYS_BPF as u32 + 1);
 
 pub(super) fn tracepoint_id(id: u32) -> u32 {
     // Resolve tracefs once at open. Dispatch uses the same syscall id on
@@ -74,21 +81,6 @@ pub(super) fn tracepoint_id(id: u32) -> u32 {
     }
     id
 }
-fn syscall_id(event: &[u8]) -> Option<u32> {
-    let (name, exit) = match event {
-        b"raw_syscalls/sys_enter" => return Some(BASE),
-        b"raw_syscalls/sys_exit" => return Some(BASE + 1),
-        _ if let Some(name) = event.strip_prefix(b"syscalls/sys_enter_") => (name, 0),
-        _ => (event.strip_prefix(b"syscalls/sys_exit_")?, 1),
-    };
-    let table = include_str!(concat!(env!("OUT_DIR"), "/syscalls"));
-    let lookup = |key: &[u8]| {
-        let mut rows = table.lines().filter_map(|line| line.split_once(' '));
-        number(rows.find(|(n, _)| n.as_bytes() == key)?.1.as_bytes())
-    };
-    let nr = lookup(name).or_else(|| (name == b"umount").then(|| lookup(b"umount2")).flatten())?;
-    (nr < (i32::MAX as u32 - BASE) / 2 - 1).then(|| BASE + 2 * (nr + 1) + exit)
-}
 pub(super) fn content(path: &CStr, writable: bool, out: &mut [u8]) -> Option<usize> {
     let p = path.to_bytes();
     if let Some(rel) = p.strip_prefix(TRACE).or_else(|| p.strip_prefix(DEBUG)) {
@@ -97,9 +89,7 @@ pub(super) fn content(path: &CStr, writable: bool, out: &mut [u8]) -> Option<usi
         }
         let event = rel.strip_prefix(b"events/")?.strip_suffix(b"/id")?;
         return_if!(read_number(path, b"").is_ok_and(|n| n != 0), None);
-        let hash = |h: u32, &b: &u8| (h ^ b as u32).wrapping_mul(16777619);
-        let id = syscall_id(event)
-            .unwrap_or_else(|| 1024 + TRACE.iter().chain(rel).fold(2166136261, hash) % 100000000);
+        let id = synthetic_tracepoint(event).unwrap_or_else(|| tracefs_hash(&[TRACE, rel])) as u32;
         return join(out, &[decimal(id, &mut NumBuffer::new()), b"\n"]);
     }
     let entry = PMUS.into_iter().find(|e| e.0 == path)?;
@@ -108,7 +98,7 @@ pub(super) fn content(path: &CStr, writable: bool, out: &mut [u8]) -> Option<usi
 }
 
 pub(super) fn writable(flags: i32) -> bool {
-    flags & (3 | 0o100 | 0o1000) != 0
+    flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC) != 0
 }
 
 pub(super) const PROC_FD: &[u8] = b"/proc/self/fd/";
@@ -120,7 +110,7 @@ pub(super) fn redirect_at(fd: i32, path: &CStr, write: bool, out: &mut Path) -> 
     join(&mut link, &[PROC_FD, decimal(fd, &mut NumBuffer::new())])?;
     let n = usize::try_from(linux::readlink(cstr(&link)?, &mut full)).ok()?;
     let dir = CStr::from_bytes_with_nul(full.get(..=n)?).ok()?;
-    let bad = n == 0 || stat(AT_FDCWD as i32, dir, 0).ok().map(kind) != Some(0o040000);
+    let bad = n == 0 || stat(AT_FDCWD as i32, dir, 0).ok().map(kind) != Some(S_IFDIR as u32);
     return_if!(bad, None);
     let sep: &[u8] = if full[n - 1] == b'/' { b"" } else { b"/" };
     join(&mut full[n..], &[sep, name])?;
@@ -194,15 +184,15 @@ extern "C" fn cleanup() {
     synth_dir(|path, owner, pid| {
         return_if!(*owner != pid, None);
         let path = cstr(path)?;
-        if let Some(dir) = OwnedFd::open(path, (DIRECTORY | NOFOLLOW) as i32) {
+        if let Some(dir) = OwnedFd::open(path, O_DIRECTORY | O_NOFOLLOW) {
             dir.entries(|name| {
                 let dir_fd = dir.as_raw().into();
                 if name.to_bytes().starts_with(b"_") && io(Io::Unlink(dir_fd, name, 0)) != 0 {
-                    io(Io::Unlink(dir_fd, name, 0x200));
+                    io(Io::Unlink(dir_fd, name, AT_REMOVEDIR.into()));
                 }
             });
         }
-        io(Io::Unlink(AT_FDCWD, path, 0x200));
+        io(Io::Unlink(AT_FDCWD as i64, path, AT_REMOVEDIR.into()));
         *owner = 0;
         Some(())
     });
@@ -215,7 +205,11 @@ pub(super) fn with_kernel() -> bool {
 
 pub(super) fn redirect(path: &CStr, writable: bool, out: &mut Path) -> Option<()> {
     let (raw, mut data, mut sample_buf) = (path.to_bytes(), [0; 32], [0; 1024]);
-    let path_bytes = [raw, b"/sys/kernel/btf"][usize::from(raw == b"/sys/kernel/btf/")];
+    let path_bytes = if raw == b"/sys/kernel/btf/" {
+        b"/sys/kernel/btf"
+    } else {
+        raw
+    };
     // Explicit paths bypass synthetic file creation, including on overflow.
     let mut override_path = |key| env(key, |val| val.map(|dst| join(out, &[dst]).map(drop)));
     let btf_rest = path_bytes.strip_prefix(b"/sys/kernel/btf");
@@ -251,7 +245,9 @@ pub(super) fn redirect(path: &CStr, writable: bool, out: &mut Path) -> Option<()
             let put = |tmp: Option<&[u8]>| join(dir, &[tmp.unwrap_or(b"/tmp"), pfx, id, b"-", tag]);
             env(c"TMPDIR", put)?;
             return_if!(io(Io::Mkdir(cstr(dir)?, 0o700)) != 0, None);
-            (*owner == 0).then(|| atexit(cleanup));
+            if *owner == 0 {
+                let _ = atexit(cleanup);
+            }
             *owner = pid;
         }
         let base = cstr(dir)?.to_bytes();
@@ -265,9 +261,11 @@ pub(super) fn redirect(path: &CStr, writable: bool, out: &mut Path) -> Option<()
         if let Some(rest) = btf_rest.filter(|&rest| rest != b"/vmlinux") {
             return (rest != b"" || matches!(io(Io::Mkdir(name, 0o700)), 0 | -17)).then_some(());
         }
-        let hit = stat(AT_FDCWD as i32, name, 0x100).is_ok_and(|st| kind(st) == 0o100000);
+        let hit = stat(AT_FDCWD as i32, name, AT_SYMLINK_NOFOLLOW)
+            .is_ok_and(|st| kind(st) == S_IFREG as u32);
         return_if!(hit, Some(()));
-        let fd = sys::open_cstr(name, 1 | 0o100 | 0o200, 0o600).ok()?;
+        let fl = i64::from(O_WRONLY | O_CREAT | O_EXCL);
+        let fd = sys::open_cstr(name, fl, 0o600).ok()?;
         let ok = source.map_or_else(|| write(&fd, bytes), |src| symbols(&src, bytes, &fd));
         return_if!(ok.is_some() && io(Io::ReadOnly(fd.0)) == 0, Some(()));
         linux::unlink(name);

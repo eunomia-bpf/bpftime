@@ -6,7 +6,11 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 pub const DEFAULT_TRYLOCK_ATTEMPTS: u32 = 16;
 pub const MAX_TRYLOCK_ATTEMPTS: u32 = 65_536;
 const fn call_attempts(from_syscall: bool) -> u32 {
-    [DEFAULT_TRYLOCK_ATTEMPTS, MAX_TRYLOCK_ATTEMPTS][from_syscall as usize]
+    if from_syscall {
+        MAX_TRYLOCK_ATTEMPTS
+    } else {
+        DEFAULT_TRYLOCK_ATTEMPTS
+    }
 }
 static SHM_TRYLOCK_SKIPS: AtomicU64 = AtomicU64::new(0);
 pub fn skipped() {

@@ -10,19 +10,18 @@ use core::{cell::Cell, ptr::NonNull, slice::from_raw_parts as slice};
 const UNSUPPORTED: i32 = -sys::ENOTSUP as i32;
 
 record!(ProgState {
-    name: Option<NonNull<c_char>>, data: Option<NonNull<u8>>, count: usize, vm: Option<VmHandle>,
+    label: [[u8; 8]; 5], data: Option<NonNull<u8>>, count: usize, vm: Option<VmHandle>,
     native: AtomicUsize, aot_map: Option<AotMap>, aot_mask: u64, loaded: bool,
     signal_ready: AtomicBool, aot: bool, fd: i32, async_bits: u8, cuda: bool, rocm: bool,
-    exec_error_logged: AtomicU32, ticket: u64, next: Option<NonNull<ProgState>>,
+    exec_error_logged: AtomicU32, ticket: u64, next: Option<StandaloneProg>,
     async_cache: AtomicU64,
 }, Default);
-pub(crate) type Program = *mut ProgState;
 impl ProgState {
     pub(crate) fn register_groups(&mut self, enabled: [bool; GROUPS.len()]) {
         let groups = GROUPS.into_iter().zip(enabled).filter(|&(_, on)| on);
         for entry in groups.flat_map(|(group, _)| group) {
             let func = unsafe { core::mem::transmute::<Ptr, Helper>(entry.func.cast_mut().cast()) };
-            register_helper(self, entry.id, unsafe { CStr::from_ptr(entry.name) }, func);
+            register_helper(self, entry.id, entry.name, func);
         }
     }
     /// Bind a VM backend and neutralize instructions in the program's private copy.
@@ -30,7 +29,9 @@ impl ProgState {
     pub fn init_vm(&mut self, name: &[u8], code: &mut [Insn], backend: Option<&CStr>) {
         (self.cuda, self.rocm) = crate::device_program(name, self.cuda, self.rocm);
         (self.fd, self.ticket) = (-1, 0);
-        (!code.is_empty()).then(|| audit::neutralize(code));
+        if !code.is_empty() {
+            audit::neutralize(code);
+        }
         self.vm = backend.and_then(VmHandle::create);
         if let Some(vm) = self.vm.as_deref_mut() {
             unsafe { vm.set_data_bounds_check(Some(in_segment)) };
@@ -39,7 +40,9 @@ impl ProgState {
     }
     pub fn reset(&mut self, aot: bool) {
         self.signal_ready.store(false, Release);
-        (!aot).then(|| (self.aot_mask, self.aot_map) = (0, None));
+        if !aot {
+            (self.aot_mask, self.aot_map) = (0, None);
+        }
         (self.aot, self.async_bits) = (aot, 0);
         self.async_cache.store(0, Relaxed);
     }
@@ -50,12 +53,10 @@ impl ProgState {
         self.cuda || self.rocm
     }
     pub(crate) fn name_bytes(&self) -> &[u8] {
-        unsafe { name_bytes(self.name.map_or(core::ptr::null(), |ptr| ptr.as_ptr())) }
+        self.label_cstr().to_bytes()
     }
-    pub(crate) fn code_ok(&self) -> bool {
-        let raw = some_or_return!(self.data.map(NonNull::as_ptr), false);
-        let bytes = instruction_bytes(raw as usize, self.count);
-        raw.cast::<Insn>().is_aligned() && bytes.is_some_and(|len| len <= u32::MAX as usize)
+    pub(crate) fn label_cstr(&self) -> &CStr {
+        CStr::from_bytes_until_nul(self.label.as_flattened()).unwrap_or(c"")
     }
 }
 
@@ -78,7 +79,7 @@ macro_rules! entries {
     (@emit $id:expr, $name:expr, $f:path) => {
         HelperEntry {
             id: $id as u32,
-            name: concat!($name, "\0").as_ptr().cast(),
+            name: const { match CStr::from_bytes_with_nul(concat!($name, "\0").as_bytes()) { Ok(label) => label, Err(_) => panic!() } },
             // Erase the signature for registration only. The VM supplies the registers.
             func: $f as *const (),
         }
@@ -155,16 +156,18 @@ fn run_reps(fd: i32, buf: &mut [u8], rep: u32, mode: u8) -> Result<(u64, u64), i
     let cpu = test_run.then(execution_tls).flatten();
     return_if!(test_run && cpu.is_none(), Err(-sys::ENOSPC as i32));
     let hdr = handler_fields(fd, 3, Handler::snapshot).ok_or(-sys::EBADF)?;
-    let insns = hdr.insns().ok_or(-sys::EFAULT as i32)?;
-    let prog = StandaloneProg::alloc(fd, hdr.label_cstr().to_bytes(), insns, mode & 12)?;
-    let state = unsafe { &mut *prog.0 };
-    (kind != 3).then(|| state.register_groups([true, true, false]));
+    let insns = sys::Input::Shared(hdr.insns().ok_or(-sys::EFAULT as i32)?);
+    let mut prog = StandaloneProg::alloc(fd, hdr.label_cstr().to_bytes(), insns, mode & 12)?;
+    let state = prog.state_mut();
+    if kind != 3 {
+        state.register_groups([true, true, false]);
+    }
     // Borrow AOT bytes only after standalone VM setup; all modes share one unload.
     let aot_load = |obj: sys::ShmSlice<'_>| aot::load_input(state, obj.input());
     let rc = match kind {
         3 => load_program(state),
         2 => get(fd, 3).and_then(object_slice).map_or(MISSING, aot_load),
-        _ => load_prog(Ok(state), kind == 1 && !config_ptr().is_null()),
+        _ => load_prog(Ok(state), kind == 1),
     };
     return_if!(kind == 2 && rc == MISSING, Err(MISSING));
     return_if!(rc < 0, Err(INVALID));
@@ -176,8 +179,8 @@ fn run_reps(fd: i32, buf: &mut [u8], rep: u32, mode: u8) -> Result<(u64, u64), i
         run()
     };
     let ns = clock(1).wrapping_sub(start) / u64::from(rep.max(1));
-    if let Some(tls_cpu) = outer {
-        tls_cpu.leave();
+    if let Some(tls) = outer {
+        tls.leave();
     }
     ok.then_some((ret, ns))
         .ok_or(if test_run { INVALID } else { -sys::abi::EIO })
@@ -209,12 +212,14 @@ pub fn rs_prog_unload(prog: &mut ProgState, destroy: bool) -> i32 {
 /// serializes against other signal loads while allowing concurrent execution.
 pub(crate) fn load_prog(mut target: Result<&mut ProgState, &ProgState>, jit: bool) -> i32 {
     let state = target.as_deref().unwrap_or_else(|&st| st);
-    return_if!(!state.code_ok(), INVALID);
+    let raw = some_or_return!(state.data.map(NonNull::as_ptr), INVALID);
+    let ok = raw.cast::<Insn>().is_aligned()
+        && instruction_bytes(raw as usize, state.count).is_some_and(|n| n <= u32::MAX as usize);
+    return_if!(!ok, INVALID);
     let msg = c"Program %s JIT failed, trap rejected";
     let reject = |st: &ProgState| program_error(st, msg, UNSUPPORTED, false);
     let signal = target.is_err();
-    let ptr = state.data.map_or(null_mut(), NonNull::as_ptr).cast();
-    let insns = unsafe { slice(ptr, state.count) };
+    let insns = unsafe { slice(raw.cast(), state.count) };
     match &mut target {
         Err(st) => {
             return_if!(st.signal_ready.load(Acquire), 0);
@@ -264,7 +269,7 @@ pub(crate) fn load_prog(mut target: Result<&mut ProgState, &ProgState>, jit: boo
 }
 
 fn async_flags(prog: &ProgState) -> u8 {
-    let gen = async_generation();
+    let gen = shm::async_ring::ring().map_or(0, |v| v.prog_array_gen.load(Acquire));
     let state = some_or_return!(sys::task::thread_state(), 0);
     let busy = !state.sample.get().is_null() || !state.iter.get().is_null();
     return_if!(gen == 0 || busy, 0);
@@ -321,32 +326,21 @@ fn chain_flags(prog: &ProgState) -> u8 {
     }
     result | u8::from(matched)
 }
-unsafe fn exec_one(prog: &ProgState, mem: &mut [u8], signal: bool) -> Result<u64, i32> {
+unsafe fn exec_native(prog: &ProgState, mem: &mut [u8]) -> Option<u64> {
     // Only a null pointer or a live VM entry with the C signature is published.
-    let entry = unsafe { core::mem::transmute::<usize, Option<Entry>>(prog.native.load(Acquire)) };
-    if let Some(func) = entry {
-        let raw = mem.as_mut_ptr().cast();
-        let ptr = if mem.is_empty() { Ptr::default() } else { raw };
-        return Ok(unsafe { func(ptr, mem.len()) });
-    }
-    return_if!(signal || prog.aot, Err(-1));
-    prog.vm.as_deref().map_or(Err(-1), |vm| vm.exec(mem))
+    let func = unsafe { core::mem::transmute::<usize, Option<Entry>>(prog.native.load(Acquire)) }?;
+    let (raw, ptr) = (mem.as_mut_ptr().cast(), Ptr::default());
+    Some(unsafe { func(if mem.is_empty() { ptr } else { raw }, mem.len()) })
 }
 // Unbounded per-invocation cache for unattached userspace tail-call targets.
 type Cache = Cell<Option<NonNull<ProgState>>>;
-unsafe fn drop_targets(mut node: Option<NonNull<ProgState>>) {
-    while let Some(cur) = node {
-        node = unsafe { cur.as_ref().next };
-        unsafe { attach::owner::destroy_program(cur.as_ptr()) };
-    }
-}
 pub(crate) fn with_tail_cache<R>(run: impl FnOnce() -> R) -> R {
     let state = some_or_return!(sys::task::thread_state(), run());
     let head = Cache::new(None);
     let prev = state.cache.replace(core::ptr::from_ref(&head).cast());
     let res = run();
     state.cache.set(prev);
-    unsafe { drop_targets(head.get()) };
+    drop(head.take().map(StandaloneProg));
     res
 }
 pub(super) fn with_pending<R>(read: impl FnOnce(&tail::Pending) -> R) -> Option<R> {
@@ -355,20 +349,21 @@ pub(super) fn with_pending<R>(read: impl FnOnce(&tail::Pending) -> R) -> Option<
 }
 pub(super) fn resolve_tail(fd: i32) -> Option<Result<NonNull<ProgState>, i32>> {
     let cache = sys::task::thread_state()?.cache.get().cast::<Cache>();
-    let head = unsafe { cache.as_ref() }.and_then(Cell::get);
-    let next_of = |cur: &NonNull<ProgState>| unsafe { cur.as_ref().next };
+    let slot = unsafe { cache.as_ref() };
+    let head = slot.and_then(Cell::get);
+    let next_of = |cur: &NonNull<ProgState>| unsafe { cur.as_ref() }.next.as_ref().map(|p| p.0);
     let same = |cur: &NonNull<ProgState>| {
         let st = unsafe { cur.as_ref() };
         st.fd == fd && st.ticket == fd_ticket(fd)
     };
     let mut target = core::iter::successors(head, next_of).find(same).ok_or(fd);
-    if target.is_err() && (!cache.is_null() || attached_program(fd, |_| ()).is_none()) {
+    if target.is_err() && (slot.is_some() || attached_program(fd, |_| ()).is_none()) {
         return_if!(sys::task::active(), None);
-        let next = unsafe { create_program(fd).as_mut() }?;
-        if let Some(slot) = unsafe { cache.as_ref() } {
-            next.next = slot.replace(Some(NonNull::from(&*next)));
+        let mut next = create_program(fd)?;
+        if let Some(slot) = slot {
+            next.state_mut().next = slot.replace(Some(next.0)).map(StandaloneProg);
         }
-        target = Ok(NonNull::from(next));
+        target = Ok(next.into_raw());
     }
     Some(target)
 }
@@ -379,8 +374,15 @@ fn exec_loop(
     mut cur_mem: &mut [u8],
     out: &mut u64,
     signal: bool,
-    mut step: impl FnMut(&ProgState, &mut [u8], bool) -> Result<u64, i32>,
+    mut call_native: impl FnMut(&ProgState, &mut [u8]) -> Option<u64>,
 ) -> i32 {
+    let mut step = |cur: &ProgState, buf: &mut [u8], sig: bool| {
+        if let Some(res) = call_native(cur, buf) {
+            return Ok(res);
+        }
+        return_if!(sig || cur.aot, Err(-1));
+        cur.vm.as_deref().map_or(Err(-1), |vm| vm.exec(buf))
+    };
     if signal {
         return_if!(!prog.signal_ready.load(Acquire), UNSUPPORTED);
         *out = some_or_return!(step(prog, cur_mem, true).ok(), UNSUPPORTED);
@@ -433,7 +435,9 @@ fn exec_loop(
             Err(fd) => rc = attached_program(fd, run_one).unwrap_or(-1),
             Ok(ptr) => {
                 rc = run_one(unsafe { ptr.as_ref() });
-                (hop_index.is_some() && uncached).then(|| unsafe { drop_targets(Some(ptr)) });
+                if hop_index.is_some() && uncached {
+                    drop(StandaloneProg(ptr));
+                }
             }
         }
         let Some(st) = thread.filter(|_| rc == 0 && pending.target.get().is_some()) else {
@@ -446,7 +450,9 @@ fn exec_loop(
     if let Some(st) = thread {
         st.depth.set(depth);
     }
-    outer.then(|| cpu.leave());
+    if outer {
+        cpu.leave();
+    }
     cpu.tail.set(saved_tail);
     cpu.entry.set(saved);
     rc
@@ -454,9 +460,8 @@ fn exec_loop(
 /// # Safety
 /// `mem` must satisfy the program's expected context layout and native/AOT code must be trusted.
 pub unsafe fn rs_exec(prog: &ProgState, mem: &mut [u8], out: &mut u64, sig: bool) -> i32 {
-    exec_loop(prog, mem, out, sig, |cur, buf, fl| unsafe {
-        exec_one(cur, buf, fl)
-    })
+    let call = |cur: &ProgState, buf: &mut [u8]| unsafe { exec_native(cur, buf) };
+    exec_loop(prog, mem, out, sig, call)
 }
 extern "C" fn map_ptr_by_fd(fd: u32) -> u64 {
     return_if!(!is_map(fd as i32), u64::MAX);
@@ -466,12 +471,10 @@ extern "C" fn map_val(map: u64) -> u64 {
     // Keep the large relocation scratch off the common stack frame.
     #[inline(never)]
     fn first(fd: i32, size: usize) -> u64 {
-        return_if!(size > 4096, 0);
-        let mut key = [0u64; 512];
-        let ptr = key.as_mut_ptr().cast();
+        let mut key = [0u8; 4096];
+        let slot = some_or_return!(key.get_mut(..size), 0);
         // Both operations use the live map whose key fits this buffer.
-        return_if!(unsafe { apply(fd, 4, Key::default(), ptr, 0, true) } < 0, 0);
-        unsafe { lookup(fd, ptr, i32::MIN, &mut 0) as u64 }
+        map_next_val(fd, None, slot, true).unwrap_or_default() as u64
     }
     let fd = map as i32;
     handler_fields(fd, 1, |hdr| hdr.attr.key_size as usize).map_or(0, |size| first(fd, size))

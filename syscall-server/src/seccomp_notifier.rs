@@ -2,7 +2,6 @@
 #![allow(unsafe_code)]
 //! USER_NOTIF workers and native-ABI classic BPF filter.
 use super::*;
-use abi::{F_DUPFD_CLOEXEC, SYS_PRCTL as PRCTL, SYS_SECCOMP as SECCOMP, SYS_TGKILL as TGKILL};
 use bpftime_vm::Insn;
 use context::hooks::dispatch;
 use core::sync::atomic::Ordering::*;
@@ -50,34 +49,39 @@ extern "C" fn worker(_: usize) -> usize {
     let owner = i64::from(getpid());
     let fd = i64::from(wait_while(&LISTENER, STARTING)) - 3;
     return_if!(fd < 0, 0);
-    let send = |resp: &mut Response| retry(|| sc(IOCTL, fd, SEND, from_mut(resp) as i64));
+    let send = |resp: &mut Response| retry(|| sc(SYS_IOCTL, fd, SEND, from_mut(resp) as i64));
     loop {
         let mut req = Request::default();
-        match sc(IOCTL, fd, RECV, from_mut(&mut req) as i64) {
+        match sc(SYS_IOCTL, fd, RECV, from_mut(&mut req) as i64) {
             -4 | -2 => continue,
             rc if rc < 0 => return 0,
             _ => {}
         }
         // Children inherit the filter, not the parent's address space or fd table.
-        let mut resp = Response {
-            id: req.id,
-            ..Response::default()
+        let same_process = sc(SYS_TGKILL, owner, req.pid.into(), 0) == 0;
+        let ordinary_wait = matches!(i64::from(req.nr), SYS_EPOLL_WAIT | SYS_EPOLL_PWAIT)
+            && local_epoll::owner(req.args[0] as i32).is_none();
+        let mut resp = Response::default();
+        (resp.id, resp.flags) = (req.id, u32::from(!same_process || ordinary_wait));
+        let serve = || match unsafe { dispatch(req.nr.into(), req.args, req.pid) } {
+            rc @ -4095..=-1 => (0, rc as i32),
+            rc => (rc, 0),
         };
-        if sc(TGKILL, owner, req.pid.into(), 0) != 0 {
-            resp.flags = CONTINUE;
-        } else {
-            match unsafe { dispatch(req.nr.into(), req.args, req.pid) } {
-                rc @ -4095..=-1 => resp.error = rc as i32,
-                rc => resp.val = rc,
-            }
+        if same_process && !ordinary_wait {
+            (resp.val, resp.error) = serve();
         }
         let mut rc = send(&mut resp);
         // Pre-5.5 kernels reject CONTINUE. Always answer the caller.
         if rc == -22 && resp.flags == CONTINUE {
             (resp.flags, resp.error) = (0, -38);
+            if same_process && ordinary_wait {
+                (resp.val, resp.error) = serve();
+            }
             rc = send(&mut resp);
         }
-        (!matches!(rc, 0 | -2)).then(|| message(4, b"seccomp response SEND failed"));
+        if !matches!(rc, 0 | -2) {
+            message(4, b"seccomp response SEND failed");
+        }
     }
 }
 
@@ -90,8 +94,11 @@ const fn eq(value: i64, yes: u8, no: u8) -> Insn {
 const CHECK: u8 = u8::MAX;
 const NOTIFY: Insn = Insn::classic(6, 0, 0, 0x7fc00000);
 const ALLOW: Insn = Insn::classic(6, 0, 0, 0x7fff0000);
-const X86: bool = cfg!(target_arch = "x86_64");
-const ARCH: i64 = if X86 { 0xc000003e } else { 0xc00000b7 };
+const ARCH: i64 = if cfg!(target_arch = "x86_64") {
+    0xc000003e
+} else {
+    0xc00000b7
+};
 // Only notification candidates need the instruction pointer check. Other
 // syscalls keep the kernel's unconditional-allow fast path.
 macro_rules! filter {
@@ -103,19 +110,22 @@ fn listen() -> Option<i32> {
     (0..4).try_for_each(|_| spawn())?;
     let (start, end) = (&raw const __ehdr_start as u64, &raw const etext as u64);
     let mut code = filter! {
-        BPF, PERF_EVENT_OPEN, OPENAT, STATFS, FSTATAT, READLINKAT, STATX, ACCESS, ACCESS2,
-        CLOSE, DUP, DUP3, MUNMAP, EPOLL_CREATE1, EPOLL_CTL, EPOLL_PWAIT;
-        #[cfg(target_arch = "x86_64")] eq(DUP2, CHECK, 0),
-        #[cfg(target_arch = "x86_64")] eq(EPOLL_WAIT, CHECK, 0),
+        SYS_BPF, SYS_PERF_EVENT_OPEN, SYS_OPENAT, SYS_STATFS, SYS_NEWFSTATAT, SYS_READLINKAT,
+        SYS_STATX, SYS_FACCESSAT, SYS_FACCESSAT2, SYS_CLOSE, SYS_DUP, SYS_DUP3, SYS_MUNMAP,
+        SYS_EPOLL_CREATE1, SYS_EPOLL_CTL, SYS_EPOLL_PWAIT;
+        #[cfg(target_arch = "x86_64")] eq(SYS_DUP2, CHECK, 0),
+        #[cfg(target_arch = "x86_64")] eq(SYS_EPOLL_WAIT, CHECK, 0),
         // ioctl: only the perf '$' family.
-        eq(IOCTL, 0, 4), load(24), Insn::classic(0x54, 0, 0, 0xff00), eq(0x2400, CHECK, 0), ALLOW,
+        eq(SYS_IOCTL, 0, 4), load(24), Insn::classic(0x54, 0, 0, 0xff00),
+        eq(PERF_EVENT_IOC_ENABLE as i64, CHECK, 0), ALLOW,
         // mmap: anonymous mappings and fd -1 stay native.
-        eq(MMAP, 0, 5), load(40), Insn::classic(0x45, 2, 0, 0x20),
+        eq(SYS_MMAP, 0, 5), load(40), Insn::classic(0x45, 2, 0, MAP_ANONYMOUS as u32),
         load(48), eq(-1, 0, CHECK), ALLOW,
-        eq(FCNTL, 0, 4), load(24), eq(0, CHECK, 0), eq(F_DUPFD_CLOEXEC as i64, CHECK, 0), ALLOW,
+        eq(SYS_FCNTL, 0, 4), load(24), eq(F_DUPFD as i64, CHECK, 0),
+        eq(F_DUPFD_CLOEXEC as i64, CHECK, 0), ALLOW,
         // Only MEMLOCK compatibility requires notification.
-        eq(PRLIMIT64, 0, 3), load(24), eq(8, CHECK, 0), ALLOW,
-        eq(SETRLIMIT, 0, 2), load(16), eq(8, CHECK, 0), ALLOW,
+        eq(SYS_PRLIMIT64, 0, 3), load(24), eq(8, CHECK, 0), ALLOW,
+        eq(SYS_SETRLIMIT, 0, 2), load(16), eq(8, CHECK, 0), ALLOW,
         // Server raw calls service the notification without re-entering the
         // listener. Compare both halves even if the image crosses 4 GiB.
         load(12), Insn::classic(0x25, 3, 0, (start >> 32) as u32), eq((start >> 32) as i64, 0, 7),
@@ -134,8 +144,8 @@ fn listen() -> Option<i32> {
         len: code.len() as u16,
         filter: code.as_ptr() as u64,
     };
-    return_if!(sc(PRCTL, 38, 1, 0) < 0, None);
-    let set = |flags| sc(SECCOMP, 1, flags, core::ptr::from_ref(&program) as i64);
+    return_if!(sc(SYS_PRCTL, 38, 1, 0) < 0, None);
+    let set = |flags| sc(SYS_SECCOMP, 1, flags, core::ptr::from_ref(&program) as i64);
     // TSYNC_ESRCH distinguishes a failing sibling TID from a listener fd.
     let fd = match set(NEW_LISTENER | TSYNC_ESRCH) {
         -22 | -3 => set(NEW_LISTENER), // old kernel or divergent sibling

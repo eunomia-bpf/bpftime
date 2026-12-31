@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 #![allow(unsafe_code)]
 #[cfg(target_arch = "x86_64")]
-use crate::{executable, x86_decode::*};
+use crate::x86_decode::*;
 use bpftime_attach_common::{linux, preload_main, syscall_entry};
 use bpftime_runtime::*;
 use core::{ffi::*, mem::*, sync::atomic::*};
@@ -78,7 +78,9 @@ fn agent_so<'a>(buf: &'a mut Path, fallback: Option<&'a CStr>) -> Option<&'a CSt
 }
 
 fn init_agent(fallback: Option<&CStr>, resident: Option<&mut MaybeUninit<i32>>) {
-    let _ = resident.map(|flag| flag.write(1));
+    if let Some(flag) = resident {
+        flag.write(1);
+    }
     let mut buf = [0; 4096];
     let path = some_or_return!(agent_so(&mut buf, fallback), log(4, b"Missing AGENT_SO"));
     // Preload must share libc with the host to preserve its pthread key slots.
@@ -90,9 +92,9 @@ fn init_agent(fallback: Option<&CStr>, resident: Option<&mut MaybeUninit<i32>>) 
     };
     return_if!(handle.is_null(), log(4, b"Failed to open agent"));
     let symbol = |name: &CStr| unsafe { linux::dlsym(handle, name.as_ptr()) };
-    let flag = symbol(c"bpftime_agent_injected").cast::<AtomicBool>();
-    if let Some(f) = unsafe { flag.as_ref() } {
-        f.store(injected, Ordering::Release);
+    let raw = symbol(c"bpftime_agent_injected").cast::<AtomicBool>();
+    if let Some(flag) = unsafe { raw.as_ref() } {
+        flag.store(injected, Ordering::Release);
     }
     let setup = symbol(c"_bpftime__setup_syscall_trace_callback");
     let mut hook = get_call_hook();
@@ -131,48 +133,59 @@ fn patch_segments(excluded: Option<&CStr>) -> bool {
         unsafe { linux::MappedRegion::map(addr, len, prot, flags, -1) }
             .filter(|m| m.as_ptr() as usize == addr)
     };
-    let (map, len, perm, message): (_, _, _, &[u8]) = if let Some(page) = exact(0, PAGE, 7, 0x32) {
-        unsafe { linux::write_page(page.as_ptr(), COUNT, &jump) };
-        (page, PAGE, 4, b"Page zero setted up..")
-    } else {
-        let mut addrs = (0x10000..0x10000000usize).step_by(0x10000);
-        let low = some_or_return!(addrs.find_map(|a| exact(a, LOW_SIZE, 3, 0x100022)), false);
-        // Fresh, private, zero-filled RW mapping. Publish only after both writes.
-        fill_slots(unsafe { &mut *low.as_ptr().cast() }, &jump);
-        (low, LOW_SIZE, 5, b"Using rootless low syscall trampoline")
-    };
+    use sys::abi::*;
+    let (rw, rx) = (PROT_READ | PROT_WRITE, PROT_READ | PROT_EXEC);
+    let (rwx, anon) = (rw | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS);
+    let (map, len, perm, message): (_, _, _, &[u8]) =
+        if let Some(page) = exact(0, PAGE, rwx, anon | MAP_FIXED) {
+            unsafe { linux::write_page(page.as_ptr(), COUNT, &jump) };
+            (page, PAGE, PROT_EXEC, b"Page zero setted up..")
+        } else {
+            let mut addrs = (0x10000..0x10000000usize).step_by(0x10000);
+            let low = addrs.find_map(|a| exact(a, LOW_SIZE, rw, anon | MAP_FIXED_NOREPLACE));
+            let low = some_or_return!(low, false);
+            // Fresh, private, zero-filled RW mapping. Publish only after both writes.
+            fill_slots(unsafe { &mut *low.as_ptr().cast() }, &jump);
+            (low, LOW_SIZE, rx, b"Using rootless low syscall trampoline")
+        };
     return_if!(!mprotect(map.as_ptr(), len, perm), false);
     log(2, message);
     let base = map.leak(); // Rewritten calls need the trampoline for process lifetime.
     let own = setup_syscall_tracer as Addr as usize;
     let skip = syscall_addr as *const u8;
-    executable::scan(excluded, |range, perm| {
-        let overlaps = base != 0 && range.start < base + LOW_SIZE && range.end > base;
-        return_if!(range.contains(&own) || overlaps);
-        let p = range.start as *mut u8;
-        if !mprotect(p, range.len(), 7) {
-            return log(4, b"Skipping syscall rewrite of segment");
-        }
-        // End the read borrow before either store. Only the decoded operands
-        // may be modified, never claim exclusive access to the entire segment.
-        let mut offset = 0;
-        let write = |at, b: &[u8]| {
-            return_if!(at > range.len() || b.len() > range.len() - at, false);
-            unsafe { p.add(at).copy_from_nonoverlapping(b.as_ptr(), b.len()) };
-            true
-        };
-        let window = |i| unsafe { core::slice::from_raw_parts(p.add(i), range.len() - i) };
-        while let Some((pc, target)) = next_patch(window(offset), base, skip) {
-            // The decoder checked both operands within this window.
-            let ok = target.is_none_or(|(imm, slot)| write(offset + imm, &slot.to_le_bytes()));
-            if !ok || !write(offset + pc, &[0xff, 0xd0]) {
-                break; // call *%rax
+    // Match AGENT_SO by inode/device id (handles symlinks without realpath) and path.
+    let bytes = excluded.map_or(&b""[..], CStr::to_bytes);
+    let id = excluded.filter(|p| !p.is_empty()).and_then(linux::id);
+    maps::lines::<8192>(
+        maps::reader(),
+        crate::mappings(bytes, id, |range, perm| {
+            let overlaps = base != 0 && range.start < base + LOW_SIZE && range.end > base;
+            return_if!(range.contains(&own) || overlaps);
+            let p = range.start as *mut u8;
+            if !mprotect(p, range.len(), rwx) {
+                return log(4, b"Skipping syscall rewrite of segment");
             }
-            offset += pc + 2;
-        }
-        return_if!(mprotect(p, range.len(), perm));
-        log(4, b"Failed to restore executable segment permissions");
-    });
+            // End the read borrow before either store. Only the decoded operands
+            // may be modified, never claim exclusive access to the entire segment.
+            let mut offset = 0;
+            let write = |at, b: &[u8]| {
+                return_if!(at > range.len() || b.len() > range.len() - at, false);
+                unsafe { p.add(at).copy_from_nonoverlapping(b.as_ptr(), b.len()) };
+                true
+            };
+            let window = |i| unsafe { core::slice::from_raw_parts(p.add(i), range.len() - i) };
+            while let Some((pc, target)) = next_patch(window(offset), base, skip) {
+                // The decoder checked both operands within this window.
+                let ok = target.is_none_or(|(imm, slot)| write(offset + imm, &slot.to_le_bytes()));
+                if !ok || !write(offset + pc, &[0xff, 0xd0]) {
+                    break; // call *%rax
+                }
+                offset += pc + 2;
+            }
+            return_if!(mprotect(p, range.len(), perm));
+            log(4, b"Failed to restore executable segment permissions");
+        }),
+    );
     true
 }
 

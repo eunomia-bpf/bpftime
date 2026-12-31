@@ -128,7 +128,10 @@ impl<B: AsRef<[u8]>, F: FnMut(usize, usize) -> Option<B>> Sections<B, F> {
     }
 
     pub fn symbols(&mut self, mut visit: impl FnMut(Symbol)) {
-        self.find::<false>(false, |s| (visit(s), false).1);
+        self.find::<false>(false, |s| {
+            visit(s);
+            false
+        });
     }
 
     // Mapped ELF64 lookups require standard strides. File scans also accept padded ELF32/64.

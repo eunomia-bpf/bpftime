@@ -99,7 +99,11 @@ impl Manager {
         }
         Self {
             gum,
-            tracer: [gum_backtracer_make_accurate, gum_backtracer_make_fuzzy][usize::from(fuzzy)](),
+            tracer: if fuzzy {
+                gum_backtracer_make_fuzzy()
+            } else {
+                gum_backtracer_make_accurate()
+            },
             points: Points::new(),
         }
     }

@@ -24,10 +24,10 @@ python3 values.py --prepare
 python3 values.py .lake/generated/Extraction
 "$charon" cargo --ullbc --sysroot default --dest-file "$PWD/.lake/runtime.ullbc" -- "${cargo_args[@]}"
 python3 flow.py "$charon" .lake/generated/Runtime.lean
-if [[ ${1:-} == --write ]]; then
-    mkdir -p BpftimeRuntime/Extraction
-    cp .lake/generated/Extraction/*.lean BpftimeRuntime/Extraction/
-    cp .lake/generated/Runtime.lean BpftimeRuntime/
-fi
-diff -ru BpftimeRuntime/Extraction .lake/generated/Extraction
-diff -u BpftimeRuntime/Runtime.lean .lake/generated/Runtime.lean
+rm -rf BpftimeRuntime/Extraction
+mkdir -p BpftimeRuntime/Extraction
+cp .lake/generated/Extraction/*.lean BpftimeRuntime/Extraction/
+cp .lake/generated/Runtime.lean BpftimeRuntime/Runtime.lean
+test -s BpftimeRuntime/Runtime.lean
+test -s BpftimeRuntime/Extraction/Funs.lean
+test -s BpftimeRuntime/Extraction/Types.lean

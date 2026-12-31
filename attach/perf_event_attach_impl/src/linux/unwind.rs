@@ -16,12 +16,12 @@ type Fill<'a> = &'a mut dyn FnMut(&mut [u8]) -> usize;
 type Read<'a> = &'a dyn Fn(u64, &mut [u8]) -> bool;
 
 pub(super) fn task_stat(stat: &[u8]) -> Option<(u64, Meta)> {
-    let open = stat.iter().position(|&byte| byte == b'(')?;
-    let close = stat.iter().rposition(|&byte| byte == b')')?;
-    let (mut name, comm, tail) = ([0; 16], stat.get(open + 1..close)?, stat.get(close + 1..)?);
-    for (dst, &src) in name[..15].iter_mut().zip(comm) {
-        *dst = src as _;
-    }
+    let (comm, tail) = maps::proc_stat(stat)?;
+    let mut name = [0; 16];
+    name[..15]
+        .iter_mut()
+        .zip(comm)
+        .for_each(|(d, &s)| *d = s as _);
     let mut cols = core::str::from_utf8(tail).ok()?.split_ascii_whitespace();
     let mut col = |skip| number(cols.nth(skip)?.as_bytes(), 10);
     let (flags, cpu) = (u32::try_from(col(6)?).ok()?, col(4)?.wrapping_add(col(0)?));
@@ -50,7 +50,11 @@ fn valid_tls(delta: i64, tp: u64, list: u64, mut raw: &[u8], read: Read<'_>) -> 
 fn tid_delta(x86: bool, base: u64, tid: i32, read: Read<'_>) -> Option<i64> {
     return_if!(base < 4096 || base & 15 != 0 || tid <= 0, None);
     let (expected, mut raw) = (tid.to_ne_bytes(), [0u8; 20]);
-    let (hint, lo, hi) = [(-0x680i64, 0x110, 0x1010), (0x2c0, 0xf0, 0x5f0)][x86 as usize];
+    let (hint, lo, hi) = if x86 {
+        (0x2c0, 0xf0, 0x5f0)
+    } else {
+        (-0x680i64, 0x110, 0x1010)
+    };
     let range = (lo..=hi).step_by(8).map(|off| hint.signum() * off);
     core::iter::once(hint).chain(range).find(|&delta| {
         let list = some_or_return!(base.checked_add_signed(delta), false);
@@ -79,7 +83,7 @@ impl Tls {
         let now = clock(1);
         return_if!(self.1.iter().any(|row| row.0 == pid && now < row.1), 0);
         let scanned = (|| {
-            let reader = |who| move |addr, dst: &mut [u8]| os::copy(who, addr, dst);
+            let reader = |who| move |addr, dst: &mut [u8]| linux::vm_read(who, addr, dst);
             let delta = tid_delta(X86, sys::tp(), sys::tid(), &reader(sys::pid()))?;
             let (mut tids, file) = (Table::EMPTY, proc_file(pid, 0, c"maps")?);
             ids(pid, |tid| tids.push(tid).is_some());
@@ -103,7 +107,11 @@ impl Tls {
                 return_if!(skip || !valid_tls(delta, tp, list, raw, read), None);
                 queue.push(list);
                 let key = |row: &(i32, i32, u64)| (row.0, row.1);
-                live.then(|| self.0.insert((pid, tid, tp), key).map(|row| row.2 = tp));
+                if live {
+                    if let Some(row) = self.0.insert((pid, tid, tp), key) {
+                        row.2 = tp;
+                    }
+                }
                 Some(())
             };
             maps::headers::<8192>(fill, |lo, hi, perms, line| {
@@ -121,7 +129,9 @@ impl Tls {
                 for link in load::<2>(list, read).into_iter().flatten() {
                     if link >= 4096 && link & 7 == 0 && !queue.contains(&link) {
                         hops += 1;
-                        read(link, &mut raw).then(|| record(&mut queue, link, &raw, false));
+                        if read(link, &mut raw) {
+                            record(&mut queue, link, &raw, false);
+                        }
                     }
                 }
             }

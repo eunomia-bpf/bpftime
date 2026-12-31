@@ -19,7 +19,7 @@
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-use bpftime_runtime::sys::{abi, EFAULT, EINVAL, ENOSPC, EOPNOTSUPP};
+use bpftime_runtime::sys::{abi, EFAULT, EINVAL, ENOSPC, EOPNOTSUPP, EOVERFLOW};
 use bpftime_runtime::{btf::ITER_TASK, *};
 use core::{ffi::CStr, mem::offset_of, ptr::from_mut, sync::atomic::*};
 
@@ -28,7 +28,6 @@ const CAP: usize = 8 << 20;
 const IS_ARM64: usize = cfg!(target_arch = "aarch64") as usize;
 const PT_REGS_BYTES: usize = [168, 336][IS_ARM64];
 const BPF_F_USER_STACK: u64 = 1 << 8;
-const EOVERFLOW: i64 = 75;
 const PROGRAM: i32 = i32::MIN;
 // Sealed memfd header: [0..8] process nonce, [8..12] selector target,
 // [12..52] NUL-terminated program name, [52..56] 8-byte alignment pad.
@@ -112,9 +111,7 @@ extern "C" fn seq_printf(seq_addr: u64, fmt: u64, size: u64, data: u64, len: u64
             let written = unsafe { snprintf(out_addr, cap, fmt_buf.as_ptr() as u64, words, len) };
             written as i64 - i64::from(written as i64 > 0)
         };
-        let (mut short_buf, buf_len) = ([0u8; 1024], size as usize);
-        let spill = || status!(linux::with_anon(buf_len, run));
-        short_buf.get_mut(..buf_len).map_or_else(spill, run)
+        status!(sys::os::with_scratch(size as usize, run))
     }) as u64
 }
 
@@ -165,8 +162,12 @@ extern "C" fn task_pt_regs(task_addr: u64, _: u64, _: u64, _: u64, _: u64) -> u6
         let map = [[14, 13, 12, 7, 9, 8, 19, 16], [0, 1, 2, 3, 4, 5, 31, 32]][IS_ARM64];
         let x86_extra = [(15, reg[0]), (17, 0x33), (20, 0x2b)];
         let arm_extra = [(34, reg[1]), (35, reg[0] as u32 as u64), (33, 0)];
-        let _ = [0, 1, 2, 3, 4, 5, 6, 7].map(|idx| words[map[idx]] = reg[idx + 1].to_ne_bytes());
-        let _ = [x86_extra, arm_extra][IS_ARM64].map(|(idx, val)| words[idx] = val.to_ne_bytes());
+        for idx in [0, 1, 2, 3, 4, 5, 6, 7] {
+            words[map[idx]] = reg[idx + 1].to_ne_bytes();
+        }
+        for (idx, val) in [x86_extra, arm_extra][IS_ARM64] {
+            words[idx] = val.to_ne_bytes();
+        }
         slot.as_ptr() as u64
     })
     .unwrap_or(0)
@@ -293,7 +294,7 @@ fn seal_blob(fd: i32, tag: i32, name: &[u8], payload: &[u8]) -> Result<i32, i32>
 
 // Pin fd via F_DUPFD_CLOEXEC, verify seals before stat(), verify process nonce, and map read-only.
 fn sealed(fd: i32, prog: bool, run: impl FnOnce(i32, &CStr, &[u8]) -> Result<i32, i32>) -> i32 {
-    let res = linux::with_sealed_map(fd, HDR + (1 << 20) * 8, |blob| {
+    linux::with_sealed_map(fd, HDR + (1 << 20) * 8, |blob| {
         let bad = blob.len() <= HDR || !blob.len().is_multiple_of(8) || blob[51] != 0;
         return_if!(bad || blob[..8] != nonce().to_ne_bytes(), Err(-38));
         let tag = i32::from_ne_bytes([blob[8], blob[9], blob[10], blob[11]]);
@@ -301,32 +302,33 @@ fn sealed(fd: i32, prog: bool, run: impl FnOnce(i32, &CStr, &[u8]) -> Result<i32
         let name = CStr::from_bytes_until_nul(&blob[12..52]).map_err(|_| -38)?;
         verify_iter(&blob[HDR..])?;
         run(tag, name, &blob[HDR..])
-    });
-    res.flatten().unwrap_or_else(|err| err)
+    })
+    .flatten()
+    .unwrap_or_else(|err| err)
 }
 
 // Validate a private copy of caller bytecode, seal into fd, and publish to runtime.
 pub fn load(fd: i32, btf: u32, code: u64, count: u32, name: &CStr) -> i32 {
     return_if!(btf != ITER_TASK, -38);
     return_if!(count == 0 || count > 1 << 20, -22);
-    let res = linux::with_anon(count as usize * 8, |bytes| {
+    linux::with_anon(count as usize * 8, |bytes| {
         return_if!(copy_into(bytes, code as usize) != 0, Err(-14));
         verify_iter(bytes)?;
         StandaloneProg::prepare(fd, name, bytes, &Iter)?;
         seal_blob(fd, PROGRAM, name.to_bytes(), bytes)?;
         Ok(publish_program(fd, bytes, name.to_bytes(), 26, &[]))
-    });
-    res.flatten().unwrap_or_else(|err| err)
+    })
+    .flatten()
+    .unwrap_or_else(|err| err)
 }
 
 // Parse `/proc/<pid>/stat` comm (handling embedded spaces/parens) and kernel state bits.
 fn stat(data: &[u8]) -> Option<(&[u8], u32)> {
-    let left = data.iter().position(|&byte| byte == b'(')?;
-    let right = data.iter().rposition(|&byte| byte == b')')?;
-    let state = data.get(right + 2)?;
+    let (comm, tail) = maps::proc_stat(data)?;
+    let state = tail.get(1)?;
     let pos = b"SDTtXZPI".iter().position(|code| code == state);
     let bits = pos.map_or(0, |idx| [1, 2, 0x104, 8, 0x80, 0x80, 0x40, 0x402][idx]);
-    Some((data.get(left + 1..right)?, bits))
+    Some((comm, bits))
 }
 
 // Skip long records, including continuations that resemble field names.
@@ -377,7 +379,9 @@ fn pidfd(fd: u32) -> Result<i32, i32> {
     // Retry EINTR once. ENOSYS is reserved for forwarding unsupported links.
     let probe = |call: fn(i32) -> isize| {
         let mut ret = call(fd);
-        (ret == -4).then(|| ret = call(fd));
+        if ret == -4 {
+            ret = call(fd);
+        }
         return_if!(ret == -38, -95);
         ret as i32
     };

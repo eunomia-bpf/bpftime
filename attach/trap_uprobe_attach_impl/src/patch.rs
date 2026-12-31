@@ -3,7 +3,10 @@
 use super::*;
 use arch::Instruction;
 use bpftime_runtime::maps;
-use os::{EIO, EOPNOTSUPP, PROT_EXEC, PROT_READ, PROT_WRITE};
+use bpftime_runtime::sys::abi::PROT_WRITE;
+#[cfg(test)]
+use bpftime_runtime::sys::abi::{PROT_EXEC, PROT_READ};
+use os::{EIO, EOPNOTSUPP};
 
 #[cfg(test)]
 use faults::mprotect;
@@ -38,13 +41,14 @@ pub(super) fn code_for(pc: usize) -> Option<&'static Code> {
 // publishing it so no running instruction ever loses execute permission.
 fn slot(insn: Instruction) -> Result<MappedRegion, i32> {
     // Both words fit in the fresh page; the breakpoint need not be aligned.
-    let words = u64::from(insn.orig) | (u64::from(arch::BREAK) << (insn.len * 8));
-    let (page, ()) = MappedRegion::init_anon(8, |buf| buf.copy_from_slice(&words.to_ne_bytes()))?;
-    let ptr = page.as_ptr();
-    // SAFETY: `ptr` points to the 8-byte mapped continuation page.
-    unsafe { os::flush_icache(ptr as usize, 8) };
-    let ok = unsafe { mprotect(ptr.cast(), 8, PROT_READ | PROT_EXEC) == 0 };
-    ok.then_some(page).ok_or(-EIO)
+    let words = (u64::from(insn.orig) | (u64::from(arch::BREAK) << (insn.len * 8))).to_ne_bytes();
+    let fill = |buf: &mut [u8]| {
+        buf.copy_from_slice(&words);
+        Some(0)
+    };
+    MappedRegion::build_exec(8, fill)
+        .map(|(region, _)| region)
+        .ok_or(-EIO)
 }
 
 pub(crate) struct Code {
@@ -144,7 +148,9 @@ impl Code {
         }
         self.dirty.set(failed);
         if failed {
-            let _ = (arm && self.armed.get()).then(|| self.write(None));
+            if arm && self.armed.get() {
+                let _ = self.write(None);
+            }
             return -EIO;
         }
         let ptr = calls.map_or(null_mut(), |cb| from_ref(cb).cast_mut());

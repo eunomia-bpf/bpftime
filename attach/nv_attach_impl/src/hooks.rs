@@ -105,7 +105,10 @@ pub(crate) mod imp {
             hook::redirect_graph_call::<Node<E>>(ctx, param_arg, |node, query| {
                 let kern = node.kern.first_mut().map_or(0, std::mem::take);
                 let found = driver(rt, node.func, || query(node.func, kern));
-                found.is_some_and(|target| (node.func = target, true).1)
+                found.is_some_and(|target| {
+                    node.func = target;
+                    true
+                })
             })
         })
     }
@@ -120,7 +123,9 @@ pub(crate) mod imp {
             4 | 5 | 18 | 19 => {
                 let (write, sym) = (kind < 18, arg(ctx, usize::from(kind >= 18)));
                 runtime::write(|rt| {
-                    (!rt.session.loaded).then(|| rt.bootstrap(elf::Images::scan()));
+                    if !rt.session.loaded {
+                        rt.bootstrap(elf::Images::scan());
+                    }
                 });
                 let rc = runtime::read_symbol(sym, |rt, name| {
                     rt.global(sym, name)
@@ -134,12 +139,17 @@ pub(crate) mod imp {
             }),
             10 | 11 => {
                 let (is_drv, func) = (kind == 11, arg(ctx, 0));
-                return runtime::read_symbol([func, 0][usize::from(is_drv)], |rt, sym| {
-                    let (rc, stream, ev) = hook::relaunch(ctx, is_drv, |query| match is_drv {
-                        true => driver(rt, func, || query(func, 0)).filter(|&dst| dst != func),
-                        false => rt.host(func, sym).inspect(|_| device::ensure_context()),
+                return runtime::read_symbol(if is_drv { 0 } else { func }, |rt, sym| {
+                    let (rc, stream, ev) = hook::relaunch(ctx, is_drv, |query| {
+                        if is_drv {
+                            driver(rt, func, || query(func, 0)).filter(|&dst| dst != func)
+                        } else {
+                            rt.host(func, sym).inspect(|_| device::ensure_context())
+                        }
                     })?;
-                    ev.map(|event| rt.session.events.lock().unwrap().insert(stream, event));
+                    if let Some(event) = ev {
+                        rt.session.events.lock().unwrap().insert(stream, event);
+                    }
                     (is_drv || rc == 0).then_some(rc)
                 });
             }
@@ -179,7 +189,10 @@ pub(crate) mod imp {
                 let handle = some_or_return!(elf::read_word(out, 0));
                 if kind == 7 {
                     let sym = some_or_return!(elf::read_cstr(name, 65536));
-                    return rt.driver_function(image, handle, &sym);
+                    let mods = some_or_return!(rt.session.driver_modules.get(&image));
+                    let dst = mods.iter().find_map(|m| m.function(&sym));
+                    rt.session.driver_functions.insert(handle, (image, dst));
+                    return;
                 }
                 let magic = some_or_return!(elf::read_exact(image, 4));
                 let src = match magic.as_slice() {
@@ -190,7 +203,13 @@ pub(crate) mod imp {
                         .filter(|text| ptx::find(text.as_bytes(), b".version").is_some())
                         .map(|text| ptx::Sources::from([("module.ptx".into(), text.into_bytes())])),
                 };
-                rt.driver_load(handle, some_or_return!(src));
+                // Driver handles own their patched copies, including module globals.
+                // Never reuse a module across independent dynamic loads.
+                // Keep an empty entry even on failure to suppress static fallback.
+                let src = some_or_return!(src);
+                rt.driver_unload(handle);
+                let mods = rt.load_modules(src).unwrap_or_default();
+                rt.session.driver_modules.insert(handle, mods);
             });
         }
     }

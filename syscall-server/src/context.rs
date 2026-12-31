@@ -28,8 +28,8 @@ mod perf;
 
 use hooks::{Call, PerfAttr};
 
-const EFAULT: i32 = 14;
-const ENOSYS: i32 = 38;
+const EFAULT: i32 = sys::EFAULT as i32;
+const ENOSYS: i32 = sys::ENOSYS as i32;
 // init_once uses 0 for idle, -pid for setup, 1 for disabled and 2 for ready.
 static STATE: AtomicU32 = AtomicU32::new(0);
 static KERNEL: AtomicBool = AtomicBool::new(false);
@@ -48,7 +48,9 @@ fn edge(rc: i64) -> i64 {
 extern "C" fn disable() {
     STATE.store(1, Release);
     #[cfg(linux_sampler)]
-    perf::sampler(false).inspect(|s| s.finish());
+    if let Some(sampler) = perf::sampler(false) {
+        sampler.finish();
+    }
     // Remove the PID even if exit interrupts a poll; SHM persists until next startup.
     let pid = OWNER.swap(0, AcqRel);
     return_if!(pid != getpid());
@@ -88,7 +90,9 @@ fn active() -> bool {
     };
     return_if!(!init() || !start(&SHM, open), false);
     let can_drain = log_output::ENABLED.load(Acquire) && getpid() == OWNER.load(Acquire);
-    can_drain.then(|| log_output::drain(false));
+    if can_drain {
+        log_output::drain(false);
+    }
     true
 }
 

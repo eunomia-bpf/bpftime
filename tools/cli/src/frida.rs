@@ -16,19 +16,16 @@ pub(crate) fn bootstrap_bytes() -> &'static [u8] {
 // Prefer a worker in a blocking system call to avoid malloc contention (#860).
 #[cfg(target_os = "linux")]
 fn wait_thread(pid: i32) -> i32 {
-    let blk: &[i32] = match env::consts::ARCH {
-        "x86_64" => &[
-            271, 270, 35, 230, 281, 288, 61, 130, 441, 7, 23, 34, 232, 43,
-        ],
-        "aarch64" => &[73, 72, 101, 115, 22, 242, 260, 133, 441],
-        _ => return pid,
-    };
+    const BLOCKING: &str = "ppoll pselect6 nanosleep clock_nanosleep epoll_pwait accept4 wait4 rt_sigsuspend epoll_pwait2 poll select pause epoll_wait accept";
     let hit = |(tid, line): (i32, Vec<u8>)| {
-        let word = std::str::from_utf8(&line).ok()?.split_whitespace().next()?;
-        blk.contains(&word.parse().ok()?).then_some(tid)
+        let tok = std::str::from_utf8(&line).ok()?.split_whitespace().next()?;
+        let nr = tok.parse().ok()?;
+        let has = |nm: &str| bpftime_runtime::maps::syscall_nr(nm.as_bytes()) == Some(nr);
+        BLOCKING.split_whitespace().any(has).then_some(tid)
     };
-    let mut tasks = proc_ids(format!("/proc/{pid}/task"), "syscall");
-    tasks.find_map(hit).unwrap_or(pid)
+    proc_ids(format!("/proc/{pid}/task"), "syscall")
+        .find_map(hit)
+        .unwrap_or(pid)
 }
 
 pub(crate) fn attach(pid: i32, path: &Path, arg: impl AsRef<OsStr>) -> CliResult<()> {

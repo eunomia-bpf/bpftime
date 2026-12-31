@@ -71,7 +71,7 @@ fn source(fd: i32, ring_only: bool) -> usize {
     return_if!(context::fd::deferred(fd), 0);
     return_if!(map_type(fd) == RINGBUF, bpftime_map_storage(fd) as usize);
     return_if!(ring_only, 0);
-    bpftime_perf_data(fd) as usize
+    perf_data(fd).map_or(0, |perf| core::ptr::from_ref(perf) as usize)
 }
 
 pub fn add(fd: i32, ep: i32, data: impl FnOnce() -> u64, ring_only: bool) -> i32 {

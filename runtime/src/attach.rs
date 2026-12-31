@@ -138,8 +138,8 @@ fn with_backend(ctx: Ptr, ty: i32, run: impl FnOnce(&mut AttachGuard, &dyn Attac
     with_attach_writer(call).unwrap_or(BUSY)
 }
 pub fn attach_callback(ctx: Ptr, ty: i32, event: usize, cb: Callback) -> i32 {
-    with_backend(ctx, ty, |guard, imp| {
-        imp.attach(guard, cb, event, ty).unwrap_or_else(|err| err)
+    with_backend(ctx, ty, |g, imp| {
+        imp.attach(g, cb, event, ty).unwrap_or_else(|e| e)
     })
 }
 pub fn detach_callback(ctx: Ptr, ty: i32, id: i32) -> i32 {
@@ -197,14 +197,18 @@ impl ExecutionCount {
         let head = thread().map(|loc| &loc.leases);
         let prev = head.map_or(Ptr::default(), |slot| slot.load(Acquire));
         let frame = LeaseFrame(self, prev, head);
-        let _ = head.inspect(|slot| slot.store(from_ref(&frame).cast_mut().cast(), Release));
+        if let Some(slot) = head {
+            slot.store(from_ref(&frame).cast_mut().cast(), Release);
+        }
         run()
     }
 }
 struct LeaseFrame<'a>(&'a ExecutionCount, Ptr, Option<&'static AtomicPtr<c_void>>);
 impl Drop for LeaseFrame<'_> {
     fn drop(&mut self) {
-        let _ = self.2.inspect(|head| head.store(self.1, Release));
+        if let Some(head) = self.2 {
+            head.store(self.1, Release);
+        }
         self.0 .0.fetch_sub(1, AcqRel);
     }
 }
@@ -288,10 +292,14 @@ impl Dispatch {
                         leave |= ty == ret;
                         return_if!(ty != phase && !(phase == filter && ty == repl));
                         let out = cb.call(&mut regs(ctx)).ok().filter(|_| ty == repl);
-                        let _ = out.map(set_override);
+                        if let Some(val) = out {
+                            set_override(val);
+                        }
                     });
                 };
-                (kind != filter).then(|| run(kind));
+                if kind != filter {
+                    run(kind);
+                }
                 let over = allow_override && (kind == entry || kind == filter);
                 result = over.then(|| with_override(|| run(filter))).flatten();
                 local.callbacks.ip.set(prev_ip);
@@ -329,7 +337,8 @@ impl<T: Default> Points<T> {
     }
     pub fn link_count(&self, _guard: &AttachGuard) -> usize {
         self.targets()
-            .fold(0, |sum, node| sum + node.calls.members().count())
+            .map(|node| node.calls.members().count())
+            .sum()
     }
     pub fn attach<'a>(
         &'a self,
@@ -344,10 +353,11 @@ impl<T: Default> Points<T> {
         let (node, fresh) = match self.targets().find(|node| node.key == key) {
             Some(node) => (node, None),
             None => {
-                let guard = guard_local(Target {
+                let target = Target {
                     key,
-                    ..Default::default()
-                })?;
+                    ..Target::default()
+                };
+                let guard = guard_local(target)?;
                 // SAFETY: `*guard` is uniquely owned and stays live until linked or discarded.
                 (unsafe { (*guard).as_ref() }, Some(guard))
             }
@@ -425,7 +435,9 @@ impl<T: Default> Points<T> {
             node.with(&disarm);
             while let Some(member) = load_node(&cur) {
                 let next = member.0.load(Relaxed);
-                let _ = NonNull::new(cur.swap(next, Relaxed)).map(&mut on_drop);
+                if let Some(ptr) = NonNull::new(cur.swap(next, Relaxed)) {
+                    on_drop(ptr);
+                }
             }
         }
         found.then_some(()).ok_or(MISSING)
@@ -488,7 +500,9 @@ pub(crate) extern "C" fn after_fork() {
     unsafe { sys::task::reset_identity() };
     let raw = RESET_STACKS.load(Acquire);
     // SAFETY: `RESET_STACKS` stores only 0 or a valid `fn()` registered by `signal_fork_reset`.
-    let _ = unsafe { core::mem::transmute::<usize, Option<fn()>>(raw) }.map(|reset| reset());
+    if let Some(reset) = unsafe { core::mem::transmute::<usize, Option<fn()>>(raw) } {
+        reset();
+    }
     let preload = cfg!(target_os = "linux") && bpftime_mode() == 1 && !context().is_null();
     if !locked || preload {
         let keep = locked && single && ACTIVE_PRELOAD_PID.swap(0, AcqRel) != 0;
@@ -497,8 +511,9 @@ pub(crate) extern "C" fn after_fork() {
         } else {
             // Never traverse a partially published target or owner table.
             CTX.frozen.store(true, Release);
-            let _ =
-                [&USERS, &BACKEND_LEN, &TYPE_LEN, &SLOT_COUNT].map(|slot| slot.store(0, Release));
+            for slot in [&USERS, &BACKEND_LEN, &TYPE_LEN, &SLOT_COUNT] {
+                slot.store(0, Release);
+            }
             bind_log_ring(false);
             shm::session::INITIALIZED.store(false, Release);
             unsafe { segment::close_session() };

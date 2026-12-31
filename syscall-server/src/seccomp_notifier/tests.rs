@@ -29,9 +29,9 @@ pub(super) unsafe fn raw(nr: i64, a0: i64, a1: i64, a2: i64, a3: i64, a4: i64, a
     let case = CASE.load(Relaxed);
     let trace = case == 2;
     match (nr, a1) {
-        (PRCTL, _) if case == 0 => -13,
-        (PRCTL, _) => 0,
-        (SECCOMP, _) => {
+        (SYS_PRCTL, _) if case == 0 => -13,
+        (SYS_PRCTL, _) => 0,
+        (SYS_SECCOMP, _) => {
             let prog = unsafe { &*(a2 as *const Program) };
             let code = unsafe {
                 core::slice::from_raw_parts(prog.filter as *const Insn, prog.len as usize)
@@ -57,24 +57,23 @@ pub(super) unsafe fn raw(nr: i64, a0: i64, a1: i64, a2: i64, a3: i64, a4: i64, a
                 )
             };
             assert_eq!(fields(&code[0]), (0x20, [0, 0], 4));
-            let arch = if X86 { 0xc000003e } else { 0xc00000b7 };
-            assert_eq!(fields(&code[1]), (0x15, [1, 0], arch));
+            assert_eq!(fields(&code[1]), (0x15, [1, 0], ARCH as u32));
             for rule in [&code[2], &code[code.len() - 1]] {
                 assert_eq!(fields(rule), (6, [0, 0], 0x7fff0000))
             }
             assert!(code.iter().all(|i| i.imm != i32::MIN));
             42
         }
-        (IOCTL, RECV) => {
+        (SYS_IOCTL, RECV) => {
             let idx = INDEX.replace(INDEX.get() + 1);
             let req = unsafe { &mut *(a2 as *mut Request) };
-            req.nr = OPENAT as i32;
+            req.nr = SYS_OPENAT as i32;
             if trace {
                 let &mode = some_or_return!([0, 1, 2, 0o1000, 0o100].get(idx), -9);
                 req.id = idx as u64;
                 req.pid = bpftime_runtime::linux::tid() as u32;
                 let path = c"/sys/kernel/tracing/kprobe_events";
-                req.args = [AT_FDCWD, path.as_ptr() as i64, mode, 0, 0, 0];
+                req.args = [AT_FDCWD as i64, path.as_ptr() as i64, mode, 0, 0, 0];
             } else if idx == 0 {
                 req.id = 123;
                 req.args[1] = 1; // The failed owner check must prevent a dereference.
@@ -83,11 +82,11 @@ pub(super) unsafe fn raw(nr: i64, a0: i64, a1: i64, a2: i64, a3: i64, a4: i64, a
             }
             0
         }
-        (IOCTL, SEND) => {
+        (SYS_IOCTL, SEND) => {
             let resp = unsafe { &*(a2 as *const Response) };
             if trace && resp.id == 0 && resp.error == 0 {
                 READS.fetch_add(1, Relaxed);
-                unsafe { sys::raw(CLOSE, resp.val, 0, 0, 0, 0, 0) };
+                unsafe { sys::raw(SYS_CLOSE, resp.val, 0, 0, 0, 0, 0) };
             } else if trace && resp.id != 0 && resp.error == -38 {
                 WRITES.fetch_add(1, Relaxed);
             } else if resp.id == 123 && resp.flags == 1 {
@@ -102,19 +101,11 @@ pub(super) unsafe fn raw(nr: i64, a0: i64, a1: i64, a2: i64, a3: i64, a4: i64, a
 #[test]
 fn dup_without_f_dupfd() {
     crate::context::tests::session(|| {
-        let deny = Insn::classic(6, 0, 0, 0x50001); // SECCOMP_RET_ERRNO | EPERM
-        let rules = [load(0), eq(FCNTL, 0, 3), load(24), eq(0, 0, 1), deny, ALLOW];
-        let prog = Program {
-            len: rules.len() as u16,
-            filter: rules.as_ptr() as u64,
-        };
-        assert_eq!(unsafe { sys::raw(PRCTL, 38, 1, 0, 0, 0, 0) }, 0);
-        let filter = &raw const prog as i64;
-        assert_eq!(unsafe { sys::raw(SECCOMP, 1, 0, filter, 0, 0, 0) }, 0);
+        crate::context::tests::deny_syscall(SYS_FCNTL);
         let args = [2, 0, 0, 0, 0, 0];
         let direct = |nr| unsafe { context::hooks::dispatch(nr, args, 0) };
-        assert_eq!(direct(FCNTL), -1);
-        for fd in [direct(DUP), unsafe { dispatch(DUP, args, 1) }] {
+        assert_eq!(direct(SYS_FCNTL), -1);
+        for fd in [direct(SYS_DUP), unsafe { dispatch(SYS_DUP, args, 1) }] {
             assert!(fd >= 0);
             crate::context::tests::release(fd as i32);
         }

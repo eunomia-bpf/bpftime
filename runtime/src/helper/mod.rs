@@ -19,7 +19,7 @@ pub(crate) mod algorithms {
 
 #[cfg(target_os = "linux")]
 pub(crate) mod identity {
-    use crate::sys::{abi::*, linux::stat, os::procfs};
+    use crate::sys::{abi::*, linux, os::procfs};
     use crate::PROCESS;
     use core::{ffi::CStr, sync::atomic::Ordering::*};
 
@@ -28,8 +28,8 @@ pub(crate) mod identity {
     #[cold]
     #[inline(never)]
     pub(crate) fn stack_range(sp: usize, tp: usize) -> Option<(usize, usize)> {
-        let read = procfs::proc_reader(c"/proc/self/maps")?;
-        let mut range = None;
+        let file = linux::OwnedFd::open(c"/proc/self/maps", O_NONBLOCK)?;
+        let (mut range, read) = (None, |buf: &mut [u8]| file.read(buf));
         crate::maps::headers::<4096>(read, |lo, hi, perms, line| {
             let (lo, hi) = (lo as usize, hi as usize);
             return_if!(!(lo..hi).contains(&sp) || perms[0] != b'r', false);
@@ -74,14 +74,18 @@ pub(crate) mod identity {
         }
         bytes.for_each(drop);
         return_if!(left == 0, None);
-        let [_, ino, _, mode, ..] = stat(AT_FDCWD as i32, CStr::from_bytes_until_nul(&path).ok()?)?;
+        let [_, ino, _, mode, ..] =
+            linux::stat(AT_FDCWD as i32, CStr::from_bytes_until_nul(&path).ok()?)?;
         (mode & S_IFMT == S_IFDIR).then_some(ino)
     }
 
-    pub(crate) fn nspid(root: &[u8], suffix: &[u8]) -> Option<u32> {
-        let root = CStr::from_bytes_until_nul(root).ok()?.to_bytes();
+    pub(crate) fn nspid(root: &[core::ffi::c_char], suffix: &[u8]) -> Option<u32> {
+        let len = root.iter().position(|&c| c == 0)?;
         let mut path = [0; 1024 + b"/thread-self/status".len()];
-        crate::maps::join(&mut path, &[root, suffix])?;
+        for (dst, &src) in path.iter_mut().zip(&root[..len]) {
+            *dst = src as u8;
+        }
+        crate::maps::join(&mut path[len..], &[suffix])?;
         let mut bytes = procfs::proc_bytes::<512>(CStr::from_bytes_until_nul(&path).ok()?)?;
         field(&mut bytes, b"NSpid:")?;
         let line = bytes.take_while(|&b| b != b'\n');
@@ -142,7 +146,9 @@ pub(crate) fn render(
         let prec = (trace && fmt.next_if_eq(&b'.').is_some()).then(|| decimal(&mut fmt, 256));
         let prec = prec.transpose()?;
         let length = fmt.next_if(|b| matches!(b, b'l' | b'z'));
-        (length == Some(b'l')).then(|| fmt.next_if_eq(&b'l'));
+        if length == Some(b'l') {
+            let _ = fmt.next_if_eq(&b'l');
+        }
         let spec = fmt.next().ok_or(-EINVAL)?;
         let (long, octal, hex) = (length.is_some(), spec == b'o', matches!(spec, b'x' | b'X'));
         return_if!(alt && !hex && !octal, Err(-EINVAL));

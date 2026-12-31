@@ -25,25 +25,14 @@ type Bytes = *const u8;
 type Publish = unsafe extern "C" fn(*mut c_void, Bytes, usize, Bytes, usize) -> i32;
 
 #[no_mangle]
-unsafe extern "C" fn bpftime_compile_prog(
-    code: Bytes,
-    len: usize,
-    ctx: *mut c_void,
-    publish: Publish,
-) -> i32 {
+unsafe extern "C" fn bpftime_compile_prog(code: Bytes, len: usize, ctx: *mut c_void, publish: Publish) -> i32 {
     if code.is_null() || len == 0 || len > isize::MAX as usize {
         return -22;
     }
     // Publish exactly the instruction snapshot used to produce the object.
     let bytes = std::slice::from_raw_parts(code, len).to_vec();
-    let object = compile(&bytes).unwrap_or_default();
-    publish(
-        ctx,
-        bytes.as_ptr(),
-        bytes.len(),
-        object.as_ptr(),
-        object.len(),
-    )
+    let obj = compile(&bytes).unwrap_or_default();
+    publish(ctx, bytes.as_ptr(), bytes.len(), obj.as_ptr(), obj.len())
 }
 
 #[test]

@@ -16,16 +16,19 @@ struct GErr(u32, i32, Text);
 #[cfg(frida)]
 type Err = Option<NonNull<GErr>>;
 
+#[cfg(target_os = "linux")]
+pub fn kill_pid(pid: i32, sig: i32) -> i32 {
+    bpftime_runtime::linux::kill(pid, sig) as i32
+}
+#[cfg(target_os = "macos")]
+pub use bpftime_runtime::sys::os::kill as kill_pid;
+
+#[cfg(frida)]
 unsafe extern "C" {
-    #[link_name = "kill"]
-    pub safe fn kill_pid(pid: i32, sig: i32) -> i32;
-    #[cfg(frida)]
     safe fn frida_init();
-    #[cfg(frida)]
     safe fn frida_deinit();
-    #[cfg(frida)]
     safe fn frida_injector_new() -> Ptr;
-    #[cfg(all(frida, target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     safe fn frida_injector_new_inprocess() -> Ptr;
 }
 extern "C" {
@@ -63,10 +66,9 @@ extern "C" {
 // Process, signal, and async-signal-safe pre_exec hooks.
 pub fn set_signal(sig: i32, ignore: bool, func: Option<extern "C" fn(i32)>) -> io::Result<bool> {
     let raw = func.map_or(usize::from(ignore), |cb| cb as usize);
-    match unsafe { signal(sig, raw) } {
-        usize::MAX => Err(io::Error::last_os_error()),
-        prev => Ok(prev == 1),
-    }
+    let prev = unsafe { signal(sig, raw) };
+    return_if!(prev == usize::MAX, Err(io::Error::last_os_error()));
+    Ok(prev == 1)
 }
 
 // Preserve SIGPIPE, swap raw envp, and enable trace (mode=2) or detach (mode=1) before exec.
@@ -81,7 +83,7 @@ pub fn spawn_setup(cmd: &mut Command, env: Vec<CString>, keep_pipe: bool, mode: 
             unsafe { environ = addr };
             // Allow same-UID `bpftime detach` (including child helpers) under Yama ptrace_scope=1.
             match mode {
-                1 => _ = unsafe { sys!(SYS_PRCTL, 0x5961_6d61, usize::MAX) },
+                1 => _ = unsafe { sys!(SYS_PRCTL, sys::abi::PR_SET_PTRACER, usize::MAX) },
                 #[cfg(all(frida, target_arch = "x86_64"))]
                 2 => _ = ptrace_x86::pt(0, 0, 0, 0),
                 _ => {}
@@ -162,10 +164,16 @@ pub fn frida_on_main<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'stati
 #[cfg(frida)]
 pub fn frida_inject(pid: i32, blob: &[u8], dat: &CStr, inproc: bool) -> Result<u32> {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    let create = [frida_injector_new, frida_injector_new_inprocess][usize::from(inproc)];
+    let inj = if inproc {
+        frida_injector_new_inprocess()
+    } else {
+        frida_injector_new()
+    };
     #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-    let (_, create) = (inproc, frida_injector_new);
-    let inj = create();
+    let inj = {
+        let _ = inproc;
+        frida_injector_new()
+    };
     #[cfg(target_os = "linux")]
     let lib = unsafe { _frida_g_bytes_new_static(NonNull::from(blob).cast(), blob.len()) };
     #[cfg(target_os = "linux")]
@@ -205,7 +213,7 @@ mod ptrace_x86 {
         }
     }
     fn raw_pt(pid: i32, op: i32, addr: usize, dat: usize) -> i64 {
-        unsafe { syscall(101, op as i64, pid as i64, addr, dat) }
+        unsafe { syscall(sys::abi::SYS_PTRACE, op as i64, pid as i64, addr, dat) }
     }
     pub fn pt(pid: i32, op: i32, addr: usize, dat: usize) -> bool {
         matches!(op, 0 | 5 | 7 | 17) && raw_pt(pid, op, addr, dat) == 0

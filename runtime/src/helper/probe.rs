@@ -43,7 +43,10 @@ pub unsafe fn probe_read_task(pid: i32, dst: usize, src: usize, len: usize) -> i
 // Unchecked transfers require live spans and may overlap.
 unsafe fn transfer(pid: i32, dst: usize, src: usize, n: usize, chk: bool, wr: bool) -> i64 {
     return_if!(chk || pid != 0, unsafe { probe_copy(pid, dst, src, n, wr) });
-    (unsafe { copy(src as Key, dst as Data, n) }, 0).1
+    {
+        unsafe { copy(src as Key, dst as Data, n) };
+        0
+    }
 }
 
 // A failed read may also mean the destination is inaccessible.
@@ -64,8 +67,12 @@ unsafe fn copy_str(dst: Data, src: Key, cap: usize) -> i64 {
 
 // Zero-fill any unused output, including the terminator of a command name.
 pub(super) unsafe fn copy_padded(dst: Data, size: usize, src: Key, len: usize) {
-    (len != 0 && !core::ptr::eq(src, dst)).then(|| unsafe { copy(src, dst, len) });
-    (len < size).then(|| unsafe { dst.add(len).write_bytes(0, size - len) });
+    if len != 0 && !core::ptr::eq(src, dst) {
+        unsafe { copy(src, dst, len) };
+    }
+    if len < size {
+        unsafe { dst.add(len).write_bytes(0, size - len) };
+    }
 }
 
 fn synthetic(src: usize) -> bool {
@@ -128,8 +135,8 @@ fn probe_plan(dst: usize, len: usize, src: usize, stub: &mut [u8]) -> Result<Pla
         let sample = thr.with_sample(|ev| (ev.pid, ev.stack_data, ev.stack_rsp, ev.stack_len));
         if let Some((pid, data, rsp, size)) = sample.filter(|ev| ev.0 > 0) {
             let addr = (!data.is_null() && has(rsp, size)).then(|| data as usize + (src - rsp));
-            return Ok(addr.map_or(Plan::Copy(pid, src, true), |ptr| {
-                Plan::Copy(0, ptr, CHECKED_READ)
+            return Ok(addr.map_or(Plan::Copy(pid, src, true), |p| {
+                Plan::Copy(0, p, CHECKED_READ)
             }));
         }
         if CHECKED_READ {
@@ -236,7 +243,11 @@ fn scan_string(
             _ => unsafe { probe(chunk.as_mut_ptr() as usize, n, addr) == 0 },
         };
         return_if!(!ok, Err(Some(checked)));
-        (n == size - copied).then(|| chunk.last_mut().map(|b| *b = 0));
+        if n == size - copied {
+            if let Some(last) = chunk.last_mut() {
+                *last = 0;
+            }
+        }
         let nul = chunk.iter().position(|&b| b == 0);
         let len = nul.map_or(n, |i| i + 1);
         let rc = write(copied, chunk.get(..len).unwrap_or_default(), checked);
@@ -280,8 +291,12 @@ fn format_buf(
         let (mut used, mut alias, mut bytes) = (0usize, aliases(data, len), fb.clone());
         let string = |arg: u64, b: &mut [u8]| {
             let spec = (b.as_mut_ptr() as usize, b.len(), arg as usize, trace);
-            let put =
-                |o, s: &[u8], _| (b.get_mut(o..o + s.len()).map(|d| d.copy_from_slice(s)), 0).1;
+            let put = |o, s: &[u8], _| {
+                if let Some(dst) = b.get_mut(o..o + s.len()) {
+                    dst.copy_from_slice(s);
+                }
+                0
+            };
             let res = scan_string(spec, put);
             let n = res.unwrap_or_else(|e| e.map_or_else(|| raw_str(arg, b), |_| 0));
             alias |= n > 0 && aliases(arg, n as u64);
@@ -310,7 +325,9 @@ fn format_buf(
             direct = true;
             continue;
         }
-        (!direct).then(|| dst.store(buf.get(..n).unwrap_or_default()));
+        if !direct {
+            dst.store(buf.get(..n).unwrap_or_default());
+        }
         dst.range(n, 1).clear();
         return used as i64 + 1;
     }
@@ -328,8 +345,7 @@ unsafe fn format_output(dst: u64, size: u64, fmt: u64, data: u64, len: u64, trac
     let lim = some_or_return!(format_limit(dst, size, fmt, data, len, trace), -EINVAL);
     let out = (!trace && size != 0).then(|| unsafe { ShmSlice::new(dst as Key, size as usize) });
     let (fb, arg) = unsafe { (words(fmt as Key, lim), words(data as Key, len as usize / 8)) };
-    let raw =
-        |addr, buf: &mut [u8]| unsafe { copy_str(buf.as_mut_ptr(), addr as Key, buf.len() - 1) };
+    let raw = |a, b: &mut [u8]| unsafe { copy_str(b.as_mut_ptr(), a as Key, b.len() - 1) };
     let dst_sl = out.unwrap_or_default();
     format_buf(dst_sl, (fmt, data, len, trace), fb, arg, raw)
 }

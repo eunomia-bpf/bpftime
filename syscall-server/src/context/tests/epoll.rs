@@ -11,11 +11,12 @@ fn source(rb: bool) -> i32 {
     if rb {
         return ring();
     }
-    unsafe {
-        let fd = check(probe_event(-1, 0, b"", 0, 1, 0));
-        assert!(perf_mapping(bpftime_perf_data(fd), 2 * getpagesize() as usize).is_ok());
-        fd
-    }
+    let fd = check(probe_event(-1, 0, b"", 0, 1, 0));
+    assert!(perf_data(fd)
+        .unwrap()
+        .ensure_mapping(2 * getpagesize() as usize)
+        .is_ok());
+    fd
 }
 fn submit(fd: i32) {
     unsafe {
@@ -27,7 +28,7 @@ fn submit(fd: i32) {
             let output: Helper = core::mem::transmute(entry.func);
             assert_eq!(output(fd as u64, &42u64 as *const u64 as u64, 8, 0, 0), 0);
         } else {
-            assert_eq!(bpftime_perf_event_output(fd, &42, 8), 0)
+            assert_eq!(perf_output(fd, &42u64.to_ne_bytes()), 0)
         }
     }
 }

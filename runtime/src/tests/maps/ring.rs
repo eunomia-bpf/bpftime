@@ -36,14 +36,12 @@ impl Reservation {
 
     pub(super) fn submit(self, bytes: &[u8]) {
         assert_eq!(bytes.len(), self.len);
-        unsafe {
-            ShmSlice::new(self.data.as_ptr(), self.len).store(bytes);
-            bpftime_ringbuf_submit(FD, self.data.as_ptr(), 0);
-        }
+        unsafe { ShmSlice::new(self.data.as_ptr(), self.len) }.store(bytes);
+        bpftime_ringbuf_submit(FD, self.data.as_ptr(), 0);
     }
 
     fn discard(self) {
-        unsafe { bpftime_ringbuf_submit(FD, self.data.as_ptr(), 1) }
+        bpftime_ringbuf_submit(FD, self.data.as_ptr(), 1)
     }
 }
 pub(super) fn reserve(len: usize) -> Reservation {

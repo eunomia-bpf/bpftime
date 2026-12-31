@@ -1,8 +1,9 @@
 #![forbid(unsafe_code)]
 //! Runtime backend registration and session-owned CUDA resources.
 use crate::ffi::{self, Event, Module};
-use crate::{device, elf::Images, hooks::Hooks, mailbox, maps, ptx, Addr, OnDrop};
+use crate::{device, elf::Images, hooks::Hooks, mailbox, maps, ptx, Addr};
 use bpftime_runtime::*;
+use core::mem::DropGuard;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,7 +19,7 @@ pub(crate) struct Session {
     pub(crate) registrations: HashMap<usize, (Option<ptx::Sources>, Range<usize>)>,
     changed: HashSet<String>,
     pub(crate) events: Mutex<HashMap<usize, Event>>,
-    driver_modules: HashMap<usize, Vec<Module>>,
+    pub(crate) driver_modules: HashMap<usize, Vec<Module>>,
     pub(crate) driver_functions: HashMap<usize, (usize, Option<usize>)>,
     images: Images,
     pub(crate) loaded: bool,
@@ -51,7 +52,7 @@ pub(crate) struct Runtime {
 thread_local!(static ENTERED: Cell<bool> = const { Cell::new(false) });
 fn enter() -> Option<impl Drop> {
     let first = ENTERED.with(|flag| !flag.replace(true));
-    first.then(|| OnDrop(|| ENTERED.with(|flag| flag.set(false))))
+    first.then(|| DropGuard::new((), |_| ENTERED.with(|flag| flag.set(false))))
 }
 
 // A callback upgrades the weak reference before borrowing any session data.
@@ -74,7 +75,7 @@ pub fn read_symbol<T>(
 ) -> Option<T> {
     let (_guard, owner) = active()?;
     // Constructors can enter registration with the loader lock already held.
-    let sym = ffi::dynamic_symbol(addr);
+    let sym = ffi::with_dynamic_symbol(addr, CStr::to_owned);
     let rt = owner.read().ok()?;
     let active = rt.as_ref().filter(|item| !item.probes.is_empty())?;
     run(active, sym.as_deref())
@@ -86,11 +87,12 @@ pub fn write(run: impl FnOnce(&mut Runtime)) {
         run(rt);
     }
 }
+
 fn missing<'a>(
     probes: &'a ptx::Probes,
     changed: &'a HashSet<String>,
 ) -> impl Iterator<Item = (&'a CStr, &'a str)> {
-    probes.values().flat_map(move |probe| {
+    probes.values().flat_map(|probe| {
         probe
             .kernels
             .iter()
@@ -118,7 +120,7 @@ impl Runtime {
         self.drain();
         self.session = Session::default();
     }
-    fn load_modules(&mut self, sources: ptx::Sources) -> Option<Vec<Module>> {
+    pub(crate) fn load_modules(&mut self, sources: ptx::Sources) -> Option<Vec<Module>> {
         let mb = self.mailbox.as_ref().map_or(0, |ctx| ctx.device);
         let bins = ptx::compile(&self.probes, sources, &mut self.session.changed)?;
         bins.iter()
@@ -160,11 +162,8 @@ impl Runtime {
         self.session.images = images;
         return_if!(!ingested);
         for (prog, kern) in missing(&self.probes, &self.session.changed) {
-            let msg = format!(
-                "No PTX pass instrumented kernel {kern} (program {}) in loaded CUDA modules",
-                prog.to_string_lossy()
-            );
-            ffi::log(3, &msg);
+            let name = prog.to_string_lossy();
+            ffi::log(3, &format!("No PTX pass instrumented kernel {kern} (program {name}) in loaded CUDA modules"));
         }
     }
     pub fn register(&mut self, handle: usize, addr: usize, name: &CStr, variable: bool) {
@@ -195,25 +194,11 @@ impl Runtime {
             s.functions.get(name.as_ref()).copied()
         })
     }
-    // Driver handles own their patched copies, including module globals.
-    // Never reuse a module across independent dynamic loads.
-    // Keep an empty entry even on failure to suppress static fallback.
-    pub(crate) fn driver_load(&mut self, handle: usize, sources: ptx::Sources) {
-        self.driver_unload(handle);
-        let mods = self.load_modules(sources).unwrap_or_default();
-        self.session.driver_modules.insert(handle, mods);
-    }
     pub(crate) fn driver_unload(&mut self, module: usize) {
         self.session.driver_modules.remove(&module);
         self.session
             .driver_functions
             .retain(|_, (owner, _)| *owner != module);
-    }
-    pub(crate) fn driver_function(&mut self, module: usize, f: usize, name: &CStr) {
-        if let Some(mods) = self.session.driver_modules.get(&module) {
-            let target = mods.iter().find_map(|m| m.function(name));
-            self.session.driver_functions.insert(f, (module, target));
-        }
     }
     pub(crate) fn global(&self, addr: usize, symbol: Option<&CStr>) -> Option<(u64, usize)> {
         let s = &self.session;
@@ -241,7 +226,10 @@ impl Attach for CudaAttach {
         with_rt(|rt| {
             let id = rt.next_id as usize;
             rt.next_id += 1;
-            (rt.parsed.insert(id, names), Ok(id)).1
+            {
+                rt.parsed.insert(id, names);
+                Ok(id)
+            }
         })
     }
     fn free_event(&self, event: usize) {
@@ -266,7 +254,9 @@ impl Attach for CudaAttach {
             let pass = ptx::select(ty, kernels.first().map_or("", String::as_str)).ok_or(-1)?;
             let id = rt.next_id;
             rt.next_id += 1;
-            rt.session.loaded.then(|| rt.drain());
+            if rt.session.loaded {
+                rt.drain();
+            }
             let words = code.iter().copied().map(u64::from_ne_bytes).collect();
             let probe = ptx::Probe {
                 program: name.to_owned(),
@@ -296,10 +286,14 @@ impl Attach for CudaAttach {
     fn destroy(&self, _: &mut AttachGuard, close: bool) {
         let mut active = ACTIVE.lock().unwrap();
         let owner = if close { active.take() } else { active.clone() };
-        close.then(|| HAS_PROBES.store(false, Ordering::Release));
+        if close {
+            HAS_PROBES.store(false, Ordering::Release);
+        }
         drop(active);
         if let Some(rt) = some_or_return!(owner).write().unwrap().as_mut() {
-            close.then(|| rt.clear());
+            if close {
+                rt.clear();
+            }
             rt.mailbox = None;
         }
     }
@@ -324,16 +318,19 @@ pub fn factory(ctx: Addr) -> i32 {
         next_id: 1,
         ..Runtime::default()
     });
-    ready
-        .is_none()
-        .then(|| ffi::log(4, "CUDA backend unavailable"));
+    if ready.is_none() {
+        ffi::log(4, "CUDA backend unavailable");
+    }
     let prev = ACTIVE.lock().unwrap().replace(Arc::new(RwLock::new(ready)));
     let rc = register_attach(ctx, &[8, 9], &CudaAttach);
     if rc < 0 {
         *ACTIVE.lock().unwrap() = prev;
         return rc;
     }
-    (HAS_PROBES.store(false, Ordering::Release), 0).1
+    {
+        HAS_PROBES.store(false, Ordering::Release);
+        0
+    }
 }
 
 #[cfg(test)]

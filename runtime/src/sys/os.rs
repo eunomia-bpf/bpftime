@@ -5,11 +5,16 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 #[cfg(target_os = "linux")]
 use {super::linux, core::ptr::from_mut, core::sync::atomic::AtomicUsize};
 
+type Hook = extern "C" fn();
 unsafe extern "C" {
     pub safe fn sysconf(name: i32) -> isize;
     pub safe fn getpid() -> i32;
     pub safe fn getpagesize() -> i32;
+    pub safe fn atexit(func: Hook) -> i32;
+    pub(crate) safe fn pthread_atfork(prepare: Hook, parent: Hook, child: Hook) -> i32;
     pub fn getenv(name: crate::Str) -> crate::Str;
+    pub fn setenv(name: crate::Str, value: crate::Str, overwrite: i32) -> i32;
+    pub fn unsetenv(name: crate::Str) -> i32;
     pub(crate) safe fn getuid() -> u32;
     pub(crate) safe fn getgid() -> u32;
     #[cfg(target_os = "linux")]
@@ -17,6 +22,7 @@ unsafe extern "C" {
 }
 #[cfg(target_os = "macos")]
 unsafe extern "C" {
+    pub safe fn kill(pid: i32, sig: i32) -> i32;
     pub safe fn getprogname() -> crate::Str;
     pub(super) safe fn pthread_cpu_number_np(cpu: &mut usize) -> i32;
     safe fn pthread_threadid_np(thread: usize, id: &mut u64) -> i32;
@@ -29,6 +35,11 @@ unsafe extern "C" {
     fn mach_vm_read_overwrite(vm: u32, src: usize, len: usize, dst: usize, out: &mut usize) -> i32;
 }
 
+/// Consume each value before the next getenv. Callers keep the environment stable at startup.
+pub fn env<T>(key: &CStr, read: impl FnOnce(Option<&[u8]>) -> T) -> T {
+    let ptr = unsafe { getenv(key.as_ptr()) };
+    read((!ptr.is_null()).then(|| unsafe { CStr::from_ptr(ptr).to_bytes() }))
+}
 // Only cache identities when the child handler can invalidate them.
 pub(crate) fn cached_id(slot: &AtomicU32, read: impl FnOnce() -> u32) -> u32 {
     return_if!(!PROCESS.fork_ready.load(Relaxed), read());
@@ -46,6 +57,7 @@ pub fn decode_stat(st: &StatBuf) -> [u64; 6] {
 }
 #[cfg(target_os = "linux")]
 pub use linux::stat_at as stat;
+// Both Darwin LP64 stat layouts have dev_t at byte 0 and ino64_t at 8.
 #[cfg(target_os = "macos")]
 pub fn stat(fd: i32, path: &CStr, _: i32) -> Result<[u64; 6], i32> {
     let mut raw = [0; STAT_WORDS];
@@ -59,11 +71,7 @@ pub fn stat(fd: i32, path: &CStr, _: i32) -> Result<[u64; 6], i32> {
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn thread_dead(tid: u32) -> bool {
-    unsafe { crate::sys!(SYS_TGKILL, local_pid(), tid) == -(ESRCH as isize) }
-}
-#[cfg(target_os = "linux")]
-pub(crate) fn single_threaded() -> bool {
+pub fn single_threaded() -> bool {
     // procfs counts "." and ".." plus one directory per live thread.
     linux::stat(AT_FDCWD as i32, c"/proc/self/task").is_some_and(|st| st[2] == 3)
 }
@@ -102,11 +110,35 @@ pub(crate) unsafe fn probe_copy(pid: i32, dst: usize, src: usize, size: usize, w
     }
 }
 
+/// Run `f` with a zeroed byte slice: stack-allocated up to 1 KiB, anonymous mmap above (Linux).
+pub fn with_scratch<R>(len: usize, f: impl FnOnce(&mut [u8]) -> R) -> Result<R, i32> {
+    return_if!(len <= 1024, Ok(f(&mut [0u8; 1024][..len])));
+    #[cfg(target_os = "linux")]
+    return linux::with_anon(len, f);
+    #[cfg(not(target_os = "linux"))]
+    Err(-super::E2BIG as i32)
+}
+
 /// Fault-safe copy from `src` in the current process into an exclusively owned byte slice.
 pub fn probe_read_into(dst: &mut [u8], src: usize) -> i64 {
     return_if!(dst.is_empty(), 0);
     // SAFETY: `dst` is exclusively borrowed and writable; kernel validates `src`.
     unsafe { probe_copy(0, dst.as_mut_ptr() as usize, src, dst.len(), false) }
+}
+/// Fault-safe NUL-terminated copy from `src` clamped to 4 KiB pages; returns length without NUL.
+pub fn probe_read_cstr_into(dst: &mut [u8], src: usize) -> Option<usize> {
+    return_if!(src == 0 || dst.is_empty(), None);
+    let mut off = 0;
+    while off < dst.len() {
+        let cur = src.checked_add(off)?;
+        let step = (4096 - (cur & 4095)).min(dst.len() - off);
+        return_if!(probe_read_into(&mut dst[off..off + step], cur) != 0, None);
+        if let Some(nul) = dst[off..off + step].iter().position(|&b| b == 0) {
+            return Some(off + nul);
+        }
+        off += step;
+    }
+    None
 }
 
 // Linux vDSO functions [clock_gettime, getcpu] return negative errors directly.
@@ -161,22 +193,19 @@ pub(crate) mod procfs {
 
     // readlinkat leaves the terminator to the caller; reject truncated paths for retry.
     pub fn basename(path: &mut [u8; 4097]) -> Option<usize> {
-        let len = linux::readlink_exe(&mut path[..4096]);
+        let len = linux::readlink(linux::EXE, &mut path[..4096]).max(0) as usize;
         return_if!(len == 0 || len >= 4096, None);
         path[len] = 0;
         let slash = path[..len].iter().rposition(|&byte| byte == b'/');
         Some(slash.map_or(0, |idx| idx + 1))
     }
-    pub(crate) fn proc_reader(path: &CStr) -> Option<impl FnMut(&mut [u8]) -> usize> {
+    pub(crate) fn proc_bytes<const N: usize>(path: &CStr) -> Option<impl Iterator<Item = u8>> {
         // Avoid libc cancellation points while holding an async slot.
         let file = linux::OwnedFd::open(path, O_NONBLOCK)?;
-        Some(move |buf: &mut [u8]| file.read(buf))
-    }
-    pub(crate) fn proc_bytes<const N: usize>(path: &CStr) -> Option<impl Iterator<Item = u8>> {
-        let (mut read, mut buf, mut pending) = (proc_reader(path)?, [0; N], 0..0);
+        let (mut buf, mut pending) = ([0; N], 0..0);
         Some(core::iter::from_fn(move || {
             if pending.is_empty() {
-                pending = 0..read(&mut buf);
+                pending = 0..file.read(&mut buf);
             }
             buf.get(pending.next()?).copied()
         }))

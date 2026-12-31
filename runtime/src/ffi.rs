@@ -38,8 +38,11 @@ impl Attach for CAttach {
         (rc >= 0).then_some(data as usize).ok_or(rc)
     }
     fn free_event(&self, event: usize) {
-        self.live()
-            .and_then(|(ops, _)| ops.free.map(|fun| unsafe { fun(event as Ptr) }));
+        if let Some((ops, _)) = self.live() {
+            if let Some(fun) = ops.free {
+                unsafe { fun(event as Ptr) };
+            }
+        }
     }
     fn attach(&self, _: &mut AttachGuard, cb: Callback, event: usize, ty: i32) -> Result<i32, i32> {
         unsafe extern "C" fn dispatch(data: Ptr, mem: Ptr, len: usize, out: *mut u64) -> i32 {
@@ -71,8 +74,11 @@ impl Attach for CAttach {
     }
     fn destroy(&self, _: &mut AttachGuard, close: bool) {
         return_if!(!close);
-        self.live()
-            .and_then(|(ops, obj)| ops.destroy.map(|fun| unsafe { fun(obj) }));
+        if let Some((ops, obj)) = self.live() {
+            if let Some(fun) = ops.destroy {
+                unsafe { fun(obj) };
+            }
+        }
         self.0.store(false, Release);
     }
 }
@@ -88,7 +94,9 @@ fn register_c_ops(ctx: Ptr, types: &[i32], ops: COps, obj: Ptr) -> i32 {
         unsafe { *slot.1 .0.get() = Some((ops, obj)) };
         slot.0.store(true, Release);
         let rc = register_attach_locked(guard, ctx, types, slot);
-        (rc < 0).then(|| slot.0.store(false, Release));
+        if rc < 0 {
+            slot.0.store(false, Release);
+        }
         rc
     })
     .unwrap_or(-sys::EBUSY as i32)
@@ -128,7 +136,7 @@ export!(unsafe fn bpftime_map_update_elem(
 export!(fn bpftime_close(fd: i32) => unpublish(fd, true, None));
 export!(unsafe fn bpftime_poll_from_ringbuf(
     fd: i32, ctx: Ptr, cb: Option<RingbufFetchCb>,
-) -> i32 => unsafe { poll_ringbuf(fd, ctx, cb) });
+) -> i32 => poll_ringbuf(fd, ctx, cb));
 export!(unsafe fn bpftime_attach_ctx_register_ops(
     ctx: Ptr, types: *const i32, count: usize, ops: Option<&COps>, obj: Ptr,
 ) -> i32 => {

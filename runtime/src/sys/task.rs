@@ -163,7 +163,9 @@ fn claim(guard: &AtomicPtr<ThreadSlot>) -> Option<&'static ThreadSlot> {
         #[cfg(target_os = "linux")]
         // Only ESRCH proves death. Compare the generation too in case
         // another claimant recycled this TID during tgkill.
-        let ok = old == 0 || (old as u32 != tid && super::os::thread_dead(old as u32));
+        let dead = || unsafe { crate::sys!(SYS_TGKILL, super::os::local_pid(), old as u32) };
+        #[cfg(target_os = "linux")]
+        let ok = old == 0 || (old as u32 != tid && dead() == -(super::abi::ESRCH as isize));
         #[cfg(target_os = "linux")]
         let next = next_owner(old, tid);
         #[cfg(target_os = "macos")]
@@ -297,8 +299,12 @@ pub fn suppress_callbacks(value: bool) -> bool {
 /// Called only by the child fork handler while the child is single-threaded.
 pub(crate) unsafe fn reset_identity() {
     // The survivor keeps its active callback, execution scope and pinned frames.
-    let _ = [&PROCESS.pid, &PROCESS.host_pid].map(|atom| atom.store(0, Relaxed));
-    let _ = [&PROCESS.cgroup, &PROCESS.ino, &PROCESS.dev].map(|atom| atom.store(0, Relaxed));
+    for atom in [&PROCESS.pid, &PROCESS.host_pid] {
+        atom.store(0, Relaxed);
+    }
+    for atom in [&PROCESS.cgroup, &PROCESS.ino, &PROCESS.dev] {
+        atom.store(0, Relaxed);
+    }
     PROCESS.comm.store(Default::default(), Relaxed);
     PROCESS.fork_gen.fetch_add(1, Relaxed);
     // Do not claim a parent's slot just to discard it.
@@ -307,8 +313,7 @@ pub(crate) unsafe fn reset_identity() {
     for slot in &THREADS {
         let old = slot.owner.load(Relaxed);
         if eq(slot, survivor) {
-            let local = slot.state.0.get().cast::<Local>();
-            unsafe { (&raw mut (*local).helpers).write_bytes(0, 1) };
+            unsafe { (&raw mut (*slot.state.0.get().cast::<Local>()).helpers).write_bytes(0, 1) };
             #[cfg(target_os = "linux")]
             slot.owner.store(next_owner(old, super::os::tid()), Relaxed);
         } else if old != 0 {

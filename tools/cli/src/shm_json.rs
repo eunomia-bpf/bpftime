@@ -8,6 +8,7 @@ use crate::{json::quote, publish, Result};
 use bpftime_runtime::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, ErrorKind, Write};
+use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 use std::{ffi::OsStr, fmt::Write as _, fs, os::unix::fs::*, path::Path};
 use Definition::{Event, Link, Map, Program};
 
@@ -169,9 +170,11 @@ pub(crate) fn import(input: &str, single: Option<i32>) -> Result<()> {
 
 // Copy descriptor, bytecode, and name while the registry is quiescent.
 fn encode(fd: i32, info: &impl Fn(std::fmt::Arguments)) -> Result<String> {
+    let to_hex = |byte: &AtomicU8| format!("{:02x}", byte.load(Relaxed));
     let read = |slot: &Handler| {
+        let hex: Option<String> = slot.insns().map(|s| s.iter().map(to_hex).collect());
         let label = slot.label_cstr().to_str().ok().map(str::to_owned);
-        (slot.snapshot(), slot.insns().map(<[u8]>::to_vec), label)
+        (slot.snapshot(), hex, label)
     };
     let (hdr, insns, label) = handler_fields(fd, 0, read).ok_or("handler disappeared")?;
     let label = label.ok_or("null input")?;
@@ -183,15 +186,15 @@ fn encode(fd: i32, info: &impl Fn(std::fmt::Arguments)) -> Result<String> {
             ("bpf_map_handler", nm(), map_json(hdr.attr))
         }
         3 => {
-            let raw = insns.ok_or("bad insns")?;
+            let hex = insns.ok_or("bad insns")?;
             info(format_args!("find prog fd={fd} name={label}"));
-            let hex: String = raw.iter().map(|bt| format!("{bt:02x}")).collect();
             let at = format!(r#""cnt": {aux}{I3}"insns": "{hex}"{I3}"type": {ty}"#);
             ("bpf_prog_handler", nm(), at)
         }
         2 => {
-            let msg = format_args!("bpf_link_handler found at {fd}, link {ty} -> {id}");
-            info(msg);
+            info(format_args!(
+                "bpf_link_handler found at {fd}, link {ty} -> {id}"
+            ));
             let at = format!(r#""prog_fd": {ty}{I3}"target_fd": {id}"#);
             ("bpf_link_handler", String::new(), at)
         }
@@ -207,7 +210,7 @@ fn encode(fd: i32, info: &impl Fn(std::fmt::Arguments)) -> Result<String> {
                     _ => format!(r#""offset": {val}{I3}"pid": {id}{I3}"ref_ctr_off": {aux}{I3}"#),
                 };
                 if let Some(col) = key {
-                    _ = write!(at, r#""{col}": {}{I3}"#, quote(&label));
+                    let _ = write!(at, r#""{col}": {}{I3}"#, quote(&label));
                 }
                 _ = write!(at, r#""data_type": "{dt}"{I3}"#);
             }

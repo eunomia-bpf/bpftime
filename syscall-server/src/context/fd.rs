@@ -3,7 +3,6 @@
 //! Each live handle reserves a host descriptor. Links retain their
 //! programs, which in turn retain the maps used by their instructions.
 use super::*;
-use bpftime_runtime::sys::abi::F_DUPFD_CLOEXEC as DUP_CLOEXEC;
 use core::sync::atomic::{fence, AtomicU64};
 
 static DEFERRED: [AtomicU64; 1 << 14] = [const { AtomicU64::new(0) }; 1 << 14];
@@ -12,9 +11,13 @@ static DEFERRED: [AtomicU64; 1 << 14] = [const { AtomicU64::new(0) }; 1 << 14];
 pub(super) fn release(fd: i32) {
     bpftime_runtime::sys::close(fd);
 }
+fn dup_fd(fd: i32, cloexec: bool, min: i64) -> i32 {
+    let cmd = if cloexec { F_DUPFD_CLOEXEC } else { F_DUPFD };
+    linux::fcntl(fd, cmd as usize, min as isize) as i32
+}
 pub(super) fn relocate(fd: i32, min: i32, cloexec: bool) -> i32 {
     return_if!(fd < 0 || fd >= min, fd);
-    let to = io(Io::DupFd(fd, cloexec, min.into())) as i32;
+    let to = dup_fd(fd, cloexec, min.into());
     release(fd);
     to
 }
@@ -25,12 +28,14 @@ pub(super) fn bounded(fd: i32, min: i32) -> i32 {
     })
 }
 pub(super) fn reserve(min: i32) -> i32 {
-    bounded(io(Io::Open(c"/dev/null", CLOEXEC.into(), 0)) as i32, min)
+    bounded(io(Io::Open(c"/dev/null", O_CLOEXEC.into(), 0)) as i32, min)
 }
 pub(super) fn create(fd: i32, make: impl FnOnce(i32) -> i32) -> i32 {
     return_if!(fd < 0, fd);
     let rc = make(fd);
-    (rc < 0).then(|| release(fd));
+    if rc < 0 {
+        release(fd);
+    }
     rc
 }
 #[cfg(linux_sampler)]
@@ -83,7 +88,9 @@ pub(super) fn close_handle(fd: i32, worker: bool) -> i32 {
     dispose(fd);
     return_if!(!detach && !program, 0);
     fence(SeqCst);
-    detach.then(|| reap(true));
+    if detach {
+        reap(true);
+    }
     reap(false);
     0
 }
@@ -104,7 +111,7 @@ fn reap(programs: bool) {
 }
 pub(super) fn dup2(fd: i32, to: i32) -> i32 {
     return_if!(fd != to, dup3(fd, to, 0));
-    let rc = io(Io::GetFd(fd)) as i32;
+    let rc = linux::fcntl(fd, F_GETFD as usize, 0) as i32;
     return_if!(rc < 0, rc);
     fd
 }
@@ -113,20 +120,22 @@ fn host_dup3(fd: i32, to: i32, flags: i32, ring: Ptr) -> i32 {
     let rc = io(Io::Dup3(fd, to, flags)) as i32;
     return_if!(rc < 0, rc);
     local_epoll::on_replace(to, ring as usize);
-    (!kernel() && is_map(to)).then(|| bpftime_unpublish(to));
+    if !kernel() && is_map(to) {
+        bpftime_unpublish(to);
+    }
     rc
 }
 pub(super) fn dup3(fd: i32, to: i32, flags: i32) -> i32 {
     return_if!(pass_through(), io(Io::Dup3(fd, to, flags)) as i32);
     if !kernel() && is_map(fd) {
-        return_if!(fd == to || flags & !CLOEXEC != 0, -EINVAL);
+        return_if!(fd == to || flags & !O_CLOEXEC != 0, -EINVAL);
         return_if!(to < 0, -EBADF);
         return bpftime_map_dup3(fd, to, flags, host_dup3);
     }
     host_dup3(fd, to, flags, null_mut())
 }
 pub(super) fn dup(fd: i32, args: Option<(i32, i64)>) -> Option<i32> {
-    matches!(args, None | Some((0 | DUP_CLOEXEC, _))).then_some(())?;
+    matches!(args, None | Some((0 | F_DUPFD_CLOEXEC, _))).then_some(())?;
     return_if!(kernel() || pass_through() || !is_map(fd), None);
     let (cmd, mut min) = args.unwrap_or_default();
     loop {
@@ -134,7 +143,7 @@ pub(super) fn dup(fd: i32, args: Option<(i32, i64)>) -> Option<i32> {
         // keeping plain dup independent of F_DUPFD on the first attempt.
         let to = match args {
             None if min == 0 => io(Io::Dup1(fd)) as i32,
-            _ => io(Io::DupFd(fd, cmd == DUP_CLOEXEC, min)) as i32,
+            _ => dup_fd(fd, cmd == F_DUPFD_CLOEXEC, min),
         };
         let rc = create(to, |to| maps_dup(fd, to));
         return_if!(rc != -EEXIST || !(0..i32::MAX).contains(&to), Some(rc));

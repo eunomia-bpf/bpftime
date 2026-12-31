@@ -27,26 +27,6 @@ pub fn created() -> bool {
 pub(crate) fn table() -> super::handler_manager::Slots<'static> {
     mapped().map_or(&[], |seg| seg.table)
 }
-#[allow(unsafe_code)]
-fn create_async_ring(seg: &mut Mapped) -> Option<()> {
-    let ok = unsafe { seg.lock.init() } && seg.vcpus().iter().all(|lk| unsafe { lk.init() });
-    return_if!(!ok, None);
-    let arena_len = (seg.arena.len() & !7) as u64;
-    seg.word(seg.arena.start)?.store(arena_len, Release);
-    let (cpus, cfg) = (seg.cpus.load(Relaxed), seg.config());
-    let stack = cfg.async_tail_call_stack_size;
-    let raw = cfg.async_tail_call_rules.map(|ch| ch as u8);
-    let spec = raw.split(|&byte| byte == 0).next().unwrap_or_default();
-    let mut rules = session::rules(spec).peekable();
-    return_if!(rules.peek().is_none(), Some(()));
-    let cnt = 1usize << cfg.async_tail_call_queue_size.clamp(16, 512).ilog2();
-    let off = seg.allocate(AsyncRing::size(cnt, stack as usize), 8)?;
-    let (hdr, slots) = unsafe { seg.init_queue::<AsyncSlot>(off, cnt)? };
-    hdr.init((cpus, cnt as u32, stack), rules);
-    return_if!(!slots.iter().all(|slot| unsafe { slot.lock.init() }), None);
-    seg.ring.store(off, Relaxed);
-    Some(())
-}
 fn valid_queue(view: &View<AsyncRing>) -> bool {
     let cap = view.capacity;
     let need = AsyncRing::size(cap as usize, view.max_stack_bytes as usize);
@@ -61,7 +41,7 @@ pub(super) fn open_mapped(mode: i32, name: &[u8], cfg: RuntimeConfig) -> Result<
     let (len, page) = (region.len, crate::sys::os::getpagesize() as usize);
     let build = || {
         // Header is zero-valid on creation; openers validate magic before trusting layout.
-        let hdr = unsafe { region.header::<Header>() };
+        let hdr = unsafe { region.ptr.cast::<Header>().as_ref() };
         if created {
             let cnt = (cfg.max_fd_count + 1) & !1;
             hdr.count.store(cnt, Relaxed);
@@ -82,10 +62,30 @@ pub(super) fn open_mapped(mode: i32, name: &[u8], cfg: RuntimeConfig) -> Result<
         let bad_tbl = cnt & 1 != 0 || first != layout(cnt) || first > len - 8;
         return_if!(bad || bad_tbl, None);
         let mut seg = unsafe { Mapped::new(region, created, cnt, first) };
-        return_if!(seg.created && create_async_ring(&mut seg).is_none(), None);
+        if seg.created {
+            let vcpus_ok = || seg.vcpus().iter().all(|lk| unsafe { lk.init() });
+            return_if!(!unsafe { seg.lock.init() } || !vcpus_ok(), None);
+            let arena_len = (seg.arena.len() & !7) as u64;
+            seg.word(seg.arena.start)?.store(arena_len, Release);
+            let (cpus, cfg) = (seg.cpus.load(Relaxed), seg.config());
+            let stack = cfg.async_tail_call_stack_size;
+            let raw = cfg.async_tail_call_rules.map(|c| c as u8);
+            let spec = raw.split(|&byte| byte == 0).next().unwrap_or_default();
+            let mut rules = session::rules(spec).peekable();
+            if rules.peek().is_some() {
+                let cnt = 1usize << cfg.async_tail_call_queue_size.clamp(16, 512).ilog2();
+                let off = seg.allocate(AsyncRing::size(cnt, stack as usize), 8)?;
+                let (hdr, slots) = unsafe { seg.init_queue::<AsyncSlot>(off, cnt)? };
+                hdr.init((cpus, cnt as u32, stack), rules);
+                return_if!(!slots.iter().all(|slot| unsafe { slot.lock.init() }), None);
+                seg.ring.store(off, Relaxed);
+            }
+        }
         let ok = unsafe { seg.attach_queue(seg.ring.load(Acquire), valid_queue) };
         return_if!(!ok, None);
-        seg.created.then(|| seg.magic.store(MAGIC, Release));
+        if seg.created {
+            seg.magic.store(MAGIC, Release);
+        }
         Some(seg)
     };
     shm::or_unlink(path, created, build())
@@ -153,7 +153,6 @@ impl Mapped {
         None
     }
 }
-#[allow(unsafe_code)]
 impl<'a> View<'a, Slab> {
     pub(crate) fn writer(&self, from_syscall: bool) -> Result<super::lock::ShmLockGuard<'_>, i64> {
         let lock = self.locks().first().ok_or(-EINVAL)?;
@@ -165,18 +164,28 @@ impl<'a> View<'a, Slab> {
     }
     pub(crate) fn locks(&self) -> &'a [ShmLock] {
         // Reserve initializes exactly this many aligned locks after the header.
-        unsafe { self.slice(size_of::<Slab>(), self.locks) }.unwrap_or_default()
+        self.slice(size_of::<Slab>(), self.locks)
+            .unwrap_or_default()
     }
     pub(crate) fn bytes(&self) -> ShmSlice<'a> {
         // The published slab extent includes the plan's entire data region.
-        ShmSlice(unsafe { self.slice(self.offset, self.plan.bytes) }.unwrap_or_default())
+        ShmSlice(self.slice(self.offset, self.plan.bytes).unwrap_or_default())
     }
     /// The caller selects T from the backend that initialized this payload.
     #[inline(always)]
-    pub(crate) unsafe fn payload<T>(&self) -> Option<View<'a, T>> {
-        unsafe { View::from_region(core::ptr::NonNull::new(self.data())?, self.plan.bytes, 0) }
+    pub(crate) fn payload<T: shm::ShmPod>(&self) -> Option<View<'a, T>> {
+        self.subview(self.offset, self.plan.bytes)
     }
 }
+#[allow(unsafe_code)]
+const _: () = {
+    use super::{hash::*, lpm_trie::*};
+    unsafe impl shm::ShmPod for Bucket {}
+    unsafe impl shm::ShmPod for Map {}
+    unsafe impl shm::ShmPod for Slot {}
+    unsafe impl shm::ShmPod for NodeHdr {}
+    unsafe impl shm::ShmPod for Trie {}
+};
 // The table geometry alone cannot detect incompatible out-of-line payloads.
 // Bump the seed for format changes that preserve sizes and alignments.
 pub(crate) const MAGIC: u64 = {

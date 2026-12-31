@@ -3,13 +3,17 @@
 //! Preload symbol interposition and safe syscall routing over validated `Call` frames.
 //! Only C symbol shims, narrow `Call` ABI accessors, and runtime lifecycle hooks stay `unsafe`.
 use super::*;
+#[cfg(all(feature = "preload", not(test), linux_sampler))]
 use bpftime_attach_common::linux::dlsym;
-use core::ptr::copy_nonoverlapping as copy_raw;
+use bpftime_attach_common::raw::dlsym_scope;
+use bpftime_runtime::sys::os::{setenv, unsetenv};
+use core::ptr::{copy_nonoverlapping as copy_raw, NonNull};
 use core::sync::atomic::AtomicPtr;
 
 const TRACEFS_STAT: [i64; 15] = [0x74726163, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+#[cfg(all(test, native_tests))]
 pub(super) const NEXT: Ptr = (-1isize) as Ptr;
-pub(super) const MAP_FAILED: Ptr = NEXT;
+pub(super) const MAP_FAILED: Ptr = (-1isize) as Ptr;
 
 // POSIX dlsym returns a nullable code address. Only the caller knows the
 // symbol's ABI, so conversion still requires an unsafe context at the call.
@@ -19,10 +23,8 @@ macro_rules! symbol {
     };
 }
 
+#[cfg(feature = "cuda")]
 unsafe extern "C" {
-    fn unsetenv(key: Name) -> i32;
-    fn setenv(key: Name, val: Name, overwrite: i32) -> i32;
-    #[cfg(feature = "cuda")]
     safe fn cuInit(flags: u32) -> i32;
 }
 
@@ -32,7 +34,7 @@ pub(super) fn init_process(on_exit: extern "C" fn()) -> bool {
     KERNEL.store(utils::with_kernel(), Relaxed);
     log_output::setup_from_env(false);
     let (res, rel, ep) = (fd::reserve, fd::release, local_epoll::is_epoll);
-    unsafe { bpftime_fd_hooks(Some(res), Some(rel), Some(ep)) };
+    bpftime_fd_hooks(Some(res), Some(rel), Some(ep));
     true
 }
 fn load_config() {
@@ -49,8 +51,12 @@ pub(super) fn initialize(pid: i32) -> Option<()> {
     #[cfg(feature = "cuda")]
     return_if!(cuInit(0) != 0, None);
     let msg = b"start_up: attaching to active syscall-server session; preserving live handlers";
-    reset.then(|| bpftime_epoch(true));
-    (!reset).then(|| message(1, msg));
+    if reset {
+        bpftime_epoch(true);
+    }
+    if !reset {
+        message(1, msg);
+    }
     unsafe { setenv(c"BPFTIME_USED".as_ptr(), c"1".as_ptr(), 0) };
     message(1, b"Set environment variable BPFTIME_USED");
     message(2, b"bpftime-syscall-server started");
@@ -72,14 +78,14 @@ impl PerfAttr {
         let (mut copy, [_, pid, cpu, grp, fl, _]) = (*self, call.1);
         (copy.name, copy.offset) = (name.as_ptr() as u64, off);
         let args = [from_mut(&mut copy) as i64, pid, cpu, grp, fl, 0];
-        Call(PERF_EVENT_OPEN, args).forward(false) as i32
+        Call(SYS_PERF_EVENT_OPEN, args).forward(false) as i32
     }
 }
 /// # Safety
 /// `attr` must be a `#[repr(C)]` kernel UAPI record matching `cmd` for `len` bytes.
 pub(super) unsafe fn bpf_attr<T>(cmd: i32, attr: &mut T, len: usize) -> i32 {
     let (ptr, cap) = (from_mut(attr) as i64, len.min(size_of::<T>()) as i64);
-    Call(BPF, [cmd.into(), ptr, cap, 0, 0, 0]).forward(false) as i32
+    Call(SYS_BPF, [cmd.into(), ptr, cap, 0, 0, 0]).forward(false) as i32
 }
 /// Syscall call frame validated at an `unsafe` OS/FFI boundary.
 /// Private fields ensure safe dispatch logic cannot forge raw pointers.
@@ -100,15 +106,16 @@ impl Call {
     // Borrow the validated path string from path-bearing syscalls (STATFS / *at).
     fn path(&self) -> Option<&CStr> {
         let addr = match self.0 {
-            STATFS => self.1[0],
-            OPENAT | FSTATAT | STATX | READLINKAT | ACCESS | ACCESS2 => self.1[1],
+            SYS_STATFS => self.1[0],
+            SYS_OPENAT | SYS_NEWFSTATAT | SYS_STATX | SYS_READLINKAT | SYS_FACCESSAT
+            | SYS_FACCESSAT2 => self.1[1],
             _ => 0,
         };
         (addr != 0).then(|| unsafe { CStr::from_ptr(addr as Name) })
     }
     // Write a u64 result for PERF_EVENT_IOC_ID into the validated ioctl output slot.
     pub(super) fn write_perf_id(&self, val: u64) -> i32 {
-        let ok = self.0 == IOCTL && self.1[1] as u64 == 0x80082407 && self.1[2] != 0;
+        let ok = self.0 == SYS_IOCTL && self.1[1] as usize == PERF_EVENT_IOC_ID && self.1[2] != 0;
         return_if!(!ok, -EFAULT);
         // SAFETY: `self` validated an ioctl PERF_EVENT_IOC_ID call with non-null u64 output.
         unsafe { (self.1[2] as *mut u64).write_unaligned(val) };
@@ -118,7 +125,7 @@ impl Call {
     // Short inputs keep their zero tail; unaligned sources are allowed.
     pub(super) fn perf_open(&self) -> Option<(PerfAttr, usize)> {
         let addr = self.1[0] as u64;
-        return_if!(self.0 != PERF_EVENT_OPEN || addr == 0, None);
+        return_if!(self.0 != SYS_PERF_EVENT_OPEN || addr == 0, None);
         let sz = unsafe { (addr.wrapping_add(4) as *const u32).read_unaligned() } as usize;
         let (mut attr, base) = (PerfAttr::default(), core::mem::offset_of!(PerfAttr, tail));
         let take = if sz == 0 { base } else { sz }.min(size_of::<PerfAttr>());
@@ -127,12 +134,15 @@ impl Call {
     }
 }
 // Cache RTLD_NEXT lookups once per symbol; fall back from fopen to fopen64.
-fn resolve_next(slot: &AtomicPtr<c_void>, raw_name: &str) -> Ptr {
-    let mut ptr = slot.load(Acquire);
+fn resolve_next(slot: &AtomicPtr<c_void>, raw: &[u8]) -> Ptr {
+    let ptr = slot.load(Acquire);
     return_if!(!ptr.is_null(), ptr);
-    let lookup = |sym: Name| unsafe { dlsym(NEXT, sym) };
-    ptr = lookup(raw_name.as_ptr().cast());
-    (ptr.is_null() && raw_name == "fopen\0").then(|| ptr = lookup(c"fopen64".as_ptr()));
+    let name = some_or_return!(cstr(raw), null_mut());
+    let mut sym = dlsym_scope(true, name);
+    if sym.is_none() && name == c"fopen" {
+        sym = dlsym_scope(true, c"fopen64");
+    }
+    let ptr = sym.map_or(null_mut(), NonNull::as_ptr);
     slot.store(ptr, Release);
     ptr
 }
@@ -143,7 +153,7 @@ macro_rules! original {
             use super::*;
             pub(crate) fn address() -> Ptr {
                 static SLOT: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
-                resolve_next(&SLOT, concat!(stringify!($name), "\0"))
+                resolve_next(&SLOT, concat!(stringify!($name), "\0").as_bytes())
             }
             /// # Safety
             /// Arguments must satisfy the native libc ABI of the resolved symbol.
@@ -198,7 +208,10 @@ fn open_stream(file: Option<&CStr>, mode: Option<&CStr>) -> Ptr {
     let run = |_, pt: Option<&CStr>| unsafe { fopen::call(raw_ptr(pt.or(file)), raw_ptr(mode)) };
     let is_wr = |ch: &u8| matches!(ch, b'w' | b'a' | b'+');
     let wr = mode.is_some_and(|st| st.to_bytes().iter().any(is_wr));
-    let deny = || (posix(rootless_map_files::EACCES), null_mut()).1;
+    let deny = || {
+        posix(rootless_map_files::EACCES);
+        null_mut()
+    };
     open_with(AT_FDCWD as i32, || file, wr, |st| !st.is_null(), run).unwrap_or_else(deny)
 }
 // A hook either finishes locally or leaves the original syscall intact.
@@ -210,8 +223,7 @@ fn mapping(fd: i32, prot: i32, len: usize) -> Option<i64> {
         (RINGBUF, 1) => ring_view(fd).head.cast(),
         (ARRAY_MAP, _) => bpftime_get_array_map_raw_data(fd),
         _ => {
-            let ev = core::ptr::NonNull::new(bpftime_perf_data(fd))?;
-            let view = unsafe { perf_mapping(ev.as_ptr(), len) };
+            let view = perf_data(fd)?.ensure_mapping(len);
             return Some(view.map_or_else(i64::from, |addr| addr as i64));
         }
     };
@@ -222,78 +234,86 @@ fn dispatch_call(call: Call, tid: u32) -> i64 {
     let (fd, worker) = (a0 as i32, tid != 0);
     let host = || call.forward(false);
     let tracefs = |pt: &CStr| pt == c"/sys/kernel/tracing" || pt == c"/sys/kernel/debug/tracing";
-    if worker && nr == STATFS && a1 != 0 && call.path().is_some_and(tracefs) {
+    if worker && nr == SYS_STATFS && a1 != 0 && call.path().is_some_and(tracefs) {
         // Linux statfs on both supported LP64 targets.
         unsafe { (a1 as *mut [i64; 15]).write_unaligned(TRACEFS_STAT) };
         return 0;
     }
-    let map_file = worker && matches!(nr, OPENAT | FSTATAT | STATX | READLINKAT);
-    if map_file || matches!(nr, FSTATAT | STATX | ACCESS | ACCESS2) {
+    let map_file = worker && matches!(nr, SYS_OPENAT | SYS_NEWFSTATAT | SYS_STATX | SYS_READLINKAT);
+    if map_file
+        || matches!(
+            nr,
+            SYS_NEWFSTATAT | SYS_STATX | SYS_FACCESSAT | SYS_FACCESSAT2
+        )
+    {
         let (mut out, name) = ([[0; 4096]; 2], call.path());
         let link = name.and_then(|pt| map_file.then(|| maps::link(pt.to_bytes())).flatten());
         if let Some(link) = link {
             let (nm, path) = some_or_return!(rootless_map_files::resolve(link, &mut out), -1);
-            if nr == READLINKAT {
+            if nr == SYS_READLINKAT {
                 let len = nm.count_bytes().min(a3 as usize);
                 return_if!(a2 == 0, -EFAULT as i64);
-                (len != 0).then(|| unsafe { copy_raw(nm.to_bytes().as_ptr(), a2 as _, len) });
+                if len != 0 {
+                    unsafe { copy_raw(nm.to_bytes().as_ptr(), a2 as _, len) };
+                }
                 return len as i64;
             }
             return Call(nr, [a0, path.as_ptr() as i64, a2, a3, a4, a5]).forward(false);
         }
-        let wr = nr == OPENAT && utils::writable(a2 as i32);
+        let wr = nr == SYS_OPENAT && utils::writable(a2 as i32);
         let redir = |tx| utils::redirect_at(fd, tx, wr, &mut out[0]).is_some();
-        if nr != READLINKAT && name.is_some_and(redir) {
-            return Call(nr, [AT_FDCWD, out[0].as_ptr() as i64, a2, a3, a4, a5]).forward(false);
+        if nr != SYS_READLINKAT && name.is_some_and(redir) {
+            let args = [AT_FDCWD as i64, out[0].as_ptr() as i64, a2, a3, a4, a5];
+            return Call(nr, args).forward(false);
         }
     }
-    let fd_op = matches!(nr, CLOSE | DUP | DUP3 | FCNTL) || (nr >= 0 && nr == DUP2);
+    let fd_op =
+        matches!(nr, SYS_CLOSE | SYS_DUP | SYS_DUP3 | SYS_FCNTL) || (nr >= 0 && nr == SYS_DUP2);
     #[cfg(all(test, native_tests, linux_sampler, feature = "notifier"))]
-    return_if!(worker && !fd_op && nr != BPF, -i64::from(ENOSYS));
+    return_if!(worker && !fd_op && nr != SYS_BPF, -i64::from(ENOSYS));
     return_if!(!fd_op && !init(), host());
     // Forward pointer arguments according to the syscall ABI.
     match nr {
-        PRLIMIT64 | SETRLIMIT if nr >= 0 => {
-            let (pid, res, lim, old) = match nr {
-                PRLIMIT64 => (a0, a1, a2, a3),
-                _ => (0, a0, a1, 0),
+        SYS_PRLIMIT64 | SYS_SETRLIMIT if nr >= 0 => {
+            let (pid, res, lim, old) = if nr == SYS_PRLIMIT64 {
+                (a0, a1, a2, a3)
+            } else {
+                (0, a0, a1, 0)
             };
-            let go = |val| Call(PRLIMIT64, [pid, res, val, old, 0, 0]).forward(false);
+            let go = |val| Call(SYS_PRLIMIT64, [pid, res, val, old, 0, 0]).forward(false);
             let rc = go(lim);
             return_if!(rc != -1 || res != 8 || lim == 0 || kernel(), rc);
             return_if!(pid == 0 || pid == i64::from(getpid()), go(0));
             return rc;
         }
-        CLOSE => fd::close_handle(fd, worker),
-        EPOLL_CREATE1 if active() && !kernel() => {
+        SYS_CLOSE => fd::close_handle(fd, worker),
+        SYS_EPOLL_CREATE1 if active() && !kernel() => {
             let ep = host() as i32;
             local_epoll::create(ep);
             ep
         }
-        DUP => return fd::dup(fd, None).map_or_else(host, i64::from),
-        FCNTL => return fd::dup(fd, Some((a1 as i32, a2))).map_or_else(host, i64::from),
-        DUP2 if nr >= 0 => fd::dup2(fd, a1 as i32),
-        DUP3 => fd::dup3(fd, a1 as i32, a2 as i32),
-        MEMFD if active() => fd::relocate(host() as i32, 3, a1 & 1 != 0),
-        BPF => bpf::handle_call(call, tid),
-        PERF_EVENT_OPEN => perf::open(call),
-        OPENAT if !worker => open_at(call),
-        IOCTL => perf::control(call),
-        EPOLL_CTL if active() && !kernel() && a1 == 1 && a3 != 0 => {
+        SYS_DUP => return fd::dup(fd, None).map_or_else(host, i64::from),
+        SYS_FCNTL => return fd::dup(fd, Some((a1 as i32, a2))).map_or_else(host, i64::from),
+        SYS_DUP2 if nr >= 0 => fd::dup2(fd, a1 as i32),
+        SYS_DUP3 => fd::dup3(fd, a1 as i32, a2 as i32),
+        SYS_MEMFD_CREATE if active() => fd::relocate(host() as i32, 3, a1 & 1 != 0),
+        SYS_BPF => bpf::handle_call(call, tid),
+        SYS_PERF_EVENT_OPEN => perf::open(call),
+        SYS_OPENAT if !worker => open_at(call),
+        SYS_IOCTL => perf::control(call),
+        SYS_EPOLL_CTL if active() && !kernel() && a1 == 1 && a3 != 0 => {
             // SAFETY: `a3` is the caller's validated `epoll_event *` for `EPOLL_CTL_ADD`.
             let ev = || unsafe { (*(a3 as *mut Event)).data };
             let rc = local_epoll::add(a2 as i32, fd, ev, false);
             return_if!(rc != 0 && rc != -EBADF, host());
             rc
         }
-        EPOLL_WAIT | EPOLL_PWAIT if nr >= 0 && (nr == EPOLL_WAIT || a4 == 0) => {
+        SYS_EPOLL_WAIT | SYS_EPOLL_PWAIT if nr >= 0 && (nr == SYS_EPOLL_WAIT || a4 == 0) => {
             let (ev, max, timeout) = (a1 as *mut Event, a2 as i32, a3 as i32);
             let wait = |ms| {
                 let req = Call(nr, [a0, a1, a2, ms as i64, a4, a5]);
-                return_if!(
-                    worker || LISTENER.load(Acquire) >= 3,
-                    req.forward(true) as i32
-                );
+                let direct = worker || LISTENER.load(Acquire) >= 3;
+                return_if!(direct, req.forward(true) as i32);
                 // SAFETY: `ev` and `max` come directly from the caller's epoll_wait frame.
                 native(unsafe { epoll_wait::call(fd, ev, max, ms) })
             };
@@ -303,15 +323,18 @@ fn dispatch_call(call: Call, tid: u32) -> i64 {
             return_if!(ev.is_null(), -i64::from(EFAULT));
             // SAFETY: `ev` is non-null and writable for `max` events for the duration of the wait.
             let dst = unsafe { core::slice::from_raw_parts_mut(ev.cast(), max as usize) };
-            wait_events(id, dst, timeout, || (perf::perf_poll(false), wait(0)).1)
+            wait_events(id, dst, timeout, || {
+                perf::perf_poll(false);
+                wait(0)
+            })
         }
-        MMAP => {
+        SYS_MMAP => {
             let (ad, ln, pr, fl, mfd) = (a0 as Ptr, a1 as usize, a2 as i32, a3 as i32, a4 as i32);
             let go = || native(unsafe { mmap::call(ad, ln, pr, fl, mfd, a5) } as i64);
             return mapping(mfd, pr, ln).unwrap_or_else(|| if worker { host() } else { go() });
         }
-        MUNMAP if a1 != 0 && in_shm(a0 as Ptr) => 0,
-        MUNMAP if !worker => native(unsafe { munmap::call(a0 as Ptr, a1 as usize) }),
+        SYS_MUNMAP if a1 != 0 && in_shm(a0 as Ptr) => 0,
+        SYS_MUNMAP if !worker => native(unsafe { munmap::call(a0 as Ptr, a1 as usize) }),
         _ => return host(),
     }
     .into()
@@ -363,10 +386,10 @@ originals! {
         edge(dispatch_call(Call(nr, [a0, a1, a2, a3, a4, a5]), 0));
     [close](fd: i32) -> i32 = -1 => posix(fd::close_handle(fd, false));
     [epoll_wait](ep: i32, ev: *mut Event, max: i32, ms: i32) -> i32 = -1 =>
-        fwd!(EPOLL_PWAIT, ep, ev, max, ms);
+        fwd!(SYS_EPOLL_PWAIT, ep, ev, max, ms);
     [mmap, mmap64](ad: Ptr, ln: usize, pr: i32, fl: i32, fd: i32, of: i64) -> Ptr = MAP_FAILED =>
-        fwd!(MMAP, ad, ln, pr, fl, fd, of);
-    [munmap](ad: Ptr, ln: usize) -> i32 = -1 => fwd!(MUNMAP, ad, ln);
+        fwd!(SYS_MMAP, ad, ln, pr, fl, fd, of);
+    [munmap](ad: Ptr, ln: usize) -> i32 = -1 => fwd!(SYS_MUNMAP, ad, ln);
     [fopen, fopen64, _IO_new_fopen](path: Name, mode: Name) -> Ptr = null_mut() => {
         let cstr = |ptr: Name| (!ptr.is_null()).then(|| unsafe { CStr::from_ptr(ptr) });
         open_stream(cstr(path), cstr(mode))
@@ -376,17 +399,17 @@ originals! {
 #[cfg(all(feature = "preload", not(test)))]
 original!(fcntl(fd: i32, cmd: i32, arg: i64) -> i32 = -1);
 alias! {
-    [epoll_create1](flags: i32) -> i32 = fwd!(EPOLL_CREATE1, flags);
-    [epoll_ctl](ep: i32, op: i32, fd: i32, ev: *mut Event) -> i32 = fwd!(EPOLL_CTL, ep, op, fd, ev);
+    [epoll_create1](flags: i32) -> i32 = fwd!(SYS_EPOLL_CREATE1, flags);
+    [epoll_ctl](ep: i32, op: i32, fd: i32, ev: *mut Event) -> i32 = fwd!(SYS_EPOLL_CTL, ep, op, fd, ev);
     [ioctl](fd: i32, req: u64, arg: u64) -> i32 =
-        posix(perf::control(Call(IOCTL, [fd.into(), req as i64, arg as i64, 0, 0, 0])));
-    [epoll_create](sz: i32) -> i32 = if sz > 0 { fwd!(EPOLL_CREATE1, 0) } else { posix(-EINVAL) };
+        posix(perf::control(Call(SYS_IOCTL, [fd.into(), req as i64, arg as i64, 0, 0, 0])));
+    [epoll_create](sz: i32) -> i32 = if sz > 0 { fwd!(SYS_EPOLL_CREATE1, 0) } else { posix(-EINVAL) };
     [dup2](fd: i32, to: i32) -> i32 = posix(fd::dup2(fd, to));
     [dup3](fd: i32, to: i32, fl: i32) -> i32 = posix(fd::dup3(fd, to, fl));
-    [bpf](cmd: i32, attr: Ptr, size: usize) -> i32 = fwd!(BPF, cmd, attr, size);
+    [bpf](cmd: i32, attr: Ptr, size: usize) -> i32 = fwd!(SYS_BPF, cmd, attr, size);
     [perf_event_open](attr: Ptr, pid: i32, cpu: i32, grp: i32, fl: u64) -> i32 =
-        fwd!(PERF_EVENT_OPEN, attr, pid, cpu, grp, fl);
-    [dup](fd: i32) -> i32 = fwd!(DUP, fd);
+        fwd!(SYS_PERF_EVENT_OPEN, attr, pid, cpu, grp, fl);
+    [dup](fd: i32) -> i32 = fwd!(SYS_DUP, fd);
     // Preserve libc cancellation points and return values (including
     // negative F_GETOWN results) unless duplicating a map or iterator link.
     [fcntl, fcntl64](fd: i32, cmd: i32, arg: i64) -> i32 =
@@ -395,11 +418,11 @@ alias! {
 macro_rules! open_hook {
     ($names:tt $(, $dir:ident)?) => {
         alias! { $names($($dir: i32,)? path: Name, fl: i32, mut args: ...) -> i32 = {
-            const TMPFILE: i32 = 0o20000000 | DIRECTORY as i32;
-            let create = fl & 0o100 != 0 || fl & TMPFILE == TMPFILE;
+            const TMPFILE: i32 = O_TMPFILE | O_DIRECTORY;
+            let create = fl & O_CREAT != 0 || fl & TMPFILE == TMPFILE;
             let md = if create { unsafe { args.next_arg::<u32>() } } else { 0 };
             let at = None$(.or(Some($dir)))?.unwrap_or(AT_FDCWD as i32);
-            posix(open_at(Call(OPENAT, [at.into(), path as i64, fl.into(), md.into(), 0, 0])))
+            posix(open_at(Call(SYS_OPENAT, [at.into(), path as i64, fl.into(), md.into(), 0, 0])))
         }; }
     };
 }
@@ -425,7 +448,9 @@ mod rootless {
         // A single install claim protects both the config refresh and startup.
         let claim = LISTENER.compare_exchange(0, seccomp_notifier::STARTING, AcqRel, Acquire);
         return_if!(claim.is_err());
-        refresh.then(load_config);
+        if refresh {
+            load_config();
+        }
         // Complete SHM startup before any worker can re-enter dispatch.
         return_if!(active().then(seccomp_notifier::install).is_some());
         LISTENER.store(1, Release);
@@ -442,7 +467,9 @@ mod rootless {
     /// `resident`, when non-null, must be writable as an `i32` (marked resident before arming).
     #[no_mangle]
     extern "C" fn bpftime_syscall_server_main(_: Name, resident: Option<&mut MaybeUninit<i32>>) {
-        let _ = resident.map(|slot| slot.write(1));
+        if let Some(slot) = resident {
+            slot.write(1);
+        }
         arm(true)
     }
     bpftime_attach_common::preload_main!(dlsym, before = constructor());
