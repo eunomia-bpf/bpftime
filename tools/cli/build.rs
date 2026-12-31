@@ -1,31 +1,35 @@
 // SPDX-License-Identifier: MIT
-use bpftime_build::native::run;
-use std::env::{var, var_os};
+use bpftime_build::{link_cuda, link_frida, run, var};
+use std::env::var_os;
 use std::process::Command;
 
 fn main() {
-    bpftime_build::cuda::link_bin("bpftime");
-    let arch = var("CARGO_CFG_TARGET_ARCH").unwrap();
-    if arch == "riscv64" || !bpftime_build::frida::link_bin("core", "bpftime") {
+    link_cuda(Some("bpftime"));
+    let arch = var("CARGO_CFG_TARGET_ARCH");
+    if arch == "riscv64" || !link_frida("core", Some("bpftime")) {
         return;
     }
     println!("cargo:rustc-cfg=frida");
-    if var("CARGO_CFG_TARGET_OS").unwrap() != "linux" {
+    if var("CARGO_CFG_TARGET_OS") != "linux" {
         return;
     }
-    let path = format!("{}/bootstrap.so", var("OUT_DIR").unwrap());
-    let tgt = var("TARGET").unwrap();
+    let path = format!("{}/bootstrap.so", var("OUT_DIR"));
+    let tgt = var("TARGET");
     let key = tgt.replace('-', "_").to_ascii_uppercase();
     let mut vars = vec!["RUSTC_LINKER".into(), format!("CARGO_TARGET_{key}_LINKER")];
-    if tgt != var("HOST").unwrap() {
+    if tgt != var("HOST") {
         vars.extend([format!("CC_{tgt}"), format!("CC_{key}")]);
     }
     println!("cargo:rerun-if-changed=bootstrap/lib.rs");
-    let mut rustc = Command::new(var_os("RUSTC").unwrap());
+    let mut rustc = Command::new(var_os("RUSTC").expect("env"));
     let mut linker = None;
     for env_key in &vars {
         println!("cargo:rerun-if-env-changed={env_key}");
-        linker = linker.or_else(|| var(env_key).ok().filter(|val| !val.trim().is_empty()));
+        linker = linker.or_else(|| {
+            std::env::var(env_key)
+                .ok()
+                .filter(|val| !val.trim().is_empty())
+        });
     }
     if let Some(linker_cmd) = linker {
         rustc.arg(format!("-Clinker={}", linker_cmd.trim()));

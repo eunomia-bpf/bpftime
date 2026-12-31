@@ -45,7 +45,7 @@ pub fn kernel_map(kind: i32, name: &CStr, n: u32, flags: u32) -> std::io::Result
     let len = text.len().min(15);
     raw[28..28 + len].copy_from_slice(&text[..len]);
     let mut attr = core::array::from_fn::<u64, 6, _>(|idx| {
-        u64::from_ne_bytes(raw[idx * 8..(idx + 1) * 8].try_into().unwrap())
+        u64::from_ne_bytes(raw[idx * 8..(idx + 1) * 8].try_into().expect("word"))
     });
     let fd =
         unsafe { bpftime_runtime::sys!(SYS_BPF, 0, attr.as_mut_ptr(), size_of_val(&attr)) } as i32;
@@ -72,7 +72,7 @@ pub fn kernel_value(map: &KernelMap, key: u32) -> u32 {
 pub struct Session(pub CString);
 impl Session {
     pub fn ring(&self) -> &AsyncRing {
-        unsafe { bpftime_async_ring().as_ref().unwrap() }
+        unsafe { bpftime_async_ring().as_ref().expect("ring") }
     }
     pub fn new(rules: &str) -> Self {
         let name = format!("attach-{}", std::process::id());
@@ -81,7 +81,7 @@ impl Session {
         env::set_var("BPFTIME_ASYNC_EXEC_QUEUE_SIZE", "16");
         env::set_var("BPFTIME_ASYNC_EXEC_STACK_SIZE", "4096");
         unsafe { bpftime_initialize_global_shm(0) };
-        Self(CString::new(name).unwrap())
+        Self(CString::new(name).expect("name"))
     }
 }
 impl Drop for Session {
@@ -156,7 +156,7 @@ pub fn element(fd: i32, key: i32) -> *const u8 {
     unsafe { bpftime_map_lookup_elem(fd, (&raw const key).cast()) }
 }
 pub fn get(fd: i32, key: i32) -> u64 {
-    unsafe { *element(fd, key).cast::<u64>().as_ref().unwrap() }
+    unsafe { *element(fd, key).cast::<u64>().as_ref().expect("value") }
 }
 pub fn delete(fd: i32, key: i32) {
     let rc = unsafe { map_apply(fd, 2, (&raw const key).cast(), null_mut(), 0, true) };

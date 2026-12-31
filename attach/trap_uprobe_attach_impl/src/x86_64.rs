@@ -50,7 +50,7 @@ fn compiler_prologues() {
         &[0x48, 0x83, 0xec, 8],
         &[0x48, 0xc1, 0xe7, 0x20],
     ] {
-        let insn = decode_bytes(bytes).unwrap();
+        let insn = decode_bytes(bytes).expect("decode prologue");
         assert_eq!(insn.len, bytes.len());
         assert_eq!(&insn.orig.to_le_bytes()[..insn.len], bytes);
     }

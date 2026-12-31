@@ -13,7 +13,7 @@ fn source(rb: bool) -> i32 {
     }
     let fd = check(probe_event(-1, 0, b"", 0, 1, 0));
     assert!(perf_data(fd)
-        .unwrap()
+        .expect("ok")
         .ensure_mapping(2 * getpagesize() as usize)
         .is_ok());
     fd
@@ -24,7 +24,7 @@ fn submit(fd: i32) {
             let entry = helper_entries(1)
                 .iter()
                 .find(|entry| entry.id == 130)
-                .unwrap();
+                .expect("ok");
             let output: Helper = core::mem::transmute(entry.func);
             assert_eq!(output(fd as u64, &42u64 as *const u64 as u64, 8, 0, 0), 0);
         } else {
@@ -117,7 +117,7 @@ fn invalid_timeout_and_reuse_during_wait() {
     session(|| unsafe {
         let ep = create();
         let mut event = Event::default();
-        let owner = local_epoll::owner(ep).unwrap();
+        let owner = local_epoll::owner(ep).expect("poll");
         // A negative hook timeout must survive an empty first poll.
         let polled = core::cell::Cell::new(false);
         let ready = || i32::from(polled.replace(true));
@@ -184,7 +184,7 @@ fn registration_lifetime() {
         assert_eq!(local_epoll::add(registered, ep, cancel, true), -EBADF);
         assert_eq!(poll(&mut ev), 1);
         assert_eq!({ ev[0].data }, 11);
-        let stale = local_epoll::owner(ep).unwrap();
+        let stale = local_epoll::owner(ep).expect("poll");
         let close_during_add = || {
             local_epoll::on_replace(ep, 0);
             42
@@ -288,7 +288,7 @@ fn stop_signals() {
                 let rc = bpftime_epoll_wait(ep, &mut ev, 1, 1000);
                 if let Some(sender) = sender {
                     fail(rc, 4);
-                    sender.join().unwrap()
+                    sender.join().expect("join")
                 } else {
                     assert_eq!(rc, 1)
                 }
@@ -331,7 +331,7 @@ fn signal_close_during_ctl() {
             while TARGET.load(Acquire) >= 0 {
                 ctl(ep, fd, &mut ev);
             }
-            sender.join().unwrap();
+            sender.join().expect("join");
             assert_eq!(TARGET.load(Relaxed), -1);
             assert_eq!((local_epoll::is_epoll(ep), fcntl(ep, 1)), (0, -1));
         }

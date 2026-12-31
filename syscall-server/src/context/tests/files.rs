@@ -56,16 +56,16 @@ fn memfd() {
             let fd = check(call(MEMFD, [c"data".as_ptr() as i64, flags, 0, 0, 0, 0]));
             assert!(backing(fd).contains("memfd:"));
             let f = File::from_raw_fd(fd);
-            f.set_len(4096).unwrap();
+            f.set_len(4096).expect("ok");
             f
         };
         let mut file = make(0);
         let fd = file.as_raw_fd();
         fail(fcntl(fd, 1033, 2), 1);
-        file.write_all(b"payload").unwrap();
-        file.rewind().unwrap();
+        file.write_all(b"payload").expect("write");
+        file.rewind().expect("ok");
         let mut buf = [0; 7];
-        file.read_exact(&mut buf).unwrap();
+        file.read_exact(&mut buf).expect("ok");
         assert_eq!(&buf, b"payload");
         let p = mmap::call(null_mut(), 4096, 3, 1, fd, 0);
         assert_ne!(p, MAP_FAILED);
@@ -172,7 +172,7 @@ fn mappings() {
 fn redirected(path: &CStr) -> Option<String> {
     let mut out = [0; 4096];
     utils::redirect(path, false, &mut out)?;
-    Some(cstr(&out).unwrap().to_str().unwrap().to_string())
+    Some(cstr(&out)?.to_str().ok()?.to_string())
 }
 unsafe fn open_at(path: &CStr) -> File {
     let fd = unsafe {
@@ -188,16 +188,16 @@ fn synthetic_files() {
     isolated(&["directory"], |_| unsafe {
         assert!(active());
         let path = c"/sys/bus/event_source/devices/uprobe/type";
-        let first = redirected(path).unwrap();
-        assert_eq!(first, redirected(path).unwrap());
-        let dir = std::path::Path::new(&first).parent().unwrap();
-        assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
-        let st = fs::metadata(&first).unwrap();
+        let first = redirected(path).expect("item");
+        assert_eq!(first, redirected(path).expect("item"));
+        let dir = std::path::Path::new(&first).parent().expect("dir");
+        assert_eq!(fs::read_dir(dir).expect("dir").count(), 1);
+        let st = fs::metadata(&first).expect("stat");
         assert!(st.is_file());
         assert_eq!(st.mode() & 0o777, 0o400);
         let expected = utils::UPROBE.read().to_string();
         let data = expected.as_bytes();
-        assert_eq!(fs::read(&first).unwrap(), data);
+        assert_eq!(fs::read(&first).expect("read"), data);
         let mut file = open_at(path);
         let mut buf = [0; 32];
         for _ in 0..2 {
@@ -205,10 +205,10 @@ fn synthetic_files() {
             let n = raw(READ, fd, buf.as_mut_ptr() as i64, 32, 0, 0, 0);
             assert_eq!(n, data.len() as i64);
             assert_eq!(&buf[..n as usize], data);
-            file.rewind().unwrap();
+            file.rewind().expect("ok");
         }
-        assert_eq!(file.metadata().unwrap().len(), data.len() as u64);
-        assert_eq!(file.read_at(&mut buf, 0).unwrap(), data.len());
+        assert_eq!(file.metadata().expect("stat").len(), data.len() as u64);
+        assert_eq!(file.read_at(&mut buf, 0).expect("ok"), data.len());
         assert_eq!(&buf[..data.len()], data);
         let p = mmap::call(null_mut(), data.len(), 1, 2, file.as_raw_fd(), 0);
         assert_ne!(p, MAP_FAILED);
@@ -226,17 +226,17 @@ fn synthetic_files() {
         );
         assert_eq!(&buf[..data.len()], data);
         release(fd);
-        stream(hooks::test_fopen(path, c"re"), data);
-        let name = CString::new(first.as_str()).unwrap();
+        stream(hooks::open_stream(Some(path), c"re"), data);
+        let name = CString::new(first.as_str()).expect("cstr");
         let mut stx = [0u32; 64];
         let p = name.as_ptr() as i64;
         let out = stx.as_mut_ptr() as i64;
         assert_eq!(raw(STATX, AT_FDCWD, p, 0, 0xfff, out, 0), 0);
         assert!(stx[0] & 2 != 0 && stx[7] & 0xf000 == 0x8000);
         assert_eq!(raw(ACCESS, AT_FDCWD, name.as_ptr() as i64, 4, 0, 0, 0), 0);
-        let other = redirected(c"/sys/bus/event_source/devices/kprobe/type").unwrap();
+        let other = redirected(c"/sys/bus/event_source/devices/kprobe/type").expect("ok");
         assert_eq!(std::path::Path::new(&other).parent(), Some(dir));
-        assert_eq!(fs::read_dir(dir).unwrap().count(), 2);
+        assert_eq!(fs::read_dir(dir).expect("dir").count(), 2);
         let btf_path = c"/sys/kernel/btf/vmlinux";
         let kall = c"/proc/kallsyms";
         for (key, path) in [
@@ -249,15 +249,16 @@ fn synthetic_files() {
         }
         assert_ne!(redirected(kall).as_ref(), Some(&first));
         assert_eq!(
-            fs::read(redirected(btf_path).unwrap()).unwrap(),
+            fs::read(redirected(btf_path).expect("read")).expect("read"),
             btf::VMLINUX
         );
-        let btf_dir = redirected(c"/sys/kernel/btf").unwrap();
-        assert_eq!(btf_dir, redirected(c"/sys/kernel/btf/").unwrap());
-        assert_eq!(fs::read_dir(&btf_dir).unwrap().count(), 0);
-        assert!(
-            !std::path::Path::new(&redirected(c"/sys/kernel/btf/acpi_cpufreq").unwrap()).exists()
-        );
+        let btf_dir = redirected(c"/sys/kernel/btf").expect("ok");
+        assert_eq!(btf_dir, redirected(c"/sys/kernel/btf/").expect("ok"));
+        assert_eq!(fs::read_dir(&btf_dir).expect("dir").count(), 0);
+        assert!(!std::path::Path::new(
+            &redirected(c"/sys/kernel/btf/acpi_cpufreq").expect("redirected")
+        )
+        .exists());
         env::set_var("BPFTIME_RUN_WITH_KERNEL", "1");
         assert!(redirected(btf_path).is_none());
         assert!(redirected(c"/sys/kernel/btf").is_none());
@@ -273,15 +274,15 @@ fn tracefs_event_lists() {
         for base in ["/sys/kernel/tracing", "/sys/kernel/debug/tracing"] {
             for probe in ["kprobe_events", "uprobe_events"] {
                 let path = format!("{base}/{probe}");
-                let name = CString::new(path.as_str()).unwrap();
+                let name = CString::new(path.as_str()).expect("cstr");
                 if File::open(&path).is_ok() {
                     assert!(utils::content(&name, false, &mut [0; 32]).is_none());
                     continue;
                 }
                 let mut file = open_at(&name);
-                assert_eq!(file.read(&mut [0]).unwrap(), 0);
+                assert_eq!(file.read(&mut [0]).expect("read"), 0);
                 assert_eq!(fcntl(file.as_raw_fd(), 1), 1);
-                stream(hooks::test_fopen(&name, c"re"), b"");
+                stream(hooks::open_stream(Some(&name), c"re"), b"");
                 let native = io(Io::Open(&name, (CLOEXEC | 1).into(), 0));
                 let args = [
                     AT_FDCWD,
@@ -306,50 +307,51 @@ fn tracefs_event_lists() {
 #[test]
 fn backing_paths() {
     session(|| unsafe {
+        use super::super::resolve_map_files;
         for proc_fd in [false, true] {
-            let file = File::open("/proc/self/exe").unwrap();
+            let file = File::open("/proc/self/exe").expect("open");
             let real = backing(file.as_raw_fd());
             let path = if proc_fd {
                 format!("/proc/self/fd/{}", file.as_raw_fd())
             } else {
                 real.clone()
             };
-            let fd = check(uprobe(&CString::new(path).unwrap(), getpid()));
+            let fd = check(uprobe(&CString::new(path).expect("cstr"), getpid()));
             drop(file);
-            let pair = handler_fields(fd, 4, |hdr| (hdr.id, hdr.value)).unwrap();
+            let pair = handler_fields(fd, 4, |hdr| (hdr.id, hdr.value)).expect("sock");
             assert_eq!(pair, (getpid(), 16));
             assert!(handler_fields(fd, 0, |slot| slot.label_cstr().to_bytes()
                 == real.as_bytes())
-            .unwrap());
+            .expect("ok"));
             release(fd);
         }
         let name = format!("/tmp/bpftime-map-{}", getpid());
         let data = b"mapped\n";
-        let mut f = File::create_new(&name).unwrap();
-        f.write_all(data).unwrap();
+        let mut f = File::create_new(&name).expect("create");
+        f.write_all(data).expect("write");
         let page = getpagesize() as usize;
         let p = mmap::call(null_mut(), page, 1, 2, f.as_raw_fd(), 0);
         assert_ne!(p, MAP_FAILED);
         let addr = p as usize;
+        let mut out = [[0; 4096]; 2];
         for pid in ["self".to_string(), getpid().to_string()] {
             let path = format!("/proc/{pid}/map_files/{addr:x}-{:x}", addr + page);
             if let Err(e) = File::open(&path) {
                 assert!(matches!(e.raw_os_error(), Some(1 | 13)))
             }
-            let path = CString::new(path).unwrap();
-            let mut out = [[0; 4096]; 2];
-            let link = maps::link(path.as_bytes()).unwrap();
-            let (logical, accessible) = rootless_map_files::resolve(link, &mut out).unwrap();
+            let path = CString::new(path).expect("cstr");
+            let link = maps::link(path.as_bytes()).expect("ok");
+            let (logical, accessible) = resolve_map_files(link, &mut out).expect("resolve");
             assert_eq!(logical.to_bytes(), name.as_bytes());
-            let a = fs::metadata(accessible.to_str().unwrap()).unwrap();
-            let b = f.metadata().unwrap();
+            let a = fs::metadata(accessible.to_str().expect("utf8")).expect("utf8");
+            let b = f.metadata().expect("stat");
             assert_eq!((a.dev(), a.ino()), (b.dev(), b.ino()));
-            let fd = check(rootless_map_files::open_backing(link, 0, 0));
+            let fd = check(io(Io::Open(accessible, 0, 0)) as i32);
             let mut buf = Vec::new();
-            File::from_raw_fd(fd).read_to_end(&mut buf).unwrap();
+            File::from_raw_fd(fd).read_to_end(&mut buf).expect("ok");
             assert_eq!(buf, data);
             stream(fopen::call(accessible.as_ptr(), c"re".as_ptr()), data);
-            stream(hooks::test_fopen(&path, c"re"), data);
+            stream(hooks::open_stream(Some(&path), c"re"), data);
             if pid == "self" {
                 continue;
             }
@@ -358,22 +360,22 @@ fn backing_paths() {
             let id = check(uprobe(&path, -1));
             assert!(handler_fields(id, 0, |slot| slot.label_cstr().to_bytes()
                 == name.as_bytes())
-            .unwrap());
+            .expect("ok"));
             release(id);
         }
         for bad in [c"/etc/hostname", c"/proc/999999/map_files/1-2"] {
             assert!(maps::link(bad.to_bytes())
-                .is_none_or(|link| rootless_map_files::open_backing(link, 0, 0) < 0))
+                .is_none_or(|link| resolve_map_files(link, &mut out).is_none()));
         }
         assert_eq!(munmap::call(p, page), 0);
-        fs::remove_file(name).unwrap();
+        fs::remove_file(name).expect("rm");
     })
 }
 #[test]
 fn tracepoint_ids() {
     #[export_name = "process_attach_callbacks_suppressed"]
     static SUPPRESSED: AtomicBool = AtomicBool::new(false);
-    use bpftime_syscall_trace::{syscall_ffi::*, Probe};
+    use bpftime_syscall_trace::{parse, synthetic, trace, Probe};
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     unsafe fn dispatch(probe: &Probe) {
         fn count(p: usize, _: &mut [u8]) -> Result<u64, i32> {
@@ -383,7 +385,7 @@ fn tracepoint_ids() {
         let ctx = bpftime_attach_ctx_create();
         assert!(!ctx.is_null());
         assert_eq!(bpftime_trace_register(ctx), 0);
-        let t = bpftime_syscall_trace::syscall_ffi::trace();
+        let t = trace();
         let mut calls = 0i32;
         let id = check(t.attach(2, *probe, Callback::Fn(count, (&raw mut calls) as usize)));
         let mut args = [0; 10];
@@ -407,7 +409,7 @@ fn tracepoint_ids() {
     });
     for (id, nr) in [(base, -1), (read, READ as i32)] {
         for exit in [0, 1] {
-            let probe = parse(&(id + exit).to_string()).unwrap();
+            let probe = parse(&(id + exit).to_string()).expect("utf8");
             assert_eq!((probe.nr, probe.enter), (nr, exit == 0));
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             if nr >= 0 {
@@ -422,15 +424,16 @@ fn tracepoint_ids() {
         "2147483648",
         "999999999999999999999999999999",
     ] {
-        assert_eq!(parse(bad).err().unwrap(), -EINVAL)
+        assert_eq!(parse(bad).err().expect("parse"), -EINVAL)
     }
     let id = |root: &str, event: &str| {
-        let path = CString::new(format!("/sys/kernel/{root}tracing/events/{event}/id")).unwrap();
+        let path =
+            CString::new(format!("/sys/kernel/{root}tracing/events/{event}/id")).expect("cstr");
         let mut buf = [0; 32];
         let n = utils::content(&path, false, &mut buf)?;
         assert_eq!(buf[n - 1], b'\n');
         core::str::from_utf8(&buf[..n - 1])
-            .unwrap()
+            .expect("ok")
             .parse::<i32>()
             .ok()
     };
@@ -459,8 +462,8 @@ fn tracepoint_ids() {
             assert_eq!(id(root, event), Some(expected))
         }
     }
-    let (r, mut w) = std::io::pipe().unwrap();
-    w.write_all(b"123\n").unwrap();
+    let (r, mut w) = std::io::pipe().expect("pipe");
+    w.write_all(b"123\n").expect("write");
     drop(w);
     PROBE.store(r.as_raw_fd(), Relaxed);
     assert_eq!(id("", enter), None);
@@ -469,7 +472,7 @@ fn tracepoint_ids() {
 
 #[test]
 fn trace_callbacks_refresh_snapshots_and_preserve_errno() {
-    use bpftime_syscall_trace::{syscall_ffi::*, Probe};
+    use bpftime_syscall_trace::{install_syscall_hook, trace, Hook, Probe};
     bpftime_attach_common::syscall_entry! { success(_args) { 0 } }
     fn probe(data: usize, _: &mut [u8]) -> Result<u64, i32> {
         let src = data as *mut u64;
@@ -485,7 +488,7 @@ fn trace_callbacks_refresh_snapshots_and_preserve_errno() {
     session(|| unsafe {
         let ctx = bpftime_attach_ctx_create();
         assert_eq!(bpftime_trace_register(ctx), 0);
-        let t = bpftime_syscall_trace::syscall_ffi::trace();
+        let t = trace();
         let mut hook: Hook = Some(success);
         install_syscall_hook(&mut hook);
         bpftime_trace_start();
@@ -500,7 +503,7 @@ fn trace_callbacks_refresh_snapshots_and_preserve_errno() {
             assert!(t.attach(2, spec, cb) >= 0);
         }
         let saved = *__errno_location();
-        assert_eq!(hook.unwrap()(0, 0, 0, 0, 0, 0, 0, 0, 0, 0), 0);
+        assert_eq!(hook.expect("ok")(0, 0, 0, 0, 0, 0, 0, 0, 0, 0), 0);
         assert_eq!(*__errno_location(), saved);
         assert_eq!(value, 3);
         bpftime_trace_end();

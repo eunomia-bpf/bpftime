@@ -36,7 +36,7 @@ fn resolve_probe<'a>(name: &'a CStr, out: &'a mut [Path; 2]) -> &'a CStr {
     return_if!(link.is_none() && !bytes.starts_with(utils::PROC_FD), name);
     match bpftime_runtime::linux::readlink(name, &mut out[0][..4095]) as i64 {
         1.. if out[0][0] == b'/' => {}
-        -1 | -13 if link.is_some_and(|l| rootless_map_files::resolve(l, out).is_some()) => {}
+        -1 | -13 if link.is_some_and(|l| resolve_map_files(l, out).is_some()) => {}
         _ => return name,
     }
     cstr(&out[0]).unwrap_or(name)

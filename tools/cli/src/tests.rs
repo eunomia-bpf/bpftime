@@ -10,21 +10,22 @@ fn parser_parity() {
         ("start -sh", "start"),
     ] {
         let args: Vec<_> = line.split_whitespace().map(OsString::from).collect();
-        assert_eq!(parse(&args).unwrap().output, Some(usage(sub)), "{line}");
+        let out = parse(&args).expect("parse").output;
+        assert_eq!(out, Some(usage(sub)), "{line}");
     }
     let help = parse(&["-i".into(), "--help".into()]).map(|o| o.output);
     assert_eq!(help.is_ok(), var_os("HOME").is_some());
     assert_eq!(default_install(OsString::new()), Path::new("/.bpftime"));
     for value in ["-00.5", "-00e1", "-01E-2"] {
         let args = ["trace", "--pidof", value].map(OsString::from);
-        assert_eq!(parse(&args).unwrap().comm, value);
+        assert_eq!(parse(&args).expect("parse").comm, value);
     }
     assert!(option("-00".as_ref()));
     assert_eq!(number("0b10".as_ref()), Ok(2));
     assert_eq!(number("0X10".as_ref()), Ok(16));
     assert!(number("+1".as_ref()).is_err());
     let args = ["load".into(), "--no-jit=true".into()];
-    let opts = parse(&args).unwrap();
+    let opts = parse(&args).expect("parse");
     assert_eq!(opts.vars, [("BPFTIME_DISABLE_JIT", "true".into())]);
     assert_eq!(opts.args, [OsStr::new("true")]);
 }
@@ -42,8 +43,8 @@ fn process_creation_errors() {
 fn inherited_launch_state() {
     // Isolate process-wide signal changes from parallel tests. Start this test
     // again with duplicate entries that a key/value environment cannot express.
-    if env::args_os().next().unwrap() != "launch-state-child" {
-        let mut cmd = Command::new(env::current_exe().unwrap());
+    if env::args_os().next().expect("argv0") != "launch-state-child" {
+        let mut cmd = Command::new(env::current_exe().expect("exe"));
         cmd.arg0("launch-state-child").args([
             "--exact",
             "tests::inherited_launch_state",
@@ -56,10 +57,10 @@ fn inherited_launch_state() {
             c"BPFTIME_DISABLE_JIT=older",
         ];
         spawn_setup(&mut cmd, entries.map(CStr::to_owned).into(), false, 0);
-        assert!(cmd.status().unwrap().success());
+        assert!(cmd.status().expect("status").success());
         return;
     }
-    assert_eq!(var_os("BPFTIME_TEST_DUP").unwrap(), "first");
+    assert_eq!(var_os("BPFTIME_TEST_DUP").expect("env"), "first");
     extern "C" {
         fn sigprocmask(how: i32, set: *const usize, old: *mut usize) -> i32;
     }
@@ -69,11 +70,12 @@ fn inherited_launch_state() {
         unsafe { sigprocmask(0, mask.as_ptr(), std::ptr::null_mut()) },
         0
     );
-    let parent = fs::read_to_string("/proc/thread-self/status").unwrap();
-    let blocked = parent.lines().find(|s| s.starts_with("SigBlk:")).unwrap();
+    let parent = fs::read_to_string("/proc/thread-self/status").expect("status");
+    let blk = |line: &&str| line.starts_with("SigBlk:");
+    let blocked = parent.lines().find(blk).expect("blk");
     for (ignore, expected) in [(true, 1u64), (false, 0)] {
-        set_signal(PIPE, ignore, None).unwrap();
-        let (mut cmd, keep_pipe) = child_command("/bin/cat".as_ref()).unwrap();
+        set_signal(PIPE, ignore, None).expect("sig");
+        let (mut cmd, keep_pipe) = child_command("/bin/cat".as_ref()).expect("cmd");
         cmd.args(["/proc/self/status", "/proc/self/environ"]);
         // Coverage startup can append its own variables after exec.
         let mut entries = inherited();
@@ -84,18 +86,15 @@ fn inherited_launch_state() {
             keep_pipe,
             0,
         );
-        let out = cmd.output().unwrap();
+        let out = cmd.output().expect("out");
         assert!(out.status.success());
-        let text = String::from_utf8(out.stdout).unwrap();
+        let text = String::from_utf8(out.stdout).expect("utf8");
         assert!(text.ends_with(
             "BPFTIME_TEST_DUP=first\0BPFTIME_DISABLE_JIT=true\0BPFTIME_TEST_DUP=second\0"
         ));
         let field = |name: &str| {
-            let bits = text
-                .lines()
-                .find_map(|line| line.strip_prefix(name))
-                .unwrap();
-            u64::from_str_radix(bits.trim(), 16).unwrap()
+            let bits = text.lines().find_map(|l| l.strip_prefix(name));
+            u64::from_str_radix(bits.expect("field").trim(), 16).expect("hex")
         };
         assert_eq!(field("SigIgn:") >> (PIPE - 1) & 1, expected);
         assert!(text.lines().any(|line| line == blocked));
@@ -106,24 +105,26 @@ fn inherited_launch_state() {
 fn log_rotation_locks_the_new_generation() {
     use std::os::unix::fs::DirBuilderExt;
     let dir = env::temp_dir().join(format!("bpftime-cli-log-{}", std::process::id()));
-    fs::DirBuilder::new().mode(0o755).create(&dir).unwrap();
-    let mode = dir.metadata().unwrap().mode() & 0o777;
+    fs::DirBuilder::new().mode(0o755).create(&dir).expect("dir");
+    let mode = dir.metadata().expect("stat").mode() & 0o777;
     let path = dir.join("nested/child/log");
     let mut out = LogFile::EMPTY;
     let target = path.as_os_str().as_bytes();
-    out.setup(target).unwrap();
+    out.setup(target).expect("setup");
     for parent in path.ancestors().skip(1).take(2) {
-        assert_eq!(parent.metadata().unwrap().mode() & 0o777, mode);
+        assert_eq!(parent.metadata().expect("stat").mode() & 0o777, mode);
     }
-    fs::File::create(&path).unwrap().set_len(5 << 20).unwrap();
+    let log_file = fs::File::create(&path).expect("file");
+    log_file.set_len(5 << 20).expect("len");
 
-    out.write_file(b"rotated\n").unwrap();
-    assert_eq!(path.with_extension("1").metadata().unwrap().len(), 5 << 20);
-    assert_eq!(fs::read(&path).unwrap(), b"rotated\n");
+    out.write_file(b"rotated\n").expect("write");
+    let rot_len = path.with_extension("1").metadata().expect("stat").len();
+    assert_eq!(rot_len, 5 << 20);
+    assert_eq!(fs::read(&path).expect("read"), b"rotated\n");
     let mut other = LogFile::EMPTY;
     assert!(other.setup(target).is_none());
     drop(out);
-    fs::remove_dir_all(dir).unwrap();
+    fs::remove_dir_all(dir).expect("rm");
 }
 
 #[test]
@@ -131,12 +132,12 @@ fn default_log_output() {
     let path = env::temp_dir().join(format!("bpftime-default-log-{}", std::process::id()));
     // A concurrent fork can keep the lock alive until exec.
     let mut file = LogFile::EMPTY;
-    file.setup(path.as_os_str().as_bytes()).unwrap();
+    file.setup(path.as_os_str().as_bytes()).expect("setup");
     for _ in 0..2 {
-        file.write_file(b"fallback\n").unwrap();
+        file.write_file(b"fallback\n").expect("write");
     }
-    assert_eq!(fs::read(&path).unwrap(), b"fallback\nfallback\n");
-    fs::remove_file(&path).unwrap();
+    assert_eq!(fs::read(&path).expect("read"), b"fallback\nfallback\n");
+    fs::remove_file(&path).expect("rm");
 }
 
 #[cfg(all(target_os = "linux", frida))]
@@ -172,14 +173,14 @@ fn bootstrap_has_no_stdio_imports() {
 #[test]
 fn rocm_feature_gate() {
     let dir = env::temp_dir().join(format!("bpftime-rocm-{}", std::process::id()));
-    fs::create_dir_all(&dir).unwrap();
+    fs::create_dir_all(&dir).expect("mkdir");
     let lib = dir.join(format!("libbpftime-agent{}", env::consts::DLL_SUFFIX));
-    fs::write(lib, b"").unwrap();
-    let d = dir.to_str().unwrap();
+    fs::write(lib, b"").expect("write");
+    let d = dir.to_str().expect("utf8");
     let sh = r#"test "$BPFTIME_ROCM_ATTACH" = 1 && case "$ROCP_TOOL_LIBRARIES" in *libbpftime-agent*) ;; *) exit 2;; esac"#;
     let raw = ["-i", d, "start", "--rocm", "/bin/sh", "-c", sh];
-    let res = run(parse(&raw.map(OsString::from)).unwrap(), true);
-    fs::remove_dir_all(&dir).unwrap();
+    let res = run(parse(&raw.map(OsString::from)).expect("parse"), true);
+    fs::remove_dir_all(&dir).expect("rm");
     let want = cfg!(feature = "rocm")
         .then_some(0)
         .ok_or_else(|| "--rocm needs BPFTIME_ENABLE_ROCM_ATTACH=ON".into());

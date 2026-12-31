@@ -36,7 +36,7 @@ fn snapshot_commands() -> std::io::Result<()> {
             .env("BPFTIME_MAX_FD_COUNT", "128")
             .args(args)
             .output()
-            .unwrap();
+            .expect("run");
         assert_eq!(out.status.code(), Some(code), "{args:?}: {out:?}");
     };
     // Verify `bpftime tool ...` dispatches identically to the `bpftimetool` argv[0] alias.
@@ -46,7 +46,7 @@ fn snapshot_commands() -> std::io::Result<()> {
     );
     let snapshot = || {
         run(&["export", "./--help"], 0);
-        fs::read_to_string(dir.join("--help")).unwrap()
+        fs::read_to_string(dir.join("--help")).expect("read")
     };
     let event = r#"{"type":"bpf_perf_event_handler","attr":{"type":1,"data_type":"software_perf_event_shared_ptr","cpu":0,"config":0,"sample_type":1},"enabled":true}"#;
     run(&["load", "3", event], 0);

@@ -3,13 +3,13 @@
 use std::{env, fmt::Write, fs, path::Path, path::PathBuf, process::Command};
 
 fn var(k: &str) -> String {
-    env::var(k).unwrap()
+    env::var(k).expect(k)
 }
 fn between<'a>(s: &'a str, a: &str, b: &str) -> &'a str {
-    s.split_once(a).unwrap().1.split_once(b).unwrap().0
+    s.split_once(a).expect(a).1.split_once(b).expect(b).0
 }
 fn run(c: &mut Command) {
-    assert!(c.status().unwrap().success());
+    assert!(c.status().expect("status").success());
 }
 
 /// FFI-safe Rust type to C type. Byte slices are C `void *` (cbindgen c_void
@@ -84,7 +84,7 @@ fn probe_abi_and_symbols(dir: &Path, is_linux: bool) {
         });
     let compile = |stem: &str, flags: &[&str], code: &str| {
         let (src, obj) = (dir.join(format!("{stem}.c")), dir.join(format!("{stem}.o")));
-        fs::write(&src, code).unwrap();
+        fs::write(&src, code).expect("write");
         let mut cc = Command::new(&cc_cmd);
         if target != host && target.contains("apple-darwin") {
             let a = if target.starts_with("aarch64") {
@@ -121,16 +121,16 @@ fn probe_abi_and_symbols(dir: &Path, is_linux: bool) {
     for f in "st_dev st_ino st_nlink st_mode st_uid st_size".split(' ') {
         let _ = write!(c, "offsetof(S,{f}),sizeof(((S*)0)->{f}),");
     }
-    let raw = fs::read(compile("sys_abi", &["-O0"], &(c + "};\n"))).unwrap();
+    let raw = fs::read(compile("sys_abi", &["-O0"], &(c + "};\n"))).expect("read");
     let be = usize::from(var("CARGO_CFG_TARGET_ENDIAN") == "big");
     let to_u64 = [u64::from_le_bytes, u64::from_be_bytes][be];
     let magic = M.map(|v| [u64::to_le_bytes, u64::to_be_bytes][be](v));
     let base = raw
         .windows(16)
         .position(|w| w == magic.as_flattened())
-        .unwrap()
+        .expect("magic")
         + 16;
-    let word = |i| to_u64(raw[base + i * 8..base + i * 8 + 8].try_into().unwrap());
+    let word = |i| to_u64(raw[base + i * 8..][..8].try_into().expect("word"));
     let mut rs = String::from("pub type Mutex = [u64; MUTEX_WORDS];\npub type MutexAttr = [u64; MUTEXATTR_WORDS];\npub type StatBuf = [u64; STAT_WORDS];\n");
     for (i, (n, t)) in items.iter().enumerate() {
         let val = if t.starts_with('i') {
@@ -146,20 +146,20 @@ fn probe_abi_and_symbols(dir: &Path, is_linux: bool) {
         let _ = write!(rs, "({o}, {s}),");
     }
     rs.push_str("];\n");
-    fs::write(dir.join("sys_abi.rs"), rs).unwrap();
+    fs::write(dir.join("sys_abi.rs"), rs).expect("write");
 
     let mut sym = String::from("#ifdef __linux__\n__attribute__((weak)) _Bool process_attach_callbacks_suppressed;\n__attribute__((visibility(\"hidden\"),tls_model(\"initial-exec\")))\n#else\n_Bool process_attach_callbacks_suppressed;\n__attribute__((visibility(\"hidden\")))\n#endif\n_Thread_local void *bpftime_guard;\n");
     if is_linux {
         let nr_c = dir.join("nr.c");
-        fs::write(&nr_c, "#include <sys/syscall.h>\n").unwrap();
+        fs::write(&nr_c, "#include <sys/syscall.h>\n").expect("write");
         let out = Command::new(&cc_cmd)
             .args(["-E", "-dM"])
             .arg(&nr_c)
             .output()
-            .unwrap();
+            .expect("cpp");
         assert!(out.status.success());
         let mut syscalls: Vec<_> = String::from_utf8(out.stdout)
-            .unwrap()
+            .expect("utf8")
             .lines()
             .filter_map(|line| line.strip_prefix("#define __NR_")?.split_once(' '))
             .filter(|&(name, val)| {
@@ -216,19 +216,23 @@ fn main() {
     let mut ids = format!("#[allow(non_camel_case_types, dead_code)]\n#[repr(u32)]\npub(crate) enum bpf_func_id {{{table}}}\n");
     let pfx = "#[allow(unused_imports)] pub(crate) use bpf_func_id::";
     for l in table.lines().skip(1) {
-        let id = l.trim().split_once(" = ").unwrap().0;
+        let id = l.trim().split_once(" = ").expect("id").0;
         if let Some(n) = id.strip_prefix("BPF_FUNC_") {
             let _ = writeln!(ids, "{pfx}{id} as r#{n};");
         }
     }
-    fs::write(dir.join("bpf_func_id.rs"), ids).unwrap();
+    fs::write(dir.join("bpf_func_id.rs"), ids).expect("write");
     let vmlinux = btf::vmlinux(&var("CARGO_CFG_TARGET_ARCH"));
-    fs::write(dir.join("vmlinux.btf"), vmlinux).unwrap();
-    let ffi = fs::read_to_string("src/ffi.rs").unwrap();
+    fs::write(dir.join("vmlinux.btf"), vmlinux).expect("write");
+    let ffi = fs::read_to_string("src/ffi.rs").expect("read");
     let mut protos: Vec<_> = ffi.split("export!(").skip(1).filter_map(proto).collect();
     protos.sort();
-    let b = dir.ancestors().find(|d| d.ends_with("build")).unwrap();
-    let path = b.parent().unwrap().join("include/bpftime_runtime_rs.h");
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(path, TEMPLATE.replace("@PROTOS@", &protos.join("\n"))).unwrap();
+    let parent = dir
+        .ancestors()
+        .find(|d| d.ends_with("build"))
+        .and_then(Path::parent);
+    let inc = parent.expect("profile").join("include");
+    fs::create_dir_all(&inc).expect("mkdir");
+    let hdr = TEMPLATE.replace("@PROTOS@", &protos.join("\n"));
+    fs::write(inc.join("bpftime_runtime_rs.h"), hdr).expect("write");
 }

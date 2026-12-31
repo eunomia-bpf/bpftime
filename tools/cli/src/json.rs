@@ -37,9 +37,6 @@ impl<'a> Json<'a> {
     pub fn num<T: FromStr>(&self, key: &str) -> Result<T> {
         self.field(key)?.integer()
     }
-    pub fn optional<T: FromStr + Default>(&self, key: &str) -> Result<T> {
-        self.get(key).map_or(Ok(T::default()), Self::integer)
-    }
     pub fn parse(input: &'a str) -> Result<Self> {
         let mut parser = Parser(input.trim_start_matches('\u{feff}'));
         let val = parser.value(0)?;
@@ -99,7 +96,9 @@ impl<'a> Parser<'a> {
                         if (0xd800..=0xdbff).contains(&units[0]) && self.take("\\u") {
                             units[1] = self.hex()?;
                         }
-                        char::decode_utf16(units).next().unwrap()?
+                        char::decode_utf16(units)
+                            .next()
+                            .ok_or("invalid Unicode escape")??
                     }
                     ch => esc["\"/\\ntrfb".find(ch).ok_or("bad escape")?] as char,
                 },

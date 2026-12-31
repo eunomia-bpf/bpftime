@@ -1,4 +1,5 @@
 #![deny(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::expect_used))]
 //! NVIDIA host runtime. The loader, mailbox and maps share native Rust types.
 mod device;
 mod elf;
@@ -15,6 +16,9 @@ pub use ptx::{cuobjdump, set_late_ptx};
 pub use runtime::factory as bpftime_cuda_factory;
 
 use bpftime_runtime::Addr;
+pub(crate) fn unpoison<T>(result: std::sync::LockResult<T>) -> T {
+    result.unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 #[cfg(all(test, native))]
 mod native;

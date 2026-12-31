@@ -38,10 +38,11 @@ fixture!(isolated, identity_after_two_forks, || unsafe {
     assert!(!c.is_null());
     (*c).depth = 1;
     (*c).suppressed = true;
-    let exec = execution_tls().unwrap();
+    let exec = execution_tls().expect("ok");
     exec.cpu.set(7);
     child(|| {
-        assert_eq!(thread_state().unwrap().host_tid.load(Ordering::Relaxed), 0);
+        let st = thread_state().expect("tls");
+        assert_eq!(st.host_tid.load(Ordering::Relaxed), 0);
         assert!(callback_active() && (*c).suppressed);
         assert_eq!(exec.cpu.get(), 7);
         let ok = identity() == native();
@@ -69,13 +70,13 @@ fixture!(
         assert!(seed[0] != seed[1] || seed[1] != seed[2]);
         assert_eq!(rand(), expected[1]);
         let stream = || {
-            let (mut rx, mut tx) = std::io::pipe().unwrap();
+            let (mut rx, mut tx) = std::io::pipe().expect("pipe");
             child(|| {
                 tx.write_all(draw().map(u32::to_ne_bytes).as_flattened())
                     .is_ok()
             });
             let mut bytes = [0; 32];
-            rx.read_exact(&mut bytes).unwrap();
+            rx.read_exact(&mut bytes).expect("ok");
             bytes
         };
         assert_ne!(stream(), stream());
@@ -89,11 +90,11 @@ mod linux {
     use std::{fs, os::unix::fs::MetadataExt};
 
     fixture!(isolated, concurrent_comm_publication, || {
-        let path = env::current_exe().unwrap();
-        let expected = path.file_name().unwrap().as_encoded_bytes();
-        let task = fs::read_to_string("/proc/self/comm").unwrap();
+        let path = env::current_exe().expect("exe");
+        let expected = path.file_name().expect("name").as_encoded_bytes();
+        let task = fs::read_to_string("/proc/self/comm").expect("utf8");
         fn bytes(buf: &[u8]) -> &[u8] {
-            CStr::from_bytes_until_nul(buf).unwrap().to_bytes()
+            CStr::from_bytes_until_nul(buf).expect("ok").to_bytes()
         }
         let comm = || {
             let mut buf = [0u8; 256];
@@ -116,12 +117,12 @@ mod linux {
             let exe = path.with_file_name(name);
             fs::hard_link(&path, &exe)
                 .or_else(|_| fs::copy(&path, &exe).map(drop))
-                .unwrap();
+                .expect("ok");
             let result = process::Command::new(&exe)
-                .args(["--exact", thread::current().name().unwrap()])
+                .args(["--exact", thread::current().name().expect("ok")])
                 .output();
-            fs::remove_file(exe).unwrap();
-            let output = result.unwrap();
+            fs::remove_file(exe).expect("rm");
+            let output = result.expect("out");
             assert!(output.status.success(), "{output:?}");
         }
         crate::tests::parallel(8, |_| {
@@ -146,14 +147,14 @@ mod linux {
 
     fixture!(isolated, host_pid_is_shared_until_fork, || unsafe {
         let root = env::temp_dir().join(std::format!("nspid-{}", getpid()));
-        fs::create_dir(&root).unwrap();
+        fs::create_dir(&root).expect("create");
         for dir in ["self", "thread-self"] {
-            fs::create_dir(root.join(dir)).unwrap();
+            fs::create_dir(root.join(dir)).expect("join");
         }
         let write = |prefix: &str, id: u32| {
             for (dir, prefix, n) in [("self", prefix, 1), ("thread-self", "", 2)] {
                 let data = std::format!("{prefix}NSpid:\t{}\t{n}\n", id + n);
-                fs::write(root.join(dir).join("status"), data).unwrap();
+                fs::write(root.join(dir).join("status"), data).expect("join");
             }
         };
         write(&std::format!("Groups:{}\n\n", " 12345".repeat(1024)), 40000);
@@ -165,12 +166,12 @@ mod linux {
         assert_eq!(identity(), first);
         let next = (50001u64 << 32) | 50002;
         assert_eq!(
-            thread::spawn(identity).join().unwrap(),
+            thread::spawn(identity).join().expect("join"),
             (40001u64 << 32) | 50002
         );
         assert_eq!(identity(), first);
         child(|| identity() == next);
-        fs::remove_dir_all(&root).unwrap();
+        fs::remove_dir_all(&root).expect("rm");
         child(|| identity() == native());
     });
 
@@ -215,7 +216,7 @@ mod linux {
         isolated,
         namespace_queries_and_syscall_free_caches,
         || unsafe {
-            let st = fs::metadata("/proc/self/ns/pid").unwrap();
+            let st = fs::metadata("/proc/self/ns/pid").expect("stat");
             let query = |dev, ino, size| {
                 let mut out = [7u32, 9];
                 let rc = get_ns_current_pid_tgid(dev, ino, out.as_mut_ptr() as u64, size, 0);
@@ -249,7 +250,7 @@ mod linux {
         cgroup_cache_is_process_wide_and_resets_at_fork,
         || unsafe {
             let inode = fs::read_to_string("/proc/self/cgroup")
-                .unwrap()
+                .expect("ok")
                 .lines()
                 .find_map(|line| line.strip_prefix("0::/"))
                 .and_then(|p| fs::metadata(std::format!("/sys/fs/cgroup/{p}")).ok())
@@ -267,7 +268,7 @@ mod linux {
             assert!(
                 thread::spawn(move || blocked() && (0..100).all(|_| id() == inode))
                     .join()
-                    .unwrap()
+                    .expect("ok")
             );
             child(|| blocked() && id() == 0);
             assert_eq!(id(), inode);

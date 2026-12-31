@@ -48,7 +48,7 @@ fn bpf(cmd: i64, attr: &[u64]) -> Result<File, i32> {
     let (ptr, len) = (attr.as_ptr(), size_of_val(attr));
     let fd = unsafe { syscall(SYS_BPF, cmd, ptr, len, 0i64, 0i64, 0i64) };
     if fd < 0 {
-        Err(io::Error::last_os_error().raw_os_error().unwrap())
+        Err(io::Error::last_os_error().raw_os_error().expect("errno"))
     } else {
         Ok(unsafe { File::from_raw_fd(fd as i32) })
     }
@@ -70,7 +70,7 @@ fn link_raw(prog: &File, ptr: u64, len: u64) -> Result<File, i32> {
 }
 fn stream(fd: i32) -> Result<Vec<u8>, i32> {
     let mut out = vec![];
-    bpf(33, &[fd as u64])?.read_to_end(&mut out).unwrap();
+    bpf(33, &[fd as u64])?.read_to_end(&mut out).expect("read");
     Ok(out)
 }
 fn code(pid: i16, addr: u64) -> Vec<u64> {
@@ -122,9 +122,7 @@ impl Drop for Child {
         }
     }
 }
-
-#[test]
-fn pidfd_rejects_exited_and_reaped_tasks() {
+fn fork_child() -> (Child, i32) {
     let pid = unsafe { fork() };
     if pid == 0 {
         loop {
@@ -132,7 +130,12 @@ fn pidfd_rejects_exited_and_reaped_tasks() {
         }
     }
     assert!(pid > 0);
-    let child = Child(pid);
+    (Child(pid), pid)
+}
+
+#[test]
+fn pidfd_rejects_exited_and_reaped_tasks() {
+    let (child, pid) = fork_child();
     let pidfd = unsafe { syscall(434, pid as i64, 0i64, 0i64, 0i64, 0i64, 0i64) };
     assert!(pidfd > 0);
     let pidfd = unsafe { File::from_raw_fd(pidfd as i32) };
@@ -143,7 +146,7 @@ fn pidfd_rejects_exited_and_reaped_tasks() {
     assert_eq!(call([0, 0, pidfd.as_raw_fd()]), -38);
     assert_eq!(call([0, 0, -1]), -9);
     assert_eq!(
-        call([0, 0, File::open("/dev/null").unwrap().as_raw_fd()]),
+        call([0, 0, File::open("/dev/null").expect("open").as_raw_fd()]),
         -22
     );
     // Unreaped zombie must fail with -ESRCH even though signal 0 still succeeds.
@@ -163,7 +166,7 @@ fn live() {
     let Some(server) = env::var_os("BPFTIME_ITER_SERVER") else {
         return;
     };
-    let status = Command::new(env::current_exe().unwrap())
+    let status = Command::new(env::current_exe().expect("exe"))
         .env_remove("BPFTIME_ITER_SERVER")
         .env("LD_PRELOAD", server)
         .env(
@@ -172,7 +175,7 @@ fn live() {
         )
         .args(["--exact", "sweep", "--ignored", "--nocapture"])
         .status()
-        .unwrap();
+        .expect("status");
     assert!(status.success());
 }
 #[test]
@@ -180,52 +183,45 @@ fn live() {
 fn sweep() {
     let id = ITER_TASK as i32;
     assert_eq!(
-        std::fs::read("/sys/kernel/btf/vmlinux").unwrap(),
+        std::fs::read("/sys/kernel/btf/vmlinux").expect("BTF"),
         bpftime_runtime::btf::VMLINUX
     );
     let value = 0xcafebabedeadbeef_u64;
     let ptr = &raw const value as u64;
-    let pid = unsafe { fork() };
-    if pid == 0 {
-        loop {
-            unsafe { pause() };
-        }
-    }
-    assert!(pid > 0);
-    let child = Child(pid);
+    let (child, pid) = fork_child();
     let records = code(PID, ptr);
     let printf = printf_code();
-    let prog = load(id, &records).unwrap();
+    let prog = load(id, &records).expect("load");
     let prog_fd = prog.as_raw_fd();
     // Both the child record and EOF format a string on the collector's VM stack.
     {
-        let printf = load(id, &printf).unwrap();
-        let l = link(&printf, [0, pid, 0]).unwrap();
-        assert_eq!(stream(l.as_raw_fd()).unwrap(), b"H7H7");
+        let printf = load(id, &printf).expect("load");
+        let l = link(&printf, [0, pid, 0]).expect("link");
+        assert_eq!(stream(l.as_raw_fd()).expect("read"), b"H7H7");
     }
     for (target, flags) in [(1u64, 0u64), (0, 1)] {
         let attrs = [prog_fd as u64 | target << 32, 28 | flags << 32, 0, 0];
-        assert_eq!(bpf(28, &attrs).unwrap_err(), 22);
+        assert_eq!(bpf(28, &attrs).expect_err("reject invalid link"), 22);
     }
     let pidfd = unsafe { syscall(434, pid as i64, 0i64, 0i64, 0i64, 0i64, 0i64) };
     assert!(pidfd > 0);
     let pidfd = unsafe { File::from_raw_fd(pidfd as i32) };
     for info in [[0, pid, 0], [pid, 0, 0], [0, 0, pidfd.as_raw_fd()]] {
-        let l = link(&prog, info).unwrap();
-        let out = stream(l.as_raw_fd()).unwrap();
+        let l = link(&prog, info).expect("link");
+        let out = stream(l.as_raw_fd()).expect("read");
         let ids = (pid as u64) * 0x100000001;
         assert_eq!(out, [0, ids, value, 1].map(u64::to_ne_bytes).concat());
     }
     for (ptr, len, err) in [(0, 12, 14), (1, 12, 14), (1, 0, 22), (1, 3, 22)] {
-        assert_eq!(link_raw(&prog, ptr, len).unwrap_err(), err);
+        assert_eq!(link_raw(&prog, ptr, len).expect_err("reject raw"), err);
     }
     for (info, err) in [([0, 0, -1], 9), ([0, 0, prog_fd], 22), ([1, 1, 0], 22)] {
-        assert_eq!(link(&prog, info).unwrap_err(), err);
+        assert_eq!(link(&prog, info).expect_err("reject info"), err);
     }
     let mut chase = records.clone();
     chase[9] = ins(0x79, 0x69, offset_of!(TaskStruct, group_leader) as i16, 0);
     chase[10] = ins(0x61, 0x99, offset_of!(TaskStruct, tgid) as i16, 0);
-    assert_eq!(load(id, &chase).unwrap_err(), 95);
+    assert_eq!(load(id, &chase).expect_err("reject chase"), 95);
     // The last four bytes are mapped. Reading a twelve-byte selector
     // must fail without publishing the prefix as a whole-host target.
     unsafe {
@@ -234,7 +230,7 @@ fn sweep() {
         assert_ne!(base as isize, -1);
         assert_eq!(munmap(base.add(page), page), 0);
         let ptr = base.add(page - 4) as u64;
-        assert_eq!(link_raw(&prog, ptr, 12).unwrap_err(), 14);
+        assert_eq!(link_raw(&prog, ptr, 12).expect_err("reject page fault"), 14);
         assert_eq!(munmap(base, page), 0);
         for cmd in [28i64, 33] {
             assert_eq!(syscall(SYS_BPF, cmd, 1u64, 8u64, 0i64, 0i64, 0i64), -1);
@@ -242,8 +238,8 @@ fn sweep() {
         }
     }
     let other = id + 1;
-    let map = load(other, &[ins(0xb7, 0, 0, 0), ins(0x95, 0, 0, 0)]).unwrap();
-    let other_link = link_raw(&map, 0, 0).unwrap();
+    let map = load(other, &[ins(0xb7, 0, 0, 0), ins(0x95, 0, 0, 0)]).expect("load");
+    let other_link = link_raw(&map, 0, 0).expect("link");
     assert!(stream(other_link.as_raw_fd()).is_err());
     drop(other_link);
     drop(map);
@@ -252,8 +248,8 @@ fn sweep() {
         for _ in 0..8 {
             scope.spawn(|| {
                 for _ in 0..50 {
-                    let l = link(&prog, info).unwrap();
-                    assert_eq!(stream(l.as_raw_fd()).unwrap().len(), 32);
+                    let l = link(&prog, info).expect("link");
+                    assert_eq!(stream(l.as_raw_fd()).expect("read").len(), 32);
                 }
             });
         }
@@ -264,12 +260,12 @@ fn sweep() {
         let mut info = [0u64; 16];
         assert_eq!(waitid(1, pid, info.as_mut_ptr(), 4 | 0x1000000), 0); // P_PID, WEXITED | WNOWAIT
     }
-    assert_eq!(link(&prog, [0, 0, pidfd.as_raw_fd()]).unwrap_err(), 3);
+    assert_eq!(link(&prog, [0, 0, pidfd.as_raw_fd()]).err(), Some(3));
     drop(child);
-    assert_eq!(link(&prog, [0, 0, pidfd.as_raw_fd()]).unwrap_err(), 3);
+    assert_eq!(link(&prog, [0, 0, pidfd.as_raw_fd()]).err(), Some(3));
     let me = std::process::id() as i32;
     let info = [0, me, 0];
-    let l = link(&prog, info).unwrap();
+    let l = link(&prog, info).expect("link");
     let lfd = l.as_raw_fd();
     let mut pair = (prog, l);
     // Reader and closer use the very same descriptors. Reopen with a
@@ -300,22 +296,22 @@ fn sweep() {
             } else {
                 (records.as_slice(), info)
             };
-            let p = load(id, next).unwrap();
-            let l = link(&p, target).unwrap();
+            let p = load(id, next).expect("load");
+            let l = link(&p, target).expect("link");
             reuse += usize::from((p.as_raw_fd(), l.as_raw_fd()) == (prog_fd, lfd));
             if round % 2 == 0 {
-                assert_eq!(stream(l.as_raw_fd()).unwrap(), b"H7H7")
+                assert_eq!(stream(l.as_raw_fd()).expect("read"), b"H7H7")
             }
-            reader.join().unwrap();
+            reader.join().expect("join");
             (p, l)
         });
     }
     assert!(reuse > 0);
     drop(pair.0);
-    assert!(stream(pair.1.as_raw_fd()).unwrap().len() >= 32);
-    let null = || File::open("/dev/null").unwrap();
-    let p2 = load(id, &printf).unwrap().try_clone().unwrap();
-    let (l, d2, d3) = (link(&p2, [me, 0, 0]).unwrap(), null(), null());
+    assert!(stream(pair.1.as_raw_fd()).expect("read").len() >= 32);
+    let null = || File::open("/dev/null").expect("open");
+    let p2 = load(id, &printf).expect("load").try_clone().expect("clone");
+    let (l, d2, d3) = (link(&p2, [me, 0, 0]).expect("link"), null(), null());
     let lfd = l.as_raw_fd();
     unsafe {
         assert_eq!((dup2(lfd, lfd), dup3(lfd, lfd, 0)), (lfd, -1));
@@ -330,7 +326,7 @@ fn sweep() {
         assert!(d5.as_raw_fd() >= 70_000);
         drop(l);
         for d in [&d1, &d2, &d3, &d4, &d5] {
-            assert_eq!(stream(d.as_raw_fd()).unwrap(), b"H7H7");
+            assert_eq!(stream(d.as_raw_fd()).expect("read"), b"H7H7");
         }
         assert_eq!(dup2(null().as_raw_fd(), d2.as_raw_fd()), d2.as_raw_fd());
         let dead = d1.as_raw_fd();
@@ -338,7 +334,7 @@ fn sweep() {
         let mut reused = Vec::new();
         while {
             reused.push(null());
-            reused.last().unwrap().as_raw_fd() != dead
+            reused.last().expect("fd").as_raw_fd() != dead
         } {}
         assert!(stream(d2.as_raw_fd()).is_err() && stream(dead).is_err());
     }
@@ -349,11 +345,11 @@ fn sweep() {
         ins(0xb7, 0, 0, 0),
         ins(0x95, 0, 0, 0),
     ];
-    assert_eq!(load(id, &oob).unwrap_err(), 95);
+    assert_eq!(load(id, &oob).expect_err("reject oob"), 95);
     let forge = |target: i32| -> File {
         use std::os::unix::fs::FileExt;
         let mut blob = [0u8; HDR];
-        p2.read_exact_at(&mut blob[..8], 0).unwrap();
+        p2.read_exact_at(&mut blob[..8], 0).expect("read");
         blob[8..12].copy_from_slice(&target.to_ne_bytes());
         let nr = if cfg!(target_arch = "x86_64") {
             319
@@ -365,12 +361,12 @@ fn sweep() {
         let f = unsafe { File::from_raw_fd(fd) };
         let mut bytes = blob.to_vec();
         bytes.extend(oob.iter().flat_map(|w| w.to_ne_bytes()));
-        f.write_all_at(&bytes, 0).unwrap();
+        f.write_all_at(&bytes, 0).expect("write");
         assert_eq!(unsafe { fcntl(fd, 1033, SEALS as i32) }, 0);
         f
     };
-    assert_eq!(stream(forge(me).as_raw_fd()).unwrap_err(), 95);
-    assert_eq!(link(&forge(PROGRAM), [0, me, 0]).unwrap_err(), 95);
+    assert_eq!(stream(forge(me).as_raw_fd()).err(), Some(95));
+    assert_eq!(link(&forge(PROGRAM), [0, me, 0]).err(), Some(95));
 }
 
 fn printf_code() -> [u64; 16] {

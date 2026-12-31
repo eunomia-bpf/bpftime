@@ -188,7 +188,7 @@ fixture!(in_shm, preempted_scratch_and_helper_bounds, || {
         token * u64::from(ok)
     }
     create(FD, attr(PERCPU_ARRAY, 4, 512, 1));
-    let cpu = platform::current_cpu(execution_tls().unwrap());
+    let cpu = platform::current_cpu(execution_tls().expect("ok"));
     let workers = bpftime_possible_cpus().min(4) as u32;
     with_cpu_probe(c"scratch", 502, scratch, |run| {
         parallel(workers, |t| {

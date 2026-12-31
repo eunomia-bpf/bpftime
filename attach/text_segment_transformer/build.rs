@@ -1,4 +1,4 @@
 // SPDX-License-Identifier: MIT
 fn main() {
-    bpftime_build::output::library("bpftime-agent-transformer");
+    bpftime_build::library("bpftime-agent-transformer");
 }

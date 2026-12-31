@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 //! Real preload boundaries. Each case inherits a private SHM name from in_segment.
-#![allow(clippy::unwrap_used)]
 use super::*;
 use crate::shm::session as pid_set;
 use std::{
@@ -24,10 +23,24 @@ fn dir() -> PathBuf {
 }
 fn session(run: impl FnOnce()) {
     in_segment(SMALL, || {
-        fs::create_dir(dir()).unwrap();
+        fs::create_dir(dir()).expect("create");
         run();
-        fs::remove_dir_all(dir()).unwrap();
+        fs::remove_dir_all(dir()).expect("rm");
     });
+}
+fn send(child: &mut Child, data: &[u8]) {
+    let stdin = child.stdin.as_mut().expect("stdin");
+    stdin.write_all(data).expect("write");
+}
+fn recv(child: &mut Child, buf: &mut [u8]) {
+    let stdout = child.stdout.as_mut().expect("stdout");
+    stdout.read_exact(buf).expect("read");
+}
+fn edit_pid(server: bool, op: fn(&[core::sync::atomic::AtomicI32], i32) -> bool) -> bool {
+    with_pid_slots(server, |slots| op(slots, process::id() as i32)).expect("slots")
+}
+fn has_pid(pid: i32) -> bool {
+    with_pid_slots(false, |s| s.iter().any(|slot| slot.load(Relaxed) == pid)).expect("slots")
 }
 fn clear() {
     unsafe {
@@ -64,10 +77,10 @@ fn server(mode: &str) -> Command {
 }
 fn check(result: Output, code: i32) -> String {
     assert_eq!(result.status.code(), Some(code), "{result:?}");
-    String::from_utf8([result.stdout, result.stderr].concat()).unwrap()
+    String::from_utf8([result.stdout, result.stderr].concat()).expect("utf8")
 }
 fn run(cmd: &mut Command, code: i32) -> String {
-    let out = check(cmd.output().unwrap(), code);
+    let out = check(cmd.output().expect("out"), code);
     assert!(!out.contains("cannot be preloaded"), "{cmd:?} {out}");
     out
 }
@@ -165,17 +178,18 @@ fixture!(session, perf_exhaustion_rotation_and_cleanup, || {
         }
         assert!(exists(), "{mode}");
     }
-    assert!(!fs::read_dir(dir()).unwrap().any(|e| e
-        .unwrap()
+    assert!(!fs::read_dir(dir()).expect("dir").any(|e| e
+        .expect("ok")
         .file_name()
         .as_encoded_bytes()
         .starts_with(b"bpftime-synthetic-fs-")));
     let log = dir().join("runtime.log");
     let cap = 5 << 20;
     for mode in ["perf-mmap", "startup-ok", "startup-ok"] {
-        fs::File::create(&log).unwrap().set_len(cap).unwrap();
+        let file = fs::File::create(&log).expect("create");
+        file.set_len(cap).expect("set_len");
         assert!(run(server(mode).env(LOG, &log).env(LEVEL, "debug"), 0).is_empty());
-        let text = fs::read_to_string(&log).unwrap();
+        let text = fs::read_to_string(&log).expect("utf8");
         for msg in [START, STARTED, "[debug]"] {
             assert!(text.contains(msg), "{text}");
         }
@@ -183,17 +197,17 @@ fixture!(session, perf_exhaustion_rotation_and_cleanup, || {
     }
     for n in [1, 2] {
         let rotated = log.with_added_extension(format!("{n}"));
-        assert_eq!(rotated.metadata().unwrap().len(), cap);
+        assert_eq!(rotated.metadata().expect("stat").len(), cap);
     }
     assert!(!dir().join("runtime.log.3").exists());
 });
 
 fixture!(session, unpublished_and_borrowed_segments, || unsafe {
     clear();
-    let file = fs::File::create_new(shm_path()).unwrap();
+    let file = fs::File::create_new(shm_path()).expect("create");
     for (len, magic) in [(0, ""), (4096, ""), (4096, "legacy")] {
-        file.set_len(len).unwrap();
-        file.write_all_at(magic.as_bytes(), 0).unwrap();
+        file.set_len(len).expect("ok");
+        file.write_all_at(magic.as_bytes(), 0).expect("write");
         for mode in [1, 3] {
             bpftime_initialize_global_shm(mode);
             assert!(!bpftime_global_shm_is_initialized());
@@ -240,8 +254,8 @@ fixture!(session, dead_allocator_owner, || unsafe {
     let epoch = bpftime_epoch(true);
     assert!(epoch > 0);
     run_child(9, || {
-        let h = crate::shm::segment::mapped().unwrap();
-        let _held = h.lock.take().unwrap();
+        let h = crate::shm::segment::mapped().expect("shm");
+        let _held = h.lock.take().expect("lock");
         raise(9);
     });
     run_child(0, || {
@@ -271,12 +285,12 @@ fn waiting_for(mode: &str, expected_fd: Option<&str>) -> Child {
         .env("BPFTIME_HELPER_READY_FILE", &ready)
         .env("BPFTIME_HELPER_RELEASE_FILE", dir().join("release"))
         .spawn()
-        .unwrap();
+        .expect("ok");
     while !ready.exists() {
-        assert_eq!(srv.try_wait().unwrap(), None, "server exited before ready");
+        assert_eq!(srv.try_wait().expect("wait"), None, "server exited");
         thread::sleep(Duration::from_millis(10));
     }
-    fs::remove_file(ready).unwrap();
+    fs::remove_file(ready).expect("rm");
     unsafe {
         bpftime_initialize_global_shm(1);
     }
@@ -285,25 +299,18 @@ fn waiting_for(mode: &str, expected_fd: Option<&str>) -> Child {
 }
 fn release(srv: Child) {
     let path = dir().join("release");
-    fs::write(&path, []).unwrap();
-    logging(check(srv.wait_with_output().unwrap(), 0), STARTED, CONSOLE);
-    fs::remove_file(path).unwrap();
+    fs::write(&path, []).expect("write");
+    let out = check(srv.wait_with_output().expect("out"), 0);
+    logging(out, STARTED, CONSOLE);
+    fs::remove_file(path).expect("rm");
 }
 fixture!(session, live_peers_keep_segment, || {
     for server in [false, true] {
         clear();
         let srv = waiting();
-        assert!(with_pid_slots(server, |slots| pid_set::add_pid(
-            slots,
-            process::id() as i32
-        ))
-        .unwrap());
+        assert!(edit_pid(server, pid_set::add_pid));
         release(srv);
-        assert!(with_pid_slots(server, |slots| pid_set::remove_pid(
-            slots,
-            process::id() as i32
-        ))
-        .unwrap());
+        assert!(edit_pid(server, pid_set::remove_pid));
         assert!(exists());
     }
 });
@@ -318,24 +325,20 @@ fn waiting_peer(mode: &str, ready: &mut [u8]) -> Child {
     let echo = mode == "-";
     let path = if echo { "/bin/cat" } else { env!("SHM_HELPER") };
     let mut cmd = helper(path, mode, AGENT);
-    let mut peer = cmd.stdin(Stdio::piped()).spawn().unwrap();
+    let mut peer = cmd.stdin(Stdio::piped()).spawn().expect("pipe");
     if echo {
-        peer.stdin.as_mut().unwrap().write_all(b"x").unwrap();
+        send(&mut peer, b"x");
     }
-    peer.stdout.as_mut().unwrap().read_exact(ready).unwrap();
-    let pid = peer.id() as i32;
-    assert!(with_pid_slots(false, |slots| slots
-        .iter()
-        .any(|slot| slot.load(Relaxed) == pid))
-    .unwrap());
+    recv(&mut peer, ready);
+    assert!(has_pid(peer.id() as i32));
     release(srv);
     assert!(exists());
     peer
 }
 fixture!(session, last_peer_exit, || {
-    check(server_exits_first().wait_with_output().unwrap(), 0);
+    check(server_exits_first().wait_with_output().expect("out"), 0);
     assert!(exists());
-    let old = fs::File::open(shm_path()).unwrap();
+    let old = fs::File::open(shm_path()).expect("open");
     let srv = waiting();
     assert!(!same_segment(&old));
     release(srv);
@@ -344,20 +347,21 @@ fixture!(session, last_peer_exit, || {
     assert!(!exists());
 });
 fn shm_path() -> String {
-    format!("/dev/shm/{}", env::var("BPFTIME_GLOBAL_SHM_NAME").unwrap())
+    let name = env::var("BPFTIME_GLOBAL_SHM_NAME").expect("env");
+    format!("/dev/shm/{name}")
 }
 fn same_segment(old: &fs::File) -> bool {
-    old.metadata().unwrap().ino() == fs::metadata(shm_path()).unwrap().ino()
+    old.metadata().expect("stat").ino() == fs::metadata(shm_path()).expect("stat").ino()
 }
 fixture!(session, last_peer_detached, || {
     for restart in [false, true] {
         let mut peer = waiting_peer("detach-wait", &mut [0]);
-        let old = fs::File::open(shm_path()).unwrap();
+        let old = fs::File::open(shm_path()).expect("open");
         let next = restart.then(waiting);
         if restart {
-            peer.stdin.as_mut().unwrap().write_all(b"r").unwrap();
+            send(&mut peer, b"r");
         }
-        check(peer.wait_with_output().unwrap(), 0);
+        check(peer.wait_with_output().expect("out"), 0);
         if let Some(srv) = next {
             let same = same_segment(&old);
             release(srv);
@@ -370,24 +374,24 @@ fixture!(session, last_peer_fork, || {
     let mut pid = [0; 4];
     let mut peer = waiting_peer("fork-wait", &mut pid);
     let pid = i32::from_ne_bytes(pid);
-    let mut input = peer.stdin.take().unwrap();
-    input.write_all(b"p").unwrap();
-    assert!(peer.wait().unwrap().success());
+    let mut input = peer.stdin.take().expect("ok");
+    input.write_all(b"p").expect("write");
+    assert!(peer.wait().expect("wait").success());
     // Check the child's mappings while it is still alive, then require its reply.
-    let maps = fs::read_to_string(format!("/proc/{pid}/maps")).unwrap();
-    input.write_all(b"c").unwrap();
-    assert_eq!(check(peer.wait_with_output().unwrap(), 0), "c");
+    let maps = fs::read_to_string(format!("/proc/{pid}/maps")).expect("utf8");
+    input.write_all(b"c").expect("write");
+    assert_eq!(check(peer.wait_with_output().expect("out"), 0), "c");
     assert!(!maps.contains(&shm_path()));
     assert!(exists());
 });
 fn kill_peer(mut peer: Child) {
-    peer.kill().unwrap();
-    assert_eq!(peer.wait().unwrap().signal(), Some(9));
+    peer.kill().expect("ok");
+    assert_eq!(peer.wait().expect("wait").signal(), Some(9));
 }
 fixture!(session, last_peer_killed, || {
     kill_peer(server_exits_first());
     assert!(exists());
-    let old = fs::File::open(shm_path()).unwrap();
+    let old = fs::File::open(shm_path()).expect("open");
     let srv = waiting();
     assert!(!same_segment(&old));
     release(srv);
@@ -402,33 +406,30 @@ fixture!(
         let mut peer = helper("/bin/cat", "-", AGENT)
             .stdin(Stdio::piped())
             .spawn()
-            .unwrap();
-        peer.stdin.as_mut().unwrap().write_all(b"x").unwrap();
-        peer.stdout.as_mut().unwrap().read_exact(&mut [0]).unwrap();
+            .expect("ok");
+        send(&mut peer, b"x");
+        recv(&mut peer, &mut [0]);
         let client = peer.id() as i32;
-        assert!(with_pid_slots(false, |slots| {
-            slots.iter().any(|slot| slot.load(Relaxed) == client)
-        })
-        .unwrap());
+        assert!(has_pid(client));
         release(server0);
         assert!(handler_fields(3, 3, |_| ()).is_some());
         assert!(!crate::sys::shm::dead(client));
-        assert!(!segment::mapped().unwrap().idle());
+        assert!(!segment::mapped().expect("ok").idle());
 
-        let old = fs::File::open(shm_path()).unwrap();
+        let old = fs::File::open(shm_path()).expect("open");
         run(server("load-prog").env("BPFTIME_TEST_EXPECT_FD", "4"), 0);
         assert!(same_segment(&old));
 
-        peer.stdin.as_mut().unwrap().write_all(b"y").unwrap();
-        peer.stdout.as_mut().unwrap().read_exact(&mut [0]).unwrap();
+        send(&mut peer, b"y");
+        recv(&mut peer, &mut [0]);
         drop(peer.stdin.take());
-        check(peer.wait_with_output().unwrap(), 0);
+        check(peer.wait_with_output().expect("out"), 0);
     }
 );
 
 fixture!(session, live_cursor_and_crashed_server, || unsafe {
     use super::ring::*;
-    assert!(with_pid_slots(true, |slots| pid_set::add_pid(slots, process::id() as i32)).unwrap());
+    assert!(edit_pid(true, pid_set::add_pid));
     ring();
     let initial = [0u64, 1, 2].map(u64::to_ne_bytes);
     for v in &initial {
@@ -441,11 +442,7 @@ fixture!(session, live_cursor_and_crashed_server, || unsafe {
     assert!(poll().is_empty());
     reserve(8).submit(&3u64.to_ne_bytes());
     assert_eq!(poll(), [3u64.to_ne_bytes()]);
-    assert!(with_pid_slots(true, |slots| pid_set::remove_pid(
-        slots,
-        process::id() as i32
-    ))
-    .unwrap());
+    assert!(edit_pid(true, pid_set::remove_pid));
     clear();
     let first = waiting();
     ring();

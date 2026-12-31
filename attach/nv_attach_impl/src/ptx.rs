@@ -187,10 +187,10 @@ pub(crate) fn entries(ptx: &[u8]) -> impl Iterator<Item = &str> {
     })
 }
 
-fn trampoline(body: &str) -> String {
+fn trampoline(body: &str) -> Option<String> {
     let code = include_str!("../trampoline_ptx.h");
-    let code = code.split_once("R\"(").unwrap().1;
-    let code = code.rsplit_once(")\";").unwrap().0;
+    let code = code.split_once("R\"(")?.1;
+    let code = code.rsplit_once(")\";")?.0;
     let (mut out, mut seen) = (String::with_capacity(code.len() + body.len()), [false; 4]);
     for line in code.lines().chain(body.lines()) {
         let dup = [".version", ".target", ".address_size", "//"]
@@ -201,7 +201,7 @@ fn trampoline(body: &str) -> String {
             out.extend([line, "\n"]);
         }
     }
-    out
+    Some(out)
 }
 
 // Map attach type + kernel target onto pass IDs: 0 = entry, 1 = retprobe, 2 = memcapture.
@@ -217,7 +217,7 @@ pub(crate) fn select(ty: i32, kernel: &str) -> Option<usize> {
 // Compile a standalone eBPF program into a runnable `bpf_main` PTX module with trampoline.
 pub(crate) fn direct(words: &[u64], sm: &str) -> Option<Vec<u8>> {
     let body = ffi::compile_ptx(words, &CString::new(sm).ok()?, c"bpf_main")?;
-    let code = rewrite(trampoline(&body).into_bytes(), sm.as_bytes());
+    let code = rewrite(trampoline(&body)?.into_bytes(), sm.as_bytes());
     if debug() {
         let _ = fs::write("/tmp/directly-run.ptx", &code);
     }
@@ -241,7 +241,8 @@ pub(crate) fn patch(probes: &Probes, mut input: String) -> Option<(String, HashS
             }
         }
     }
-    (!changed.is_empty()).then(|| (trampoline(&input), changed))
+    return_if!(changed.is_empty(), None);
+    Some((trampoline(&input)?, changed))
 }
 
 // Only CPU-side passes and cubin compilation run on worker threads;
@@ -256,7 +257,7 @@ pub(crate) fn compile(
     let count = sources.len();
     let (jobs, results) = (Mutex::new(sources.into_iter()), Mutex::new(BTreeMap::new()));
     let worker = || {
-        while let Some((name, bytes)) = jobs.lock().unwrap().next() {
+        while let Some((name, bytes)) = crate::unpoison(jobs.lock()).next() {
             let Some((text, kernels)) = transform(bytes, |src| patch(probes, src)) else {
                 continue;
             };
@@ -264,7 +265,7 @@ pub(crate) fn compile(
                 let _ = fs::write(dir.join(format!("patched.{name}")), &text);
             }
             let elf = ffi::compile_cubin(&rewrite(text, arch.as_bytes()), &arch, true);
-            results.lock().unwrap().insert(name, (elf, kernels));
+            crate::unpoison(results.lock()).insert(name, (elf, kernels));
         }
     };
     std::thread::scope(|scope| {
@@ -277,7 +278,7 @@ pub(crate) fn compile(
         let _ = (1..count.min(cpus).min(65)).try_for_each(spawn);
         worker();
     });
-    let vals = results.into_inner().unwrap().into_values();
+    let vals = crate::unpoison(results.into_inner()).into_values();
     vals.map(|(elf, ks)| {
         changed.extend(ks);
         elf
@@ -312,15 +313,15 @@ fn rewrites_ptx_with_non_utf8_line_info() {
 
 #[test]
 fn extracted_ptx_preserves_latin1_line_info() {
-    let dir = temp_dir().unwrap();
+    let dir = temp_dir().expect("tmp");
     let input = b".file 1 \"/tmp/caf\xe9.cu\"\n.visible .entry k() {}\n";
-    fs::write(dir.join("kernel.ptx"), input).unwrap();
+    fs::write(dir.join("kernel.ptx"), input).expect("join");
     let mut files = sources(&dir);
-    fs::remove_dir_all(dir).unwrap();
-    let body = files.remove("kernel.ptx").unwrap();
+    fs::remove_dir_all(dir).expect("rm");
+    let body = files.remove("kernel.ptx").expect("rm");
     assert_eq!(body, input);
     assert_eq!(entries(&body).collect::<Vec<_>>(), ["k"]);
-    let (out, ()) = transform(body, |s| Some((trampoline(&s), ()))).unwrap();
+    let (out, ()) = transform(body, |s| trampoline(&s).map(|text| (text, ()))).expect("ok");
     assert!(out.ends_with(input));
 }
 
@@ -328,7 +329,8 @@ fn extracted_ptx_preserves_latin1_line_info() {
 fn merges_headers_without_losing_entry_points() {
     let merged = trampoline(
         ".version 7.1\n.target sm_75\n.address_size 64\n.visible .entry _a$1 () {}\n.entry\nb() {}",
-    );
+    )
+    .expect("trampoline");
     for directive in [".version ", ".target ", ".address_size "] {
         assert_eq!(
             merged.lines().filter(|l| l.starts_with(directive)).count(),

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 #![deny(unsafe_code)]
+#![deny(clippy::unwrap_used)]
+#![cfg_attr(not(test), deny(clippy::expect_used))]
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::fmt::Write;
 use std::ptr::NonNull;

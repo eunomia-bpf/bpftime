@@ -15,7 +15,7 @@ pub(super) unsafe fn write(dst: usize, src: usize, len: isize) -> i64 {
 ))]
 fixture! { isolated, task_probes_read_the_calling_thread, || unsafe {
     let helper = |id| {
-        let f = helper_entries(1).iter().find(|h| h.id == id).unwrap().func;
+        let f = helper_entries(1).iter().find(|h| h.id == id).expect("find").func;
         core::mem::transmute::<_, unsafe extern "C" fn(u64, u64, u64, u64, u64) -> u64>(f)
     };
     let check = move |tid, pid, tp| {
@@ -31,7 +31,7 @@ fixture! { isolated, task_probes_read_the_calling_thread, || unsafe {
             assert_eq!(task.group_leader, address as usize);
             assert_eq!(task.stack, crate::ZERO_STACK.as_ptr() as usize);
             assert_eq!(task.stack % crate::tests::getpagesize() as usize, 0);
-            let sample_ref = thread_state().unwrap().sample.get().as_ref();
+            let sample_ref = thread_state().expect("get").sample.get().as_ref();
             assert_eq!(task.flags, sample_ref.map_or(0, |row| row.task_flags));
             if let Some(row) = sample_ref.filter(|row| row.nr_threads > 0) {
                 let mut count = 0u32;
@@ -52,18 +52,18 @@ fixture! { isolated, task_probes_read_the_calling_thread, || unsafe {
             check(sys::os::tid(), process::id(), sys::task::tp());
             true
         });
-    }).join().unwrap();
+    }).join().expect("join");
     const WORKERS: usize = 4096;
     let ready = std::sync::Barrier::new(WORKERS);
     crate::tests::parallel(WORKERS as u32, |i| {
-        let slot = sys::task::scratch_cell().unwrap();
+        let slot = sys::task::scratch_cell().expect("ok");
         slot.set(i as i32);
         ready.wait();
         let c = sys::task::bpftime_callback_state();
         assert!(!c.is_null());
         assert_eq!((*c).depth, 0);
         (*c).depth = 1;
-        let exec = execution_tls().unwrap();
+        let exec = execution_tls().expect("ok");
         assert!(exec.enter(false));
         override_vcpu(i as i32);
         check(sys::os::tid(), process::id(), sys::task::tp());
@@ -71,14 +71,14 @@ fixture! { isolated, task_probes_read_the_calling_thread, || unsafe {
             pid: 123, tid: i as i32 + 1, fsbase: 0x12345678 + i as u64,
             task_flags: 0x400000, nr_threads: i + 1, ..Default::default()
         };
-        let state = thread_state().unwrap();
+        let state = thread_state().expect("ok");
         state.sample.set(&sample);
         check(i + 1, 123, sample.fsbase);
         state.sample.set(core::ptr::null());
         check(sys::os::tid(), process::id(), sys::task::tp());
         assert!(callback_active());
         assert_eq!(my_sched_getcpu(), i as i32);
-        assert_eq!(sys::task::scratch_cell().unwrap().as_ptr(), slot.as_ptr());
+        assert_eq!(sys::task::scratch_cell().expect("ok").as_ptr(), slot.as_ptr());
         assert_eq!(slot.get(), i as i32);
         exec.leave();
         (*c).depth = 0;
@@ -94,7 +94,7 @@ fixture!(shared, current_task_requires_builtin_btf, || unsafe {
     (*config).external_btf = true;
     assert_eq!(current_task(), 0);
     (*config).external_btf = false;
-    let buf = &shm::session::TASK_BUFS[sys::task::slot_index().unwrap()];
+    let buf = &shm::session::TASK_BUFS[sys::task::slot_index().expect("shm")];
     assert_eq!(current_task(), buf.0.get() as u64);
 });
 
@@ -102,7 +102,7 @@ fixture!(isolated, probe_writes_preserve_runtime_tables, || unsafe {
     let preceding = core::ptr::from_ref(&PROCESS) as usize - 1;
     assert!(!overlaps(preceding, 1, &PROCESS));
     assert!(overlaps(preceding, 2, &PROCESS));
-    let buf = &shm::session::TASK_BUFS[sys::task::slot_index().unwrap()];
+    let buf = &shm::session::TASK_BUFS[sys::task::slot_index().expect("shm")];
     let task = &raw mut (*buf.0.get().cast::<shm::session::TaskBuf>()).0;
     for dst in [
         (&raw mut (*task).comm).cast::<u8>(),
@@ -197,7 +197,7 @@ fixture!(isolated, preserves_sigsegv_handlers, || unsafe {
     child(|| signal(SEGV, 0) != usize::MAX && probe() && signal(SEGV, 0) == 0);
     assert_ne!(signal(SEGV, first as *const () as usize), usize::MAX);
     assert!(probe());
-    assert_eq!(thread::spawn(|| raise(SEGV)).join().unwrap(), 0);
+    assert_eq!(thread::spawn(|| raise(SEGV)).join().expect("join"), 0);
     assert_eq!(COUNT.load(SeqCst), 1);
     assert_ne!(signal(SEGV, second as *const () as usize), usize::MAX);
     assert!(probe());

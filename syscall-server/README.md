@@ -77,7 +77,7 @@ back to the mocked event and aborts during startup.
 - The provider in `src/utils.rs` preserves real IDs, encodes raw and
   per-syscall events, and falls back to FNV-1a over the normalized tracefs
   path. Both tracing mounts produce the same ID. The attach side uses
-  `read_id()` in `attach/src/syscall_ffi.rs`.
+  `read_id()` in `attach/syscall_trace_attach_impl/src/lib.rs`.
 
 Any change to the id encoding MUST update both ends in the same change and
 cover a rootless end-to-end attach for a non-syscall tracepoint; the

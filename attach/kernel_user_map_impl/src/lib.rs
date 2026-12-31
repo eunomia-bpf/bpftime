@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#![cfg_attr(not(test), deny(clippy::expect_used))]
 #![deny(unsafe_code)]
 //! Linux kernel-user map hooks. Only fixed headers and inline values live in SHM.
 #![no_std]

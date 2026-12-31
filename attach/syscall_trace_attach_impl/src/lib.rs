@@ -1,8 +1,13 @@
 // SPDX-License-Identifier: MIT
+#![cfg_attr(not(test), deny(clippy::expect_used))]
 #![deny(unsafe_code)]
 #![no_std]
 #![cfg(target_os = "linux")]
-pub mod syscall_ffi;
+pub use bpftime_attach_common::linux::Hook;
+use bpftime_attach_common::{
+    linux::{self, tid},
+    syscall_entry, Addr,
+};
 use bpftime_runtime::linux::{errno_slot, syscalls, OwnedFd, EEXIST, EINVAL, ENOENT, EOPNOTSUPP};
 use bpftime_runtime::maps::{
     self, synthetic_tracepoint, syscall_nr, tracefs_hash, TRACEPOINT_BASE as BASE,
@@ -11,12 +16,12 @@ use bpftime_runtime::sys::abi::{
     O_DIRECTORY, SYS_ACCEPT as ACCEPT, SYS_CLONE as CLONE, SYS_CLONE3 as CLONE3, SYS_EXIT as EXIT,
     SYS_EXIT_GROUP as EXIT_GROUP, SYS_FORK as FORK, SYS_VFORK as VFORK,
 };
-use bpftime_runtime::{return_if, with_callback, with_override, Callback};
-use core::ffi::CStr;
-use syscall_ffi::{self as ffi, Trace};
-pub use syscall_ffi::{
-    bpftime_trace_end, bpftime_trace_register, bpftime_trace_start, install_syscall_hook,
+use bpftime_runtime::{
+    has_backend, register_attach, return_if, with_attach_writer, with_callback, with_override,
+    Attach, AttachGuard, Callback,
 };
+use core::ffi::CStr;
+use core::sync::atomic::{AtomicBool, Ordering::*};
 
 const PREFIX: [&str; 2] = ["syscalls/sys_enter_", "syscalls/sys_exit_"];
 const EVENTS: [&str; 5] = [
@@ -142,10 +147,103 @@ impl Probe {
     }
 }
 
+const CAPACITY: usize = 1024;
+pub struct Trace(linux::SlotTable<{ EXIT_EVENT + 3 }, CAPACITY>);
+
+// The trampoline can outlive the instance. Clearing ACTIVE on teardown
+// leaves the last original syscall available for subsequent calls.
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+static ORIGINAL: linux::AtomicHook = linux::AtomicHook::empty();
+
+// A delayed syscall may still hold a dispatch head. Keep these bounded
+// targets in .bss for the life of the process, just as for delayed trap returns.
+static INSTANCE: Trace = Trace(linux::SlotTable::empty());
+pub fn bpftime_trace_start() {
+    ACTIVE.store(true, Release);
+    INSTANCE.lifecycle(EXEC_EVENT);
+}
+
+fn alias(key: usize, abi: i32) -> Option<usize> {
+    (abi == 4).then_some(EXIT_EVENT + 1 + (key & 1))
+}
+
+impl Attach for Trace {
+    fn parse(&self, arg: &CStr) -> Result<usize, i32> {
+        parse(arg.to_str().unwrap_or("")).map(Probe::word)
+    }
+    fn attach(&self, wr: &mut AttachGuard, cb: Callback, ev: usize, ty: i32) -> Result<i32, i32> {
+        let (key, abi) = Probe::channel(ev, ty)?;
+        self.0.attach(wr, (key, abi.into()), cb, alias)
+    }
+    fn detach(&self, guard: &mut AttachGuard, id: i32) -> i32 {
+        self.0.detach(guard, id, alias)
+    }
+    fn notify(&self, args: Option<&[u8]>, start: bool) {
+        match (args, start) {
+            (None, true) => bpftime_trace_start(),
+            (None, false) => bpftime_trace_end(),
+            _ => {}
+        }
+    }
+}
+
+pub fn bpftime_trace_register(ctx: Addr) -> i32 {
+    // A linked device factory can already own kprobe and kretprobe.
+    let len = if has_backend(ctx, 8) { 1 } else { 3 };
+    register_attach(ctx, &[2, 8, 9][..len], &INSTANCE)
+}
+
+impl Trace {
+    pub fn attach(&self, kind: i32, probe: Probe, cb: Callback) -> i32 {
+        let run = |wr: &mut AttachGuard| Attach::attach(self, wr, cb, probe.word(), kind);
+        with_attach_writer(run).map_or(-linux::EBUSY, |res| res.unwrap_or_else(|err| err))
+    }
+    pub fn detach(&self, id: i32) -> i32 {
+        with_attach_writer(|wr| Attach::detach(self, wr, id)).unwrap_or(-linux::EBUSY)
+    }
+    fn visit(&self, key: usize, mut run: impl FnMut(Callback, u8)) {
+        if let Some(disp) = self.0.get(key) {
+            disp.visit(|ty, cb| _ = (key <= EXIT_EVENT || ty == 4).then(|| run(cb, ty as u8)));
+        }
+    }
+}
+
+// The owner keeps the trace alive through dispatch and detach.
+syscall_entry! {
+    #[allow(unsafe_code)]
+    #[no_mangle]
+    syscall_callback(call) {
+        let original = || ORIGINAL.call(call);
+        return_if!(!ACTIVE.load(Acquire), original());
+        INSTANCE.dispatch(&call, original)
+    }
+}
+
+pub fn bpftime_trace_end() {
+    if ACTIVE.swap(false, AcqRel) {
+        INSTANCE.lifecycle(EXIT_EVENT);
+    }
+}
+
+// The preload hook may be installed before a session publishes its trace.
+pub fn install_syscall_hook(hook: &mut Hook) {
+    ORIGINAL.store(*hook);
+    *hook = Some(syscall_callback);
+}
+
+pub fn trace() -> &'static Trace {
+    &INSTANCE
+}
+
+#[cfg(test)]
+#[allow(unsafe_code)]
+#[path = "tests.rs"]
+mod tests;
+
 impl Trace {
     fn process(&self, key: usize, child: i32) {
         self.visit(key, |cb, _| {
-            let tid = ffi::tid();
+            let tid = tid();
             let mut ctx = [0, tid, 0, 0, 0, 0, tid, 0, 0, 0, 0, child];
             let _ = cb.call(&mut ctx[..if key == FORK_EVENT { 12 } else { 2 }]);
         });
@@ -200,7 +298,6 @@ impl Trace {
             [buf[29], buf[31], buf[32]] = [bp, sp, ip];
             (buf, [0, 1, 2, 3, 4, 5, 3, 0])
         };
-        let mut inner;
         if let Some(value) = ret {
             regs[rv] = value;
         } else if matches!(abi, 1 | 2) {
@@ -211,7 +308,7 @@ impl Trace {
                 regs[p4] = a3;
             }
         } else {
-            inner = regs.map(|_| 0);
+            let mut inner = regs.map(|_| 0);
             let dst = &mut inner;
             [dst[p1], dst[p2], dst[p3], dst[sys4], dst[p5], dst[p6]] = [a0, a1, a2, a3, a4, a5];
             regs[p1] = inner.as_mut_ptr() as i64;

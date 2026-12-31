@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#![cfg_attr(not(test), deny(clippy::expect_used))]
 #![no_std]
 use bpftime_attach_common::UprobeRead;
 use bpftime_runtime::linux as os;
@@ -99,15 +100,19 @@ extern crate std;
 mod probes;
 #[cfg(test)]
 static REGISTRY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+#[cfg(test)]
+fn registry() -> std::sync::MutexGuard<'static, ()> {
+    REGISTRY.lock().expect("lock")
+}
 
 #[test]
 fn busy_detach_keeps_probe_active() {
-    let _registry = REGISTRY.lock().unwrap();
+    let _registry = registry();
     use probes::{add_one, arm, count, detach, HITS};
     let addr = add_one as Ptr as usize;
     HITS.store(0, Relaxed);
     let id = arm(addr, ENTRY, count);
-    let code = code_for(addr).unwrap();
+    let code = code_for(addr).expect("code");
     assert_eq!(
         tests::calls(addr).with_lease(|| probes::remove(id)),
         -os::EBUSY
@@ -145,7 +150,7 @@ mod tests {
                 wait_for_child(pid);
             })
             .join()
-            .unwrap();
+            .expect("join");
         });
     }
 
@@ -196,12 +201,12 @@ mod tests {
     }
 
     pub(super) fn calls(addr: usize) -> &'static Dispatch {
-        code_for(addr).unwrap().calls().unwrap()
+        code_for(addr).expect("code").calls().expect("calls")
     }
 
     #[test]
     fn retire_after_fork_discards_inherited_readers_and_writer() {
-        let _registry = REGISTRY.lock().unwrap();
+        let _registry = REGISTRY.lock().expect("lock");
         let addr = add_two as Ptr as usize;
         let id = probes::arm(addr, ENTRY, probes::count);
         calls(addr).with_lease(|| {
@@ -214,7 +219,7 @@ mod tests {
                 });
                 assert!(with_attach_writer(|_| ()).is_none());
             })
-            .unwrap();
+            .expect("writer");
             assert_eq!(remove(id), -os::EBUSY);
         });
         let b = HITS.load(Relaxed);
@@ -226,7 +231,7 @@ mod tests {
 
     #[test]
     fn fork_preserves_only_calling_thread_frames_until_unwind() {
-        let _registry = REGISTRY.lock().unwrap();
+        let _registry = REGISTRY.lock().expect("lock");
         static FORK_PID: AtomicI32 = AtomicI32::new(-1);
         static ID: AtomicI32 = AtomicI32::new(0);
         let addr = add_two as Ptr as usize;
@@ -268,20 +273,21 @@ mod tests {
 
     #[test]
     fn retained_records_have_independent_aligned_storage() {
-        let _registry = REGISTRY.lock().unwrap();
-        let (first, second) = (retain(42_u64).unwrap(), retain([1u64; 8192]).unwrap());
+        let _registry = REGISTRY.lock().expect("lock");
+        let first = retain(42_u64).expect("retain");
+        let second = retain([1u64; 8192]).expect("retain");
         assert!(from_ref(first).is_aligned() && from_ref(second).is_aligned());
         assert_eq!((*first, second[8191]), (42, 1));
     }
 
     #[test]
     fn detach_drains_active_callback_and_preserves_other_owner() {
-        let _registry = REGISTRY.lock().unwrap();
+        let _registry = REGISTRY.lock().expect("lock");
         let addr = add_two as Ptr as usize;
         let first = probes::arm(addr, ENTRY, wait_for_detach);
         let second = probes::arm(addr, ENTRY, wait_for_detach);
         let other = probes::arm(addr, ENTRY, entered);
-        let code = code_for(addr).unwrap();
+        let code = code_for(addr).expect("code");
         let caller = std::thread::spawn(|| add_two(40));
         while !IN_CALLBACK.load(SeqCst) && !caller.is_finished() {
             std::thread::yield_now();
@@ -289,7 +295,7 @@ mod tests {
         let busy = remove(first);
         RELEASE.store(true, Release);
         assert_eq!(
-            (caller.join().unwrap(), busy, IN_CALLBACK.load(SeqCst)),
+            (caller.join().expect("join"), busy, IN_CALLBACK.load(SeqCst)),
             (42, -os::EBUSY, false)
         );
         detach(first);
@@ -304,7 +310,7 @@ mod tests {
 
     #[test]
     fn entry_return_override_and_restore() {
-        let _registry = REGISTRY.lock().unwrap();
+        let _registry = REGISTRY.lock().expect("lock");
         let addr = add_one as Ptr as usize;
         #[cfg(target_arch = "riscv64")]
         let (addr, before) = (probes::riscv::split(addr), SPLITS.load(Relaxed));
@@ -315,7 +321,7 @@ mod tests {
         with_attach_writer(|_| {
             assert_eq!((attach(RETURN), remove(entry)), (-os::EBUSY, -os::EBUSY))
         })
-        .unwrap();
+        .expect("writer");
         let leave = attach(RETURN);
         assert!(leave > 0 && leave != entry && attach(OVERRIDE) == -os::EEXIST);
         probes::workers(4, |_| {

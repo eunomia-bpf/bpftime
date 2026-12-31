@@ -3,7 +3,7 @@ use super::*;
 struct Aligned<const N: usize>([AtomicU8; N]);
 #[cfg(test)]
 fn drain_values<const N: usize>(ring: &mut [u64], stride: usize, entries: usize) -> Vec<u64> {
-    let (bytes, mut values) = (ring_thread_bytes(stride, entries).unwrap(), vec![]);
+    let (bytes, mut values) = (ring_thread_bytes(stride, entries).expect("layout"), vec![]);
     let threads = std::mem::size_of_val(ring) / bytes;
     let map = Map {
         stride,
@@ -22,8 +22,8 @@ fn drain_values<const N: usize>(ring: &mut [u64], stride: usize, entries: usize)
     drain(&map, &buf.0, |rec| {
         assert_eq!(rec.len(), stride - 8);
         values.push(match rec.len() {
-            4 => u64::from(u32::from_ne_bytes(rec.try_into().unwrap())),
-            8 => u64::from_ne_bytes(rec.try_into().unwrap()),
+            4 => u64::from(u32::from_ne_bytes(rec.try_into().expect("four bytes"))),
+            8 => u64::from_ne_bytes(rec.try_into().expect("eight bytes")),
             _ => unreachable!(),
         });
     });
@@ -69,7 +69,7 @@ fn address_during_transfer_and_retirement() {
     device::publish_test_view(map.slot, map.token, 0x1000);
     let address = || map.view(true, |v| v.base).unwrap_or(0);
     let result = map.view(false, |v| {
-        std::thread::scope(|s| assert_eq!(s.spawn(address).join().unwrap(), 0x1000));
+        std::thread::scope(|s| assert_eq!(s.spawn(address).join().expect("join worker"), 0x1000));
         release(&map, true);
         assert_eq!(address(), 0);
         assert!(!device::view_released(map.slot));

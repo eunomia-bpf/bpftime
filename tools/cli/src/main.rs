@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #![cfg_attr(not(test), forbid(unsafe_code))]
+#![cfg_attr(not(test), deny(clippy::expect_used))]
 //! Command-line launcher for `bpftime` (load, start, attach, detach, trace).
 
 use bpftime_runtime::{log_threshold, return_if};
@@ -126,13 +127,15 @@ fn inherited() -> Vec<CString> {
 fn merge_env(mut entries: Vec<CString>, vars: &[(&str, OsString)]) -> Vec<CString> {
     for (key, value) in vars {
         let pfx = format!("{key}=");
-        let mut next = Some(CString::new([pfx.as_bytes(), value.as_bytes()].concat()).unwrap());
-        // Keep the first position, replacing that entry and dropping later copies.
-        entries.retain_mut(|ent| {
-            return_if!(!ent.as_bytes().starts_with(pfx.as_bytes()), true);
-            next.take().map(|val| *ent = val).is_some()
-        });
-        entries.extend(next);
+        let mut next = CString::new([pfx.as_bytes(), value.as_bytes()].concat()).ok();
+        if next.is_some() {
+            // Keep the first position, replacing that entry and dropping later copies.
+            entries.retain_mut(|ent| {
+                return_if!(!ent.as_bytes().starts_with(pfx.as_bytes()), true);
+                next.take().map(|val| *ent = val).is_some()
+            });
+            entries.extend(next);
+        }
     }
     entries
 }

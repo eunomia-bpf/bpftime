@@ -145,20 +145,21 @@ pub fn frida_with<T>(work: impl FnOnce() -> T) -> T {
 }
 // Dispatch `work` onto Frida's GLib main thread so ptrace ownership stays on one thread.
 #[cfg(all(frida, target_os = "linux", target_arch = "x86_64"))]
-pub fn frida_on_main<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
-    use std::sync::{mpsc, Mutex};
-    static JOB: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
-    extern "C" fn invoke(_: Ptr) -> i32 {
-        if let Some(job) = JOB.lock().unwrap().take() {
-            job();
+pub fn frida_on_main<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> std::result::Result<T, &'static str> {
+    extern "C" fn run(dat: Ptr) -> i32 {
+        if let Some(ptr) = dat {
+            unsafe { Box::from_raw(ptr.as_ptr().cast::<Box<dyn FnOnce() + Send>>())() };
         }
         0
     }
     frida_with(|| {
-        let (tx, rx) = mpsc::channel();
-        *JOB.lock().unwrap() = Some(Box::new(move || _ = tx.send(work())));
-        unsafe { _frida_g_main_context_invoke(frida_get_main_context(), invoke, None) };
-        rx.recv().unwrap()
+        let (tx, rx) = std::sync::mpsc::channel();
+        let job: Box<dyn FnOnce() + Send> = Box::new(move || _ = tx.send(work()));
+        let dat = NonNull::new(Box::into_raw(Box::new(job)).cast());
+        unsafe { _frida_g_main_context_invoke(frida_get_main_context(), run, dat) };
+        rx.recv().map_err(|_| "Frida main-context job canceled")
     })
 }
 #[cfg(frida)]

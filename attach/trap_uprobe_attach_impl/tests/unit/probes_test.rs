@@ -92,7 +92,7 @@ pub(super) extern "C" fn add_one(x: u64) -> u64 {
 
 #[test]
 fn get_func_ip_reports_probe_address() {
-    let _guard = REGISTRY.lock().unwrap();
+    let _guard = registry();
     static IP: AtomicU64 = AtomicU64::new(0);
     let addr = add_one as Ptr as usize;
     for kind in [ENTRY, RETURN, OVERRIDE, REPLACE] {
@@ -100,7 +100,7 @@ fn get_func_ip_reports_probe_address() {
             let entry = bpftime_runtime::helper_entries(1)
                 .iter()
                 .find(|h| h.id == 173)
-                .unwrap();
+                .expect("helper entry");
             unsafe {
                 let get_func_ip: Helper = core::mem::transmute(entry.func);
                 IP.store(get_func_ip(0, 0, 0, 0, 0), Relaxed);
@@ -115,7 +115,7 @@ fn get_func_ip_reports_probe_address() {
 
 #[test]
 fn concurrent_patch() {
-    let _guard = REGISTRY.lock().unwrap();
+    let _guard = registry();
     under_load(
         |_, _| assert_eq!(add_one(42), 43),
         || cycles(add_one as Ptr as usize, count, true),
@@ -131,7 +131,7 @@ extern "C" fn mix(a: u64, b: u64) -> u64 {
 
 #[test]
 fn hot_detach() {
-    let _guard = REGISTRY.lock().unwrap();
+    let _guard = registry();
     let addr = mix as Ptr as usize;
     under_load(
         |_, i| assert_eq!(mix(i, i + 1), i ^ ((i + 1) << 1)),
@@ -154,13 +154,13 @@ fn hot_detach() {
 
 #[test]
 fn contention() {
-    let _guard = REGISTRY.lock().unwrap();
+    let _guard = registry();
     static SUM_ARGS: AtomicU64 = AtomicU64::new(0);
     static SUM_RET: AtomicU64 = AtomicU64::new(0);
     reset_counts();
     let addr = mix as Ptr as usize;
     let entry_id = arm(addr, ENTRY, |r| {
-        SUM_ARGS.fetch_add(arch::arg(r, 0).unwrap(), Relaxed);
+        SUM_ARGS.fetch_add(arch::arg(r, 0).expect("argument"), Relaxed);
         count(r)
     });
     let return_id = arm(addr, RETURN, |r| {
@@ -200,7 +200,7 @@ extern "C" fn allocate(n: usize) -> Ptr {
 
 #[test]
 fn allocator_stress_and_slot_reuse() {
-    let _guard = REGISTRY.lock().unwrap();
+    let _guard = registry();
     let addr = allocate as Ptr as usize;
     reset_counts();
     let entry_id = arm(addr, ENTRY, count);
@@ -227,7 +227,7 @@ fn allocator_stress_and_slot_reuse() {
 
 #[test]
 fn recursive_malloc() {
-    let _guard = REGISTRY.lock().unwrap();
+    let _guard = registry();
     let addr =
         unsafe { bpftime_attach_common::linux::dlsym(null_mut(), c"malloc".as_ptr()) } as usize;
     assert_ne!(addr, 0);
@@ -263,11 +263,11 @@ fn recursive_malloc() {
 
 #[test]
 fn reentry() {
-    let _guard = REGISTRY.lock().unwrap();
+    let _guard = registry();
     static RESULT: AtomicU64 = AtomicU64::new(0);
     HITS.store(0, Relaxed);
     let entry_id = arm(add_one as Ptr as usize, ENTRY, |r| {
-        RESULT.store(add_one(arch::arg(r, 0).unwrap() * 10), Relaxed);
+        RESULT.store(add_one(arch::arg(r, 0).expect("argument") * 10), Relaxed);
         count(r)
     });
     assert_eq!(
@@ -284,12 +284,12 @@ fn set_sigtrap(
     let mut action = signal::SigAction::default();
     action.sa_sigaction = handler as Ptr as usize;
     action.sa_flags = bpftime_runtime::sys::abi::SA_SIGINFO;
-    signal::sigtrap(Some(&action), old).unwrap();
+    signal::sigtrap(Some(&action), old).expect("install SIGTRAP chain");
 }
 
 #[test]
 fn chain_sigtrap() {
-    let _guard = REGISTRY.lock().unwrap();
+    let _guard = registry();
     static HOST: AtomicU64 = AtomicU64::new(0);
     extern "C" fn host(_: i32, _: *mut signal::SigInfo, _: Ptr) {
         HOST.fetch_add(1, Relaxed);
@@ -311,18 +311,18 @@ fn chain_sigtrap() {
     assert_eq!((add_one(3), HITS.load(Relaxed)), (4, 2));
     os::raise(bpftime_runtime::sys::abi::SIGTRAP);
     assert_eq!(HOST.load(Relaxed), 2);
-    signal::sigtrap(Some(&saved), None).unwrap();
+    signal::sigtrap(Some(&saved), None).expect("restore SIGTRAP");
 }
 
 #[test]
 fn empty_return_trampoline_chains_sigtrap() {
-    let _guard = REGISTRY.lock().unwrap();
+    let _guard = registry();
     extern "C" fn host(_: i32, _: *mut signal::SigInfo, _: Ptr) {
         unsafe { tests::_exit(0) }
     }
     tests::in_forked_child(|| {
         set_sigtrap(host, None);
-        signal::install().unwrap();
+        signal::install().expect("install trap handler");
         signal::trampoline();
         false
     });

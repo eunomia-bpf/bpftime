@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#![cfg_attr(not(test), deny(clippy::expect_used))]
 #![no_std]
 use bpftime_attach_common::UprobeRead;
 use bpftime_runtime::{

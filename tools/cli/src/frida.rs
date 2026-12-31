@@ -35,7 +35,8 @@ pub(crate) fn attach(pid: i32, path: &Path, arg: impl AsRef<OsStr>) -> CliResult
         #[cfg(target_os = "linux")]
         {
             let hdr = format!("{}:", bytes.len());
-            let req = CString::new([hdr.as_bytes(), bytes, arg.as_bytes()].concat()).unwrap();
+            let req = CString::new([hdr.as_bytes(), bytes, arg.as_bytes()].concat())
+                .map_err(|_| "bad arg")?;
             let (tid, blob) = (wait_thread(pid), bootstrap_bytes());
             let inject = |target| frida_inject(target, blob, &req, false);
             match inject(tid) {
@@ -44,12 +45,11 @@ pub(crate) fn attach(pid: i32, path: &Path, arg: impl AsRef<OsStr>) -> CliResult
             }
         }
         #[cfg(target_os = "macos")]
-        frida_inject(
-            pid,
-            CString::new(bytes).unwrap().to_bytes_with_nul(),
-            &CString::new(arg.as_bytes()).unwrap(),
-            false,
-        )
+        {
+            let file = CString::new(bytes).map_err(|_| "bad path")?;
+            let data = CString::new(arg.as_bytes()).map_err(|_| "bad arg")?;
+            frida_inject(pid, file.to_bytes_with_nul(), &data, false)
+        }
     });
     let id = res.map_err(|err| format!("Failed to inject: {err}"))?;
     log!(LOG_INFO, "Successfully injected. ID: {id}");

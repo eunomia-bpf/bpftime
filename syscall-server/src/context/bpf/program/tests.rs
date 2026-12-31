@@ -57,7 +57,7 @@ fn reserved_handles() {
     session(|| unsafe {
         let tmp = || {
             fs::read_dir("/tmp")
-                .unwrap()
+                .expect("ok")
                 .flatten()
                 .map(|e| e.file_name())
                 .filter(|p| p.as_encoded_bytes().starts_with(b"bpftime-mock."))
@@ -138,11 +138,13 @@ fn unsupported_trace_iter_is_not_published() {
 fn uprobe_links() {
     session(|| unsafe {
         let p = prog(2, &[ins(0xb7, 0, 0, 0), EXIT]);
-        let path = CString::new(std::format!("/{}", "x".repeat(2046))).unwrap();
+        let path = CString::new(std::format!("/{}", "x".repeat(2046))).expect("cstr");
         let fd = uprobe(&path, getpid());
         reserved(fd);
-        assert!(handler_fields(fd, 4, |h| h.spill).unwrap() >= 0);
-        assert!(handler_fields(fd, 4, |handler| handler.label_cstr() == path.as_c_str()).unwrap());
+        assert!(handler_fields(fd, 4, |h| h.spill).expect("ok") >= 0);
+        assert!(
+            handler_fields(fd, 4, |handler| handler.label_cstr() == path.as_c_str()).expect("ok")
+        );
         let count = fd_count();
         let attach = |prog: i32| call(SYS_IOCTL, [fd.into(), 0x40042408, prog.into(), 0, 0, 0]);
         fail(attach(-1), ENOENT);
@@ -151,7 +153,7 @@ fn uprobe_links() {
         assert_eq!(fd_count(), count + 1);
         let owned = (3..bpftime_capacity() as i32)
             .find(|&idx| has_handler(idx, 2))
-            .unwrap();
+            .expect("ok");
         reserved(owned);
         assert!(has_handler(owned, 0));
         let visible = link(p, fd);
@@ -163,7 +165,7 @@ fn uprobe_links() {
         assert_eq!(fcntl(owned, 1), -1);
         assert!(!has_handler(owned, 0) && !has_handler(fd, 4));
         release(p);
-        let long = CString::new(std::format!("/{}", "x".repeat(2047))).unwrap();
+        let long = CString::new(std::format!("/{}", "x".repeat(2047))).expect("cstr");
         fail(uprobe(&long, getpid()), 36);
         assert_eq!(fd_count(), count - 2);
     })

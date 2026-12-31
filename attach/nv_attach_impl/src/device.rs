@@ -60,11 +60,9 @@ impl View {
             view.ctx = None;
             let pref = preferred_device();
             let mut count = 0;
-            let count = if cuDeviceGetCount(&mut count) == 0 {
-                count.max(1)
-            } else {
-                1
-            };
+            if cuDeviceGetCount(&mut count) != 0 || count < 1 {
+                count = 1;
+            }
             let rest = (0..count).filter(|&idx| Some(idx) != pref);
             for (dev, ctx) in pref.into_iter().chain(rest).filter_map(primary) {
                 if let Some(buf) = CudaCtx::set(Some(ctx)).then(open).flatten() {
@@ -88,7 +86,7 @@ impl View {
         let gdr = src.is_none() && option_env!("NV_GDRCOPY") == Some("1") && with_config(gdr_ok);
         if gdr {
             // Lazily pin and map `buf`, then copy `dst.len()` bytes from `off` into `dst`.
-            let mut slot = self.mapping.lock().unwrap();
+            let mut slot = crate::unpoison(self.mapping.lock());
             let reg = slot.get_or_insert_with(|| GdrRegion::open(buf));
             return_if!(
                 reg.as_ref().is_some_and(|region| region.copy(off, dst)),
@@ -132,7 +130,7 @@ pub(crate) fn allocate(map: &mut Map) -> bool {
     map.handle = handle;
     for step in 0..SLOTS {
         let slot = (map.slot + step) % SLOTS;
-        let mut entry = VIEWS[slot].lock().unwrap();
+        let mut entry = crate::unpoison(VIEWS[slot].lock());
         if matches!(*entry, SlotState::Empty) {
             (map.slot, *entry) = (slot, SlotState::Device(map.token, Arc::new(view)));
             return {
@@ -149,7 +147,7 @@ pub(crate) fn allocate(map: &mut Map) -> bool {
 pub(crate) fn with_view<T>(map: &Map, import: bool, action: impl FnOnce(&View) -> T) -> Option<T> {
     let (token, slot) = (map.token, VIEWS.get(map.slot)?);
     return_if!(token == 0, None);
-    let existing = match &mut *slot.lock().unwrap() {
+    let existing = match &mut *crate::unpoison(slot.lock()) {
         SlotState::Device(tok, view) if *tok == token => Some(Arc::clone(view)),
         SlotState::Busy(tok) if *tok == token => return None,
         _ if !import => return None,
@@ -163,7 +161,7 @@ pub(crate) fn with_view<T>(map: &Map, import: bool, action: impl FnOnce(&View) -
     };
     let view = existing.or_else(|| {
         let fresh = View::import(map).map(Arc::new);
-        let mut entry = slot.lock().unwrap();
+        let mut entry = crate::unpoison(slot.lock());
         let busy = matches!(*entry, SlotState::Busy(tok) if tok == token);
         return_if!(!busy, None);
         let next = |item: &Arc<View>| SlotState::Device(token, Arc::clone(item));
@@ -171,13 +169,14 @@ pub(crate) fn with_view<T>(map: &Map, import: bool, action: impl FnOnce(&View) -
         fresh
     })?;
     let res = action(&view);
-    matches!(*slot.lock().unwrap(), SlotState::Device(tok, _) if tok == token).then_some(res)
+    matches!(*crate::unpoison(slot.lock()), SlotState::Device(tok, _) if tok == token)
+        .then_some(res)
 }
 
 // Reuse an open kernel-map view for this generation or open a new fd/mmap handle.
 pub(crate) fn with_kernel<T>(map: &Map, action: impl FnOnce(&KernelMap) -> T) -> Result<T, i32> {
     let (token, slot) = (map.token, VIEWS.get(map.slot).ok_or(-9)?);
-    let view = match &mut *slot.lock().unwrap() {
+    let view = match &mut *crate::unpoison(slot.lock()) {
         SlotState::Kernel(tok, view) if *tok == token => Arc::clone(view),
         entry => {
             let fresh = Arc::new(KernelMap::open(map.id, map.stride, map.entries)?);
@@ -194,7 +193,7 @@ pub(crate) fn with_kernel<T>(map: &Map, action: impl FnOnce(&KernelMap) -> T) ->
 // Remove a slot entry only when its generation token matches; drop the view outside the lock.
 pub(crate) fn release(slot: usize, token: u64) {
     let slot = some_or_return!(VIEWS.get(slot).filter(|_| token != 0));
-    let mut entry = slot.lock().unwrap();
+    let mut entry = crate::unpoison(slot.lock());
     let tok = match *entry {
         SlotState::Busy(tok) | SlotState::Device(tok, _) | SlotState::Kernel(tok, _) => tok,
         SlotState::Empty => 0,
@@ -206,7 +205,7 @@ pub(crate) fn release(slot: usize, token: u64) {
 // Drain populated slots on SHM teardown before unmapping host memory without faulting unused pages.
 pub(crate) fn release_views() {
     for slot in &VIEWS[..HIGH_SLOT.load(Acquire).min(SLOTS)] {
-        drop(std::mem::take(&mut *slot.lock().unwrap()));
+        drop(std::mem::take(&mut *crate::unpoison(slot.lock())));
     }
 }
 
@@ -234,7 +233,7 @@ pub(crate) fn ensure_context() {
 // Keep a dedicated context for map allocations created before a user context exists.
 pub(crate) fn map_context() {
     static CTX: Mutex<Option<CudaCtx>> = Mutex::new(None);
-    let mut ctx = CTX.lock().unwrap();
+    let mut ctx = crate::unpoison(CTX.lock());
     *ctx = ctx.or_else(|| dev0().and_then(|dev| CudaCtx::open(dev, false)));
     if let Some(target) = ctx.filter(|&target| CudaCtx::current() != Some(target)) {
         std::mem::forget(target.push());

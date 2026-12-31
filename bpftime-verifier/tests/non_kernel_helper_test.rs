@@ -8,5 +8,5 @@ fn custom_helper() {
         args: [Anything, Unused, Unused, Unused, Unused],
     };
     set_helpers([(100001, Some(helper))]);
-    verify(&[0x1000001b7, 0x186a100000085, 0x95], c"uprobe/read").unwrap();
+    verify(&[0x1000001b7, 0x186a100000085, 0x95], c"uprobe/read").expect("verify");
 }
