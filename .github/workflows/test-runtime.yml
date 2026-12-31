@@ -356,7 +356,7 @@ jobs:
           rustup toolchain install nightly-2026-11-25 --profile minimal --component rustc-dev,rust-src,llvm-tools-preview
           export XDG_CACHE_HOME="$HOME/.cache"
           cargo hax tools install
-      - name: Regenerate and compare extraction
+      - name: Extract Lean models from Rust sources
         run: |
           export XDG_CACHE_HOME="$HOME/.cache"
           ./tools/verification/extract.sh
