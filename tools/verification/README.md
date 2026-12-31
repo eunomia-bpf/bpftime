@@ -18,10 +18,11 @@ lake build
 ```
 
 The shell script uses Charon nightly-2026.12.03 and Aeneas build-cfd79c8.
-By default it regenerates under `.lake/` and compares both outputs byte for
-byte. Use `./extract.sh --write` to update the checked-in files when Rust
-changes. Review changed operands, edges and block numbers before adjusting
-any certificates. Lake needs no network dependencies.
+Generated `BpftimeRuntime/Runtime.lean` and `BpftimeRuntime/Extraction/*.lean`
+are gitignored rather than checked into the repository; `./extract.sh` generates
+them fresh from the current Rust sources before `lake build` verifies all proofs
+against that exact extraction. Review changed operands, edges and block numbers
+when updating proofs after Rust changes. Lake needs no network dependencies.
 
 ## What is checked
 
