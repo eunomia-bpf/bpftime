@@ -16,6 +16,9 @@
 #define _GNU_SOURCE
 #include <stdio.h>
 #if defined(__linux__) && defined(__x86_64__)
+#include <pthread.h>
+#include <stdatomic.h>
+#include <sys/epoll.h>
 #include <errno.h>
 #include "raw_syscall.h"
 #include <sys/ioctl.h>
@@ -64,16 +67,35 @@ static int raw_memlock(pid_t pid, const struct rlimit *limit, struct rlimit *old
 			   (long)limit, (long)old, 0, 0);
 }
 
-static int same_limit(struct rlimit a, struct rlimit b)
-{
-	return a.rlim_cur == b.rlim_cur && a.rlim_max == b.rlim_max;
-}
+#define LIMIT_IS_BOUND(limit) ((limit).rlim_cur == 65536 && (limit).rlim_max == 65536)
 
 static void *raw_mmap(int fd, size_t size, int flags)
 {
 	return (void *)raw_syscall(__NR_mmap, 0, size, PROT_READ | PROT_WRITE, flags, fd, 0);
 }
 
+static atomic_int ready;
+
+static void *wait_epoll(void *opaque)
+{
+	struct epoll_event events[1];
+	atomic_fetch_add(&ready, 1);
+	raw_syscall(__NR_epoll_pwait, (long)opaque, (long)events, 1, 2000, 0, 0);
+	return NULL;
+}
+
+static int epoll_pool_open_prompt(void)
+{
+	alarm(7);
+	pthread_t threads[8];
+	int epoll_fd = raw_syscall(__NR_epoll_create, 1, 0, 0, 0, 0, 0);
+	for (int i = 0; i < 8; ++i)
+		pthread_create(&threads[i], NULL, wait_epoll, (void *)(intptr_t)epoll_fd);
+	while (atomic_load(&ready) != 8)
+		usleep(1000);
+	usleep(100000);
+	return !raw_close(trace_open(raw_syscall, "/dev/null", O_RDONLY | O_CLOEXEC));
+}
 int main(int argc, char **argv)
 {
 	/* Keep completed checks visible if the parent observes a fatal signal. */
@@ -114,13 +136,13 @@ int main(int argc, char **argv)
 		CHECK(memlock_bound, !raw_memlock(0, &bound, NULL));
 		errno = E2BIG;
 		CHECK(memlock_raise, !raw_memlock(0, &unlimited, &old) &&
-		      errno == E2BIG && same_limit(old, bound));
+		      errno == E2BIG && LIMIT_IS_BOUND(old));
 		CHECK(memlock_self_pid, !raw_memlock(getpid(), &unlimited, NULL));
 		old = unlimited;
-		CHECK(memlock_alias, !raw_memlock(0, &old, &old) && same_limit(old, bound));
+		CHECK(memlock_alias, !raw_memlock(0, &old, &old) && LIMIT_IS_BOUND(old));
 		CHECK(memlock_setrlimit, !raw_syscall(__NR_setrlimit, RLIMIT_MEMLOCK,
 						      (long)&unlimited, 0, 0, 0, 0));
-		CHECK(memlock_physical_limit, !raw_memlock(0, NULL, &old) && same_limit(old, bound));
+		CHECK(memlock_physical_limit, !raw_memlock(0, NULL, &old) && LIMIT_IS_BOUND(old));
 		struct rlimit *bad = (struct rlimit *)1;
 		FAILS(memlock_invalid_range, raw_memlock(0, &invalid, NULL), EINVAL);
 		FAILS(memlock_bad_new, raw_memlock(0, bad, NULL), EFAULT);
@@ -265,6 +287,7 @@ int main(int argc, char **argv)
 
 	close(pipefds[0]);
 	close(pipefds[1]);
+	CHECK(epoll_pool_open_prompt, epoll_pool_open_prompt());
 	printf("SUMMARY failures=%d\n", failures);
 	fflush(stdout);
 	/* Leave via _exit instead of returning from main: the preload's

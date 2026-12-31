@@ -3,20 +3,10 @@
 use super::*;
 use std::os::unix::process::CommandExt;
 
-// Linux x86_64 statvfs layout, including the unused fields and padding.
-#[repr(C)]
-#[derive(Default)]
-struct Statvfs {
-    f_bsize: u64,
-    f_frsize: u64,
-    f_blocks: u64,
-    f_bfree: u64,
-    f_bavail: u64,
-    _rest: [u64; 9],
-}
+// Linux x86_64 statvfs: f_bsize, f_frsize, f_blocks, f_bfree, f_bavail, then padding.
 unsafe extern "C" {
     safe fn geteuid() -> u32;
-    fn statvfs(path: Name, stat: &mut Statvfs) -> i32;
+    fn statvfs(path: Name, stat: &mut [u64; 14]) -> i32;
 }
 
 fn helper(name: &str, preload: bool, arm: bool, args: &[&str]) -> String {
@@ -86,9 +76,9 @@ fn constructor() {
 
 #[test]
 fn seccomp_fastpath() {
-    let mut stat = Statvfs::default();
+    let mut stat = [0; 14];
     if unsafe { statvfs(c"/dev/shm".as_ptr(), &mut stat) } == 0
-        && stat.f_bavail * stat.f_frsize < 8 * 1024 * 1024
+        && stat[4] * stat[1] < 8 * 1024 * 1024
     {
         std::eprintln!("Skipping seccomp_fastpath: less than 8 MiB available in /dev/shm");
         return;
@@ -101,7 +91,7 @@ fn seccomp_fastpath() {
         memlock_foreign_pid memlock_alias memlock_physical_limit memlock_invalid_range
         memlock_bad_new memlock_bad_old nofile_raise_denied anon_mmap_munmap mremap brk_raw
         brk_malloc fcntl_getfl_setfl ioctl_fionread bpf_map_create fcntl_dupfd_cloexec_map
-        fork_child_close_passthrough mmap_ringbuf_map ioctl_perf_event_enable",
+        fork_child_close_passthrough mmap_ringbuf_map ioctl_perf_event_enable epoll_pool_open_prompt",
         ),
         (&["--tracefs-write"][..], "tracefs_syscall_native_write"),
     ] {
