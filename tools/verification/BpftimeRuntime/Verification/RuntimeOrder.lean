@@ -1099,10 +1099,10 @@ theorem program_before_link {t} (p : Walk shm_handler_manager_create_link 0 t 12
   · exact ⟨mem, noFailure⟩
 
 def BufferOrder : Prop :=
-  Requires name_bytes 0 3 "core::ffi::c_str::from_ptr" 0 "core::ptr::const_ptr::is_null" ∧
-  Excludes name_bytes 2 3 "core::ffi::c_str::from_ptr" ∧
-  ops name_bytes 2 = some "_10 = read bpftime_runtime::name_bytes::{promoted_const}<'11>; _5 = &(*_10); _4 = &(*_5); _0 = unsize_cast<&'13 [u8], 0usize>(move _4); goto bb6;" ∧
-  ops name_bytes 1 = some "if move _2 -> bb2 else -> bb3;" ∧
+  Requires ffi_name_bytes 0 3 "core::ffi::c_str::from_ptr" 0 "core::ptr::const_ptr::is_null" ∧
+  Excludes ffi_name_bytes 2 3 "core::ffi::c_str::from_ptr" ∧
+  ops ffi_name_bytes 2 = some "_10 = read bpftime_runtime::ffi::name_bytes::{promoted_const}<'11>; _5 = &(*_10); _4 = &(*_5); _0 = unsize_cast<&'13 [u8], 0usize>(move _4); goto bb6;" ∧
+  ops ffi_name_bytes 1 = some "if move _2 -> bb2 else -> bb3;" ∧
   Requires prog_instruction_bytes 0 4 "core::num::checked_add" 1 "core::num::checked_mul" ∧
   Requires prog_instruction_bytes 0 7 "Switch" 4 "core::num::checked_add" ∧
   Requires prog_instruction_bytes 0 10 "core::bool::then_some" 7 "Switch" ∧
@@ -1122,7 +1122,7 @@ def BufferOrder : Prop :=
   Requires ffi_bpftime_progs_create 0 6 "core::slice::raw::from_raw_parts" 0 "prog::instruction_bytes" ∧
   Requires ffi_bpftime_progs_create 0 6 "core::slice::raw::from_raw_parts" 3 "Switch" ∧
   Requires ffi_bpftime_progs_create 0 8 "shm::handler_manager::publish_program" 6 "core::slice::raw::from_raw_parts" ∧
-  Requires ffi_bpftime_progs_create 0 8 "shm::handler_manager::publish_program" 7 "name_bytes" ∧
+  Requires ffi_bpftime_progs_create 0 8 "shm::handler_manager::publish_program" 7 "ffi::name_bytes" ∧
   Excludes ffi_bpftime_progs_create 2 6 "core::slice::raw::from_raw_parts" ∧
   Excludes ffi_bpftime_progs_create 4 6 "core::slice::raw::from_raw_parts" ∧
   ops ffi_bpftime_progs_create 0 = some "_9 = copy code; _8 = cast_expose<usize>(move _9); _10 = copy cnt; _7 = instruction_bytes(move _8, move _10) -> bb1 (unwind: bb12);" ∧

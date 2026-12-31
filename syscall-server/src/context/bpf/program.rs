@@ -3,8 +3,7 @@
 //! BPF program loading, verifier/AOT policy, test execution, and raw-tracepoint/link dispatch.
 //! Callers pass copied attributes from a validated `Call` frame.
 use super::*;
-use bpftime_runtime::sys::os::probe_read_cstr_into;
-use core::slice::from_raw_parts;
+use bpftime_runtime::sys::os::{probe_read_cstr_into, probe_read_into, with_scratch};
 
 const SRC_SHIFT: u8 = if cfg!(target_endian = "little") { 4 } else { 0 };
 
@@ -57,7 +56,7 @@ fn verify_program(kind: i32, code: &[u8]) -> Result<(), i32> {
     }
     unsafe extern "C" fn report(ptr: *const u8, len: usize) {
         let lvl = 3 + i32::from(with_config(|cfg| cfg.verifier_mode) == 1);
-        log_output::message(lvl, unsafe { from_raw_parts(ptr, len) });
+        log_output::message(lvl, unsafe { core::slice::from_raw_parts(ptr, len) });
     }
     let sym = provider(c"bpftime_verify_program");
     let vf = unsafe { symbol!(sym, (*const u64, usize, Name, Hf, Mf, Rf) -> bool) };
@@ -101,59 +100,61 @@ pub(super) fn load(arg: &mut Load, size: usize, host: impl FnOnce() -> i32) -> i
     let mut label = [0; 17];
     label[..16].copy_from_slice(&arg.name);
     let (name, len) = (cstr(&label).unwrap_or(c""), arg.count as usize * 8);
-    return_if!(len != 0 && arg.code == 0, -EFAULT);
-    // Caller-owned BPF instruction stream validated by the syscall frame.
-    let read = || unsafe { from_raw_parts(arg.code as _, len) };
-    let bytes = (len != 0).then(read).unwrap_or(&[]);
-    let imm = |word: &[u8; 8]| i32::from_ne_bytes([word[4], word[5], word[6], word[7]]);
-    if kernel() {
-        let (stub, mut pat) = ([0xb7u64, 0x95], [0u8; 4096]);
-        let skip = env(c"BPFTIME_NOT_LOAD_PATTERN", |val| join(&mut pat, &[val?]))
-            .and_then(|_| cstr(&pat))
-            .is_some_and(|re| !re.is_empty() && sys::regex_full_match(re, name));
-        let fd = if skip {
-            // Only the userspace copy executes the original program in this mode.
-            (arg.code, arg.count) = (stub.as_ptr() as u64, 2);
-            arg.debug_info.fill(0);
-            unsafe { hooks::bpf_attr(LOAD, arg, size) }
-        } else {
-            host()
-        };
-        return fd::create(fd, |fd| {
-            let store = |dst: &mut [u8]| {
-                dst.copy_from_slice(bytes);
-                for word in dst.as_chunks_mut::<8>().0 {
+    let (code, kernel) = (arg.code, kernel());
+    if !kernel {
+        let bpf_iter = arg.ty == 26 && arg.attach == 28;
+        #[cfg(linux_sampler)]
+        if bpf_iter && arg.attach_btf_id != 0 && arg.attach_btf_obj_fd == 0 {
+            let load =
+                |fd| bpftime_bpf_iter::load(fd, arg.attach_btf_id, arg.code, arg.count, name);
+            return fd::with_iter_fd(load);
+        }
+        return_if!(bpf_iter, -ENOSYS);
+    }
+    // Snapshot caller-owned instructions before parsing them.
+    let read = |bytes: &mut [u8]| {
+        let imm = |word: &[u8; 8]| i32::from_ne_bytes([word[4], word[5], word[6], word[7]]);
+        if kernel {
+            let (stub, mut pat) = ([0xb7u64, 0x95], [0u8; 4096]);
+            let skip = env(c"BPFTIME_NOT_LOAD_PATTERN", |val| join(&mut pat, &[val?]))
+                .and_then(|_| cstr(&pat))
+                .is_some_and(|re| !re.is_empty() && sys::regex_full_match(re, name));
+            let fd = if skip {
+                // Only the userspace copy executes the original program in this mode.
+                (arg.code, arg.count) = (stub.as_ptr() as u64, 2);
+                arg.debug_info.fill(0);
+                unsafe { hooks::bpf_attr(LOAD, arg, size) }
+            } else {
+                host()
+            };
+            return fd::create(fd, |fd| {
+                return_if!(probe_read_into(bytes, code as _) != 0, -EFAULT);
+                for word in bytes.as_chunks_mut::<8>().0 {
                     if word[0] == 0x18 && matches!((word[1] >> SRC_SHIFT) & 0xf, 1 | 2) {
                         let id = or_return!(query(imm(word))).id;
                         word[4..8].copy_from_slice(&id.to_ne_bytes());
                     }
                 }
-                store_prog(fd, dst, name, arg.ty)
-            };
-            return_if!(len == 0, store(&mut []));
-            or_return!(linux::with_anon(len, store))
-        });
-    }
-    #[cfg(linux_sampler)]
-    if arg.ty == 26 && arg.attach == 28 && arg.attach_btf_id != 0 && arg.attach_btf_obj_fd == 0 {
-        let load = |fd| bpftime_bpf_iter::load(fd, arg.attach_btf_id, arg.code, arg.count, name);
-        return fd::with_iter_fd(load);
-    }
-    return_if!(arg.ty == 26 && arg.attach == 28, -ENOSYS);
-    let vma = |wd: &[u8; 8]| wd[0] == 0x85 && (wd[1] >> SRC_SHIFT) & 0xf == 0 && imm(wd) == 180;
-    if bytes.as_chunks::<8>().0.iter().any(vma) {
-        return_if!(arg.log == 0 || arg.log_size == 0, -EINVAL);
-        let mut msg = *b"invalid func bpf_find_vma#180\n\0";
-        let cut = (msg.len() - 1).min(arg.log_size as usize - 1);
-        msg[cut] = 0;
-        unsafe { copy_raw(msg.as_ptr(), arg.log as _, cut + 1) };
-        return -EINVAL;
-    }
-    #[cfg(feature = "verifier")]
-    or_return!(verify_program(arg.ty, bytes));
-    fd::create(bpftime_reserve_fd(), |fd| {
-        store_prog(fd, bytes, name, arg.ty)
-    })
+                store_prog(fd, bytes, name, arg.ty)
+            });
+        }
+        return_if!(probe_read_into(bytes, code as _) != 0, -EFAULT);
+        let vma = |wd: &[u8; 8]| wd[0] == 0x85 && (wd[1] >> SRC_SHIFT) & 0xf == 0 && imm(wd) == 180;
+        if bytes.as_chunks::<8>().0.iter().any(vma) {
+            return_if!(arg.log == 0 || arg.log_size == 0, -EINVAL);
+            let mut msg = *b"invalid func bpf_find_vma#180\n\0";
+            let cut = (msg.len() - 1).min(arg.log_size as usize - 1);
+            msg[cut] = 0;
+            unsafe { copy_raw(msg.as_ptr(), arg.log as _, cut + 1) };
+            return -EINVAL;
+        }
+        #[cfg(feature = "verifier")]
+        or_return!(verify_program(arg.ty, bytes));
+        fd::create(bpftime_reserve_fd(), |fd| {
+            store_prog(fd, bytes, name, arg.ty)
+        })
+    };
+    or_return!(with_scratch(len, read))
 }
 const RUN_MODE: u8 = 3 | (cfg!(feature = "cuda") as u8) << 2 | (cfg!(feature = "rocm") as u8) << 3;
 
@@ -169,11 +170,8 @@ pub(super) fn test(req: &Run, out: impl Fn(usize, u32)) -> Option<i32> {
     } else {
         (req.data, req.data_len, req.data_out, req.data_capacity)
     };
-    return_if!(src == 0 && len != 0, Some(-EFAULT));
     let run = |buf: &mut [u8]| {
-        if !buf.is_empty() {
-            unsafe { copy_raw(src as _, buf.as_mut_ptr(), buf.len()) };
-        }
+        return_if!(probe_read_into(buf, src as _) != 0, Some(-EFAULT));
         // A zero-size request must still pass a null pointer to the VM.
         let res = unsafe { run_program(req.fd, buf, req.repeat.max(1), RUN_MODE) };
         let (rv, time) =
