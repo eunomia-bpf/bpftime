@@ -166,6 +166,13 @@ fn uprobe_links() {
         let long = CString::new(std::format!("/{}", "x".repeat(2047))).unwrap();
         fail(uprobe(&long, getpid()), 36);
         assert_eq!(fd_count(), count - 2);
+        let mut bad_load = Load {
+            ty: 2,
+            count: 2,
+            code: 1,
+            ..Load::default()
+        };
+        fail(bpf(LOAD, &mut bad_load), EFAULT);
     })
 }
 

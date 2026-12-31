@@ -14,7 +14,7 @@ def direct : List String := [
   "core::option::filter", "core::option::flatten", "core::option::unwrap_or_default",
   "core::ptr::const_ptr::cast_mut", "core::slice::raw::from_raw_parts", "ffi::register_c_ops",
   "map::dispatch::map_apply", "map::dispatch::map_lookup", "map::dispatch::with_slab",
-  "name_bytes", "prog::instruction_bytes",
+  "ffi::name_bytes", "prog::instruction_bytes",
   "shm::handler_manager::attach_link", "shm::handler_manager::create_link",
   "shm::handler_manager::create_map", "shm::handler_manager::event",
   "shm::handler_manager::probe_event", "shm::handler_manager::publish_program",
@@ -24,20 +24,20 @@ def direct : List String := [
 
 -- Bind each symbol to its own block events, including the cleanup blocks.
 def exportEvents : List (Body × List String) := [
-    (ffi_bpftime_rs_shm_status, ["name_bytes", "shm::session::shm_status", "Return", "UnwindResume"]),
+    (ffi_bpftime_rs_shm_status, ["ffi::name_bytes", "shm::session::shm_status", "Return", "UnwindResume"]),
     (ffi_bpftime_global_shm_is_initialized, ["shm::session::is_shm_initialized", "Return", "UnwindResume"]),
     (ffi_bpftime_initialize_global_shm, ["shm::session::initialize_global_shm", "Return", "UnwindResume"]),
     (ffi_bpftime_destroy_global_shm, ["shm::session::detach_global_shm", "Return", "UnwindResume"]),
     (ffi_bpftime_remove_global_shm, ["shm::session::remove_global_shm", "Return", "UnwindResume"]),
     (ffi_bpftime_progs_create,
       ["prog::instruction_bytes", "Switch", "Goto", "Switch", "Goto", "Goto", "core::slice::raw::from_raw_parts",
-       "name_bytes", "shm::handler_manager::publish_program",
+       "ffi::name_bytes", "shm::handler_manager::publish_program",
        "Goto", "Return", "UndefinedBehavior", "UnwindResume"]),
     (ffi_bpftime_link_create, ["shm::handler_manager::create_link", "Return", "UnwindResume"]),
     (ffi_bpftime_attach_perf_to_bpf, ["shm::handler_manager::attach_link", "Return", "UnwindResume"]),
     (ffi_bpftime_uprobe_create,
-      ["name_bytes", "core::intrinsics::add_with_overflow", "Assert", "shm::handler_manager::probe_event", "Return", "UndefinedBehavior", "UnwindResume"]),
-    (ffi_bpftime_add_custom_perf_event, ["name_bytes", "shm::handler_manager::event", "Return", "UnwindResume"]),
+      ["ffi::name_bytes", "core::intrinsics::add_with_overflow", "Assert", "shm::handler_manager::probe_event", "Return", "UndefinedBehavior", "UnwindResume"]),
+    (ffi_bpftime_add_custom_perf_event, ["ffi::name_bytes", "shm::handler_manager::event", "Return", "UnwindResume"]),
     (ffi_bpftime_map_lookup_elem, ["map::dispatch::map_lookup", "Return", "UnwindResume"]),
     (ffi_bpftime_map_update_elem,
       ["core::ptr::const_ptr::cast_mut", "map::dispatch::map_apply", "Return", "UnwindResume"]),
@@ -51,7 +51,7 @@ def exportEvents : List (Body × List String) := [
     (ffi_bpftime_attach_ctx_detach_all, ["attach::owner::ctx_run", "Return", "UnwindResume"]),
     (ffi_bpftime_attach_ctx_destroy, ["attach::owner::close_context", "Return", "UnwindResume"]),
     (ffi_bpftime_attach_ctx_create, ["attach::owner::create_context", "Return", "UnwindResume"]),
-    (ffi_bpftime_maps_create, ["name_bytes", "shm::handler_manager::create_map", "Return", "UnwindResume"]),
+    (ffi_bpftime_maps_create, ["ffi::name_bytes", "shm::handler_manager::create_map", "Return", "UnwindResume"]),
     (ffi_bpftime_get_array_map_raw_data,
       ["map::dispatch::with_slab", "core::option::flatten", "core::option::unwrap_or_default", "Return", "UnwindResume"])]
 

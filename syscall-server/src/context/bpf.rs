@@ -103,7 +103,6 @@ fn change(fd: i32, key: u64, value: Option<u64>, flags: u64) -> i32 {
     if let Some(val_addr) = value {
         return_if!(attr.flags & 8 != 0, -1);
         return_if!(attr.ty == 12 && flags != 0, -EINVAL);
-        return_if!(val_addr == 0, -EFAULT);
         let mut raw = [0u8; 4];
         return_if!(probe_read_into(&mut raw, val_addr as usize) != 0, -EFAULT);
         // The runtime reserves a free descriptor through our registered hook.
@@ -307,9 +306,7 @@ pub(super) fn handle_call(call: Call, tid: u32) -> i32 {
         }
         CREATE..=LOAD | ATTACH | TEST_RUN | INFO | RAW_TRACE | POP | LOOKUP_BATCH..=LINK => {
             // Short inputs keep their zero tail; unaligned caller addresses are allowed.
-            if size != 0 {
-                unsafe { copy_raw(addr as _, buf.as_mut_ptr(), size) };
-            }
+            return_if!(probe_read_into(&mut buf[..size], addr as _) != 0, -EFAULT);
         }
         _ => return host(),
     }

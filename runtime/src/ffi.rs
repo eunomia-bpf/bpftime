@@ -1,10 +1,30 @@
 // SPDX-License-Identifier: MIT
+#![allow(unsafe_code)]
 //! Native C ABI for external consumers. Rust callers use the owning modules directly.
 use crate::map::Key;
 use crate::sys::{EEXIST, ENOMEM, ENOTSUP};
 use crate::*;
 use core::slice::{from_raw_parts, from_raw_parts_mut};
 use core::sync::atomic::{AtomicBool, Ordering::Acquire};
+
+unsafe fn name_bytes<'a>(p: Name) -> &'a [u8] {
+    return_if!(p.is_null(), &[]);
+    unsafe { CStr::from_ptr(p) }.to_bytes()
+}
+#[cfg(not(test))]
+#[used]
+#[cfg_attr(target_os = "linux", link_section = ".init_array.00101")]
+#[cfg_attr(target_os = "macos", link_section = "__DATA,__mod_init_func")]
+static START: extern "C" fn() = startup;
+pub(crate) extern "C" fn startup() {
+    #[cfg(target_os = "linux")]
+    for (slot, addr) in sys::os::VDSO.iter().zip(elf::vdso()) {
+        slot.store(addr, Release);
+    }
+    unsafe { defaults(false) };
+    let rc = sys::os::pthread_atfork(before_fork, parent_fork, after_fork);
+    PROCESS.fork_ready.store(rc == 0, Release);
+}
 
 type CRun = unsafe extern "C" fn(Ptr, Ptr, usize, *mut u64) -> i32;
 #[doc(hidden)]
