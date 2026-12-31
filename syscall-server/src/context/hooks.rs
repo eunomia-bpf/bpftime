@@ -186,7 +186,7 @@ fn open_with<'a, T>(
     let link = some_or_return!(name().and_then(|tx| maps::link(tx.to_bytes())), Some(res));
     // fdopen assumes ownership only on success. Reopening through fopen
     // keeps descriptor ownership entirely within libc.
-    let (_, path) = rootless_map_files::resolve(link, &mut buf)?;
+    let (_, path) = resolve_map_files(link, &mut buf)?;
     Some(run(AT_FDCWD as i32, Some(path)))
 }
 // Forward a validated openat frame through libc while honoring synthetic redirects.
@@ -198,18 +198,18 @@ fn open_at(call: Call) -> i32 {
     };
     let wr = utils::writable(fl as i32);
     let res = open_with(at as i32, || call.path(), wr, |&fd| fd >= 0, run);
-    res.unwrap_or(rootless_map_files::EACCES)
+    res.unwrap_or(EACCES)
 }
 // Forward validated fopen C strings through libc while honoring synthetic redirects.
 // Leave O_CREAT, O_TRUNC, O_APPEND, O_RDWR and CLOEXEC to libc.
 #[cfg_attr(test, allow(dead_code))]
-fn open_stream(file: Option<&CStr>, mode: Option<&CStr>) -> Ptr {
+pub(super) fn open_stream(file: Option<&CStr>, mode: Option<&CStr>) -> Ptr {
     let raw_ptr = |opt: Option<&CStr>| opt.map_or(core::ptr::null(), CStr::as_ptr);
     let run = |_, pt: Option<&CStr>| unsafe { fopen::call(raw_ptr(pt.or(file)), raw_ptr(mode)) };
     let is_wr = |ch: &u8| matches!(ch, b'w' | b'a' | b'+');
     let wr = mode.is_some_and(|st| st.to_bytes().iter().any(is_wr));
     let deny = || {
-        posix(rootless_map_files::EACCES);
+        posix(EACCES);
         null_mut()
     };
     open_with(AT_FDCWD as i32, || file, wr, |st| !st.is_null(), run).unwrap_or_else(deny)
@@ -249,7 +249,7 @@ fn dispatch_call(call: Call, tid: u32) -> i64 {
         let (mut out, name) = ([[0; 4096]; 2], call.path());
         let link = name.and_then(|pt| map_file.then(|| maps::link(pt.to_bytes())).flatten());
         if let Some(link) = link {
-            let (nm, path) = some_or_return!(rootless_map_files::resolve(link, &mut out), -1);
+            let (nm, path) = some_or_return!(resolve_map_files(link, &mut out), -1);
             if nr == SYS_READLINKAT {
                 let len = nm.count_bytes().min(a3 as usize);
                 return_if!(a2 == 0, -EFAULT as i64);
@@ -347,11 +347,7 @@ fn dispatch_call(call: Call, tid: u32) -> i64 {
 pub(crate) unsafe fn dispatch(nr: i64, args: [i64; 6], tid: u32) -> i64 {
     dispatch_call(Call(nr, args), tid)
 }
-// Preload test helper forwarding a validated CStr pair into `open_stream`.
-#[cfg(all(test, native_tests))]
-pub(super) fn test_fopen(file: &CStr, mode: &CStr) -> Ptr {
-    open_stream(Some(file), Some(mode))
-}
+
 bpftime_attach_common::syscall_entry! {
     #[no_mangle] bpftime_syscall_server__dispatch_raw_syscall(call) {
         dispatch_call(Call(call[0], [call[1], call[2], call[3], call[4], call[5], call[6]]), 0)

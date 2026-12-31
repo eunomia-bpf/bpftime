@@ -161,13 +161,13 @@ fn verihook_unpacks_launch_driver_and_reentrant_graph() {
     };
     let h1 = unsafe { Hook::<LaunchCheck>::attach(fake_launch as *const () as usize, &(), cfg) }
         .ok()
-        .unwrap();
+        .expect("attach launch");
     let h2 = unsafe { Hook::<DriverCheck>::attach(fake_driver as *const () as usize, &(), cfg) }
         .ok()
-        .unwrap();
+        .expect("attach driver");
     let h3 = unsafe { Hook::<GraphCheck>::attach(fake_graph as *const () as usize, &(), cfg) }
         .ok()
-        .unwrap();
+        .expect("attach graph");
     assert_eq!(
         fake_launch(
             11,

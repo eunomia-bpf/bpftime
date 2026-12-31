@@ -8,7 +8,7 @@ fn drain() -> String {
     records[..n]
         .iter()
         .filter(|r| r.level < 0)
-        .map(|r| core::str::from_utf8(&r.data[..r.len as usize]).unwrap())
+        .map(|r| core::str::from_utf8(&r.data[..r.len as usize]).expect("utf8"))
         .collect()
 }
 
@@ -45,7 +45,7 @@ fixture!(shared, trace_overflow_reuse_and_registers, || unsafe {
     assert_eq!(print(c"%n"), -EINVAL);
     let mut long = [b'x'; 1010];
     long[1009] = 0;
-    let long = CStr::from_bytes_with_nul(&long).unwrap();
+    let long = CStr::from_bytes_with_nul(&long).expect("ok");
     assert_eq!(print(long), -sys::ENOSPC);
     assert!(drain().is_empty());
     let fmt = c"%+06i %#06x %#.4o %#zX %ld %p %-.3s!";
@@ -80,7 +80,7 @@ fn argument_arrays_and_truncation() {
         let values = [15u64, 42, 1 << 32];
         let text = c"17 0x2a 4294967296";
         assert_eq!(print(out, 32, addr(c"%o %#x %zu"), &values), size(text));
-        assert_eq!(CStr::from_bytes_until_nul(&buf).unwrap(), text);
+        assert_eq!(CStr::from_bytes_until_nul(&buf).expect("ok"), text);
         assert_eq!(snprintf(out, 8, addr(c"%% %04llX"), p + 16, 8), 7);
         assert_eq!(&buf[..7], b"% 0ABC\0");
 

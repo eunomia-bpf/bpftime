@@ -6,7 +6,7 @@ use bpftime_attach_common::raw::dlsym;
 use bpftime_attach_common::raw::dlsym_scope as sym;
 pub(super) use bpftime_runtime::sys::os::getpid;
 #[cfg(target_os = "linux")]
-use bpftime_syscall_trace::{bpftime_trace_register, install_syscall_hook, syscall_ffi::Hook};
+use bpftime_syscall_trace::{bpftime_trace_register, install_syscall_hook, Hook};
 use core::{ffi::*, ptr::*};
 
 static CTX: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
@@ -324,11 +324,11 @@ unsafe extern "C" fn rocprofiler_configure(version: u32, _: Text, _: u32, client
 fn exit_during_update() {
     extern crate std;
     if std::env::var_os("BPFTIME_TEST_EXIT").is_none() {
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
+        let status = std::process::Command::new(std::env::current_exe().expect("status"))
             .args(["--exact", "loader::exit_during_update"])
             .env("BPFTIME_TEST_EXIT", "1")
             .status()
-            .unwrap();
+            .expect("ok");
         assert!(status.success());
         return;
     }
@@ -340,13 +340,13 @@ fn exit_during_update() {
         "BPFTIME_GLOBAL_SHM_NAME",
         std::format!("bpftime-exit-{pid}"),
     );
-    unsafe { initialize_global_shm(0, false) }.unwrap();
+    unsafe { initialize_global_shm(0, false) }.expect("shm");
     assert!(is_shm_initialized());
     let registered = || {
         with_pid_slots(false, |slots| {
             slots.iter().any(|slot| slot.load(Acquire) == pid)
         })
-        .unwrap()
+        .expect("ok")
     };
     assert_eq!(
         run(STARTING, || {
@@ -359,7 +359,8 @@ fn exit_during_update() {
                 && &log.data[..log.len as usize]
                     == b"Attach finished with 1 handler(s) not instantiated"));
 
-            std::thread::spawn(|| -> () { fini() }).join().unwrap();
+            let worker = std::thread::spawn(|| -> () { fini() });
+            worker.join().expect("join");
             assert!(!registered());
             assert_eq!(arm(CTX.load(Acquire), b""), INVALID);
             assert!(!registered());

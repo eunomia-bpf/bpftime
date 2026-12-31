@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#![cfg_attr(not(test), deny(clippy::expect_used))]
 //! On-demand `SEC("iter/task")` backend (Linux `x86_64` / `aarch64` only).
 //!
 //! Decision: store immutable `bpf_iter` program and link metadata inside
@@ -491,7 +492,7 @@ mod tests {
         assert_eq!(stat(b"12 (a ) b) T 1"), Some((&b"a ) b"[..], 0x104)));
         assert_eq!(stat(b"12 (x)"), None);
         for (ch, bits) in [(b'P', 64), (b'I', 0x402), (b'Z', 128), (b'?', 0)] {
-            assert_eq!(stat(&[b'(', b')', b' ', ch]).unwrap().1, bits);
+            assert_eq!(stat(&[b'(', b')', b' ', ch]).expect("stat").1, bits);
         }
         let mut calls = 0;
         let read = |buf: &mut [u8]| {
@@ -618,7 +619,7 @@ mod tests {
                 let tid = tid_slot.load(Ordering::Acquire);
                 (tid > 0).then(|| task_syscall(tid)).flatten()
             });
-            let (worker_tid, vals) = (tid_slot.load(Ordering::Acquire), vals.unwrap());
+            let (worker_tid, vals) = (tid_slot.load(Ordering::Acquire), vals.expect("sample"));
             // End-to-end `iter/task`: #175 direct IP + #113 SP + #141 leaf PC/zero-fill + #127.
             let mut prog = vec![ins(0x79, 0x16, 8, 0), ins(0x79, 0x17, 0, 0)];
             prog.extend([ins(0x79, 0x77, 0, 0), ins(0x15, 6, 24, 0)]);
@@ -637,8 +638,9 @@ mod tests {
             prog.extend([ins(0x55, 0, 5, 8), ins(0xbf, 0x71, 0, 0)]);
             call_fp(&mut prog, 2, -32, 32, 127);
             prog.extend([ins(0xb7, 0, 0, 0), ins(0x95, 0, 0, 0)]);
-            let fd = linux::memfd_create(c"offcpu", (abi::MFD_CLOEXEC | 2) as usize).unwrap();
-            seal_blob(fd.as_raw(), -worker_tid, b"offcpu", &encode(&prog)).unwrap();
+            let flags = (abi::MFD_CLOEXEC | 2) as usize;
+            let fd = linux::memfd_create(c"offcpu", flags).expect("memfd");
+            seal_blob(fd.as_raw(), -worker_tid, b"offcpu", &encode(&prog)).expect("seal");
             let (stream_fd, mut raw) = (create(fd.as_raw(), 0), [0u8; 32]);
             worker.thread().unpark();
             assert_eq!(linux::read(stream_fd, &mut raw), 32);

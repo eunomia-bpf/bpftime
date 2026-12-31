@@ -65,7 +65,7 @@ macro_rules! map_fields {
         fn map_attr(js: &Json) -> Result<MapAttr> {
             validate(MapAttr {
                 $($field: js.num($jkey)?,)*
-                $($opt: js.optional(stringify!($opt))?,)*
+                $($opt: js.get(stringify!($opt)).map_or(Ok(Default::default()), Json::integer)?,)*
                 gpu_thread_count: 1024,
             })
         }
@@ -115,7 +115,7 @@ fn decode(val: &Json, fd: i32, legacy: &mut BTreeMap<i32, Vec<i32>>) -> Result<D
             };
             let name = key.map_or(Ok(String::new()), |col| at.text(col).map(str::to_owned))?;
             let (s64, s32) = (|col| at.num::<i64>(col), |col| at.num::<i32>(col));
-            let off = || at.optional("ref_ctr_off");
+            let off = || at.get("ref_ctr_off").map_or(Ok(0), Json::integer);
             let (id, raw_v, aux) = match ty {
                 1 => (s32("cpu")?, s64("config")? as _, s32("sample_type")? as _),
                 2 => (at.num("pid")?, s32("tracepoint_id")? as u64, 0),
@@ -131,9 +131,6 @@ fn decode(val: &Json, fd: i32, legacy: &mut BTreeMap<i32, Vec<i32>>) -> Result<D
 
 pub(crate) fn import_file(path: &OsStr) -> Result<()> {
     import(&fs::read_to_string(Path::new(path))?, None)
-}
-pub(crate) fn import_one(fd: i32, json: &OsStr) -> Result<()> {
-    import(json.to_str().ok_or("invalid JSON")?, Some(fd))
 }
 
 pub(crate) fn import(input: &str, single: Option<i32>) -> Result<()> {

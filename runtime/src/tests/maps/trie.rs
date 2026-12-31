@@ -5,8 +5,8 @@ fn ip(bits: u32, bytes: [u8; 4]) -> [u32; 2] {
     [bits, u32::from_ne_bytes(bytes)]
 }
 fn count() -> u64 {
-    let slab = unsafe { map_slab(FD) }.unwrap();
-    let trie = segment::Trie::at(&slab).unwrap();
+    let slab = unsafe { map_slab(FD) }.expect("ok");
+    let trie = segment::Trie::at(&slab).expect("ok");
     trie.n_entries.load(Relaxed)
 }
 
@@ -33,7 +33,7 @@ fixture!(
             assert_eq!(bytes(second), vb);
             assert_eq!(first, lookup(FD, &key_a, false));
             let other = thread::spawn(move || lookup(FD, &key_a, false) as usize);
-            assert_eq!(other.join().unwrap(), first as usize);
+            assert_eq!(other.join().expect("join"), first as usize);
             let updated = store(&key_a, 55);
             assert_eq!(bytes(first), updated);
         });

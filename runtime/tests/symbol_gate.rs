@@ -27,7 +27,7 @@ const BANNED: &[&str] = &[
 
 #[test]
 fn runtime_artifacts_have_no_stdio_or_exit_imports() {
-    let exe = env::current_exe().unwrap();
+    let exe = env::current_exe().expect("exe");
     let artifacts: Vec<_> = exe
         .ancestors()
         .take(5)
@@ -78,7 +78,7 @@ fn check_archive(art: &Path) {
             .args(["-u"])
             .arg(art)
             .output()
-            .unwrap()
+            .expect("ok")
             .stdout,
     )
     .into_owned();

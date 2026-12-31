@@ -140,7 +140,7 @@ unsafe extern "C" fn on_trap(sig: i32, info: *mut SigInfo, ctx: Ptr) {
 
 #[test]
 fn fork_reclaims_sibling_slots() {
-    let _registry = REGISTRY.lock().unwrap();
+    let _registry = super::registry();
     let id = probes::arm(probes::add_one as Ptr as usize, ENTRY, probes::count);
     // Hold the whole pool on the parent thread without spawning 1024 threads.
     let held = [const { Tls::new(None) }; SLOTS.0.len()];
@@ -153,7 +153,7 @@ fn fork_reclaims_sibling_slots() {
             && SLOTS.0.iter().all(|slot| !slot.owned.load(Relaxed))
     });
     for tls in &held {
-        assert!(tls.get().unwrap().owned.load(Relaxed));
+        assert!(tls.get().expect("slot").owned.load(Relaxed));
         // release() runs while the outermost handler still counts its depth.
         assert_eq!(swap_depth(Some(1)), Some(0));
         state::release(tls);

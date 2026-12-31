@@ -59,6 +59,7 @@ many_single_char_names = "warn"
 manual_let_else = "warn"
 multi_assignments = "warn"
 redundant_closure_for_method_calls = "warn"
+unwrap_used = "warn"
 
 [profile.dev]
 panic = "abort"

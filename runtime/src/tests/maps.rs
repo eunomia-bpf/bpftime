@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 #![allow(unsafe_code)]
 //! Map contracts through the runtime ABI. Each test owns its descriptor table.
-#![allow(clippy::unwrap_used)]
 extern crate std;
 use super::{fill_stack_trace as fill, Data, Key};
 use crate::shm::hash::{lookup_row, remove_row as remove};
@@ -449,7 +448,7 @@ fixture! { in_shm, colliding_names_and_duplicate_lifetime, || unsafe {
     for (i, name) in [c"libc_malloc_cal", c"same", c""].into_iter().enumerate() {
         for fd in [1, 2].map(|n| n + 2 * i as i32) {
             assert_eq!(bpftime_maps_create(fd, name.as_ptr(), a), fd);
-            assert!(handler_fields(fd, 0, |handler| handler.label_cstr() == name).unwrap());
+            assert!(handler_fields(fd, 0, |handler| handler.label_cstr() == name).expect("ok"));
             assert_put_any(fd, &1, &(99 + fd as u64), false);
         }
     }
@@ -475,7 +474,7 @@ fixture! { in_shm, stack_collisions_reuse_and_recycling, || unsafe {
         assert_eq!(core::slice::from_raw_parts(ptr, a.len()), a);
     };
     create(FD, attr(STACK_TRACE, 4, 255 * 8, 1000));
-    let slab = map_slab(FD).filter(|s| s.plan.ty == STACK_TRACE).unwrap();
+    let slab = map_slab(FD).filter(|s| s.plan.ty == STACK_TRACE).expect("ok");
     for a in [&[1, 2, 3, 4, 5][..], &[1, 2, 3]] {
         let id = bucket(a, 1000);
         assert_eq!(fill(&slab, a, 0), id as i64);
@@ -506,7 +505,7 @@ fixture! { in_shm, stack_collisions_reuse_and_recycling, || unsafe {
         stack
     });
     parallel(8, |i| {
-        let slab = map_slab(FD).filter(|s| s.plan.ty == STACK_TRACE).unwrap();
+        let slab = map_slab(FD).filter(|s| s.plan.ty == STACK_TRACE).expect("ok");
         let a = &stacks[i as usize];
         let id = bucket(a, 128);
         for _ in 0..64 {
@@ -518,7 +517,7 @@ fixture! { in_shm, stack_collisions_reuse_and_recycling, || unsafe {
             assert_eq!(&buf[..4], &[a[0], a[1], a[2], 0]);
         }
     });
-    let slab = map_slab(FD).filter(|s| s.plan.ty == STACK_TRACE).unwrap();
+    let slab = map_slab(FD).filter(|s| s.plan.ty == STACK_TRACE).expect("ok");
     assert!((0..=128).all(|i| lookup_row(&slab, i).is_null()));
     assert_eq!(remove(&slab, 128, None), -ENOENT);
 }}
@@ -531,7 +530,7 @@ mod native;
 fn program(name: &CStr, code: &[u64], run: impl FnOnce(&mut ProgState)) {
     let bytes: Vec<u8> = code.iter().flat_map(|word| word.to_ne_bytes()).collect();
     let mut prog =
-        StandaloneProg::alloc(-1, name.to_bytes(), sys::Input::Local(&bytes), 0).unwrap();
+        StandaloneProg::alloc(-1, name.to_bytes(), sys::Input::Local(&bytes), 0).expect("ok");
     run(prog.state_mut());
 }
 
@@ -571,7 +570,7 @@ fixture! { in_shm, device_helpers_bypass_host_registration, || unsafe {
         program(name, &code, |prog| {
             (prog.cuda, prog.rocm) = (id == 503, id == 506);
             prog.init_vm(name.to_bytes(), &mut [], Some(vm));
-            let raw = prog.data.unwrap().as_ptr().cast::<u64>();
+            let raw = prog.data.expect("ok").as_ptr().cast::<u64>();
             assert_eq!(raw.add(1).read_unaligned() >> 32, id);
             assert_eq!(load_prog(Ok(prog), jit), 0);
             assert_eq!(load_prog(Err(prog), false), -ENOTSUP as i32);
@@ -590,7 +589,7 @@ fixture! { in_shm, empty_arrays_reject_access, || unsafe {
 fixture! { in_shm, retained_array_survives_fd_reuse, || unsafe {
     let a = attr(ARRAY, 4, 8, 2);
     create(FD, a);
-    let retained = map_slab(FD).unwrap();
+    let retained = map_slab(FD).expect("ok");
     retained.refs.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
     let data = bpftime_get_array_map_raw_data(FD).cast::<[u64; 2]>();
     assert_put_any(FD, &0, &123u64, true);
@@ -598,7 +597,7 @@ fixture! { in_shm, retained_array_survives_fd_reuse, || unsafe {
     create(FD, a);
     // The retained map owns both entries until release, even after fd reuse.
     assert!(data.is_aligned() && segment::bounds(data as u64, size_of::<[u64; 2]>() as u64));
-    let entries = data.as_mut().unwrap();
+    let entries = data.as_mut().expect("ok");
     assert_eq!(entries[0], 123);
     entries[0] = 456;
     assert_eq!(read::<u64>(lookup(FD, &0, true)), 0);
@@ -608,12 +607,12 @@ fixture! { in_shm, retained_array_survives_fd_reuse, || unsafe {
 fixture! { in_shm, lru_writers_bypass_the_global_lock, || unsafe {
     create(FD, attr(LRU_HASH, 4, 8, 16));
     with_map_lock(FD, 15, |lock| {
-        let _guard = lock.acquire().unwrap();
+        let _guard = lock.acquire().expect("lock");
         let skips = bpftime_shm_lock_trylock_skips();
         parallel(2, |key| assert_put_any(FD, &key, &42u64, false));
         assert_eq!(bpftime_shm_lock_trylock_skips(), skips);
         assert_put_any(FD, &9, &42u64, true);
-    }).unwrap();
+    }).expect("ok");
 }}
 
 fixture! { in_shm, duplicate_queue_recovers_after_owner_death, || unsafe {
@@ -651,7 +650,7 @@ fixture! { in_shm, duplicate_queue_recovers_after_owner_death, || unsafe {
 #[test]
 fn handler_bounds() {
     in_segment(&[FD_LIMIT, ("BPFTIME_ASYNC_EXEC", "*:1")], || unsafe {
-        let h = segment::mapped().unwrap();
+        let h = segment::mapped().expect("ok");
         let ring = bpftime_async_ring();
         assert!(!ring.is_null());
         // A peer changing header metadata cannot redirect this session's views.
@@ -723,15 +722,15 @@ fn yield_until<T>(mut poll: impl FnMut() -> Option<T>) -> Option<T> {
 fn concurrent_segment_allocations_reclaim_full_capacity() {
     in_segment(&[("BPFTIME_ASYNC_EXEC", "")], || {
         // Probe the first available payload after any async ring reserved at startup.
-        let (base, len) = segment::state_mapping().unwrap();
+        let (base, len) = segment::state_mapping().expect("ok");
         let base_addr = base.addr();
-        let first = segment::allocate(8, 8).unwrap();
+        let first = segment::allocate(8, 8).expect("item");
         let start = first.addr() - base_addr;
         let capacity = len - start;
         let large = (capacity / 8).min(2 << 20) & !7;
         let sizes = [[large; 4], [large, 64, large, 64]];
         segment::deallocate(first);
-        let check_capacity = || segment::deallocate(segment::allocate(capacity, 8).unwrap());
+        let check_capacity = || segment::deallocate(segment::allocate(capacity, 8).expect("ok"));
         check_capacity();
 
         for layout in sizes.iter().cycle().take(32) {
@@ -740,18 +739,19 @@ fn concurrent_segment_allocations_reclaim_full_capacity() {
                 let bytes = layout[i as usize];
                 let p = yield_until(|| segment::allocate(bytes, 8));
                 assert!(p.is_some(), "could not allocate {bytes} bytes");
-                spans.lock().unwrap()[i as usize] = (p.unwrap().addr() - base_addr, bytes);
+                spans.lock().expect("lock")[i as usize] =
+                    (p.expect("lock").addr() - base_addr, bytes);
             });
 
             // Keep all four spans live until the workers join. A contended free
             // can silently skip a span, so release them serially.
-            let mut spans = spans.into_inner().unwrap();
+            let mut spans = spans.into_inner().expect("ok");
             spans.sort_unstable();
             let mut end = start;
             for (off, bytes) in spans {
                 assert!(off >= end, "overlapping allocations");
-                let ptr = span::<u8>(core::ptr::NonNull::new(base).unwrap(), len, off, bytes)
-                    .unwrap()
+                let ptr = span::<u8>(core::ptr::NonNull::new(base).expect("ok"), len, off, bytes)
+                    .expect("ok")
                     .as_ptr();
                 end = off + bytes;
                 let payload = unsafe { core::slice::from_raw_parts_mut(ptr, bytes) };
@@ -766,7 +766,7 @@ fn concurrent_segment_allocations_reclaim_full_capacity() {
 
 fixture! { in_shm, reject_unversioned_map_layouts, || unsafe {
     // A full-sized segment with the old fixed marker passes the geometry checks.
-    segment::mapped().unwrap().magic.store(0x42504654494d4506, Release);
+    segment::mapped().expect("ok").magic.store(0x42504654494d4506, Release);
     for mode in [1, 3] {
         bpftime_initialize_global_shm(mode);
         assert!(!bpftime_global_shm_is_initialized());
@@ -782,7 +782,7 @@ fixture! { in_shm, abandoned_reservations_and_external_callbacks, || unsafe {
         fn access<'a>(&self, _: MapRef<'a>, key: Option<&[u8]>, op: MapOp<'_>) -> MapResult<'a> {
             use core::sync::atomic::AtomicU8;
             static VALUES: [[AtomicU8; 8]; 100] = [const { [const { AtomicU8::new(0) }; 8] }; 100];
-            let idx = u32::from_ne_bytes(*key.and_then(|buf| buf.first_chunk::<4>()).unwrap());
+            let idx = u32::from_ne_bytes(*key.and_then(|buf| buf.first_chunk::<4>()).expect("item"));
             let slot = &VALUES[idx as usize];
             if let MapOp::Update(Some(val), _) = op {
                 slot.iter().zip(val).for_each(|(dst, byte)| dst.store(*byte, Relaxed));
@@ -828,7 +828,7 @@ fixture! { in_shm, abandoned_reservations_and_external_callbacks, || unsafe {
 }}
 
 fixture! { in_shm, handler_inputs_and_spill_reuse, || unsafe {
-    let name = |n| std::ffi::CString::new(vec![b'k'; n]).unwrap();
+    let name = |n| std::ffi::CString::new(vec![b'k'; n]).expect("cstr");
     let (limit, long) = (name(2048), name(1456));
     assert_eq!(bpftime_maps_create(10, name(72).as_ptr(), attr(ARRAY, 4, 4, 1)), -ENAMETOOLONG);
     let word = ptr(&0u64);
@@ -853,7 +853,7 @@ fixture! { in_shm, handler_inputs_and_spill_reuse, || unsafe {
     for _ in 0..2 {
         assert_eq!(kprobe(&long), 12);
         assert!(handler_fields(12, 4, |handler| handler.spill >= 0) == Some(true));
-        assert!(handler_fields(12, 0, |handler| handler.label_cstr() == long.as_c_str()).unwrap());
+        assert!(handler_fields(12, 0, |handler| handler.label_cstr() == long.as_c_str()).expect("ok"));
         bpftime_close(12);
     }
 }}
@@ -926,7 +926,7 @@ fixture!(in_shm, no_vcpu_slots_fall_back_to_host_cpu, || {
     assert!(vcpu_slot_count() > 0);
     unsafe { bpftime_destroy_global_shm() };
     assert_eq!((bpftime_capacity(), vcpu_slot_count()), (0, 0));
-    let exec = execution_tls().unwrap();
+    let exec = execution_tls().expect("ok");
     assert!(exec.enter(false));
     let cpu = my_sched_getcpu();
     let host = platform::current_cpu(exec);
@@ -969,7 +969,7 @@ fixture! { in_shm, concurrent_executions_on_one_cpu, || {
         ENTERED.fetch_add(1, Relaxed);
         yield_until(|| (ENTERED.load(Relaxed) >= 2).then_some(1)).unwrap_or(0)
     }
-    let cpu = platform::current_cpu(execution_tls().unwrap());
+    let cpu = platform::current_cpu(execution_tls().expect("ok"));
     with_cpu_probe(c"cpu_probe", 500, overlap, |run| parallel(2, |_| {
         pin(cpu);
         assert_eq!(run(&mut 0), 1, "BPF executions did not overlap");
@@ -987,7 +987,7 @@ fixture! { in_shm, cpu_identity_across_migration, || unsafe {
     bpftime_initialize_global_shm(2);
     let mut allowed = [0u64; 16];
     assert_eq!(sched_getaffinity(0, 128, allowed.as_mut_ptr()), 0);
-    let first = platform::current_cpu(execution_tls().unwrap());
+    let first = platform::current_cpu(execution_tls().expect("item"));
     let available = |&i: &i32| i != first && allowed[i as usize / 64] & (1 << (i % 64)) != 0;
     let Some(next) = (0..1024).find(available) else {
         return std::eprintln!("SKIP: Migration requires two CPUs");
@@ -1013,7 +1013,7 @@ fixture! { in_shm, dead_vcpu_owner_and_borrowed_slot, || unsafe {
     });
     assert_eq!(try_lease_vcpu(0), 0);
     release_vcpu(0);
-    let exec = execution_tls().unwrap();
+    let exec = execution_tls().expect("ok");
     let (cpu, slots) = (platform::current_cpu(exec), bpftime_possible_cpus());
     pin(cpu);
     let check = |expected| {

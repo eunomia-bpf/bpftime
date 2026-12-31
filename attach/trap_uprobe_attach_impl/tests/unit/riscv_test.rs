@@ -44,7 +44,7 @@ target!(helper, "addi a0,a0,1000; ret");
 
 #[test]
 fn emulation() {
-    let _guard = REGISTRY.lock().unwrap();
+    let _guard = registry();
     HITS.store(0, Relaxed);
     let mut hits = 0;
     let mut ids = std::vec::Vec::new();
@@ -85,14 +85,14 @@ fn emulation() {
 pub(crate) fn split(addr: usize) -> usize {
     let p = addr + 2;
     assert_eq!(p % 4, 2);
-    let (insn, _) = patch::decode(p).unwrap();
+    let (insn, _) = patch::decode(p).expect("decode instruction");
     assert_eq!((insn.orig & 3, insn.len), (3, 4));
     p
 }
 
 #[test]
 fn split_branch() {
-    let _guard = REGISTRY.lock().unwrap();
+    let _guard = registry();
     let p = split(branch as Ptr as usize);
     let before = SPLITS.load(Relaxed);
     HITS.store(0, Relaxed);
@@ -108,7 +108,7 @@ fn split_branch() {
 
 #[test]
 fn concurrent_three_phase_patch() {
-    let _guard = REGISTRY.lock().unwrap();
+    let _guard = registry();
     let p = split(inc as Ptr as usize);
     let before = SPLITS.load(Relaxed);
     static SEEN: AtomicU64 = AtomicU64::new(0);

@@ -12,11 +12,11 @@ The syscall trace attach implementation allows intercepting and monitoring syste
 
 ## Core Components
 
-The `#![no_std]` Rust code in `src/syscall_table.rs` resolves probe
+The `#![no_std]` Rust code in `src/lib.rs` resolves probe
 names and tracepoint IDs using the generated syscall list, tracefs and the
-shared rootless ID convention. `syscall_trace.rs` owns callback selection,
-register contexts and return overrides. `syscall_ffi.rs` connects it to the
-existing C++ callbacks and thread-local state.
+shared rootless ID convention. It owns callback selection, register contexts
+and return overrides, and connects the trace callbacks to the existing C++
+callbacks and thread-local state.
 
 The process context owns up to 1,024 trace links across 512 syscall
 numbers plus global and scheduler events. An event indexes a stable runtime

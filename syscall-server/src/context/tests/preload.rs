@@ -10,7 +10,7 @@ unsafe extern "C" {
 }
 
 fn helper(name: &str, preload: bool, arm: bool, args: &[&str]) -> String {
-    let lib = env::var("BPFTIME_TEST_LIB").unwrap();
+    let lib = env::var("BPFTIME_TEST_LIB").expect("env");
     let path = std::path::Path::new(&lib).with_file_name(format!("bpftime-{name}-helper"));
     let shm = format!("preload-{}", getpid());
     let mut cmd = Command::new(path);
@@ -36,10 +36,10 @@ fn helper(name: &str, preload: bool, arm: bool, args: &[&str]) -> String {
             cmd.gid(1001).uid(1001);
         }
     }
-    let out = cmd.output().unwrap();
+    let out = cmd.output().expect("out");
     let _ = fs::remove_file(format!("/dev/shm/{shm}"));
     assert!(out.status.success(), "{out:?}");
-    String::from_utf8([out.stdout, out.stderr].concat()).unwrap()
+    String::from_utf8([out.stdout, out.stderr].concat()).expect("utf8")
 }
 #[test]
 fn constructor() {
@@ -49,7 +49,7 @@ fn constructor() {
     };
     for name in ["rootless-custom-start", "rootless-normal-start"] {
         let base = helper(name, false, false, &[]);
-        let mode = field(&base, "Seccomp:").unwrap();
+        let mode = field(&base, "Seccomp:").expect("ok");
         let check = |s: String| {
             assert_eq!(field(&s, "Seccomp:"), Some(2), "{s}");
             if let Some(n) = field(&base, "Seccomp_filters:") {
@@ -68,7 +68,7 @@ fn constructor() {
                 name,
                 false,
                 true,
-                &["inject", &env::var("BPFTIME_TEST_LIB").unwrap()],
+                &["inject", &env::var("BPFTIME_TEST_LIB").expect("env")],
             ));
         }
     }

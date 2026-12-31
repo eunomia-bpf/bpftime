@@ -1,7 +1,7 @@
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(trap_fixture)");
     // Keep executable file offsets equal to offsets from the module base.
-    if std::env::var("CARGO_CFG_TARGET_ARCH").unwrap() == "x86_64" {
+    if std::env::var("CARGO_CFG_TARGET_ARCH").expect("env") == "x86_64" {
         println!("cargo:rustc-link-arg=-Wl,-z,separate-code");
     }
     println!("cargo:rustc-check-cfg=cfg(trap_module)");

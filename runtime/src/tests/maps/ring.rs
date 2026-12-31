@@ -45,7 +45,7 @@ impl Reservation {
     }
 }
 pub(super) fn reserve(len: usize) -> Reservation {
-    Reservation::try_reserve(len).unwrap()
+    Reservation::try_reserve(len).expect("ok")
 }
 pub(super) fn poll() -> Vec<Vec<u8>> {
     type Records = Vec<Vec<u8>>;

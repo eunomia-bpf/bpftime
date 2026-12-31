@@ -127,7 +127,7 @@ fn installation() {
                 2
             }
             _ => {
-                fs::File::create_new(&path).unwrap();
+                fs::File::create_new(&path).expect("create");
                 log_output::setup(path.as_bytes(), 2, false);
                 assert!(log_output::ENABLED.load(Acquire));
                 signal(25, 1); // SIGXFSZ
@@ -141,7 +141,7 @@ fn installation() {
         WORKERS.with_borrow_mut(|w| {
             assert_eq!(w.len(), if case == 1 { 1 } else { 4 });
             for t in w.drain(..) {
-                t.join().unwrap()
+                t.join().expect("join")
             }
         });
         if case == 2 {
@@ -150,7 +150,7 @@ fn installation() {
         if case == 3 {
             assert_eq!(CONTINUED.load(Relaxed), 4);
             log_output::drain(true);
-            fs::remove_file(path).unwrap();
+            fs::remove_file(path).expect("rm");
             assert!(!log_output::ENABLED.load(Acquire));
         }
         assert_eq!(LISTENER.load(Acquire), if case < 2 { 1 } else { 45 });

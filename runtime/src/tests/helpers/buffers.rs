@@ -103,7 +103,7 @@ fixture!(shared, stack_walk_and_collisions, || unsafe {
             INVALID
         }
         fn stack(&self, out: &mut [u64]) -> Option<i32> {
-            let frames = FRAMES.lock().unwrap();
+            let frames = FRAMES.lock().expect("lock");
             let n = frames.len().min(out.len());
             out[..n].copy_from_slice(&frames[..n]);
             Some(n as i32)
@@ -116,7 +116,7 @@ fixture!(shared, stack_walk_and_collisions, || unsafe {
         0x2222222222222222u64,
         0x3333333333333333u64,
     );
-    *FRAMES.lock().unwrap() = std::vec![a, b, c];
+    *FRAMES.lock().expect("lock") = std::vec![a, b, c];
     assert_eq!(register_attach(create_context(), &[6], &PROVIDER), 0);
     const USER: u64 = 256;
     let stack = |dst, size, flags| bpftime_get_stack(0, dst, size, USER | flags, 0);
@@ -129,12 +129,12 @@ fixture!(shared, stack_walk_and_collisions, || unsafe {
     capture(32, 0, 24, &[a, b, c, 0]);
     capture(16, 0, 16, &[a, b, u64::MAX]);
     capture(24, 1, 16, &[b, c, 0]);
-    FRAMES.lock().unwrap().pop();
+    FRAMES.lock().expect("lock").pop();
     let mut partial = [255u8; 15];
     assert_eq!(stack(partial.as_mut_ptr() as u64, 15, 0), -EINVAL);
     assert_eq!(partial, [0; 15]);
     capture(16, 3, -EFAULT, &[0, 0]);
-    FRAMES.lock().unwrap().clear();
+    FRAMES.lock().expect("lock").clear();
     let mut logs = [LogRecord::EMPTY; 64];
     drain_logs(&mut logs);
     capture(16, 0, 0, &[0, 0]);
@@ -142,7 +142,7 @@ fixture!(shared, stack_walk_and_collisions, || unsafe {
     let fd = map(dispatch::STACK_TRACE, 4, 64, 1);
     FRAMES
         .lock()
-        .unwrap()
+        .expect("ok")
         .extend([0xaaaa0001, 0xbbbb0002, 0xcccc0003]);
     capture(32, 1, 16, &[0xbbbb0002, 0xcccc0003]);
     let stack_id = |flags| get_stackid(0, fd as u64, USER | flags, 0, 0);
@@ -158,13 +158,13 @@ fixture!(shared, stack_walk_and_collisions, || unsafe {
         assert_eq!(probe((&raw mut frame) as usize, len, p as usize), 0);
         frame
     };
-    FRAMES.lock().unwrap()[1] += 1;
+    FRAMES.lock().expect("lock")[1] += 1;
     assert_eq!(stack_id(1), -sys::EEXIST);
     assert_eq!(stack_id(512 | 1), sid);
     assert_eq!(stored(), 0xbbbb0002);
     assert_eq!(stack_id(1024 | 1), sid);
-    assert_eq!(stored(), FRAMES.lock().unwrap()[1]);
-    FRAMES.lock().unwrap().clear();
+    assert_eq!(stored(), FRAMES.lock().expect("lock")[1]);
+    FRAMES.lock().expect("lock").clear();
     assert!(stack_id(1024) >= 0);
     assert_eq!(close_context(context()), 0);
     bpftime_close(fd);

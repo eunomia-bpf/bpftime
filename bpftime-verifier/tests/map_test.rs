@@ -20,7 +20,8 @@ fn map_lookup() {
     let checked = [0x1bf, 0x1000000b7, 0x10115, 0x1061, 0x95];
     let prog = |mid: &[u64], tail: &[u64]| [key.as_slice(), mid, tail].concat();
     let code = prog(&lookup, &checked);
-    let reject = |c: &[u64], m: &str| assert!(verify(c, c"uprobe/read").unwrap_err().contains(m));
+    let reject =
+        |c: &[u64], m: &str| assert!(verify(c, c"uprobe/read").expect_err("reject").contains(m));
     reject(&code, "6: invalid helper function id");
     set_helpers([(1, None)]);
     reject(&code, "exit: Invalid map fd: 2333");
@@ -29,7 +30,7 @@ fn map_lookup() {
         if let Some(msg) = err {
             reject(&code, msg);
         } else {
-            verify(&code, c"uprobe/read").unwrap();
+            verify(&code, c"uprobe/read").expect("verify");
         }
     }
     reject(

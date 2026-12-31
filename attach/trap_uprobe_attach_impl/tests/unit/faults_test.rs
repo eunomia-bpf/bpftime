@@ -48,7 +48,9 @@ const RWX: i32 = RX | PROT_WRITE;
 fn target(cross: bool) -> usize {
     unsafe {
         let page = os::getpagesize() as usize;
-        let base = MappedRegion::map(0, 3 * page, 0, 0x22, -1).unwrap().leak();
+        let base = MappedRegion::map(0, 3 * page, 0, 0x22, -1)
+            .expect("map")
+            .leak();
         // Keep the RX page distinct from any preceding read-only mapping.
         let p = (base + page) as Ptr;
         assert_eq!(os::mprotect(p, 2 * page, PROT_READ | PROT_WRITE), 0);
@@ -76,7 +78,7 @@ fn check(addr: usize, hits: u64) {
 }
 
 fn prot(addr: usize) -> i32 {
-    maps::readable(addr, 1, maps::reader()).unwrap().0[0]
+    maps::readable(addr, 1, maps::reader()).expect("read").0[0]
 }
 
 fn restored(addr: usize, expected: i32) {
@@ -87,7 +89,7 @@ fn restored(addr: usize, expected: i32) {
 
 #[test]
 fn failed_arm_and_rollback() {
-    let _guard = REGISTRY.lock().unwrap();
+    let _guard = REGISTRY.lock().expect("lock");
     probes::HITS.store(0, Relaxed);
     for fault in [
         Fault::RestoreOnce,
@@ -116,14 +118,14 @@ fn failed_arm_and_rollback() {
 
 #[test]
 fn failed_disarm() {
-    let _guard = REGISTRY.lock().unwrap();
+    let _guard = REGISTRY.lock().expect("lock");
     probes::HITS.store(0, Relaxed);
     let addr = target(false);
     let id = arm(addr, ENTRY, count);
     for (fault, expected) in [(Fault::Write, false), (Fault::RestoreOnce, true)] {
         deny(fault);
         assert_eq!(probes::remove(id), -os::EIO);
-        assert_eq!(!code_for(addr).unwrap().armed.get(), expected);
+        assert_eq!(!code_for(addr).expect("get").armed.get(), expected);
         check(addr, 1);
     }
     deny(Fault::None);
@@ -141,7 +143,7 @@ fn failed_disarm() {
 #[cfg(not(target_arch = "aarch64"))]
 #[test]
 fn cross_page_permissions() {
-    let _guard = REGISTRY.lock().unwrap();
+    let _guard = REGISTRY.lock().expect("lock");
     probes::HITS.store(0, Relaxed);
     let addr = target(true);
     #[cfg(target_arch = "x86_64")]

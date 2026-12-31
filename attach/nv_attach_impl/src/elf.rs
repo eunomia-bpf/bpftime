@@ -180,7 +180,7 @@ mod tests {
         let mut syms = vec![];
         let base = 0x10000000;
         open(std::io::Cursor::new(b))
-            .unwrap()
+            .expect("ok")
             .symbols(|s| syms.extend(symbol(base, s)));
         assert_eq!(syms.len(), 3);
         let at = |addr| lookup(&syms, base + addr);
@@ -209,8 +209,8 @@ mod tests {
         let mut input = &b"1000-2000 r--p 00000000 00:01 42 /tmp/\xff\n\
                           2000-3000 r--p 00000000 00:01 43 /next\n"[..];
         let (_, len) =
-            bpftime_attach_common::maps::readable(0x1800, 1, |buf| input.read(buf).unwrap())
-                .unwrap();
+            bpftime_attach_common::maps::readable(0x1800, 1, |buf| input.read(buf).expect("read"))
+                .expect("readable test mapping");
         assert_eq!(0x1800 + len, 0x2000);
     }
 }

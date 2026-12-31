@@ -679,12 +679,11 @@ fn tail_call_error_logs_failing_target_and_keeps_preexec_fallback() {
 }
 
 #[cfg(all(target_os = "linux", feature = "llvm-aot"))]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
 #[ignore]
 #[test]
 fn aot_host() {
     fn permissions(addr: usize, expected: Option<&str>) {
-        let text = std::fs::read_to_string("/proc/self/maps").unwrap();
+        let text = std::fs::read_to_string("/proc/self/maps").expect("utf8");
         for line in text.lines() {
             let mut parts = line.split_whitespace();
             let (Some(range), Some(mode)) = (parts.next(), parts.next()) else {
@@ -719,11 +718,12 @@ fn aot_host() {
         .flat_map(|word| word.to_ne_bytes())
         .collect();
     let mut dev_owned =
-        StandaloneProg::alloc(-1, b"cuda__probe", sys::Input::Local(&dev_code), 4).unwrap();
+        StandaloneProg::alloc(-1, b"cuda__probe", sys::Input::Local(&dev_code), 4).expect("ok");
     let dev = dev_owned.state_mut();
     assert_eq!(load_program(dev), 0);
     assert!(dev.loaded && dev.native.load(core::sync::atomic::Ordering::Acquire) == 0 && !dev.aot);
-    let first_word = unsafe { dev.data.unwrap().as_ptr().cast::<u64>().read_unaligned() };
+    let ptr = dev.data.expect("data").as_ptr();
+    let first_word = unsafe { ptr.cast::<u64>().read_unaligned() };
     assert_eq!(first_word >> 32, 503);
     assert_eq!(load_prog(Err(dev), false), -sys::ENOTSUP as i32);
     let mut result = 0u64;
@@ -735,13 +735,13 @@ fn aot_host() {
 
     // A name alone must not bypass host helper resolution.
     let mut host_owned =
-        StandaloneProg::alloc(-1, b"cuda__probe", sys::Input::Local(&dev_code), 0).unwrap();
+        StandaloneProg::alloc(-1, b"cuda__probe", sys::Input::Local(&dev_code), 0).expect("ok");
     let host = host_owned.state_mut();
     assert_eq!(load_program(host), INVALID);
     drop(host_owned);
 
     // Inspect the AOT ELF published by syscall-server for `fd`.
-    let hdr_cell = shm::segment::mapped().unwrap().slot(fd).unwrap();
+    let hdr_cell = shm::segment::mapped().expect("shm").slot(fd).expect("shm");
     let hdr = unsafe { &mut *hdr_cell.get() };
     let elf_ptr = object_slice(hdr).expect("aot object").ptr();
     assert!(hdr.aot_len > 64 && !elf_ptr.is_null());
@@ -751,9 +751,10 @@ fn aot_host() {
     );
     permissions(elf_ptr as usize, Some("rw-s"));
     assert_eq!(hdr.len, 16);
-    let insns = hdr.insns().unwrap();
+    let insns = hdr.insns().expect("ok");
 
-    let mut prog_owned = StandaloneProg::alloc(fd, b"test", sys::Input::Shared(insns), 0).unwrap();
+    let mut prog_owned =
+        StandaloneProg::alloc(fd, b"test", sys::Input::Shared(insns), 0).expect("ok");
     let prog = prog_owned.state_mut();
     assert_eq!(load_program(prog), 0);
     assert!(prog.aot);

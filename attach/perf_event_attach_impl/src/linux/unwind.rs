@@ -185,7 +185,7 @@ pub(super) fn registers(regs: Regs, period: u64) -> [u64; REGS + 3] {
 #[test]
 fn comm_and_cpu_ticks() {
     let line = b"4242 (worker (pool) 0:0) R 1 2 3 4 5 6 7 8 9 10 123 456 0 0 0 0 4";
-    let (ticks, (flags, threads, name)) = task_stat(line).unwrap();
+    let (ticks, (flags, threads, name)) = task_stat(line).expect("stat");
     assert_eq!((ticks, flags, threads), (579, 6, 4));
     assert_eq!(
         name.map(|byte| byte.to_ne_bytes()[0]),
@@ -193,14 +193,14 @@ fn comm_and_cpu_ticks() {
     );
     assert_eq!(task_stat(b"broken_stat_line"), None);
     let (_, (flags, threads, self_name)) =
-        task_stat(read(sys::pid(), sys::pid(), c"stat", &mut [0; 512])).unwrap();
+        task_stat(read(sys::pid(), sys::pid(), c"stat", &mut [0; 512])).expect("stat");
     assert!(flags & 0x00200000 == 0 && threads > 0 && self_name[0] != 0); // PF_KTHREAD
 }
 
 #[test]
 fn named_thread_mapping() {
     let line = b"1000-3000 rw-p 00000000 00:00 0 [anon:worker]\n";
-    let (vma, _) = maps::parse(line).unwrap();
+    let (vma, _) = maps::parse(line).expect("maps");
     assert_eq!(region(vma.lo, vma.hi, vma.perms, line), Some((4096, 8192)));
 }
 
@@ -243,7 +243,7 @@ fn aarch64_variant1_tls_calibration_and_scan() {
     let mut maps: &[u8] = b"ffff80000000-ffff80010000 rw-p 0 00:00 0\n\
                             ffff7f830000-ffff80030000 rw-p 0 00:00 0\n";
     let (mut tls, reader) = (Tls::EMPTY, |addr, dst: &mut [u8]| read(&mem, addr, dst));
-    let mut fill = |dst: &mut [u8]| std::io::Read::read(&mut maps, dst).unwrap();
+    let mut fill = |dst: &mut [u8]| std::io::Read::read(&mut maps, dst).expect("read");
     assert!(tls.scan(100, -0x688, &[5000, 5001, 5002], &mut fill, &reader));
     let expect = [(100, 5000, main), (100, 5001, w1), (100, 5002, w2)];
     assert_eq!(&*tls.0, &expect);

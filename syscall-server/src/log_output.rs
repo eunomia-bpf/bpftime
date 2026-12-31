@@ -232,8 +232,8 @@ mod tests {
     fn console() {
         let cases = ["full", "active", "busy", "pipe", "socket"];
         isolated(&cases, |case| unsafe {
-            let (reader, mut writer) = std::io::pipe().unwrap();
-            let (sock, peer) = UnixStream::pair().unwrap();
+            let (reader, mut writer) = std::io::pipe().expect("write");
+            let (sock, peer) = UnixStream::pair().expect("sock");
             drop(peer);
             let dest = match case {
                 "socket" => sock.as_raw_fd(),
@@ -253,7 +253,7 @@ mod tests {
                     let flags = fcntl(2, 3);
                     let n = fcntl(2, 1032);
                     assert!(flags >= 0 && flags & 0o4000 == 0 && n > 0);
-                    writer.write_all(&vec![0; n as usize]).unwrap();
+                    writer.write_all(&vec![0; n as usize]).expect("write");
                     message(-1, b"full");
                     drain(false);
                     assert!(ENABLED.load(Acquire));
@@ -265,7 +265,7 @@ mod tests {
                     message(-1, b"active");
                     drain(false);
                     assert_eq!(epoll::mask(), before);
-                    writer.write_all(b"/").unwrap();
+                    writer.write_all(b"/").expect("write");
                     message(-1, b"exit");
                     drain(true);
                     "active/exit"
@@ -290,7 +290,7 @@ mod tests {
             };
             drop(writer);
             assert_eq!(dup2(1, 2), 2);
-            assert_eq!(std::io::read_to_string(reader).unwrap(), expected);
+            assert_eq!(std::io::read_to_string(reader).expect("utf8"), expected);
         })
     }
 
@@ -299,9 +299,9 @@ mod tests {
         isolated(&["direct", "redirect", "rotate"], |case| unsafe {
             let _ = initialize_global_shm(0, false);
             let path = format!("/tmp/bpftime-log-{}", getpid());
-            let file = fs::File::create_new(&path).unwrap();
+            let file = fs::File::create_new(&path).expect("create");
             if case == "rotate" {
-                file.set_len(CAP as u64).unwrap()
+                file.set_len(CAP as u64).expect("ok")
             }
             let target = if case == "redirect" {
                 assert_eq!(dup2(file.as_raw_fd(), 2), 2);
@@ -318,19 +318,19 @@ mod tests {
                 drain(false);
                 assert_eq!(*__errno_location(), 33);
                 assert!(!ENABLED.load(Acquire));
-                fs::remove_file(format!("{path}.1")).unwrap();
+                fs::remove_file(format!("{path}.1")).expect("rm");
             } else {
                 let data = core::array::from_fn::<_, 200, _>(|i| b'A' + (i % 26) as u8);
                 for (i, b) in data.iter().enumerate() {
                     message(-1, core::slice::from_ref(b));
                     if (i + 1) % 64 == 0 {
                         drain(false);
-                        assert_eq!(file.metadata().unwrap().len(), (i + 1) as u64)
+                        assert_eq!(file.metadata().expect("stat").len(), (i + 1) as u64)
                     }
                 }
                 drain(true);
-                assert_eq!(fs::read(&path).unwrap(), data);
-                fs::remove_file(path).unwrap();
+                assert_eq!(fs::read(&path).expect("read"), data);
+                fs::remove_file(path).expect("rm");
             }
         })
     }

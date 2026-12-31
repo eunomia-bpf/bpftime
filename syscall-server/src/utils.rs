@@ -280,9 +280,9 @@ mod pmu_tests {
     use std::{ffi::CString, fs, io::Write, os::unix::ffi::OsStrExt};
 
     pub(super) fn fixture(name: &CStr) -> CString {
-        let key = name.to_str().unwrap().replace('/', "_");
+        let key = name.to_str().expect("utf8").replace('/', "_");
         let path = std::env::temp_dir().join(std::format!("bpftime-{}{key}", std::process::id()));
-        CString::new(path.as_os_str().as_bytes()).unwrap()
+        CString::new(path.as_os_str().as_bytes()).expect("cstr")
     }
 
     #[test]
@@ -294,14 +294,14 @@ mod pmu_tests {
             let prefix = if fallback == 0 { "config:" } else { "" };
             let check = |value| {
                 let mut out = [0xff; 4096];
-                content(path, false, &mut out).unwrap();
-                let text = CStr::from_bytes_until_nul(&out).unwrap();
+                content(path, false, &mut out).expect("ok");
+                let text = CStr::from_bytes_until_nul(&out).expect("ok");
                 assert_eq!(text.to_bytes(), std::format!("{prefix}{value}").as_bytes());
                 assert_eq!(pmu.read(), value);
             };
-            writeln!(fs::File::create_new(file).unwrap(), "{prefix}{host}").unwrap();
+            writeln!(fs::File::create_new(file).expect("write"), "{prefix}{host}").expect("write");
             check(host);
-            fs::remove_file(file).unwrap();
+            fs::remove_file(file).expect("rm");
             check(host);
             cached.store(-1, Relaxed);
             check(fallback);
@@ -313,11 +313,12 @@ mod pmu_tests {
 #[test]
 fn synthetic_kallsyms() {
     use std::{collections::HashSet, fmt::Write, string::String};
-    let fallback = core::str::from_utf8(FALLBACK).unwrap();
+    let fallback = core::str::from_utf8(FALLBACK).expect("utf8");
     assert!(fallback.lines().count() >= 3 && fallback.contains(" T _stext"));
     for row in fallback.lines() {
         let mut fields = row.split_whitespace();
-        assert_ne!(u64::from_str_radix(fields.next().unwrap(), 16).unwrap(), 0);
+        let addr = fields.next().expect("addr");
+        assert_ne!(u64::from_str_radix(addr, 16).expect("hex"), 0);
         assert!(fields.count() >= 2);
     }
     for name in [
@@ -334,15 +335,15 @@ fn synthetic_kallsyms() {
     ));
     let mut text = String::new();
     for name in ["__sys_connect", "x86_fsbase_write_task", "tls_set"] {
-        writeln!(text, "0000000000000000 T {name}").unwrap();
+        writeln!(text, "0000000000000000 T {name}").expect("write");
     }
     for i in 0..8000 {
-        writeln!(text, "0000000000000000 T symbol_{i}").unwrap()
+        writeln!(text, "0000000000000000 T symbol_{i}").expect("write")
     }
     let mut bytes = text.into_bytes();
     assert!(hidden(&bytes));
     rewrite(&mut bytes, &mut 0xffffffff81010000);
-    let text = String::from_utf8(bytes).unwrap();
+    let text = String::from_utf8(bytes).expect("utf8");
     assert!(text.contains("__sys_connect"));
     assert!(text.contains("ffffffff81200700 T x86_fsbase_write_task"));
     assert!(text.contains("ffffffff81200800 T tls_set"));

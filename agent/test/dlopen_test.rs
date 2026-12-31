@@ -14,9 +14,10 @@ const TARGET: &str = env!("agent_dlopen_target");
 // Uprobes use file offsets. A load segment's virtual address can differ
 // from its file offset, in particular for the test executable itself.
 fn module(addr: Ptr) -> (CString, u64) {
-    let maps = fs::read("/proc/self/maps").unwrap();
-    let (v, path) = bpftime_runtime::maps::find(&maps, addr as usize).unwrap();
-    (CString::new(path).unwrap(), v.offset + (addr as u64 - v.lo))
+    let maps = fs::read("/proc/self/maps").expect("read");
+    let (v, path) = bpftime_runtime::maps::find(&maps, addr as usize).expect("find");
+    let file = CString::new(path).expect("cstr");
+    (file, v.offset + (addr as u64 - v.lo))
 }
 
 #[derive(Clone, Copy)]
@@ -34,7 +35,7 @@ impl Counter {
             gpu_thread_count: 1024,
             ..Default::default()
         };
-        let name = CString::new(format!("hits_{}", self.0)).unwrap();
+        let name = CString::new(format!("hits_{}", self.0)).expect("cstr");
         // Load the array, look up key zero on the stack and increment the value if present.
         let code = [
             0x1118 | (self.0 as u64) << 32,
@@ -90,13 +91,13 @@ impl Counter {
 
 fn reader(stream: UnixStream, seconds: u64) -> BufReader<UnixStream> {
     let timeout = Duration::from_secs(seconds);
-    stream.set_read_timeout(Some(timeout)).unwrap();
+    stream.set_read_timeout(Some(timeout)).expect("time");
     BufReader::new(stream)
 }
 
 fn reply(socket: &mut BufReader<UnixStream>) -> String {
     let mut line = String::new();
-    socket.read_line(&mut line).unwrap();
+    socket.read_line(&mut line).expect("ok");
     line
 }
 
@@ -109,17 +110,17 @@ impl Helper {
 
     fn start(mut cmd: Command, path: impl AsRef<OsStr>) -> Self {
         // Keep the child's input open across the original parent's exit.
-        let (local, remote) = UnixStream::pair().unwrap();
+        let (local, remote) = UnixStream::pair().expect("sock");
         let remote = OwnedFd::from(remote);
-        cmd.stdin(remote.try_clone().unwrap()).stdout(remote);
-        let process = cmd.arg(path).spawn().unwrap();
+        cmd.stdin(remote.try_clone().expect("clone")).stdout(remote);
+        let process = cmd.arg(path).spawn().expect("spawn");
         let mut child = Self(process, reader(local, 10));
         assert_eq!(reply(&mut child.1), "ready\n");
         child
     }
 
     fn command(&mut self, byte: u8) -> String {
-        self.1.get_mut().write_all(&[byte]).unwrap();
+        self.1.get_mut().write_all(&[byte]).expect("write");
         reply(&mut self.1)
     }
 
@@ -128,7 +129,7 @@ impl Helper {
     }
 
     fn wait(&mut self) {
-        let status = self.0.wait().unwrap();
+        let status = self.0.wait().expect("status");
         assert!(status.success(), "{status}");
     }
 
@@ -178,7 +179,7 @@ fn forked_probes() {
     child.wait();
     leave_shm(pid, true);
 
-    let peers = || with_pid_slots(false, |slots| live_pids(slots).count()).unwrap();
+    let peers = || with_pid_slots(false, |slots| live_pids(slots).count()).expect("ok");
     assert_eq!(peers(), 1);
     assert!(path.exists());
     assert_eq!(A.hits(), 2);
@@ -248,7 +249,7 @@ fn link_registered_after_startup() {
 
 fn alias(path: &str) -> impl Deref<Target = PathBuf> {
     let link = env::temp_dir().join(format!("bpftime-alias-{}.so", process::id()));
-    std::os::unix::fs::symlink(path, &link).unwrap();
+    std::os::unix::fs::symlink(path, &link).expect("link");
     DropGuard::new(link, |path| {
         let _ = fs::remove_file(path);
     })
@@ -317,12 +318,12 @@ fn origin_is_relative_to_caller_even_when_filtered() {
     let _session = session();
     let preload = alias(PRELOAD);
     A.target();
-    let name = Path::new(TARGET).file_name().unwrap();
+    let name = Path::new(TARGET).file_name().expect("name");
     for origin in ["$ORIGIN", "${ORIGIN}"] {
         let mut cmd = preloaded(HELPER, &*preload);
         cmd.env_remove("LD_LIBRARY_PATH");
         if origin == "${ORIGIN}" {
-            cmd.env(DENY, Path::new(HELPER).file_name().unwrap());
+            cmd.env(DENY, Path::new(HELPER).file_name().expect("name"));
         }
         let mut child = Helper::start(cmd, Path::new(origin).join(name));
         child.step(b'l');
@@ -362,7 +363,7 @@ mod transformer {
         let _session = session();
         let mut cmd = transform(env!("transformer_pthread_key_helper"));
         cmd.env("BPFTIME_SKIP_TEXT_SEGMENT_TRACER", "1");
-        assert!(cmd.status().unwrap().success());
+        assert!(cmd.status().expect("status").success());
     }
 
     #[test]
@@ -396,41 +397,41 @@ fn dso_origin_runpath_dlopen() {
     let dir = env::temp_dir().join(format!("bpftime-origin-{}", process::id()));
     let sub = dir.join("sub");
     let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&sub).unwrap();
+    fs::create_dir_all(&sub).expect("create");
     let _cleanup = DropGuard::new(dir.clone(), |d| {
         let _ = fs::remove_dir_all(d);
     });
     let leaf = sub.join("libbpftime_origin_leaf.so");
-    fs::copy(TARGET, &leaf).unwrap();
+    fs::copy(TARGET, &leaf).expect("copy");
     let caller_c = dir.join("caller.c");
     let caller_so = dir.join("libbpftime_origin_caller.so");
     fs::write(
         &caller_c,
         r#"#define _GNU_SOURCE
-#include <dlfcn.h>
-__attribute__((constructor)) static void init_caller(void) {
+    #include <dlfcn.h>
+    __attribute__((constructor)) static void init_caller(void) {
     (void)dlsym(RTLD_DEFAULT, "malloc");
     (void)dlopen("libbpftime_nonexistent_origin_probe.so", RTLD_NOW | RTLD_LOCAL);
-}
-int bpftime_open_relative_target(void) {
+    }
+    int bpftime_open_relative_target(void) {
     void *h = dlopen("libbpftime_origin_leaf.so", RTLD_NOW | RTLD_LOCAL);
     if (!h) return -1;
     int (*fn)(int) = (int (*)(int))dlsym(h, "bpftime_dlopen_target_func");
     return fn ? fn(10) : -2;
-}
-"#,
+    }
+    "#,
     )
-    .unwrap();
+    .expect("ok");
     let status = process::Command::new("cc")
         .args(["-shared", "-fPIC", "-Wl,-rpath,$ORIGIN/sub", "-o"])
         .arg(&caller_so)
         .arg(&caller_c)
         .arg("-ldl")
         .status()
-        .unwrap();
+        .expect("ok");
     assert!(status.success(), "cc failed building $ORIGIN caller DSO");
 
-    A.attach(leaf.to_str().unwrap(), c"bpftime_dlopen_target_func");
+    A.attach(leaf.to_str().expect("utf8"), c"bpftime_dlopen_target_func");
     let mut child = Helper::start(preloaded(HELPER, PRELOAD), &caller_so);
     assert_eq!(A.hits(), 0);
     child.step(b'o');

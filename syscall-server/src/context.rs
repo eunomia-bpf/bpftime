@@ -30,6 +30,40 @@ use hooks::{Call, PerfAttr};
 
 const EFAULT: i32 = sys::EFAULT as i32;
 const ENOSYS: i32 = sys::ENOSYS as i32;
+const EPERM: i32 = -1;
+pub(super) const EACCES: i32 = -13;
+
+fn pick_map_file(
+    f: maps::File,
+    root: Result<maps::File, i32>,
+    stat: impl FnOnce() -> Option<maps::File>,
+) -> Option<bool> {
+    let local = matches!(root, Err(EPERM | EACCES));
+    let st = if local { stat()? } else { root.ok()? };
+    // A known inode takes precedence across mount namespaces.
+    return_if!(f[0] != 0, (st[0] == f[0]).then_some(local));
+    (st[1..] == f[1..]).then_some(local)
+}
+
+// Keep the logical name for readlink and probes, and the accessible path for open/stat.
+pub(super) fn resolve_map_files(
+    (pid, r): maps::Link,
+    [log, p]: &mut [Path; 2],
+) -> Option<(&CStr, &CStr)> {
+    let mut digits = core::fmt::NumBuffer::new();
+    let pid = utils::decimal(u32::try_from(pid).ok()?, &mut digits);
+    let base = join(p, &[b"/proc/", pid])?;
+    join(p.get_mut(base..)?, &[b"/maps"])?;
+    let fd = open_cstr(cstr(p)?, 0, 0).ok()?;
+    let file = maps::scan_range(r, log, |buf| fd.read(buf).unwrap_or(0))?;
+    let name = cstr(log)?;
+    join(p.get_mut(base..)?, &[b"/root", name.to_bytes()])?;
+    let st = |q| stat(AT_FDCWD as i32, q, 0).map(|s| linux::stat_id(&s));
+    let root = cstr(p)?;
+    let local = pick_map_file(file, st(root), || st(name).ok())?;
+    Some((name, if local { name } else { root }))
+}
+
 // init_once uses 0 for idle, -pid for setup, 1 for disabled and 2 for ready.
 static STATE: AtomicU32 = AtomicU32::new(0);
 static KERNEL: AtomicBool = AtomicBool::new(false);
@@ -101,3 +135,38 @@ use hooks::{fopen, mmap, munmap, MAP_FAILED, NEXT};
 #[cfg(all(test, native_tests))]
 #[allow(unsafe_code)]
 pub(crate) mod tests;
+
+#[test]
+fn exact_links_and_file_identity() {
+    assert_eq!(
+        maps::link(b"/proc/1234/map_files/7f0000-7f1000"),
+        Some((1234, (0x7f0000, 0x7f1000)))
+    );
+    assert!(maps::link(b"/proc/1/map_files/0-1").is_some());
+    for s in [
+        "",
+        "/proc/0/map_files/1-2",
+        "/proc/1/map_files/2-1",
+        "/proc/1/map_files/1-1",
+        "/proc/1/map_files/1-2/trailer",
+        "/proc/abc/map_files/1-2",
+        "/proc/1/maps/1-2",
+    ] {
+        assert!(maps::link(s.as_bytes()).is_none());
+    }
+    let choose = |rc, dev, ino, want| {
+        let st = [ino, dev, 0];
+        let root = if rc == 0 { Ok(st) } else { Err(rc) };
+        pick_map_file([want, 1, 0], root, || Some(st))
+    };
+    for dev in [1, 2] {
+        assert_eq!(choose(0, dev, 42, 42), Some(false));
+        for err in [EPERM, EACCES] {
+            assert_eq!(choose(err, dev, 42, 42), Some(true))
+        }
+    }
+    assert_eq!(choose(EACCES, 1, 43, 42), None);
+    assert_eq!(choose(-2, 1, 42, 42), None);
+    assert_eq!(choose(0, 1, 99, 0), Some(false));
+    assert_eq!(choose(EPERM, 2, 99, 0), None);
+}

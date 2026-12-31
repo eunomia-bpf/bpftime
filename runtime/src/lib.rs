@@ -21,7 +21,7 @@
 
 #![no_std]
 #![deny(clippy::unwrap_used)]
-#![deny(clippy::expect_used)]
+#![cfg_attr(not(test), deny(clippy::expect_used))]
 
 // Short-circuit validation without evaluating the error path on success.
 #[doc(hidden)]
