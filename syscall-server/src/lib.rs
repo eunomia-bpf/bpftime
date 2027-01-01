@@ -3,6 +3,8 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 #[cfg(feature = "bpftime_kernel_user_map")]
 use bpftime_kernel_user_map as _;
+#[cfg(feature = "cuda")]
+use bpftime_nv_attach_impl as _;
 
 #[cfg(test)]
 extern crate std;

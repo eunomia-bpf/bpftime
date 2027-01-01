@@ -326,8 +326,12 @@ impl StandaloneProg {
         let prog = owned.state_mut();
         let name_len = name.len().min(39);
         prog.label.as_flattened_mut()[..name_len].copy_from_slice(&name[..name_len]);
-        (prog.count, prog.data, prog.cuda, prog.rocm) =
-            (count, NonNull::new(tail), dev & 4 != 0, dev & 8 != 0);
+        (prog.count, prog.data, prog.cuda, prog.rocm) = (
+            count,
+            NonNull::new(tail),
+            dev & ATTACH_DEVICE != 0,
+            dev & 8 != 0,
+        );
         let vm_buf = with_config(|cfg| cfg.vm_name.map(|ch| ch as u8));
         let vm = CStr::from_bytes_until_nul(&vm_buf).ok();
         prog.init_vm(&name[..name_len], insns, vm);
@@ -341,7 +345,7 @@ impl StandaloneProg {
         extra: Option<&dyn Attach>,
     ) -> Result<Self, i32> {
         let is_dev = extra.is_none() && CTX.backends().any(|imp| imp.flags() & ATTACH_DEVICE != 0);
-        let mut prog = Self::alloc(fd, name, code, u8::from(is_dev) * 4)?;
+        let mut prog = Self::alloc(fd, name, code, u8::from(is_dev) * ATTACH_DEVICE)?;
         // Helpers borrow the unpublished VM synchronously.
         let state = prog.state_mut();
         let one = extra.map_or(&[][..], Attach::helpers);

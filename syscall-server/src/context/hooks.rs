@@ -431,7 +431,7 @@ alias! {
     [bpftime_syscall_server__poll_gpu_ringbuf_map](fd: i32, ctx: Ptr, cb: GpuCb) -> i32 = {
         if !init() { return posix(-ENOSYS); }
         let poll = |rec: &[u8]| unsafe { cb(rec.as_ptr(), rec.len() as u64, ctx.cast()) };
-        posix(bpftime_nv_attach_impl::poll_ringbuf(fd, poll))
+        posix(bpftime_runtime::poll_gpu_ringbuf(fd, poll))
     };
 }
 #[cfg(all(feature = "preload", not(test), linux_sampler))]
