@@ -84,6 +84,18 @@ inline_endbr:    endbr64
 inline_equal:    cmp edi,0
     .balign 8
 inline_offset:   mov eax,0; sete al; ret
+
+    .global inline_leaf, inline_note
+inline_leaf:
+    mov qword ptr [rsp-8],42
+    mov qword ptr [rsp-16],4660
+    mov qword ptr [rsp-24],5678
+    mov rdi,rsp
+inline_note:     nop
+    mov rax,[rsp-8]
+    add rax,[rsp-16]
+    add rax,[rsp-24]
+    ret
     "#,
     #[cfg(target_arch = "aarch64")]
     r#"
@@ -169,6 +181,8 @@ unsafe extern "C" {
     safe fn inline_endbr();
     safe fn inline_equal(value: i32) -> i32;
     fn inline_offset();
+    safe fn inline_leaf() -> i64;
+    fn inline_note();
 }
 fn sum() -> i64 {
     inline_sum(1, 2, 3, 4, 5, 6)
@@ -458,6 +472,35 @@ fn live_mid_function_preserves_flags() {
     }
     unlink(&[id]);
     reclaim(0);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn live_mid_function_preserves_usdt_red_zone() {
+    let _guard = SERIAL.lock().unwrap();
+    // A one-byte USDT NOP needs a relocatable patch in a single-threaded child.
+    assert!(child_ok(|| {
+        static HITS: AtomicUsize = AtomicUsize::new(0);
+        fn capture(_: usize, buf: &mut [u8]) -> Result<u64, i32> {
+            let reg = |i: usize| u64::from_ne_bytes(buf[i * 8..][..8].try_into().unwrap());
+            let sp = reg(19);
+            // The fixture saves the original RSP in RDI.
+            let mut slots = [0; 3];
+            if reg(16) == inline_note as Addr as u64
+                && sp == reg(14)
+                && probe_read_words(sp - 24, &mut slots)
+                && slots == [5678, 4660, 42]
+            {
+                HITS.fetch_add(1, Relaxed);
+            }
+            Ok(0)
+        }
+        let id = try_attach(inline_note as Addr, ENTRY, Callback::Fn(capture, 0));
+        assert!(id > 0, "attach: {id}");
+        let result = inline_leaf();
+        unlink(&[id]);
+        HITS.load(Relaxed) == 1 && result == 10380
+    }));
 }
 
 #[cfg(target_arch = "x86_64")]
