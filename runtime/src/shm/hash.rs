@@ -380,7 +380,8 @@ impl View<'_, Map> {
         &'this self,
         locks: &Stripes,
         key: Input<'_>,
-        change: Result<(Input<'_>, u64), Option<ShmSlice<'_>>>,
+        change: Option<(Input<'_>, u64)>,
+        prev: Option<ShmSlice<'_>>,
         (offset, size): (usize, usize),
         sys: bool,
     ) -> i64 {
@@ -408,23 +409,23 @@ impl View<'_, Map> {
                 status!(self.recover(locks, b));
             }
             let hit = self.search(bucket, false, hit_key);
-            let (value, flags) = match change {
-                Err(out) => {
-                    let (link, idx, slot) = some_or_return!(hit, -ENOENT);
-                    if let Some(dst) = out {
-                        dst.copy(self.value_of(idx, slot.load()).input());
-                    }
-                    log.store(record(idx, b), Release);
-                    slot.unlink(bucket, link);
-                    self.free_slot(idx, slot);
-                    log.store(0, Release);
-                    return 0;
+            let Some((value, flags)) = change else {
+                let (link, idx, slot) = some_or_return!(hit, -ENOENT);
+                if let Some(dst) = prev {
+                    dst.copy(self.value_of(idx, slot.load()).input());
                 }
-                Ok(pair) => pair,
+                log.store(record(idx, b), Release);
+                slot.unlink(bucket, link);
+                self.free_slot(idx, slot);
+                log.store(0, Release);
+                return 0;
             };
             if let Some((_, idx, slot)) = hit {
                 return_if!(flags == 1, -EEXIST);
                 let state = slot.load();
+                if let Some(dst) = prev {
+                    dst.copy(self.value_of(idx, state).range(offset, size).input());
+                }
                 if matches!(size, 1 | 2 | 4 | 8) || size < value_size && size < 8 {
                     // Publish an odd-sized CPU slice as one zero-padded stride.
                     let width = if size.is_power_of_two() { size } else { 8 };

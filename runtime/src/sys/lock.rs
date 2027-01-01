@@ -88,18 +88,26 @@ unsafe extern "C" {
     fn __ulock_wake(op: u32, addr: *const AtomicU32, value: u64) -> i32;
 }
 
-// Recheck after EINTR, EAGAIN and spurious wakeups. Keep the word borrowed
-// through the kernel call and compare the same low 32 bits on both systems.
+fn wait_once(word: &AtomicU32, expected: u32) {
+    let addr = core::ptr::from_ref(word);
+    #[cfg(target_os = "linux")]
+    let _ = unsafe {
+        let (ts, op) = ([0i64, 1_000_000], abi::FUTEX_WAIT_PRIVATE);
+        crate::sys!(SYS_FUTEX, addr, op, expected, ts.as_ptr())
+    };
+    #[cfg(target_os = "macos")]
+    let _ = unsafe { __ulock_wait(0x01000001, addr, expected as u64, 1_000) };
+}
+
+// Bounded private futex/ulock wait: 1 ms slice × 2,000 slices ≈ 2 s cap.
+// Rechecks after EINTR, EAGAIN and spurious wakeups without blocking forever.
 pub fn wait_while(word: &AtomicU32, busy: u32) -> u32 {
-    loop {
+    for _ in 0..2_000 {
         let value = word.load(Acquire);
         return_if!(value != busy, value);
-        let addr = core::ptr::from_ref(word);
-        #[cfg(target_os = "linux")]
-        let _ = unsafe { crate::sys!(SYS_FUTEX, addr, abi::FUTEX_WAIT_PRIVATE, busy) };
-        #[cfg(target_os = "macos")]
-        let _ = unsafe { __ulock_wait(0x01000001, addr, busy as u64, 0) };
+        wait_once(word, busy);
     }
+    word.load(Acquire)
 }
 pub fn wake(word: &AtomicU32, all: bool) {
     let addr = core::ptr::from_ref(word);
@@ -109,29 +117,6 @@ pub fn wake(word: &AtomicU32, all: bool) {
     let _ = unsafe { crate::sys!(SYS_FUTEX, addr, abi::FUTEX_WAKE_PRIVATE, count) };
     #[cfg(target_os = "macos")]
     let _ = unsafe { __ulock_wake(if all { 0x01000101 } else { 0x01000001 }, addr, 0) };
-}
-
-// The high bit carries contention across handoff. Even if a fresh
-// caller acquired first, each slow-path owner wakes another sleeper.
-const WAITERS: u32 = 1u32 << 31;
-pub struct WordGuard<'a>(&'a AtomicU32);
-impl Drop for WordGuard<'_> {
-    fn drop(&mut self) {
-        return_if!(self.0.swap(0, Release) & WAITERS == 0);
-        wake(self.0, false);
-    }
-}
-/// Use the same positive tag for all callers. A PID lets exactly one
-/// child thread replace an owner inherited across fork.
-pub fn lock(word: &AtomicU32, owner: u32) -> WordGuard<'_> {
-    debug_assert!((1..WAITERS).contains(&owner));
-    if word.compare_exchange(0, owner, Acquire, Relaxed).is_err() {
-        let busy = owner | WAITERS;
-        while word.swap(busy, Acquire) & !WAITERS == owner {
-            wait_while(word, busy);
-        }
-    }
-    WordGuard(word)
 }
 
 // A nested writer skips the batch. Acquire a concurrent shutdown request
@@ -163,6 +148,106 @@ pub fn init_once(
     let published = state.compare_exchange(busy, result, Release, Relaxed);
     wake(state, true);
     result == 2 && published.is_ok()
+}
+
+/// Bounded, fork-safe once cell backed by `init_once`.
+pub struct BoundedOnce<T>(pub(crate) AtomicU32, UnsafeCell<Option<T>>);
+unsafe impl<T: Send + Sync> Sync for BoundedOnce<T> {}
+unsafe impl<T: Send> Send for BoundedOnce<T> {}
+impl<T> Default for BoundedOnce<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+impl<T> BoundedOnce<T> {
+    pub const fn new() -> Self {
+        Self(AtomicU32::new(0), UnsafeCell::new(None))
+    }
+    pub fn get(&self) -> Option<&T> {
+        (self.0.load(Acquire) == 2).then(|| unsafe { (*self.1.get()).as_ref() })?
+    }
+    pub fn get_or_try_init(&self, init: impl FnOnce() -> Option<T>) -> Option<&T> {
+        let put = || {
+            let Some(val) = init() else { return false };
+            unsafe { *self.1.get() = Some(val) };
+            true
+        };
+        init_once(&self.0, || false, put);
+        self.get()
+    }
+    pub fn get_or_init(&self, init: impl FnOnce() -> T) -> Option<&T> {
+        self.get_or_try_init(|| Some(init()))
+    }
+    pub fn take(&mut self) -> Option<T> {
+        *self.0.get_mut() = 0;
+        self.1.get_mut().take()
+    }
+}
+
+const WRITER: u32 = 1 << 31;
+const WAITER: u32 = 1 << 30;
+const LOW: u32 = WAITER - 1;
+
+fn pid_tag() -> u32 {
+    (super::os::local_pid() as u32 & LOW).max(1)
+}
+
+/// Bounded, zero-init, fork-safe `no_std` reader-writer lock backed by private futex/ulock.
+/// State word: `0` free, `1..=LOW` readers, `WRITER | pid` exclusive writer, `WAITER` sleeper bit.
+pub struct BoundedLock<T>(pub(crate) AtomicU32, UnsafeCell<T>);
+unsafe impl<T: Send> Send for BoundedLock<T> {}
+unsafe impl<T: Send + Sync> Sync for BoundedLock<T> {}
+impl<T: Default> Default for BoundedLock<T> {
+    fn default() -> Self {
+        Self::new(T::default())
+    }
+}
+impl<T> BoundedLock<T> {
+    pub const fn new(value: T) -> Self {
+        Self(AtomicU32::new(0), UnsafeCell::new(value))
+    }
+    pub fn get_mut(&mut self) -> &mut T {
+        self.1.get_mut()
+    }
+    fn acquire(&self, next: impl Fn(u32) -> Option<u32>) -> bool {
+        let cas = |cur, dst, ord| self.0.compare_exchange(cur, dst, ord, Relaxed).is_ok();
+        for _ in 0..2_000 {
+            let cur = self.0.load(Acquire);
+            if let Some(target) = next(cur) {
+                return_if!(cas(cur, target, Acquire), true);
+                continue;
+            }
+            return_if!(cur & WRITER != 0 && cur & LOW != pid_tag(), false);
+            let wait = cur | WAITER;
+            if cur == wait || cas(cur, wait, Relaxed) {
+                wait_once(&self.0, wait);
+            }
+        }
+        false
+    }
+    pub fn try_lock<R>(&self, run: impl FnOnce(&mut T) -> R) -> Option<R> {
+        let tag = WRITER | pid_tag();
+        let next = |cur| (cur & !WAITER == 0).then_some(tag | cur);
+        return_if!(!self.acquire(next), None);
+        let _unlock = core::mem::DropGuard::new(&self.0, |state| {
+            if state.swap(0, Release) & WAITER != 0 {
+                wake(state, true);
+            }
+        });
+        Some(run(unsafe { &mut *self.1.get() }))
+    }
+    pub fn try_read<R>(&self, run: impl FnOnce(&T) -> R) -> Option<R> {
+        let next = |cur| (cur & (WRITER | WAITER) == 0 && cur < LOW).then_some(cur + 1);
+        return_if!(!self.acquire(next), None);
+        let _unlock = core::mem::DropGuard::new(&self.0, |state| {
+            if state.fetch_sub(1, Release) == WAITER | 1
+                && state.compare_exchange(WAITER, 0, Release, Relaxed).is_ok()
+            {
+                wake(state, true);
+            }
+        });
+        Some(run(unsafe { &*self.1.get() }))
+    }
 }
 
 /// Caller-synchronized static `.bss` storage.

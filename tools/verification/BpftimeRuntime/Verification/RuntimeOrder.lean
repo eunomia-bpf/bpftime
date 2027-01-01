@@ -108,29 +108,6 @@ def LockOrder : Prop :=
   ops sys_lock_destroy 3 = some "_5 = pthread_mutex_destroy(move _6) -> bb4 (unwind: bb11);" ∧
   ops sys_lock_destroy 4 = some "_4 = move _5 == const 0i32; if move _4 -> bb5 else -> bb7;" ∧
   ops sys_lock_destroy 5 = some "_9 = &(*self).state; _10 = core::sync::atomic::Ordering::Release {  }; _8 = core::sync::atomic::{Atomic<u32>[{built_in impl Sized for u32}, impl_AtomicPrimitive_for_u32]}::store<'18>(move _9, const 0u32, move _10) -> bb6 (unwind: bb11);" ∧
-  Requires sys_lock_lock 0 10 "core::sync::atomic::swap" 6 "core::sync::atomic::compare_exchange" ∧
-  Requires sys_lock_lock 0 12 "sys::lock::wait_while" 10 "core::sync::atomic::swap" ∧
-  Requires sys_lock_lock 0 16 "Return" 6 "core::sync::atomic::compare_exchange" ∧
-  Excludes sys_lock_lock 15 10 "core::sync::atomic::swap" ∧
-  ops sys_lock_lock 15 = some "goto bb16;" ∧
-  Excludes sys_lock_lock 14 12 "sys::lock::wait_while" ∧
-  ops sys_lock_lock 14 = some "goto bb16;" ∧
-  ops sys_lock_lock 6 = some "_12 = &(*word); _13 = copy owner; _14 = core::sync::atomic::Ordering::Acquire {  }; _15 = core::sync::atomic::Ordering::Relaxed {  }; _11 = core::sync::atomic::{Atomic<u32>[{built_in impl Sized for u32}, impl_AtomicPrimitive_for_u32]}::compare_exchange<'29>(move _12, const 0u32, move _13, move _14, move _15) -> bb7 (unwind: bb17);" ∧
-  ops sys_lock_lock 7 = some "_10 = &_11; _9 = is_err<'35, u32, u32>[{built_in impl Sized for u32}, {built_in impl Sized for u32}](move _10) -> bb8 (unwind: bb17);" ∧
-  ops sys_lock_lock 8 = some "if move _9 -> bb9 else -> bb15;" ∧
-  ops sys_lock_lock 9 = some "_17 = copy owner; busy = move _17 | read WAITERS; goto bb10;" ∧
-  ops sys_lock_lock 10 = some "_21 = &(*word); _22 = copy busy; _23 = core::sync::atomic::Ordering::Acquire {  }; _20 = core::sync::atomic::{Atomic<u32>[{built_in impl Sized for u32}, impl_AtomicPrimitive_for_u32]}::swap<'40>(move _21, move _22, move _23) -> bb11 (unwind: bb17);" ∧
-  ops sys_lock_lock 11 = some "_24 = ~(read WAITERS); _19 = move _20 & move _24; _25 = copy owner; _18 = move _19 == move _25; if move _18 -> bb12 else -> bb14;" ∧
-  ops sys_lock_lock 12 = some "_27 = &(*word); _28 = copy busy; _26 = wait_while<'44>(move _27, move _28) -> bb13 (unwind: bb17);" ∧
-  ops sys_lock_lock 16 = some "_29 = &(*word); _0 = WordGuard { _0: move _29 }; return;" ∧
-  ops sys_lock_WAITERS 1 = some "_0 = const 1u32 wrap.<< const 31i32; return;" ∧
-  Requires sys_lock_drop_2 0 3 "sys::lock::wake" 0 "core::sync::atomic::swap" ∧
-  Requires sys_lock_drop_2 0 4 "Goto" 3 "sys::lock::wake" ∧
-  Excludes sys_lock_drop_2 2 3 "sys::lock::wake" ∧
-  ops sys_lock_drop_2 2 = some "_0 = (); goto bb5;" ∧
-  ops sys_lock_drop_2 0 = some "_5 = &(*(*self)._0); _6 = core::sync::atomic::Ordering::Release {  }; _4 = core::sync::atomic::{Atomic<u32>[{built_in impl Sized for u32}, impl_AtomicPrimitive_for_u32]}::swap<'13>(move _5, const 0u32, move _6) -> bb1 (unwind: bb6);" ∧
-  ops sys_lock_drop_2 1 = some "_3 = move _4 & read WAITERS; _2 = move _3 == const 0u32; if move _2 -> bb2 else -> bb3;" ∧
-  ops sys_lock_drop_2 3 = some "_8 = &(*(*self)._0); _7 = wake<'19>(move _8, const false) -> bb4 (unwind: bb6);" ∧
   Requires sys_lock_init_once 0 1 "Switch" 0 "core::sync::atomic::load" ∧
   Requires sys_lock_init_once 0 9 "Switch" 1 "Switch" ∧
   Requires sys_lock_init_once 0 19 "sys::lock::wait_while" 15 "Indirect" ∧
@@ -202,17 +179,6 @@ theorem lockOrder : LockOrder :=
    rfl,
    excludes_walk [7, 9, 10] (by decide +kernel),
    rfl, rfl, rfl, rfl, rfl, rfl, rfl,
-   requires_of_cut [0, 1, 2, 3, 4, 5, 6, 17] [6, 7, 8, 9] (by decide +kernel),
-   requires_of_cut [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 15, 16, 17] [6, 7, 8, 9, 10, 11] (by decide +kernel),
-   requires_of_cut [0, 1, 2, 3, 4, 5, 6, 17] [6, 7, 8, 15] (by decide +kernel),
-   excludes_walk [15, 16] (by decide +kernel),
-   rfl,
-   excludes_walk [14, 16] (by decide +kernel),
-   rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl,
-   requires_of_cut [0] [1] (by decide +kernel),
-   requires_of_cut [0, 1, 2, 3, 5, 6] [1, 3] (by decide +kernel),
-   excludes_walk [2, 5] (by decide +kernel),
-   rfl, rfl, rfl, rfl,
    requires_of_cut [0] [] (by decide +kernel),
    requires_of_cut [0, 1, 42, 43, 44, 45, 46] [1, 3, 4, 6, 7, 8] (by decide +kernel),
    requires_of_cut [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 22, 23, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46] [1, 3, 4, 6, 7, 8, 9, 10, 15, 16, 18] (by decide +kernel),

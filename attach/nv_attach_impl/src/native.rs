@@ -41,7 +41,9 @@ struct State {
 }
 impl State {
     fn new() -> Self {
-        let guard = crate::unpoison(SHM.lock());
+        let guard = SHM
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let name = format!("bpftime_nv_test_{}", std::process::id());
         std::env::set_var("BPFTIME_GLOBAL_SHM_NAME", &name);
         unsafe { bpftime_initialize_global_shm(0) };

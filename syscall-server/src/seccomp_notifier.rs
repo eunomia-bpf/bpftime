@@ -47,7 +47,12 @@ core::arch::global_asm!(".hidden __ehdr_start", ".hidden etext");
 
 extern "C" fn worker(_: usize) -> usize {
     let owner = i64::from(getpid());
-    let fd = i64::from(wait_while(&LISTENER, STARTING)) - 3;
+    // Loop bounded slices until install() publishes DISABLED (1) or fd + 3.
+    let mut state = STARTING;
+    while state == STARTING {
+        state = wait_while(&LISTENER, STARTING);
+    }
+    let fd = i64::from(state) - 3;
     return_if!(fd < 0, 0);
     let send = |resp: &mut Response| retry(|| sc(SYS_IOCTL, fd, SEND, from_mut(resp) as i64));
     loop {

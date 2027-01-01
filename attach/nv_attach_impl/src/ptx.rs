@@ -4,12 +4,12 @@
 //! Direct in-process PTX transformation and cubin compilation: zero serialized
 //! requests, zero C++ trampoline, and zero plugin `.so` loading.
 use crate::ffi;
-use bpftime_runtime::{return_if, some_or_return};
+use bpftime_runtime::{return_if, some_or_return, BoundedLock, BoundedOnce};
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::{CString, OsStr};
 use std::os::unix::{ffi::OsStrExt, fs::DirBuilderExt};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::{env, fs};
 
 pub(crate) type Sources = BTreeMap<String, Vec<u8>>;
@@ -22,7 +22,7 @@ pub(crate) struct Probe {
 }
 // Deterministic attach-id ordering ensures repeatable pass application across runs.
 pub(crate) type Probes = BTreeMap<i32, Probe>;
-static LATE_PTX: Mutex<(Option<PathBuf>, bool)> = Mutex::new((None, false));
+static LATE_PTX: BoundedLock<(Option<PathBuf>, bool)> = BoundedLock::new((None, false));
 
 pub(crate) fn find(ptx: &[u8], directive: &[u8]) -> Option<usize> {
     ptx.windows(directive.len()).position(|w| w == directive)
@@ -60,20 +60,18 @@ pub fn set_late_ptx(dir: Option<&[u8]>, disable_cuobjdump: bool) {
     let dir = dir
         .filter(|val| !val.is_empty())
         .map(|val| PathBuf::from(OsStr::from_bytes(val)));
-    if let Ok(mut guard) = LATE_PTX.lock() {
-        *guard = (dir, disable_cuobjdump);
-    }
+    let _ = LATE_PTX.try_lock(|slot| *slot = (dir, disable_cuobjdump));
 }
 
 pub(crate) fn arch() -> String {
-    static DETECTED: OnceLock<String> = OnceLock::new();
-    setting("BPFTIME_SM_ARCH")
-        .or_else(|| DETECTED.get().cloned())
-        .or_else(|| {
-            let sm = crate::device::compute_capability().filter(|&n| n != 0)?;
-            Some(DETECTED.get_or_init(|| format!("sm_{sm}")).clone())
-        })
-        .unwrap_or_else(|| "sm_61".into())
+    static DETECTED: BoundedOnce<i32> = BoundedOnce::new();
+    setting("BPFTIME_SM_ARCH").unwrap_or_else(|| {
+        let cap = || crate::device::compute_capability().filter(|&n| n != 0);
+        format!(
+            "sm_{}",
+            DETECTED.get_or_try_init(cap).copied().unwrap_or(61)
+        )
+    })
 }
 
 pub(crate) fn setting(key: &str) -> Option<String> {
@@ -124,8 +122,7 @@ fn temp_dir() -> Option<PathBuf> {
 }
 
 pub(crate) fn extract(bytes: &[u8]) -> Sources {
-    let (in_proc_dir, in_proc_disable) =
-        LATE_PTX.lock().map(|g| g.clone()).unwrap_or((None, false));
+    let (in_proc_dir, in_proc_disable) = LATE_PTX.try_read(Clone::clone).unwrap_or((None, false));
     let dir = in_proc_dir.or_else(|| setting("BPFTIME_CUDA_LATE_PTX_DIR").map(PathBuf::from));
     if let Some(path) = dir.as_deref().filter(|p| p.is_dir()) {
         return sources(path);
@@ -144,10 +141,8 @@ pub(crate) fn extract(bytes: &[u8]) -> Sources {
     let result = if ok {
         sources(&dir)
     } else {
-        {
-            ffi::log(4, "PTX extraction failed");
-            Sources::new()
-        }
+        ffi::log(4, "PTX extraction failed");
+        Sources::new()
     };
     if !debug() {
         let _ = fs::remove_dir_all(dir);
@@ -230,10 +225,8 @@ pub(crate) fn patch(probes: &Probes, mut input: String) -> Option<(String, HashS
     for probe in probes.values() {
         for kern in &probe.kernels {
             let Some(res) = ffi::run_pass(probe.pass, &input, kern, &probe.words) else {
-                return {
-                    ffi::log(4, &format!("PTX pass failed for {kern}"));
-                    None
-                };
+                ffi::log(4, &format!("PTX pass failed for {kern}"));
+                return None;
             };
             if let Some(out) = res {
                 changed.insert(kern.clone());
@@ -254,31 +247,34 @@ pub(crate) fn compile(
 ) -> Option<Vec<Vec<u8>>> {
     let arch = arch();
     let debug_dir = debug().then(temp_dir).flatten();
-    let count = sources.len();
-    let (jobs, results) = (Mutex::new(sources.into_iter()), Mutex::new(BTreeMap::new()));
-    let worker = || {
-        while let Some((name, bytes)) = crate::unpoison(jobs.lock()).next() {
-            let Some((text, kernels)) = transform(bytes, |src| patch(probes, src)) else {
-                continue;
-            };
-            if let Some(dir) = debug_dir.as_ref() {
-                let _ = fs::write(dir.join(format!("patched.{name}")), &text);
-            }
-            let elf = ffi::compile_cubin(&rewrite(text, arch.as_bytes()), &arch, true);
-            crate::unpoison(results.lock()).insert(name, (elf, kernels));
+    let items: Vec<_> = sources.into_iter().collect();
+    let slots: Vec<_> = (0..items.len()).map(|_| BoundedOnce::new()).collect();
+    let next = AtomicUsize::new(0);
+    let worker = || loop {
+        let idx = next.fetch_add(1, Relaxed);
+        let Some((name, bytes)) = items.get(idx) else {
+            break;
+        };
+        let Some((text, kernels)) = transform(bytes.clone(), |src| patch(probes, src)) else {
+            continue;
+        };
+        if let Some(dir) = debug_dir.as_ref() {
+            let _ = fs::write(dir.join(format!("patched.{name}")), &text);
         }
+        let elf = ffi::compile_cubin(&rewrite(text, arch.as_bytes()), &arch, true);
+        let _ = slots[idx].get_or_init(|| (elf, kernels));
     };
     std::thread::scope(|scope| {
         let cpus = std::thread::available_parallelism().map_or(1, usize::from);
-        let spawn = |_| {
-            std::thread::Builder::new()
-                .spawn_scoped(scope, worker)
-                .map(|_| ())
-        };
-        let _ = (1..count.min(cpus).min(65)).try_for_each(spawn);
+        let spawn = || std::thread::Builder::new().spawn_scoped(scope, worker);
+        for _ in 1..items.len().min(cpus).min(65) {
+            if spawn().is_err() {
+                break;
+            }
+        }
         worker();
     });
-    let vals = crate::unpoison(results.into_inner()).into_values();
+    let vals = slots.into_iter().filter_map(|mut slot| slot.take());
     vals.map(|(elf, ks)| {
         changed.extend(ks);
         elf

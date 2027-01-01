@@ -113,33 +113,26 @@ impl Sampler {
         Self(AtomicBool::new(false), Bss::new(state))
     }
 
-    fn acquire<T: Default>(&self, hold: bool, run: impl FnOnce(&mut State) -> T) -> T {
-        return_if!(self.0.swap(true, AcqRel), T::default());
-        // Only the thread that acquired busy may borrow the collector state.
-        let out = run(unsafe { &mut *self.1 .0.get() });
-        if !hold {
-            self.0.swap(false, AcqRel);
-        }
-        out
-    }
-
     // A busy collector still owns its session. The owner retries on return.
     pub fn finish(&'static self) {
         // No further access is possible once busy stays set.
-        self.acquire(true, |state| {
+        if !self.0.swap(true, AcqRel) {
+            let state = unsafe { &mut *self.1 .0.get() };
             release_samples();
             (state.activity, state.entries, state.tls) = (Table::EMPTY, Table::EMPTY, Tls::EMPTY);
-        });
+        }
     }
 
     #[cfg(all(test, feature = "native-tests"))]
     fn with<T: Default>(&self, func: impl FnOnce(&mut State) -> T) -> T {
-        self.acquire(false, func)
+        try_with(&self.0, || func(unsafe { &mut *self.1 .0.get() }))
     }
 
     // Check admission inside the same guard that excludes finish.
     pub fn poll_if(&self, only_async: bool, active: impl FnOnce() -> bool) -> usize {
-        self.acquire(false, |state| state.poll(only_async, active))
+        try_with(&self.0, || {
+            unsafe { &mut *self.1 .0.get() }.poll(only_async, active)
+        })
     }
 }
 

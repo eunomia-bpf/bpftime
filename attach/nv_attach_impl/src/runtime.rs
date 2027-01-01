@@ -7,7 +7,6 @@ use core::mem::DropGuard;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
 use std::{cell::Cell, ops::Range, time::Duration, time::Instant};
 
 #[derive(Default)]
@@ -18,7 +17,7 @@ pub(crate) struct Session {
     globals: HashMap<usize, (u64, usize)>,
     pub(crate) registrations: HashMap<usize, (Option<ptx::Sources>, Range<usize>)>,
     changed: HashSet<String>,
-    pub(crate) events: Mutex<HashMap<usize, Event>>,
+    pub(crate) events: BoundedLock<HashMap<usize, Event>>,
     pub(crate) driver_modules: HashMap<usize, Vec<Module>>,
     pub(crate) driver_functions: HashMap<usize, (usize, Option<usize>)>,
     images: Images,
@@ -55,37 +54,35 @@ fn enter() -> Option<impl Drop> {
     first.then(|| DropGuard::new((), |_| ENTERED.with(|flag| flag.set(false))))
 }
 
-// A callback upgrades the weak reference before borrowing any session data.
-type Backend = RwLock<Option<Runtime>>;
-static ACTIVE: Mutex<Option<Arc<Backend>>> = Mutex::new(None);
+static ACTIVE: BoundedLock<Option<Runtime>> = BoundedLock::new(None);
 static HAS_PROBES: AtomicBool = AtomicBool::new(false);
 
-fn active() -> Option<(impl Drop, Arc<Backend>)> {
-    return_if!(!HAS_PROBES.load(Ordering::Acquire), None);
-    Some((enter()?, ACTIVE.lock().ok()?.clone()?))
-}
 fn with_rt<T>(run: impl FnOnce(&mut Runtime) -> Result<T, i32>) -> Result<T, i32> {
-    let owner = crate::unpoison(ACTIVE.lock()).clone().ok_or(-19)?;
-    let mut guard = crate::unpoison(owner.write());
-    run(guard.as_mut().ok_or(-19)?)
+    ACTIVE
+        .try_lock(|slot| run(slot.as_mut().ok_or(-19)?))
+        .ok_or(-16)?
 }
 pub fn read_symbol<T>(
     addr: usize,
     run: impl FnOnce(&Runtime, Option<&CStr>) -> Option<T>,
 ) -> Option<T> {
-    let (_guard, owner) = active()?;
+    return_if!(!HAS_PROBES.load(Ordering::Acquire), None);
+    let _guard = enter()?;
     // Constructors can enter registration with the loader lock already held.
     let sym = ffi::with_dynamic_symbol(addr, CStr::to_owned);
-    let rt = owner.read().ok()?;
-    let active = rt.as_ref().filter(|item| !item.probes.is_empty())?;
-    run(active, sym.as_deref())
+    ACTIVE.try_read(|slot| {
+        let active = slot.as_ref().filter(|item| !item.probes.is_empty())?;
+        run(active, sym.as_deref())
+    })?
 }
 pub fn write(run: impl FnOnce(&mut Runtime)) {
-    let (_guard, owner) = some_or_return!(active());
-    let mut guard = crate::unpoison(owner.write());
-    if let Some(rt) = guard.as_mut().filter(|item| !item.probes.is_empty()) {
-        run(rt);
-    }
+    return_if!(!HAS_PROBES.load(Ordering::Acquire));
+    let _guard = some_or_return!(enter());
+    let _ = ACTIVE.try_lock(|slot| {
+        if let Some(rt) = slot.as_mut().filter(|item| !item.probes.is_empty()) {
+            run(rt);
+        }
+    });
 }
 
 fn missing<'a>(
@@ -103,7 +100,7 @@ fn missing<'a>(
 
 impl Runtime {
     fn drain(&mut self) {
-        let events = crate::unpoison(self.session.events.get_mut());
+        let events = self.session.events.get_mut();
         return_if!(events.is_empty());
         device::ensure_context();
         let start = Instant::now();
@@ -282,18 +279,19 @@ impl Attach for CudaAttach {
         .unwrap_or_else(|err| err)
     }
     fn destroy(&self, _: &mut AttachGuard, close: bool) {
-        let mut active = crate::unpoison(ACTIVE.lock());
-        let owner = if close { active.take() } else { active.clone() };
         if close {
             HAS_PROBES.store(false, Ordering::Release);
         }
-        drop(active);
-        if let Some(rt) = crate::unpoison(some_or_return!(owner).write()).as_mut() {
-            if close {
-                rt.clear();
+        let old = ACTIVE.try_lock(|slot| {
+            if let Some(rt) = slot.as_mut() {
+                if close {
+                    rt.clear();
+                }
+                rt.mailbox = None;
             }
-            rt.mailbox = None;
-        }
+            close.then(|| slot.take()).flatten()
+        });
+        drop(old);
     }
     fn notify(&self, args: Option<&[u8]>, _start: bool) {
         let (mut late_dir, mut disable) = (None, false);
@@ -319,12 +317,13 @@ pub fn factory(ctx: Addr) -> i32 {
     if ready.is_none() {
         ffi::log(4, "CUDA backend unavailable");
     }
-    let prev = crate::unpoison(ACTIVE.lock()).replace(Arc::new(RwLock::new(ready)));
+    let prev = some_or_return!(ACTIVE.try_lock(|slot| std::mem::replace(slot, ready)), -16);
     let rc = register_attach(ctx, &[8, 9], &CudaAttach);
     if rc < 0 {
-        *crate::unpoison(ACTIVE.lock()) = prev;
+        drop(ACTIVE.try_lock(|slot| std::mem::replace(slot, prev)));
         return rc;
     }
+    drop(prev);
     HAS_PROBES.store(false, Ordering::Release);
     0
 }

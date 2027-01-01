@@ -6,7 +6,7 @@ use bpftime_runtime::{
     maps::{decimal as parse_decimal, synthetic_tracepoint, tracefs_hash, TRACEPOINT_BASE},
 };
 use core::fmt::NumBuffer;
-use core::sync::atomic::{AtomicI32, Ordering::*};
+use core::sync::atomic::{AtomicI32, AtomicU32, Ordering::*};
 
 fn sample<'a>(fd: &Fd, buf: &'a mut [u8]) -> Result<&'a [u8], i64> {
     let mut len = 0;
@@ -181,21 +181,16 @@ fn symbols(src: &Fd, prefix: &[u8], dst: &Fd) -> Option<()> {
 }
 
 extern "C" fn cleanup() {
-    synth_dir(|path, owner, pid| {
-        return_if!(*owner != pid, None);
-        let path = cstr(path)?;
-        if let Some(dir) = OwnedFd::open(path, O_DIRECTORY | O_NOFOLLOW) {
-            dir.entries(|name| {
-                let dir_fd = dir.as_raw().into();
-                if name.to_bytes().starts_with(b"_") && io(Io::Unlink(dir_fd, name, 0)) != 0 {
-                    io(Io::Unlink(dir_fd, name, AT_REMOVEDIR.into()));
-                }
-            });
-        }
-        io(Io::Unlink(AT_FDCWD as i64, path, AT_REMOVEDIR.into()));
-        *owner = 0;
-        Some(())
-    });
+    let path = some_or_return!(synth_dir(None));
+    if let Some(dir) = OwnedFd::open(path, O_DIRECTORY | O_NOFOLLOW) {
+        dir.entries(|name| {
+            let dir_fd = dir.as_raw().into();
+            if name.to_bytes().starts_with(b"_") && io(Io::Unlink(dir_fd, name, 0)) != 0 {
+                io(Io::Unlink(dir_fd, name, AT_REMOVEDIR.into()));
+            }
+        });
+    }
+    io(Io::Unlink(AT_FDCWD as i64, path, AT_REMOVEDIR.into()));
 }
 
 pub(super) fn with_kernel() -> bool {
@@ -235,42 +230,34 @@ pub(super) fn redirect(path: &CStr, writable: bool, out: &mut Path) -> Option<()
         let len = content(path, writable, &mut data)?;
         (data.get(..len)?, None)
     };
-    synth_dir(|dir, owner, pid| {
-        if *owner != pid {
-            let (mut rng, mut pid_buf, mut rng_buf) = ([0; 4], NumBuffer::new(), NumBuffer::new());
-            return_if!(linux::getrandom(&mut rng) != 4, None);
-            let id = decimal(pid as u32, &mut pid_buf);
-            let tag = decimal(u32::from_ne_bytes(rng), &mut rng_buf);
-            let pfx = b"/bpftime-synthetic-fs-";
-            let put = |tmp: Option<&[u8]>| join(dir, &[tmp.unwrap_or(b"/tmp"), pfx, id, b"-", tag]);
-            env(c"TMPDIR", put)?;
-            return_if!(io(Io::Mkdir(cstr(dir)?, 0o700)) != 0, None);
-            if *owner == 0 {
-                let _ = atexit(cleanup);
-            }
-            *owner = pid;
+    let base = synth_dir(Some(cleanup))?.to_bytes();
+    let end = join(out, &[base, b"/", path_bytes])?;
+    for byte in &mut out[base.len() + 1..end] {
+        if *byte == b'/' {
+            *byte = b'_';
         }
-        let base = cstr(dir)?.to_bytes();
-        let end = join(out, &[base, b"/", path_bytes])?;
-        for b in out[base.len() + 1..end].iter_mut().filter(|b| **b == b'/') {
-            *b = b'_';
-        }
-        // Only a completed, read-only file is reusable. The directory itself
-        // is the cache index, so there is no second table to invalidate.
-        let name = cstr(out)?;
-        if let Some(rest) = btf_rest.filter(|&rest| rest != b"/vmlinux") {
-            return (rest != b"" || matches!(io(Io::Mkdir(name, 0o700)), 0 | -17)).then_some(());
-        }
-        let hit = stat(AT_FDCWD as i32, name, AT_SYMLINK_NOFOLLOW)
-            .is_ok_and(|st| kind(st) == S_IFREG as u32);
-        return_if!(hit, Some(()));
-        let fl = i64::from(O_WRONLY | O_CREAT | O_EXCL);
-        let fd = sys::open_cstr(name, fl, 0o600).ok()?;
-        let ok = source.map_or_else(|| write(&fd, bytes), |src| symbols(&src, bytes, &fd));
-        return_if!(ok.is_some() && io(Io::ReadOnly(fd.0)) == 0, Some(()));
-        linux::unlink(name);
-        None
-    })
+    }
+    // Only a completed, read-only file is reusable. File creation runs lock-free
+    // via a unique temp file and atomic rename so concurrent readers never contend.
+    let name = cstr(out)?;
+    if let Some(rest) = btf_rest.filter(|&rest| rest != b"/vmlinux") {
+        return (rest != b"" || matches!(io(Io::Mkdir(name, 0o700)), 0 | -17)).then_some(());
+    }
+    let hit =
+        stat(AT_FDCWD as i32, name, AT_SYMLINK_NOFOLLOW).is_ok_and(|st| kind(st) == S_IFREG as u32);
+    return_if!(hit, Some(()));
+    static TMP_SEQ: AtomicU32 = AtomicU32::new(0);
+    let (mut seq_buf, mut tmp) = (NumBuffer::new(), [0; 4096]);
+    let seq = decimal(TMP_SEQ.fetch_add(1, Relaxed), &mut seq_buf);
+    join(&mut tmp, &[base, b"/_tmp-", seq])?;
+    let tmp_name = cstr(&tmp)?;
+    let fd = sys::open_cstr(tmp_name, i64::from(O_WRONLY | O_CREAT | O_EXCL), 0o600).ok()?;
+    let ok = source.map_or_else(|| write(&fd, bytes), |src| symbols(&src, bytes, &fd));
+    let ready = ok.is_some() && io(Io::ReadOnly(fd.0)) == 0;
+    drop(fd);
+    return_if!(ready && io(Io::Rename(tmp_name, name)) == 0, Some(()));
+    linux::unlink(tmp_name);
+    None
 }
 
 #[cfg(all(test, not(native_tests)))]
