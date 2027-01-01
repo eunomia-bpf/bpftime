@@ -170,47 +170,66 @@ mod linux {
 }
 
 #[cfg(all(target_os = "linux", feature = "cuda"))]
-mod cuda {
-    // Extract PTX from a running CUDA process into a private temporary directory for late attach.
+pub(crate) mod cuda {
+    // Extract PTX from a CUDA executable into a private temporary directory.
     use super::*;
     use std::os::unix::fs::{chown, DirBuilderExt};
 
-    pub fn extract(pid: i32, ids: Option<(u32, u32)>) -> Option<DropGuard<PathBuf, fn(PathBuf)>> {
-        let exe = fs::read_link(format!("/proc/{pid}/exe")).ok()?;
-        let argv = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
-        let me = std::process::id();
-        let dir = (0..64u32).find_map(|idx| {
-            let path = PathBuf::from(format!("/tmp/bpftime-late-ptx.{me}-{idx}"));
-            let ok = fs::DirBuilder::new().mode(0o700).create(&path).is_ok();
-            ok.then(|| DropGuard::new(path, (|tmp| _ = fs::remove_dir_all(tmp)) as fn(PathBuf)))
+    fn extract_from<'a>(
+        prefix: &str,
+        owner: Option<(u32, u32)>,
+        paths: impl IntoIterator<Item = &'a Path>,
+    ) -> Option<DropGuard<PathBuf, fn(PathBuf)>> {
+        let pid = std::process::id();
+        let dir = (0..64u32).find_map(|index| {
+            let path = PathBuf::from(format!("/tmp/bpftime-{prefix}.{pid}-{index}"));
+            let created = fs::DirBuilder::new().mode(0o700).create(&path).is_ok();
+            created
+                .then(|| DropGuard::new(path, (|tmp| _ = fs::remove_dir_all(tmp)) as fn(PathBuf)))
         })?;
-        if let Some((uid, gid)) = ids {
+        if let Some((uid, gid)) = owner {
             chown(&*dir, Some(uid), Some(gid)).ok()?;
         }
-        let ext = bpftime_nv_attach_impl::cuobjdump();
-        let ok = |ent: &fs::DirEntry| {
-            let nm = ent.file_name();
-            nm != ".ptx" && nm.as_bytes().ends_with(b".ptx") && ent.path().is_file()
+        let binary = bpftimetool::cuda_patch::cuobjdump_path();
+        let ptx = || {
+            dir_entries(&dir).filter(|entry| {
+                let name = entry.file_name();
+                name != ".ptx" && name.as_bytes().ends_with(b".ptx") && entry.path().is_file()
+            })
         };
-        let ptx = || dir_entries(&dir).filter(ok);
-        let extra = argv.split(|&ch| ch == 0).filter_map(|arg| {
-            let path = Path::new(OsStr::from_bytes(arg));
-            (!arg.starts_with(b"-") && path != exe && path.is_file()).then_some(path)
-        });
-        for path in std::iter::once(exe.as_path()).chain(extra) {
-            ptx().for_each(|fh| _ = fs::remove_file(fh.path()));
+        for path in paths {
+            ptx().for_each(|entry| _ = fs::remove_file(entry.path()));
             let mut cmd = Command::new("/bin/sh");
             cmd.args(["-c", r#"umask 077 && exec "$@""#, "sh"]);
-            cmd.arg(&ext).args(["--extract-ptx", "all"]).arg(path);
-            cmd.current_dir(&*dir).env("LD_PRELOAD", "");
-            let ok = cmd.status().is_ok_and(|st| st.success());
-            let cnt = if ok { ptx().count() } else { 0 };
-            if cnt > 0 {
+            cmd.arg(&binary).args(["--extract-ptx", "all"]).arg(path);
+            cmd.current_dir(&*dir).env_remove("LD_PRELOAD");
+            let ok = cmd.status().is_ok_and(|status| status.success());
+            let count = if ok { ptx().count() } else { 0 };
+            if count > 0 {
                 let disp = dir.display();
-                log!(LOG_INFO, "trace: extracted {cnt} PTX file(s) to {disp}");
+                log!(LOG_INFO, "cuda: extracted {count} PTX file(s) to {disp}");
                 return Some(dir);
             }
         }
         None
+    }
+
+    pub(crate) fn extract_executable(executable: &Path) -> Option<DropGuard<PathBuf, fn(PathBuf)>> {
+        extract_from("start-ptx", None, std::iter::once(executable))
+    }
+
+    // Extract PTX from a running CUDA process into a private directory for late attach.
+    pub fn extract(pid: i32, ids: Option<(u32, u32)>) -> Option<DropGuard<PathBuf, fn(PathBuf)>> {
+        let executable = fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+        let argv = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+        let extra = argv.split(|&byte| byte == 0).filter_map(|arg| {
+            let path = Path::new(OsStr::from_bytes(arg));
+            (!arg.starts_with(b"-") && path != executable && path.is_file()).then_some(path)
+        });
+        extract_from(
+            "late-ptx",
+            ids,
+            std::iter::once(executable.as_path()).chain(extra),
+        )
     }
 }

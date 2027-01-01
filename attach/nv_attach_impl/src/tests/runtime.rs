@@ -1,42 +1,64 @@
 use super::*;
+use std::vec::Vec;
+
 #[cfg(all(test, not(native)))]
 #[test]
 fn second_probe_preserves_driver_modules_and_functions() {
     let mut session = Session::default();
-    let mut probes = ptx::Probes::new();
-    let probe = |kernel: &str| ptx::Probe {
-        program: c"probe".to_owned(),
-        kernels: vec![kernel.into()],
-        words: vec![],
-        pass: 0,
+    let mut probes = Probes::new();
+    let probe = |kernel: &[u8]| Probe {
+        program: CStrBuf::from_bytes(b"probe").expect("program"),
+        kernels: Bytes::from_slice(kernel).expect("kernels"),
+        words: Buf::new(),
+        attach_type: 8,
     };
-    session.add_probe(&mut probes, 1, probe("k"));
+    session
+        .add_probe(&mut probes, 1, probe(b"k"))
+        .expect("first probe");
     session.loaded = true;
-    session.driver_modules.insert(10, vec![Module(11)]);
-    session.driver_functions.insert(20, (10, Some(21)));
-    session.add_probe(&mut probes, 2, probe("other"));
+    let mut mods = Buf::new();
+    mods.push(Module(11)).expect("push mod");
+    session
+        .driver_modules
+        .insert(10, mods)
+        .expect("driver modules");
+    session
+        .driver_functions
+        .insert(20, (10, Some(21)))
+        .expect("driver functions");
+    session
+        .add_probe(&mut probes, 2, probe(b"other"))
+        .expect("second probe");
     assert_eq!(probes.len(), 2);
     assert!(!session.loaded);
-    assert_eq!(session.driver_modules[&10][0].0, 11);
-    assert_eq!(session.driver_functions[&20], (10, Some(21)));
+    assert_eq!(
+        session.driver_modules.get(&10).expect("driver module")[0].0,
+        11
+    );
+    assert_eq!(session.driver_functions.get(&20), Some(&(10, Some(21))));
 }
 
 #[test]
 fn reports_only_unpatched_probe_kernels() {
-    let mut probes = ptx::Probes::new();
-    probes.insert(
-        1,
-        ptx::Probe {
-            program: c"probe".to_owned(),
-            kernels: vec!["first".into(), "late".into()],
-            words: vec![],
-            pass: 0,
-        },
-    );
-    let patched = HashSet::from(["first".into()]);
+    let mut probes = Probes::new();
+    probes
+        .insert(
+            1,
+            Probe {
+                program: CStrBuf::from_bytes(b"probe").expect("program"),
+                kernels: Bytes::from_slice(b"first,late").expect("kernels"),
+                words: Buf::new(),
+                attach_type: 8,
+            },
+        )
+        .expect("probe insert");
+    let mut patched = Table::new();
+    patched
+        .insert(Bytes::from_slice(b"first").expect("patched"), ())
+        .expect("patched insert");
     assert_eq!(
         missing(&probes, &patched).collect::<Vec<_>>(),
-        [(c"probe", "late")]
+        [(c"probe", b"late".as_slice())]
     );
 }
 

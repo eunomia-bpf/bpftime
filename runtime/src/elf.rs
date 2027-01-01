@@ -158,7 +158,9 @@ impl<B: AsRef<[u8]>, F: FnMut(usize, usize) -> Option<B>> Sections<B, F> {
                 continue;
             };
             for sym in syms.as_ref().chunks_exact(stride) {
-                let defined = sym[info + 2..info + 4] != [0, 0];
+                let defined = sym
+                    .get(info + 2..info + 4)
+                    .is_some_and(|shndx| shndx != [0, 0]);
                 let Some(name) = strs.as_ref().get(word(sym, 0, 4)..) else {
                     return_if!(dyn_ && defined, None);
                     continue;
@@ -168,7 +170,7 @@ impl<B: AsRef<[u8]>, F: FnMut(usize, usize) -> Option<B>> Sections<B, F> {
                     name,
                     value,
                     size,
-                    kind: sym[info] & 15,
+                    kind: sym.get(info).copied().unwrap_or(0) & 15,
                     defined,
                 };
                 return_if!(f(sym), Some(value));

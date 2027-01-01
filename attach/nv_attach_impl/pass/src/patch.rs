@@ -1,7 +1,13 @@
 // SPDX-License-Identifier: MIT
 #![forbid(unsafe_code)]
 use super::*;
-use std::ops::Range;
+use alloc::borrow::ToOwned;
+use alloc::ffi::CString;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::ops::Range;
 
 pub fn reads(words: &[u64], reg: u64) -> bool {
     // Stop each path at the first write. Both successors of a conditional
@@ -9,7 +15,7 @@ pub fn reads(words: &[u64], reg: u64) -> bool {
     let (mut seen, mut todo) = (vec![false; words.len()], vec![0]);
     while let Some(pc) = todo.pop() {
         let Some(&word) = words.get(pc) else { continue };
-        if std::mem::replace(&mut seen[pc], true) {
+        if core::mem::replace(&mut seen[pc], true) {
             continue;
         }
         let (op, next) = (word as u8, pc + 1);

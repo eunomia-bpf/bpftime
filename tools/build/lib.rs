@@ -89,6 +89,22 @@ pub fn link_cuda(bin: Option<&str>) {
         arg(&format!("-l{lib}"));
     }
 }
+
+// Link only the CUDA driver/runtime for agent and syscall-server cdylibs.
+// PTX compilation and LLVM helpers belong to the separate `bpftime cuda-patch` binary.
+pub fn link_cuda_runtime() {
+    if env::var_os("CARGO_FEATURE_CUDA").is_none() {
+        return;
+    }
+    println!("cargo:rerun-if-env-changed=BPFTIME_CUDA_ROOT");
+    let cuda = env::var("BPFTIME_CUDA_ROOT").unwrap_or_else(|_| "/usr/local/cuda".to_owned());
+    for dir in ["lib64", "lib", "lib64/stubs", "lib/stubs"] {
+        println!("cargo:rustc-link-search=native={cuda}/{dir}");
+    }
+    println!("cargo:rustc-link-arg=-Wl,-u,bpftime_nv_init");
+    println!("cargo:rustc-link-lib=dylib=cuda");
+    println!("cargo:rustc-link-lib=dylib=cudart");
+}
 // Link Frida archive into one binary (`Some(bin)`) or crate (`None`); returns false if missing.
 pub fn link_frida(kind: &str, bin: Option<&str>) -> bool {
     let (cpu, os) = (var("CARGO_CFG_TARGET_ARCH"), var("CARGO_CFG_TARGET_OS"));

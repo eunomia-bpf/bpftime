@@ -186,3 +186,62 @@ fn rocm_feature_gate() {
         .ok_or_else(|| "--rocm needs BPFTIME_ENABLE_ROCM_ATTACH=ON".into());
     assert_eq!(res, want);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn resolve_program_path_and_executable_bits() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if env::args_os().next().as_deref() == Some(OsStr::new("resolve-child")) {
+        let search = PathBuf::from(var_os("BPFTIME_TEST_RESOLVE_DIR").expect("search dir"));
+        assert_eq!(
+            resolve_program(OsStr::new("executable")),
+            Some(search.join("executable"))
+        );
+        assert_eq!(resolve_program(OsStr::new("no-executable")), None);
+        assert_eq!(resolve_program(OsStr::new("cwd-only")), None);
+        assert_eq!(
+            resolve_program(search.join("executable").as_os_str()),
+            Some(search.join("executable"))
+        );
+        assert_eq!(
+            resolve_program(search.join("no-executable").as_os_str()),
+            None
+        );
+        assert_eq!(
+            resolve_program(OsStr::new("./cwd-only")),
+            Some(PathBuf::from("./cwd-only"))
+        );
+        return;
+    }
+
+    let base = env::temp_dir().join(format!("bpftime-resolve-{}", std::process::id()));
+    let search = base.join("path");
+    let cwd = base.join("cwd");
+    fs::create_dir_all(&search).expect("path dir");
+    fs::create_dir_all(&cwd).expect("cwd dir");
+    for (name, mode) in [("executable", 0o755), ("no-executable", 0o644)] {
+        let path = search.join(name);
+        fs::write(&path, b"#!/bin/sh\nexit 0\n").expect("write PATH candidate");
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).expect("mode");
+    }
+    let cwd_only = cwd.join("cwd-only");
+    fs::write(&cwd_only, b"#!/bin/sh\nexit 0\n").expect("write CWD candidate");
+    fs::set_permissions(&cwd_only, fs::Permissions::from_mode(0o755)).expect("mode");
+
+    let status = Command::new(env::current_exe().expect("test executable"))
+        .arg0("resolve-child")
+        .args([
+            "--exact",
+            "tests::resolve_program_path_and_executable_bits",
+            "--nocapture",
+        ])
+        .current_dir(&cwd)
+        .env("PATH", &search)
+        .env("BPFTIME_TEST_RESOLVE_DIR", &search)
+        .env("BPFTIME_TEST_CWD_DIR", &cwd)
+        .status()
+        .expect("run resolver child");
+    fs::remove_dir_all(&base).expect("cleanup");
+    assert!(status.success());
+}

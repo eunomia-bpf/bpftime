@@ -7,7 +7,7 @@ use crate::ffi::{self, KernelMap};
 use crate::mailbox;
 use bpftime_runtime::linux::{EEXIST, EINVAL, ENOENT, ENOMEM, EOPNOTSUPP as ENOTSUP};
 use bpftime_runtime::*;
-use std::sync::atomic::{fence, AtomicU32, AtomicU64, AtomicU8, Ordering::*};
+use core::sync::atomic::{fence, AtomicU32, AtomicU64, AtomicU8, Ordering::*};
 
 const KERNEL: u32 = bpftime_runtime::GPU_KERNEL_SHARED_ARRAY_MAP as u32;
 const HASH: u32 = 1501;
@@ -166,8 +166,12 @@ impl MapBackend for GpuMaps {
         let Some((map, _)) = ffi::shm_prefix::<Map>(map_ref.storage) else {
             return (key as usize, val as usize);
         };
-        let vals = [map.stride, val as usize];
-        (map.key_size, vals[usize::from(map.kind == RING)])
+        let value = if map.kind == RING {
+            val as usize
+        } else {
+            map.stride
+        };
+        (map.key_size, value)
     }
     // Execute one locked CRUD operation using validated Rust slices (zero raw pointer derefs).
     fn access<'a>(&self, map_ref: MapRef<'a>, key: Option<&[u8]>, op: MapOp<'_>) -> MapResult<'a> {
@@ -176,6 +180,7 @@ impl MapBackend for GpuMaps {
         return_if!(map.kind != map_ref.ty as u32, Err(EBAD));
         let run = with_map_lock(map_ref.fd, 0, |lock| -> MapResult<'a> {
             let _guard = lock.acquire().map_err(i64::from)?;
+            let imported = bpftime_mode() == 1;
             return_if!(map.kind == RING, Err(-ENOTSUP as i64));
             let cur =
                 key.and_then(|buf| Some(u32::from_ne_bytes(*buf.first_chunk::<4>()?) as usize));
@@ -184,10 +189,10 @@ impl MapBackend for GpuMaps {
                 *out.first_chunk_mut::<4>().ok_or(EINV)? = next.to_ne_bytes();
                 return Ok(&[]);
             }
-            return_if!(map.key_size < 4, Err(EINV));
             let (write, src_val, flags) = match op {
                 MapOp::Update(Some(src), fl) if src.len() >= map.stride && fl as u32 <= 2 => {
-                    (true, Some(&src[..map.stride]), fl)
+                    let value = src.get(..map.stride).ok_or(EINV)?;
+                    (true, Some(value), fl)
                 }
                 MapOp::Update(..) => return Err(EINV),
                 MapOp::Delete if map.kind != KERNEL => return Err(EINV),
@@ -196,7 +201,7 @@ impl MapBackend for GpuMaps {
             let (index, ext) = (cur.ok_or(EINV)?, map.kind == KERNEL && map.id != 0);
             let oob = (if write && !ext { E2BIG } else { -ENOENT }) as i64;
             return_if!(index >= map.entries, Err(oob));
-            let scratch = &tail[..map.stride];
+            let scratch = tail.get(..map.stride).ok_or(EBAD)?;
             if ext {
                 let res = device::with_kernel(map, |kv| kv.access(scratch, index as u32, op));
                 return res.map_err(i64::from)?;
@@ -204,7 +209,11 @@ impl MapBackend for GpuMaps {
             return_if!(write && flags == 1, Err(-EEXIST as i64));
             let off = index * map.stride;
             if !map.device() {
-                let slot = &tail[..len][off..off + map.stride];
+                let end = off.checked_add(map.stride).ok_or(EBAD)?;
+                let slot = tail
+                    .get(..len)
+                    .and_then(|all| all.get(off..end))
+                    .ok_or(EBAD)?;
                 if matches!(op, MapOp::Update(..) | MapOp::Delete) {
                     sys::store_bytes(slot, src_val);
                 }
@@ -213,8 +222,8 @@ impl MapBackend for GpuMaps {
                     Ok(slot)
                 };
             }
-            let imported = bpftime_mode() == 1;
-            let mut buf = vec![0u8; usize::from(!write) * map.stride];
+            let mut buf =
+                ffi::Bytes::with_len(usize::from(!write) * map.stride).ok_or(-ENOMEM as i64)?;
             match map.view(imported, |view| view.transfer(off, src_val, &mut buf)) {
                 Some(true) => {
                     if !write {
@@ -262,20 +271,38 @@ pub(crate) struct RingHeader(AtomicU64, AtomicU64, AtomicU32);
 fn drain(map: &Map, data: &[AtomicU8], mut emit: impl FnMut(&[u8])) {
     let max_len = some_or_return!(map.stride.checked_sub(8).filter(|_| map.entries != 0));
     let tbytes = some_or_return!(ring_thread_bytes(map.stride, map.entries));
-    let mut rec = Vec::new();
+    let load_at = |chunk: &[AtomicU8], off: usize, dst: &mut [u8]| {
+        let src = some_or_return!(
+            off.checked_add(dst.len())
+                .and_then(|end| chunk.get(off..end)),
+            false
+        );
+        dst.iter_mut()
+            .zip(src)
+            .for_each(|(out, byte)| *out = byte.load(Relaxed));
+        true
+    };
+    let mut rec = ffi::Bytes::new();
     fence(Acquire);
     for chunk in data.chunks_exact(tbytes).take(map.threads) {
         let (RingHeader(head, tail, dirty), _) = some_or_return!(ffi::shm_prefix(chunk));
         return_if!(dirty.load(Acquire) != 0);
         if head.load(Acquire) != tail.load(Acquire) {
-            let page = HEADER + (head.fetch_add(1, SeqCst) as usize % map.entries) * map.stride;
-            let len =
-                u64::from_ne_bytes(std::array::from_fn(|idx| chunk[page + idx].load(Relaxed)));
-            if (len as usize) <= max_len {
-                let end = page + 8 + len as usize;
-                rec.clear();
-                rec.extend(chunk[page + 8..end].iter().map(|byte| byte.load(Relaxed)));
-                emit(&rec);
+            let Some(idx) = (head.fetch_add(1, SeqCst) as usize).checked_rem(map.entries) else {
+                continue;
+            };
+            let Some(page) = HEADER.checked_add(idx.saturating_mul(map.stride)) else {
+                continue;
+            };
+            let mut hdr = [0u8; 8];
+            if load_at(chunk, page, &mut hdr) {
+                let len = u64::from_ne_bytes(hdr) as usize;
+                if len <= max_len
+                    && rec.resize(len, 0).is_some()
+                    && load_at(chunk, page + 8, &mut rec)
+                {
+                    emit(&rec);
+                }
             }
         }
     }
@@ -287,7 +314,7 @@ pub fn poll_ringbuf(id: i32, mut emit: impl FnMut(&[u8])) -> i32 {
 }
 
 // Export the 1,024-entry constant descriptor table uploaded into patched cubins.
-pub(crate) fn descriptors() -> Vec<Info> {
+pub(crate) fn descriptors() -> Option<ffi::Buf<Info>> {
     let imported = bpftime_mode() == 1;
     let describe = |id| {
         let attr = handler_fields(id, 1, |hdr| hdr.attr)?;
@@ -310,9 +337,11 @@ pub(crate) fn descriptors() -> Vec<Info> {
             (info.buffer != 0).then_some(info)
         })?
     };
-    (0..1024)
-        .map(|id| describe(id).unwrap_or_default())
-        .collect()
+    let mut infos = ffi::Buf::with_capacity(1024)?;
+    for id in 0..1024 {
+        infos.push(describe(id).unwrap_or_default())?;
+    }
+    Some(infos)
 }
 
 #[cfg(test)]

@@ -8,11 +8,9 @@ use bpftime_runtime::{
     bpftime_global_shm_is_initialized, map_value_size, return_if, some_or_return, state_mapping,
     BoundedLock, BoundedOnce,
 };
-use std::sync::atomic::{
+use core::sync::atomic::{
     fence, AtomicBool, AtomicI32, AtomicI64, AtomicU64, AtomicU8, AtomicUsize, Ordering::*,
 };
-use std::sync::Arc;
-use std::{thread, time::Duration};
 
 const MAX: usize = 1 << 20;
 
@@ -30,14 +28,14 @@ pub(crate) struct Mailbox {
     result: AtomicU64,
 }
 const _: () = assert!(
-    std::mem::offset_of!(Mailbox, comm_lock) == 8
-        && std::mem::offset_of!(Mailbox, key) == 24
-        && std::mem::offset_of!(Mailbox, value) == 1048600
-        && std::mem::offset_of!(Mailbox, result) == 2097184
+    core::mem::offset_of!(Mailbox, comm_lock) == 8
+        && core::mem::offset_of!(Mailbox, key) == 24
+        && core::mem::offset_of!(Mailbox, value) == 1048600
+        && core::mem::offset_of!(Mailbox, result) == 2097184
 );
 
 pub(crate) struct Context {
-    _pinned: Arc<ffi::Pinned>,
+    _pinned: ffi::Shared<ffi::Pinned>,
     pub device: usize,
 }
 #[cfg(all(test, native))]
@@ -63,7 +61,7 @@ fn translate(addr: usize, host: usize, len: usize, device: usize) -> Option<u64>
 }
 
 static STOP: AtomicBool = AtomicBool::new(false);
-static WATCHER: BoundedLock<Option<thread::JoinHandle<()>>> = BoundedLock::new(None);
+static WATCHER: BoundedLock<Option<ffi::Thread>> = BoundedLock::new(None);
 
 // Fault and pin the SHM segment once so GPU kernels can dereference host-backed maps.
 pub(crate) fn register() -> bool {
@@ -79,15 +77,14 @@ pub(crate) fn register() -> bool {
 extern "C" fn stop() {
     let _ = WATCHER.try_lock(|watcher| {
         STOP.store(true, Release);
-        let cur = thread::current().id();
-        if let Some(handle) = watcher.take().filter(|item| item.thread().id() != cur) {
-            let _ = handle.join();
+        if let Some(thread) = watcher.take().filter(|thread| !thread.is_current()) {
+            let _ = thread.join();
         }
     });
 }
 
 fn bytes_at<const N: usize>(buf: &[AtomicU8], off: usize) -> [u8; N] {
-    std::array::from_fn(|idx| buf[off + idx].load(Relaxed))
+    core::array::from_fn(|idx| buf.get(off + idx).map_or(0, |byte| byte.load(Relaxed)))
 }
 
 // Service one device helper request; payload belongs to the watcher until response publish.
@@ -113,12 +110,21 @@ fn serve(mb: &Mailbox) {
             let args = [1008, 1016, 1024].map(|off| u64::from_ne_bytes(bytes_at(&mb.key, off)));
             ffi::trace_printk_buf(&mb.key, len, args)
         }
-        14 => ((std::process::id() as u64) << 32) | tid() as u32 as u64,
+        14 => ((bpftime_runtime::sys::os::local_pid() as u64) << 32) | tid() as u32 as u64,
         501 => {
-            let iter = mb.key[..10000].iter().map(|byte| byte.load(Relaxed));
-            let text: Vec<u8> = iter.take_while(|&byte| byte != 0).collect();
-            if text.len() < 10000 {
-                ffi::log(2, &String::from_utf8_lossy(&text));
+            let mut text = [0u8; 10000];
+            let mut len = 0;
+            for byte in mb.key.iter().take(text.len()).map(|b| b.load(Relaxed)) {
+                if byte == 0 {
+                    break;
+                }
+                if let Some(slot) = text.get_mut(len) {
+                    *slot = byte;
+                    len += 1;
+                }
+            }
+            if let Some(msg) = text.get(..len).filter(|slice| slice.len() < text.len()) {
+                ffi::log(2, msg);
             }
             0
         }
@@ -133,29 +139,37 @@ fn serve(mb: &Mailbox) {
 // Allocate the pinned mailbox, register SHM if live, and spawn the single watcher thread.
 pub(crate) fn create() -> Option<Context> {
     let (pinned, device) = ffi::Pinned::alloc_zeroed()?;
-    let pinned = Arc::new(pinned);
-    let ctx = Context {
-        _pinned: Arc::clone(&pinned),
+    let pinned = ffi::Shared::try_new(pinned)?;
+    let context = Context {
+        _pinned: pinned.clone(),
         device,
     };
     if bpftime_global_shm_is_initialized() {
         register();
     }
-    WATCHER.try_lock(|watcher| {
-        return_if!(watcher.is_some());
-        // Only this watcher services this mailbox until `Context::drop` joins it.
-        STOP.store(false, Release);
-        let run = move || {
-            while !STOP.load(Acquire) {
-                serve(pinned.get());
-                thread::sleep(Duration::from_millis(1));
+    WATCHER
+        .try_lock(|watcher| -> Result<(), i32> {
+            if watcher.is_some() {
+                return Ok(());
             }
-        };
-        *watcher = thread::Builder::new().spawn(run).ok();
-        static ONCE: BoundedOnce<()> = BoundedOnce::new();
-        let _ = ONCE.get_or_init(|| _ = atexit(stop));
-    })?;
-    Some(ctx)
+            STOP.store(false, Release);
+            let watcher_pin = pinned.clone();
+            let thread = ffi::Thread::spawn(move || {
+                while !STOP.load(Acquire) {
+                    serve(watcher_pin.get());
+                    ffi::sleep_ms(1);
+                }
+            })
+            .ok_or(-12)?;
+            *watcher = Some(thread);
+            static ONCE: BoundedOnce<()> = BoundedOnce::new();
+            let _ = ONCE.get_or_init(|| _ = atexit(stop));
+            Ok(())
+        })
+        .ok_or(-16)
+        .ok()?
+        .ok()?;
+    Some(context)
 }
 
 // Quiesce the watcher and drop CUDA views before unmapping the shared-memory region.

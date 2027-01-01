@@ -1,14 +1,14 @@
+#![cfg(all(test, native))]
 #![allow(unsafe_code)]
 //! Integration tests linked to the configured runtime and bundled plugins.
-use crate::{ffi, maps, ptx};
-use bpftime_runtime::elf::MAGIC;
+use crate::{ffi, maps};
 use bpftime_runtime::{
     bpftime_close, bpftime_destroy_global_shm, bpftime_global_shm_is_initialized,
     bpftime_initialize_global_shm, bpftime_map_storage, bpftime_maps_create, in_shm, map_apply,
     map_lookup, map_value_size, maps_dup, remove_shm, state_mapping, MapAttr,
 };
 use std::{
-    ffi::{CStr, CString},
+    ffi::CString,
     ptr::null,
     sync::{
         atomic::{AtomicBool, Ordering::*},
@@ -62,48 +62,6 @@ impl Drop for State {
             std::env::remove_var("BPFTIME_GLOBAL_SHM_NAME");
         }
     }
-}
-
-const SIMPLE: &CStr =
-    c".version 7.0\n.target sm_75\n.address_size 64\n.visible .entry probe() { ret; }\n";
-#[test]
-fn compiler_recovers_from_invalid_input() {
-    for src in [SIMPLE, c"invalid", SIMPLE] {
-        let elf = ffi::compile_cubin(src.to_bytes(), "sm_75", false);
-        if src == SIMPLE {
-            let bytes = elf.expect("compile valid PTX");
-            assert!(bytes.len() >= MAGIC.len());
-            assert_eq!(&bytes[..MAGIC.len()], MAGIC);
-        } else {
-            assert!(elf.is_none());
-        }
-    }
-}
-#[test]
-fn compile_map_lookup_program() {
-    // Save the input, initialize a 16-byte stack key, call helper 1 and copy the value.
-    let words = [
-        0x16bf,
-        0x6f000001b7,
-        0xfff01a63,
-        0x1b7,
-        0xfffc1a63,
-        0xfff81a63,
-        0xfff41a63,
-        0xa2bf,
-        0xfffffff000000207,
-        0x1000001b7,
-        0x100000085,
-        0x161,
-        0x1663,
-        0xb7,
-        0x95,
-    ];
-    let code = ptx::direct(&words, "sm_75").expect("generate PTX");
-    let ptx = std::str::from_utf8(&code).expect("read generated PTX");
-    assert!(ptx.contains(".visible .entry bpf_main"));
-    assert!(!ptx.contains(".visible .func bpf_main"));
-    assert!(ffi::compile_cubin(&code, "sm_75", false).is_some());
 }
 
 fn create(fd: i32, attr: MapAttr) -> i32 {
@@ -215,7 +173,7 @@ unsafe_shm_test!(gpu_ring_polls_the_published_map, _state, {
         ..array()
     };
     assert_eq!(create(7, a), 7);
-    let ring = maps::descriptors()[7].buffer as *mut u64;
+    let ring = maps::descriptors().expect("descriptors")[7].buffer as *mut u64;
     assert!(!ring.is_null());
     // Publish one record after the head, tail and dirty words.
     ring.add(3).write(8);
@@ -317,7 +275,7 @@ fn gpu_import_lives_until_final_close() {
             assert_eq!(create(7, array()), 7);
             Some(state)
         };
-        let p = maps::descriptors()[7].buffer;
+        let p = maps::descriptors().expect("descriptors")[7].buffer;
         assert!(live(p));
         if importer {
             assert_eq!(maps_dup(7, 8), 8);
@@ -350,54 +308,3 @@ unsafe_shm_test!(gpu_retirement_invalidates_cached_address, _state, {
     assert_eq!(map.view(false, |v| v.base).unwrap_or(0), 0);
     bpftime_close(7);
 });
-
-#[test]
-fn bundled_passes_select_and_patch_only_matching_kernels() {
-    use ptx::{Probe, Probes};
-    let mut probes = Probes::new();
-    let select = |ty, name| ptx::select(ty, name).expect("select PTX pass");
-    let (entry, ret, capture) = (select(8, "k"), select(9, "k"), select(8, "__memcapture"));
-    assert_ne!(entry, capture);
-    assert_ne!(entry, ret);
-    let ptx =
-        ".version 7.0\n.target sm_60\n.address_size 64\n.visible .entry k(.param .u64 k_param_0)\n{
-    .reg .b32 %r<2>;
-    .reg .b64 %rd<2>;
-    ld.param.u64 %rd1, [k_param_0];
-    ld.global.u32 %r1, [%rd1];
-    ret;
-}\n";
-    let mut run = |pass, kernel: &str, words: Vec<u64>| {
-        probes.insert(
-            1,
-            Probe {
-                program: c"probe".to_owned(),
-                kernels: vec![kernel.into()],
-                words,
-                pass,
-            },
-        );
-        ptx::patch(&probes, ptx.into())
-    };
-    for (pass, function) in [(entry, "__probe_func__k"), (ret, "__retprobe_func__k")] {
-        assert!(run(pass, "missing", vec![u64::MAX]).is_none());
-        let (text, changed) = run(pass, "k", vec![0xb7, 0x95]).expect("patch probe PTX");
-        assert!(changed.contains("k") && text.contains(&format!("call {function}")));
-    }
-    for (words, reads) in [
-        (vec![0xb7, 0x95], false),
-        (vec![0x1071, 0x95], true),
-        (vec![0x7000001b7, 0x10bf, 0x95], false),
-        (vec![0x10215, 0x7000001b7, 0x10bf, 0x95], true),
-    ] {
-        let (text, _) = run(capture, "k", words).expect("patch capture PTX");
-        let body = text.split_once("__memcapture__1").expect("find capture").1;
-        assert!(body.contains("call __memcapture__1;"));
-        assert_eq!(
-            body.lines()
-                .any(|line| line.trim_start().starts_with("st.u64")
-                    || line.trim_start().starts_with("st.local.u64")),
-            reads
-        );
-    }
-}

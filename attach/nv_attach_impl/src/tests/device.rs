@@ -1,20 +1,20 @@
 use super::*;
+use std::vec::Vec;
 
 #[cfg(not(native))]
-static TEST_WEAKS: [BoundedLock<Option<std::sync::Weak<View>>>; 16] =
-    [const { BoundedLock::new(None) }; 16];
+static TEST_VIEWS: [BoundedLock<Option<Shared<View>>>; 16] = [const { BoundedLock::new(None) }; 16];
 
 #[cfg(not(native))]
 pub(crate) fn publish_test_view(slot: usize, token: u64, base: u64) {
     let mut view = View::default();
     view.base = base;
-    let arc = Arc::new(view);
+    let shared = Shared::try_new(view).expect("shared view");
     HIGH_SLOT.fetch_max(slot + 1, Release);
-    TEST_WEAKS[slot]
-        .try_lock(|entry| *entry = Some(Arc::downgrade(&arc)))
+    TEST_VIEWS[slot]
+        .try_lock(|entry| *entry = Some(shared.clone()))
         .expect("lock state");
     VIEWS[slot]
-        .try_lock(|entry| *entry = SlotState::Device(token, arc))
+        .try_lock(|entry| *entry = SlotState::Device(token, shared))
         .expect("lock state");
     STATES[slot].store(token, Release);
 }
@@ -23,8 +23,8 @@ pub(crate) fn publish_test_view(slot: usize, token: u64, base: u64) {
 pub(crate) fn view_released(slot: usize) -> bool {
     STATES[slot].load(Acquire) == 0
         && VIEWS[slot].try_read(|entry| matches!(*entry, SlotState::Empty)) == Some(true)
-        && TEST_WEAKS[slot]
-            .try_read(|weak| weak.as_ref().is_none_or(|item| item.strong_count() == 0))
+        && TEST_VIEWS[slot]
+            .try_read(|held| held.as_ref().is_none_or(|item| item.strong_count() == 1))
             == Some(true)
 }
 
