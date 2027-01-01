@@ -127,9 +127,9 @@ fn busy_detach_keeps_probe_active() {
 mod tests {
     use super::*;
     use probes::{detach, remove};
-    unsafe extern "C" {
+    extern "C" {
         pub(super) fn fork() -> i32;
-        safe fn alarm(seconds: u32) -> u32;
+        fn alarm(seconds: u32) -> u32;
         fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
         pub(super) fn _exit(status: i32) -> !;
     }

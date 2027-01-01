@@ -23,7 +23,14 @@ $(obj)/ptxpass.o: $(wildcard pass/src/*.rs) pass/Cargo.toml pass/Cargo.lock $(sh
 
 .PHONY: host
 host: all
+ifdef HOST_CLI_FLAGS
+	+cd $(root) && NV_GDRCOPY=$(BPFTIME_ENABLE_GDRCOPY) CARGO_PROFILE_RELEASE_LTO=thin RUSTFLAGS="-C linker-features=-lld" cargo build $(HOST_FLAGS) \
+		-p bpftime_runtime -p bpftime_agent -p bpftime_syscall_server_rs \
+		-p bpftime_text_segment_transformer -p bpftime_trap
+	+cd $(root) && NV_GDRCOPY=$(BPFTIME_ENABLE_GDRCOPY) CARGO_PROFILE_RELEASE_LTO=thin RUSTFLAGS="-C linker-features=-lld" cargo build $(HOST_CLI_FLAGS) -p bpftime
+else
 	+cd $(root) && NV_GDRCOPY=$(BPFTIME_ENABLE_GDRCOPY) CARGO_PROFILE_RELEASE_LTO=thin RUSTFLAGS="-C linker-features=-lld" cargo build $(HOST_FLAGS)
+endif
 
 .PHONY: test-pass
 test-pass: $(obj)/compiler.o

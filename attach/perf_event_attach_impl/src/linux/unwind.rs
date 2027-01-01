@@ -116,10 +116,13 @@ impl Tls {
             };
             maps::headers::<8192>(fill, |lo, hi, perms, line| {
                 let (addr, len) = some_or_return!(region(lo, hi, perms, line), false);
-                return_if!(len > buf.len() || !read(addr, &mut buf[..len]), false);
+                let dst = some_or_return!(buf.get_mut(..len), false);
+                return_if!(!read(addr, dst), false);
                 let shift = (0u64.wrapping_sub(addr.wrapping_add_signed(neg)) & 15) as usize;
                 for idx in (shift..len.saturating_sub(19)).step_by(16) {
-                    record(&mut queue, addr + idx as u64, &buf[idx..len], true);
+                    if let Some(raw) = buf.get(idx..len) {
+                        record(&mut queue, addr + idx as u64, raw, true);
+                    }
                 }
                 false
             });

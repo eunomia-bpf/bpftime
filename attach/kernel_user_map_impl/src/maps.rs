@@ -408,14 +408,16 @@ impl MapBackend for KernelMaps {
             let src = match &op {
                 MapOp::Lookup => return Ok(slot),
                 _ if ro => return Err(-EPERM),
-                MapOp::Update(Some(val), _) if val.len() >= slot.len() => Some(&val[..slot.len()]),
+                MapOp::Update(Some(val), _) if val.len() >= slot.len() => {
+                    Some(val.get(..slot.len()).unwrap_or(&[]))
+                }
                 MapOp::Update(..) => return Err(EINV),
                 _ => None,
             };
             bpftime_runtime::sys::store_bytes(slot, src);
             Ok(&[][..])
         };
-        let vals = &storage[size_of::<Map>()..];
+        let vals = storage.get(size_of::<Map>()..).ok_or(EINV)?;
         let (sz, cnt) = (ent.value_size, ent.max_entries);
         if ty == ARRAY && ent.id <= 0 {
             return dense(vals, sz, cnt, sz as usize, false);
@@ -426,7 +428,8 @@ impl MapBackend for KernelMaps {
         let elem = if msz != 0 { msz } else { sz };
         if raw != 0 {
             let (step, base) = (stride(elem), (raw & !1) as *const AtomicU8);
-            let mapped = unsafe { from_raw_parts(base, step * count as usize) };
+            let len = step.checked_mul(count as usize).ok_or(EINV)?;
+            let mapped = unsafe { from_raw_parts(base, len) };
             return dense(mapped, elem, count, step, raw & 1 != 0);
         }
         let (ksz, raw_fd) = (ent.key_size as usize, u64::from(fd as u32));
@@ -449,13 +452,16 @@ impl MapBackend for KernelMaps {
             MapOp::Delete => (3, key_addr.ok_or(EINV)?, 0, 0),
             MapOp::Lookup => {
                 let copies = ent.copies as usize;
+                return_if!(copies == 0, Err(EINV));
                 let need = stride(elem).saturating_mul(ent.cpus as usize);
                 let total = ent.width.saturating_mul(copies);
                 let valid = (1..=ent.width).contains(&need) && (1..=vals.len()).contains(&total);
                 return_if!(!valid, Err(EINV));
                 let key_ptr = key_addr.ok_or(EINV)?;
                 let cur = ent.cursor.fetch_add(1, Relaxed);
-                let dst = &vals[cur % copies * ent.width..][..ent.width];
+                let start = (cur % copies).checked_mul(ent.width).ok_or(EINV)?;
+                let end = start.checked_add(ent.width).ok_or(EINV)?;
+                let dst = vals.get(start..end).ok_or(EINV)?;
                 #[cfg(test)]
                 let rc = unsafe { bpf_map_lookup_elem(fd, key_ptr, dst) };
                 #[cfg(not(test))]

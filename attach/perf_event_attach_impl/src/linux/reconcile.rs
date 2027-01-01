@@ -48,7 +48,8 @@ impl State {
         let key = |task: &Task| (task.event, task.tid);
         for &spec in specs {
             let target = core::slice::from_ref(&spec.target);
-            for &pid in if spec.target > 0 { target } else { &pids[..] } {
+            let pids: &[i32] = if spec.target > 0 { target } else { &pids };
+            for &pid in pids {
                 ids(pid, |tid| {
                     let index = tasks.len();
                     let task = tasks.push(Task { pid, tid, ..spec })?;
@@ -58,9 +59,13 @@ impl State {
                     }
                     (task.meta, task.delta) = (row.meta, row.delta);
                     // Stable hot-first ordering without the generic sort's panic path.
-                    // Insert after equally hot tasks to preserve discovery order.
-                    let pos = tasks[..index].partition_point(|item| item.delta >= row.delta);
-                    tasks.items_mut()[pos..].rotate_right(1);
+                    let previous = tasks.get(..index).unwrap_or(&[]);
+                    let pos = previous.partition_point(|item| item.delta >= row.delta);
+                    if let Some(suffix) = tasks.items_mut().get_mut(pos..) {
+                        if !suffix.is_empty() {
+                            suffix.rotate_right(1);
+                        }
+                    }
                     Some(())
                 });
             }

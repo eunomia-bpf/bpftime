@@ -48,7 +48,7 @@ pub fn rules(spec: &[u8]) -> impl Iterator<Item = AsyncRule> + '_ {
     spec.split(|&byte| byte == b',')
         .filter_map(|part| {
             let sep = part.iter().rposition(|&ch| ch == b':');
-            let (pattern, digits) = part.split_at(sep.unwrap_or(part.len()));
+            let (pattern, digits) = part.split_at_checked(sep.unwrap_or(part.len()))?;
             let pattern = pattern.trim_ascii();
             return_if!(pattern.is_empty(), None);
             let mut rule = AsyncRule {

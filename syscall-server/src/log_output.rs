@@ -74,17 +74,18 @@ impl<const N: usize> Output<N> {
         self.file = None;
         let [path, first, second] = &mut self.paths;
         let n = match target {
-            [b'~', b'/', ..] => env(c"HOME", |h| join(path, &[h?, &target[1..]]))?,
+            [b'~', b'/', ..] => env(c"HOME", |h| join(path, &[h?, target.get(1..)?]))?,
             [b'~', ..] => return None,
             _ => join(path, &[target])?,
         };
-        join(first, &[&path[..n], b".1"])?;
-        join(second, &[&path[..n], b".2"])?;
+        let prefix = path.get(..n)?;
+        join(first, &[prefix, b".1"])?;
+        join(second, &[prefix, b".2"])?;
         for i in 1..n {
-            if path[i] == b'/' {
-                path[i] = 0;
-                io(Io::Mkdir(cstr(&path[..=i])?, 0o755));
-                path[i] = b'/';
+            if path.get(i) == Some(&b'/') {
+                *path.get_mut(i)? = 0;
+                io(Io::Mkdir(cstr(path.get(..=i)?)?, 0o755));
+                *path.get_mut(i)? = b'/';
             }
         }
         self.open_log(0)
@@ -126,16 +127,20 @@ impl<const N: usize> Output<N> {
         return_if!(need && private.is_none());
         let mut line = [0; 1040];
         for i in 0..count {
-            let r = self.batch[i];
+            let Some(r) = self.batch.get(i).copied() else {
+                break;
+            };
             // Both the startup writer and LogRing::drain bound the record length.
-            let data = &r.data[..r.len as usize];
+            let data = r.data.get(..r.len as usize).unwrap_or(&[]);
             let bytes = match r.level {
                 ..0 => data,
                 level if (minimum..LOG_LEVELS.len() as i32).contains(&level) => {
-                    let label = LOG_LEVELS[level as usize].as_bytes();
-                    // A bounded record plus the longest label fits in line.
-                    let len = join(&mut line, &[b"[", label, b"] ", data, b"\n"]).unwrap_or(0);
-                    &line[..len]
+                    let Some(label) = LOG_LEVELS.get(level as usize) else {
+                        continue;
+                    };
+                    let len =
+                        join(&mut line, &[b"[", label.as_bytes(), b"] ", data, b"\n"]).unwrap_or(0);
+                    line.get(..len).unwrap_or(&[])
                 }
                 _ => continue,
             };
@@ -165,11 +170,10 @@ pub fn message(level: i32, bytes: &[u8]) {
     return_if!(!ENABLED.load(Acquire));
     return_if!(is_shm_initialized(), log_emit(level, bytes));
     with_output(|out| {
-        return_if!(out.staged >= out.batch.len());
-        let record = &mut out.batch[out.staged];
-        let data = &bytes[..bytes.len().min(record.data.len())];
+        let record = some_or_return!(out.batch.get_mut(out.staged));
+        let data = some_or_return!(bytes.get(..bytes.len().min(record.data.len())));
         (record.level, record.len) = (level, data.len() as u32);
-        record.data[..data.len()].copy_from_slice(data);
+        some_or_return!(record.data.get_mut(..data.len())).copy_from_slice(data);
         return_if!(out.standalone, out.flush(1, 0));
         out.staged += 1;
     });
@@ -179,11 +183,11 @@ pub(super) fn drain(final_batch: bool) {
     with_output(|out| {
         // Drain at most one full ring plus the startup records, even at exit.
         let staged = core::mem::take(&mut out.staged);
-        let n = drain_logs(&mut out.batch[staged..]);
+        let n = drain_logs(some_or_return!(out.batch.get_mut(staged..)));
         out.flush(staged + n, out.minimum);
         if final_batch && staged > 0 && ENABLED.load(Acquire) {
-            let n = drain_logs(&mut out.batch[..staged]);
-            out.flush(n, out.minimum);
+            let extra = out.batch.get_mut(..staged).map_or(0, drain_logs);
+            out.flush(extra, out.minimum);
         }
     });
 }

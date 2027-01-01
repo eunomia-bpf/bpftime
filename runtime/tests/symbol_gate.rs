@@ -25,6 +25,13 @@ const BANNED: &[&str] = &[
     "__assert_rtn",
 ];
 
+const PANIC_BANNED: &[&str] = &[
+    "core::panicking",
+    "std::panicking",
+    "_ZN4core9panicking",
+    "_ZN3std",
+];
+
 #[test]
 fn runtime_artifacts_have_no_stdio_or_exit_imports() {
     let exe = env::current_exe().expect("exe");
@@ -89,6 +96,13 @@ fn check_archive(art: &Path) {
                 .last()
                 .is_some_and(|s| s == *banned || s.starts_with(&format!("{banned}@")))),
             "{} must not import {banned}",
+            art.display()
+        );
+    }
+    for banned in PANIC_BANNED {
+        assert!(
+            !syms.lines().any(|l| l.contains(banned)),
+            "{} must not import panic/std symbol {banned}",
             art.display()
         );
     }

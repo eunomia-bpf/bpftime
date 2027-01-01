@@ -15,6 +15,14 @@ Newest first. Read before starting a change. A pull request that reverses an
 entry is a design problem until a maintainer decides again. Every entry quotes
 the maintainer verbatim; changing a decision means adding a new entry.
 
+- **2026-12-31: all non-CLI Rust crates are `no_std`**
+  > 我们整个仓库，除了命令行工具以外，不能有任何的 std。全部改掉。
+  > 但是既然我们是 bare metal 和 dGPU 里面的，你就不能乱用 std。
+  > 不允许关掉这些东西，当然要解决所有 panicking 的东西，我们整个仓库是不是禁止任何 unwrap 和 panicking 的
+  > 固定容量平铺数组 为啥不用 runtime 的？或者，verifier 要不要直接变成一个 cli，不是link进去？
+
+  Every workspace Rust crate except `tools/cli/` and the host-only `bpftime-verifier` crate stays `#![no_std]` with no `std::` API use in production code. The optional `bpftime_runtime`/`bpftime_vm` `std` Cargo feature is enabled only by the CLI, by the excluded optional host LLVM AOT compiler feature (`syscall-server/aot` `llvmbpf-compiler`, which links `libLLVM` and `std`), and by `[dev-dependencies]` for std test harnesses; the only production `extern crate std` is the canonical `vm/vm-core` panic-runtime gate behind that feature. `attach/nv_attach_impl/` remains temporarily exempt while its companion conversion lands. `bpftime-verifier` is clean host-CLI `std` tooling and runs out of process as `bpftime verify --framed`; it is not linked into `libbpftime-syscall-server.so`, `libbpftime-syscall-backends.so`, or any injected runtime/agent/attach library. `syscall-server` builds a filtered environment and bounded socket transport to spawn the CLI, frames only the section and BPF instructions, and the CLI loads helper groups and map descriptors from shared memory before verifying; it reports the CLI's captured verifier stderr. `.github/scripts/check_rust_style.py` rejects `std::` paths, ungated `extern crate std`, `bpftime_runtime`/`bpftime_vm` `std` feature activation outside those host boundaries, and any production crate outside `tools/cli` declaring `bpftime-verifier`; tests, examples, and the temporary NVIDIA exemption remain allowed.
+
 - **2026-12-30: remove `sys::lock::lock` and forbid unbounded or unapproved lock primitives**
   > runtime/src/sys/lock.rs::lock(word, owner)。 是啥??? 为啥会有这个? 这个要不要删掉? 本身就不应该任何会引起死锁的 lock 吧? 尤其是 runtime 里面
   > 必须删掉, 而且我们也要确保整个仓库不能出现任何除了 approve 以外的锁源于. 用 try lock 那一套. 禁止任何无解说, 原味改动, 包括依赖哭比如说 verihook 也要升级和🪞

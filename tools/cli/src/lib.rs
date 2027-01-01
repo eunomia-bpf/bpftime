@@ -17,6 +17,8 @@ use bpftime_trap as _;
 pub mod ffi;
 mod json;
 mod shm_json;
+#[cfg(feature = "verifier")]
+pub mod verify;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 use bpftime_runtime::*;
@@ -92,8 +94,9 @@ pub(crate) fn publish(plan: &shm_json::Plan) -> Result<()> {
                 rows.push([fd as u32, ty, ks, vs, me]);
             }
         }
-        let snap = (!rows.is_empty()).then(|| bpftime_verifier::snapshot_maps(&rows));
-        snap.transpose()
+        (!rows.is_empty())
+            .then(|| bpftime_verifier::snapshot_maps(&rows))
+            .transpose()
             .map_err(|_| io::Error::from_raw_os_error(12))?
     };
     // Publish links last so endpoint handlers exist first; stable fd order lets rollback replay.

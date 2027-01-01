@@ -81,16 +81,20 @@ pub(crate) mod identity {
 
     pub(crate) fn nspid(root: &[core::ffi::c_char], suffix: &[u8]) -> Option<u32> {
         let len = root.iter().position(|&c| c == 0)?;
+        let prefix = root.get(..len)?;
         let mut path = [0; 1024 + b"/thread-self/status".len()];
-        for (dst, &src) in path.iter_mut().zip(&root[..len]) {
+        for (dst, &src) in path.iter_mut().zip(prefix) {
             *dst = src as u8;
         }
-        crate::maps::join(&mut path[len..], &[suffix])?;
+        let rest = path.get_mut(len..)?;
+        crate::maps::join(rest, &[suffix])?;
         let mut bytes = procfs::proc_bytes::<512>(CStr::from_bytes_until_nul(&path).ok()?)?;
         field(&mut bytes, b"NSpid:")?;
         let line = bytes.take_while(|&b| b != b'\n');
         let mut line = line.skip_while(u8::is_ascii_whitespace).peekable();
-        line.next_if_eq(&b'+');
+        if line.peek() == Some(&b'+') {
+            line.next();
+        }
         let pid = super::decimal(&mut line, i32::MAX as usize).ok()?;
         return_if!(!matches!(line.next(), None | Some(0 | b' ' | b'\t')), None);
         (pid > 0).then_some(pid as u32)
@@ -103,7 +107,10 @@ fn pair(pid: u32, tid: u32) -> u64 {
 
 fn decimal(input: &mut Peekable<impl Iterator<Item = u8>>, max: usize) -> Result<usize, i64> {
     let mut n = 0usize;
-    while let Some(b) = input.next_if(u8::is_ascii_digit) {
+    while matches!(input.peek(), Some(b) if b.is_ascii_digit()) {
+        let Some(b) = input.next() else {
+            break;
+        };
         n = n.saturating_mul(10).saturating_add(usize::from(b - b'0'));
         return_if!(n > max, Err(-EINVAL));
     }

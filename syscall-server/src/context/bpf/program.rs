@@ -7,9 +7,9 @@ use bpftime_runtime::sys::os::{probe_read_cstr_into, probe_read_into, with_scrat
 
 const SRC_SHIFT: u8 = if cfg!(target_endian = "little") { 4 } else { 0 };
 
-// Optional providers live beside the preload library. Resolve them only when
-// a request actually needs a compiler or a verifier.
-#[cfg(any(feature = "llvm-aot", feature = "verifier"))]
+// The optional LLVM AOT provider lives beside the preload library. Resolve it only when
+// a request actually needs compilation.
+#[cfg(feature = "llvm-aot")]
 fn provider(name: &CStr) -> Ptr {
     use bpftime_attach_common::linux::{dlsym, DlHandle};
     static MODULE: BoundedOnce<DlHandle> = BoundedOnce::new();
@@ -17,48 +17,57 @@ fn provider(name: &CStr) -> Ptr {
     let module = some_or_return!(MODULE.get_or_try_init(open), null_mut());
     unsafe { dlsym(module.as_raw(), name.as_ptr()) }
 }
-// Verify loaded BPF bytecode through the optional verifier backend per runtime verifier_mode.
+// Verify loaded BPF bytecode through the `bpftime verify --framed` CLI per runtime verifier mode.
 #[cfg(feature = "verifier")]
 fn verify_program(kind: i32, code: &[u8]) -> Result<(), i32> {
     const SECTIONS: [(i32, &CStr); 3] = [(1, c"uprobe"), (2, c"kprobe/"), (5, c"tracepoint")];
-    let sec = some_or_return!(SECTIONS.into_iter().find(|row| row.0 == kind), Ok(())).1;
+    let section = some_or_return!(SECTIONS.into_iter().find(|row| row.0 == kind), Ok(())).1;
     let mode = with_config(|cfg| cfg.verifier_mode);
     return_if!(mode == 2, Ok(()));
-    type Hf = extern "C" fn(u32, usize, Option<&mut MaybeUninit<i32>>) -> Name;
-    type Mf = extern "C" fn(i32, Option<&mut MaybeUninit<[u32; 4]>>) -> bool;
-    type Rf = unsafe extern "C" fn(*const u8, usize);
-    extern "C" fn helper(grp: u32, idx: usize, out: Option<&mut MaybeUninit<i32>>) -> Name {
-        let on =
-            with_config(|cfg| helper_groups(cfg).get(grp.wrapping_sub(1) as usize) == Some(&true));
-        let ent = some_or_return!(
-            on.then(|| helper_entries(grp).get(idx)).flatten(),
-            core::ptr::null()
-        );
-        if let Some(slot) = out {
-            slot.write(ent.id as i32);
+    let (mut stderr_buf, mut stderr_len) = ([0u8; 2048], 0usize);
+    let mut on_err = |chunk: &[u8]| {
+        let take = chunk.len().min(stderr_buf.len().saturating_sub(stderr_len));
+        if let (Some(dst), Some(src)) = (
+            stderr_buf.get_mut(stderr_len..stderr_len + take),
+            chunk.get(..take),
+        ) {
+            dst.copy_from_slice(src);
+            stderr_len += take;
         }
-        ent.name.as_ptr()
-    }
-    extern "C" fn map(fd: i32, out: Option<&mut MaybeUninit<[u32; 4]>>) -> bool {
-        let at = some_or_return!(handler_fields(fd, 1, |ent| ent.attr), false);
-        if let Some(dst) = out {
-            dst.write([at.ty as u32, at.key_size, at.value_size, at.max_ents]);
-        }
-        true
-    }
-    unsafe extern "C" fn report(ptr: *const u8, len: usize) {
-        let lvl = 3 + i32::from(with_config(|cfg| cfg.verifier_mode) == 1);
-        log_output::message(lvl, unsafe { core::slice::from_raw_parts(ptr, len) });
-    }
-    let sym = provider(c"bpftime_verify_program");
-    let vf = unsafe { symbol!(sym, (*const u64, usize, Name, Hf, Mf, Rf) -> bool) };
-    let Some(vf) = vf else {
+    };
+    let status = bpftime_attach_common::linux::run_cli_subcommand(
+        &[c"verify", c"--framed"],
+        10_000_000_000,
+        |send| {
+            let sec = section.to_bytes();
+            let (Ok(sec_len), Ok(code_len)) = (u32::try_from(sec.len()), u32::try_from(code.len()))
+            else {
+                return false;
+            };
+            send(&sec_len.to_le_bytes()) && send(sec) && send(&code_len.to_le_bytes()) && send(code)
+        },
+        None,
+        Some(&mut on_err),
+    );
+    let Ok(wait_status) = status else {
         log_output::message(4, b"Verifier unavailable");
         return Err(-ENOSYS);
     };
-    let (ptr, cnt, name) = (code.as_ptr().cast(), code.len() / 8, sec.as_ptr());
-    let ok = unsafe { vf(ptr, cnt, name, helper, map, report) };
-    (ok || mode != 1).then_some(()).ok_or(-EINVAL)
+    if wait_status & 0x7f == 0 && ((wait_status >> 8) & 0xff) == 0 {
+        return Ok(());
+    }
+    let detail = stderr_buf.get(..stderr_len).unwrap_or(&[]).trim_ascii();
+    let msg = if detail.is_empty() {
+        b"Verifier rejected BPF program".as_slice()
+    } else {
+        detail
+    };
+    log_output::message(3 + i32::from(mode == 1), msg);
+    if mode == 1 {
+        Err(-EINVAL)
+    } else {
+        Ok(())
+    }
 }
 // Compile through the optional LLVM AOT provider when enabled, or publish directly.
 fn store_prog(fd: i32, code: &[u8], name: &CStr, ty: i32) -> i32 {
@@ -213,7 +222,7 @@ pub(super) fn raw_trace(trace: &RawTrace, host: impl FnOnce() -> i32) -> i32 {
     return_if!(prog_type != RAW_TP, -EINVAL);
     let mut buf = [0u8; 16];
     let len = some_or_return!(probe_read_cstr_into(&mut buf, trace.name as _), -EFAULT);
-    return_if!(&buf[..len] != b"sys_enter", host());
+    return_if!(buf.get(..len) != Some(b"sys_enter".as_slice()), host());
     attach(create_link(-1, trace.prog, SYS_ENTER, 0, 0))
 }
 pub(super) fn enter(cmd: i32, addr: u64, size: usize, tid: u32) {

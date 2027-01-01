@@ -4,19 +4,23 @@
 //! Static compiler entry for the server's optional backend module.
 #![cfg(feature = "llvmbpf-compiler")]
 
-use llvmbpf_compiler::{compile_aot_object, Options};
-use std::ffi::c_void;
-
 use bpftime_runtime::elf;
+use core::ffi::c_void;
+use llvmbpf_compiler::{compile_aot_object, Options};
 
 pub fn compile(code: &[u8]) -> Option<Vec<u8>> {
-    let arch = match std::env::consts::ARCH {
-        "x86_64" => 1,
-        "aarch64" => 2,
-        #[cfg(target_arch = "riscv64")]
-        "riscv64" => llvmbpf_compiler::ARCH_RISCV64,
-        _ => return None,
-    };
+    #[cfg(target_arch = "x86_64")]
+    let arch = 1;
+    #[cfg(target_arch = "aarch64")]
+    let arch = 2;
+    #[cfg(target_arch = "riscv64")]
+    let arch = llvmbpf_compiler::ARCH_RISCV64;
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "riscv64"
+    )))]
+    return None;
     let bytes = compile_aot_object(code, arch, &Options::default()).ok()?;
     let obj = elf::Object::parse(&bytes)?;
     obj.relocate(|_, _, _| Some(()))?;
@@ -32,7 +36,7 @@ unsafe extern "C" fn bpftime_compile_prog(code: Bytes, len: usize, ctx: *mut c_v
         return -22;
     }
     // Publish exactly the instruction snapshot used to produce the object.
-    let bytes = std::slice::from_raw_parts(code, len).to_vec();
+    let bytes = core::slice::from_raw_parts(code, len).to_vec();
     let obj = compile(&bytes).unwrap_or_default();
     publish(ctx, bytes.as_ptr(), bytes.len(), obj.as_ptr(), obj.len())
 }

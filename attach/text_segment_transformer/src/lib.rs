@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
-#![cfg_attr(not(test), deny(clippy::expect_used))]
-#![deny(unsafe_code)]
 #![no_std]
 #![cfg(target_os = "linux")]
+#![cfg_attr(not(test), deny(clippy::expect_used))]
+#![deny(unsafe_code)]
 extern crate bpftime_runtime;
 #[cfg(target_arch = "x86_64")]
 use {bpftime_runtime::maps, core::ops::Range};

@@ -341,6 +341,10 @@ fn main() {
     let prog = raw.next().unwrap_or_else(|| "bpftime".into());
     let args: Vec<_> = raw.collect();
     let first = args.first().and_then(|arg| arg.to_str());
+    #[cfg(feature = "verifier")]
+    if first == Some("verify") {
+        std::process::exit(bpftimetool::verify::run(&args[1..]));
+    }
     let alias = Path::new(&prog).file_stem() == Some(OsStr::new("bpftimetool"));
     let tools = ["export", "import", "remove", "run", "run-on-cuda", "tool"];
     if alias || first.is_some_and(|sub| tools.contains(&sub)) {

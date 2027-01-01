@@ -76,7 +76,7 @@ pub(super) fn release_inner(fd: i32) {
     let _ = with_scratch(attr.key_size as usize, |buf| {
         for idx in 0..attr.max_ents {
             let val = if attr.ty == 12 {
-                some_or_return!(buf.get_mut(..4)).copy_from_slice(&idx.to_ne_bytes());
+                *some_or_return!(buf.first_chunk_mut::<4>()) = idx.to_ne_bytes();
                 Some(0)
             } else {
                 return_if!(map_next_val(fd, buf, false).is_none());

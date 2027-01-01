@@ -7,6 +7,7 @@ CPPFLAGS += -I$(root)/runtime/include -I$(out)/include \
  -I$(root)/vm/vm-core/include -I$(root)/third_party/spdlog/include \
  -I../minimal/.output
 CXXFLAGS += -std=c++20 -fPIC
+LDFLAGS += -Wl,--gc-sections
 LDLIBS += -ldl -lpthread -lm
 
 .PHONY: nginx
@@ -23,9 +24,9 @@ $(controller): controller/controller.cpp controller/request_filter.bpf.c
 	$(MAKE) -C ../minimal $(abspath ../minimal/.output/libbpf.a)
 	+cd $(root) && cargo build -p bpftime_standalone --locked --offline --release
 	clang -g -O2 -target bpf -I../minimal/.output -I$(root)/third_party/vmlinux/x86 -c controller/request_filter.bpf.c -o $@.bpf.o
-	$(CXX) $(CXXFLAGS) $(CPPFLAGS) -DEBPF_PROGRAM_PATH='"$(abspath $@).bpf.o"' $< \
+	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(LDFLAGS) -DEBPF_PROGRAM_PATH='"$(abspath $@).bpf.o"' $< \
 	  $(out)/libbpftime_standalone.a ../minimal/.output/libbpf.a -lelf -lz $(LDLIBS) -o $@
 
 $(adaptor): nginx_plugin_adaptor/nginx_plugin_adaptor.cpp controller/request_filter.h
 	mkdir -p $(@D)
-	$(CXX) $(CXXFLAGS) $(CPPFLAGS) -shared $< $(out)/libbpftime_runtime.a $(LDLIBS) -o $@
+	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(LDFLAGS) -shared -Wl,--exclude-libs,ALL -Wl,-z,defs $< $(out)/libbpftime_runtime.a $(LDLIBS) -o $@

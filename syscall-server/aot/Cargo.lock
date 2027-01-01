@@ -3,22 +3,13 @@
 version = 4
 
 [[package]]
-name = "bpftime-verifier"
-version = "0.1.0"
-dependencies = [
- "bpftime_build",
-]
-
-[[package]]
 name = "bpftime_aot"
 version = "0.1.0"
 dependencies = [
- "bpftime-verifier",
  "bpftime_build",
  "bpftime_runtime",
  "llvmbpf-compiler",
 ]
-
 
 [[package]]
 name = "bpftime_build"

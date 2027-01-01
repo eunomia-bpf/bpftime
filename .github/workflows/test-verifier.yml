@@ -11,6 +11,7 @@ on:
       - "syscall-server/**"
       - "agent/**"
       - "tools/build/**"
+      - "tools/cli/**"
       - "Makefile"
       - "third_party/**"
       - "Cargo.toml"
@@ -26,6 +27,7 @@ on:
       - "syscall-server/**"
       - "agent/**"
       - "tools/build/**"
+      - "tools/cli/**"
       - "Makefile"
       - "third_party/**"
       - "Cargo.toml"
@@ -64,9 +66,8 @@ jobs:
         run: |
           make deps
           cargo build --locked --offline --features verifier -p bpftime_syscall_server_rs -p bpftime
-          cargo build --locked --offline --features verifier --manifest-path syscall-server/aot/Cargo.toml --target-dir target
           cargo build --locked --offline -p bpftime_agent
           PROFILE=debug VERIFIER=1 bash syscall-server/test/runtime.sh map::tests::preload::map_syscall --exact
           cargo test -p bpftime-verifier --locked --offline
+          cargo test -p bpftime --features verifier --locked --offline
           cargo test -p bpftime_syscall_server_rs --features verifier --locked --offline
-          nm -D target/debug/libbpftime-syscall-backends.so | grep ' T bpftime_verify_program$'

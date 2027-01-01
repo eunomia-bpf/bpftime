@@ -21,8 +21,19 @@ pub type Lddw = (Resolve, Resolve, Resolve<u64>, Resolve, Resolve);
 #[cfg(all(not(test), not(feature = "std"), panic = "abort"))]
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo) -> ! {
-    unsafe { __bpftime_nostd_panic_forbidden() }
+    #[cfg(not(any(debug_assertions, coverage_build)))]
+    unsafe {
+        __bpftime_nostd_panic_forbidden()
+    }
+    #[cfg(any(debug_assertions, coverage_build))]
+    unsafe {
+        abort()
+    }
 }
+
+#[cfg(all(debug_assertions, not(test), not(feature = "std"), panic = "abort"))]
+#[no_mangle]
+extern "C" fn rust_eh_personality() {}
 
 // A slot stays reserved from before initialization until its last use.
 // The C owner publishes the handle and serializes destruction with all users.
@@ -75,8 +86,20 @@ fn cstr(text: &CStr) -> NonNull<c_char> {
 }
 
 extern "C" {
-    #[cfg(all(not(test), not(feature = "std"), panic = "abort"))]
+    #[cfg(all(
+        not(test),
+        not(feature = "std"),
+        panic = "abort",
+        not(any(debug_assertions, coverage_build))
+    ))]
     fn __bpftime_nostd_panic_forbidden() -> !;
+    #[cfg(all(
+        not(test),
+        not(feature = "std"),
+        panic = "abort",
+        any(debug_assertions, coverage_build)
+    ))]
+    fn abort() -> !;
     pub(super) fn free(ptr: Ptr);
     fn ubpf_error(fmt: NonNull<c_char>, ...) -> OptStr;
     fn ubpf_create() -> Option<Backend>;

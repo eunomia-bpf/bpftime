@@ -64,7 +64,11 @@ fn decode(code: &[u8]) -> Option<(usize, Effect)> {
     // VEX/EVEX and XOP may use GPRs via vvvv or implicit operands.
     // Consume the entire encoding but never carry a candidate across one.
     let (modrm, imm) = if !rex2 && extra > 1 {
-        let evex_imm = if code[i - 3] & 0x83 == 1 { 2 } else { 4 };
+        let evex_imm = if code.get(i - 3).is_some_and(|byte| byte & 0x83 == 1) {
+            2
+        } else {
+            4
+        };
         match (map, op) {
             (1, 0x77) => (false, 0),
             (1, 0x70..=0x73 | 0xc2 | 0xc4..=0xc6) | (3 | 8, _) => (true, 1),
@@ -139,7 +143,7 @@ pub(super) fn next_patch(code: &[u8], base: usize, skip: *const u8) -> Option<Pa
                 return Some((offset, candidate));
             }
             MovImm32 if base != 0 => {
-                let n = u32::from_le_bytes(*rest[..size].last_chunk()?) as usize;
+                let n = u32::from_le_bytes(*rest.get(..size)?.last_chunk()?) as usize;
                 let s = u32::try_from(base.saturating_add(n.saturating_mul(SLOT)))
                     .ok()
                     .filter(|_| n < COUNT);

@@ -49,14 +49,17 @@ mod linux_raw {
             Self(Points::new(), slots)
         }
         pub fn get(&self, idx: usize) -> Option<&Dispatch> {
+            let slot = self.1.get(idx)?;
             // SAFETY: `self.1` only holds null or `Dispatch` pointers owned by `self.0`.
-            unsafe { self.1[idx].load(Acquire).as_ref() }
+            unsafe { slot.load(Acquire).as_ref() }
         }
         fn set(&self, pair: [Option<usize>; 2], disp: Option<&Dispatch>) {
             let ptr = disp.map_or(without_provenance_mut(0), |item| from_ref(item).cast_mut());
-            pair.into_iter()
-                .flatten()
-                .for_each(|i| self.1[i].store(ptr, Release));
+            pair.into_iter().flatten().for_each(|i| {
+                if let Some(slot) = self.1.get(i) {
+                    slot.store(ptr, Release);
+                }
+            });
         }
         pub fn attach(
             &self,
@@ -161,6 +164,319 @@ mod linux_raw {
         fn drop(&mut self) {
             unsafe { dlclose(self.as_raw()) };
         }
+    }
+
+    #[repr(C, align(16))]
+    struct SpawnActions([usize; 32]);
+    #[repr(C)]
+    struct PollFd(i32, i16, i16);
+    extern "C" {
+        fn socketpair(domain: i32, kind: i32, protocol: i32, fds: &mut [i32; 2]) -> i32;
+        fn poll(fds: *mut PollFd, count: usize, timeout_ms: i32) -> i32;
+        fn send(fd: i32, buf: *const c_void, len: usize, flags: i32) -> isize;
+        fn recv(fd: i32, buf: *mut c_void, len: usize, flags: i32) -> isize;
+        fn shutdown(fd: i32, how: i32) -> i32;
+        fn nanosleep(req: &[i64; 2], rem: *mut [i64; 2]) -> i32;
+        fn waitpid(pid: i32, status: &mut i32, options: i32) -> i32;
+        fn posix_spawn_file_actions_init(act: *mut SpawnActions) -> i32;
+        fn posix_spawn_file_actions_destroy(act: *mut SpawnActions) -> i32;
+        fn posix_spawn_file_actions_adddup2(act: *mut SpawnActions, fd: i32, dst: i32) -> i32;
+        fn posix_spawn_file_actions_addopen(
+            act: *mut SpawnActions,
+            fd: i32,
+            path: Str,
+            flags: i32,
+            mode: u32,
+        ) -> i32;
+        fn posix_spawnp(
+            pid: &mut i32,
+            file: Str,
+            act: *const SpawnActions,
+            attr: *const c_void,
+            argv: *const Str,
+            envp: *const Str,
+        ) -> i32;
+        static environ: *const Str;
+    }
+
+    fn resolve_cli_path(storage: &mut [u8; 4096]) -> Option<usize> {
+        use bpftime_runtime::{env, maps::join, sys::abi::AT_FDCWD};
+        if let Some(len) = env(c"BPFTIME_CLI_PATH", |val| {
+            join(storage, &[val.filter(|slice| !slice.is_empty())?])
+        }) {
+            if CStr::from_bytes_with_nul(storage.get(..=len).unwrap_or(&[])).is_ok() {
+                return Some(len);
+            }
+        }
+        let mut info = elf::DlInfo::default();
+        if unsafe { dladdr(resolve_cli_path as *const () as Addr, &mut info) } != 0
+            && !info.file.is_null()
+        {
+            let file = unsafe { CStr::from_ptr(info.file) }.to_bytes();
+            if let Some(slash) = file.iter().rposition(|byte| *byte == b'/') {
+                let dir = file.get(..=slash).unwrap_or(&[]);
+                for suffix in [b"bpftime".as_slice(), b"../bpftime".as_slice()] {
+                    if let Some(len) = join(storage, &[dir, suffix]) {
+                        let raw = storage.get(..=len).unwrap_or(&[]);
+                        if CStr::from_bytes_with_nul(raw)
+                            .is_ok_and(|path| stat_at(AT_FDCWD as i32, path, 0).is_ok())
+                        {
+                            return Some(len);
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn poll_fds(fds: &mut [PollFd], deadline: u64) -> Option<i32> {
+        use bpftime_runtime::{clock, sys};
+        loop {
+            let ms =
+                i32::try_from(deadline.checked_sub(clock(sys::abi::CLOCK_MONOTONIC))? / 1_000_000)
+                    .ok()?;
+            let rc = unsafe { poll(fds.as_mut_ptr(), fds.len(), ms) };
+            crate::return_if!(rc > 0, Some(rc));
+            crate::return_if!(rc == 0 || sys::host_errno() != sys::abi::EINTR as i32, None);
+        }
+    }
+
+    fn wait_reap(pid: i32, deadline: u64) -> Option<i32> {
+        use bpftime_runtime::{clock, sys};
+        loop {
+            let mut status = 0;
+            let rc = unsafe { waitpid(pid, &mut status, sys::abi::WNOHANG) };
+            crate::return_if!(rc == pid, Some(status));
+            if rc < 0 {
+                crate::return_if!(sys::host_errno() != sys::abi::EINTR as i32, None);
+                continue;
+            }
+            crate::return_if!(clock(sys::abi::CLOCK_MONOTONIC) >= deadline, None);
+            let _ = unsafe { nanosleep(&[0, 10_000_000], core::ptr::null_mut()) };
+        }
+    }
+
+    fn make_socketpair() -> Option<(OwnedFd, OwnedFd)> {
+        let mut fds = [-1i32; 2];
+        crate::return_if!(
+            unsafe { socketpair(1, 1 | 0o2000000, 0, &mut fds) } != 0,
+            None
+        );
+        Some((unsafe { OwnedFd::from_raw(fds[0]) }?, unsafe {
+            OwnedFd::from_raw(fds[1])
+        }?))
+    }
+
+    fn read_chunk(
+        fd: i32,
+        chunk: &mut [u8; 4096],
+        open: &mut bool,
+        mut on_data: impl FnMut(&[u8]) -> bool,
+    ) -> bool {
+        let got = unsafe { recv(fd, chunk.as_mut_ptr().cast(), chunk.len(), 0) };
+        if got == 0 {
+            *open = false;
+            return true;
+        }
+        if got < 0 {
+            return bpftime_runtime::sys::host_errno() == bpftime_runtime::sys::abi::EINTR as i32;
+        }
+        usize::try_from(got)
+            .ok()
+            .and_then(|len| chunk.get(..len))
+            .is_some_and(&mut on_data)
+    }
+
+    pub type ChunkSink<'a> = &'a mut dyn FnMut(&[u8]) -> bool;
+    pub type ErrSink<'a> = &'a mut dyn FnMut(&[u8]);
+
+    /// Run a sibling `bpftime` CLI subcommand without `LD_PRELOAD` and with bounded deadlines.
+    pub fn run_cli_subcommand(
+        args: &[&CStr],
+        timeout_ns: u64,
+        write_req: impl FnOnce(ChunkSink<'_>) -> bool,
+        mut on_stdout: Option<ChunkSink<'_>>,
+        mut on_stderr: Option<ErrSink<'_>>,
+    ) -> Result<i32, i32> {
+        use bpftime_runtime::{clock, sys, sys::abi};
+        use core::mem::{align_of, size_of, DropGuard, MaybeUninit};
+        let err_io = -abi::EIO;
+        crate::return_if!(args.len() > 6, Err(-(abi::EINVAL as i32)));
+        let deadline = clock(abi::CLOCK_MONOTONIC).saturating_add(timeout_ns);
+        let mut path_buf = [0u8; 4096];
+        let cli = resolve_cli_path(&mut path_buf)
+            .and_then(|len| CStr::from_bytes_with_nul(path_buf.get(..=len)?).ok())
+            .unwrap_or(c"bpftime");
+        let mut argv = [core::ptr::null::<c_char>(); 8];
+        if let Some(slot) = argv.get_mut(0) {
+            *slot = cli.as_ptr();
+        }
+        for (slot, arg) in argv.iter_mut().skip(1).zip(args.iter()) {
+            *slot = arg.as_ptr();
+        }
+        let (io_parent, io_child) = make_socketpair().ok_or(err_io)?;
+        let err_pair = if on_stderr.is_some() {
+            Some(make_socketpair().ok_or(err_io)?)
+        } else {
+            None
+        };
+        let mut actions_raw = MaybeUninit::<SpawnActions>::uninit();
+        crate::return_if!(
+            unsafe { posix_spawn_file_actions_init(actions_raw.as_mut_ptr()) } != 0,
+            Err(err_io)
+        );
+        let mut actions = DropGuard::new(unsafe { actions_raw.assume_init() }, |mut act| unsafe {
+            let _ = posix_spawn_file_actions_destroy(&mut act);
+        });
+        let dup_ok = unsafe {
+            posix_spawn_file_actions_adddup2(&mut *actions, io_child.as_raw(), 0) == 0
+                && posix_spawn_file_actions_adddup2(&mut *actions, io_child.as_raw(), 1) == 0
+                && match &err_pair {
+                    Some((_, err_child)) => {
+                        posix_spawn_file_actions_adddup2(&mut *actions, err_child.as_raw(), 2) == 0
+                    }
+                    None => {
+                        posix_spawn_file_actions_addopen(
+                            &mut *actions,
+                            2,
+                            c"/dev/null".as_ptr(),
+                            abi::O_WRONLY,
+                            0o600,
+                        ) == 0
+                    }
+                }
+        };
+        crate::return_if!(!dup_ok, Err(err_io));
+
+        let (table, mut env_count) = (unsafe { environ }, 0usize);
+        while !table.is_null() && !unsafe { *table.add(env_count) }.is_null() {
+            env_count += 1;
+        }
+        let scratch_len = (env_count + 2)
+            .checked_mul(size_of::<Str>())
+            .and_then(|n| n.checked_add(align_of::<Str>()))
+            .ok_or(err_io)?;
+        let mut pid = 0i32;
+        let spawn_rc = sys::os::with_scratch(scratch_len, |scratch| {
+            let aligned = scratch
+                .get_mut(scratch.as_ptr().align_offset(align_of::<Str>())..)
+                .unwrap_or(&mut []);
+            let envp = unsafe {
+                core::slice::from_raw_parts_mut(
+                    aligned.as_mut_ptr().cast::<Str>(),
+                    aligned.len() / size_of::<Str>(),
+                )
+            };
+            let mut out = 0usize;
+            for idx in 0..env_count {
+                let entry = unsafe { *table.add(idx) };
+                if !unsafe { CStr::from_ptr(entry) }
+                    .to_bytes()
+                    .starts_with(b"LD_PRELOAD=")
+                {
+                    if let Some(slot) = envp.get_mut(out) {
+                        *slot = entry;
+                        out += 1;
+                    }
+                }
+            }
+            let Some(end) = envp.get_mut(out) else {
+                return err_io;
+            };
+            *end = core::ptr::null();
+            let rc = unsafe {
+                posix_spawnp(
+                    &mut pid,
+                    cli.as_ptr(),
+                    &*actions,
+                    core::ptr::null(),
+                    argv.as_ptr(),
+                    envp.as_ptr(),
+                )
+            };
+            if rc == 0 {
+                0
+            } else {
+                -rc.abs().max(1)
+            }
+        });
+        drop(actions);
+        drop(io_child);
+        let err_parent = err_pair.map(|(parent, _child)| parent);
+        let spawn_code = spawn_rc?;
+        crate::return_if!(spawn_code < 0, Err(spawn_code));
+
+        let child = DropGuard::new(pid, |child_pid| {
+            let _ = kill(child_pid, 9);
+            let _ = wait_reap(
+                child_pid,
+                clock(abi::CLOCK_MONOTONIC).saturating_add(5_000_000_000),
+            );
+        });
+        let mut send_chunk = |mut data: &[u8]| -> bool {
+            while !data.is_empty() {
+                let mut pfd = [PollFd(io_parent.as_raw(), abi::POLLOUT as i16, 0)];
+                crate::return_if!(poll_fds(&mut pfd, deadline).is_none(), false);
+                let sent = unsafe {
+                    send(
+                        io_parent.as_raw(),
+                        data.as_ptr().cast(),
+                        data.len(),
+                        abi::MSG_NOSIGNAL,
+                    )
+                };
+                if sent < 0 {
+                    crate::return_if!(sys::host_errno() != abi::EINTR as i32, false);
+                    continue;
+                }
+                let Some(rest) = usize::try_from(sent)
+                    .ok()
+                    .and_then(|count| data.get(count..))
+                else {
+                    return false;
+                };
+                data = rest;
+            }
+            true
+        };
+        crate::return_if!(!write_req(&mut send_chunk), Err(err_io));
+        let _ = unsafe { shutdown(io_parent.as_raw(), 1) };
+
+        let (mut out_open, mut err_open, mut chunk) =
+            (on_stdout.is_some(), err_parent.is_some(), [0u8; 4096]);
+        let err_fd = err_parent.as_ref().map_or(-1, OwnedFd::as_raw);
+        while out_open || err_open {
+            let mut pfds = [
+                PollFd(
+                    if out_open { io_parent.as_raw() } else { -1 },
+                    abi::POLLIN as i16,
+                    0,
+                ),
+                PollFd(if err_open { err_fd } else { -1 }, abi::POLLIN as i16, 0),
+            ];
+            crate::return_if!(poll_fds(&mut pfds, deadline).is_none(), Err(err_io));
+            if out_open && pfds[0].2 != 0 {
+                let ok = read_chunk(io_parent.as_raw(), &mut chunk, &mut out_open, |slice| {
+                    on_stdout.as_deref_mut().is_none_or(|cb| cb(slice))
+                });
+                crate::return_if!(!ok, Err(err_io));
+            }
+            if err_open
+                && pfds[1].2 != 0
+                && !read_chunk(err_fd, &mut chunk, &mut err_open, |slice| {
+                    if let Some(cb) = on_stderr.as_deref_mut() {
+                        cb(slice);
+                    }
+                    true
+                })
+            {
+                err_open = false;
+            }
+        }
+        let status = wait_reap(pid, deadline).ok_or(err_io)?;
+        let _ = DropGuard::dismiss(child);
+        Ok(status)
     }
 
     pub type Argv = Option<NonNull<Option<NonNull<c_char>>>>;

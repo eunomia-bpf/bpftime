@@ -29,13 +29,16 @@ pub fn lines<const N: usize>(
 ) {
     let (mut buf, mut used) = ([0; N], 0);
     while used < N {
-        let n = fill(&mut buf[used..]);
+        let n = fill(some_or_return!(buf.get_mut(used..)));
         return_if!(n == 0 || n > N - used);
         let (end, mut start) = (used + n, 0);
         // Search only new bytes; a full window without '\n' is delivered as a fragment.
-        while let Some(i) = buf[used..end].iter().position(|&b| b == b'\n') {
+        while let Some(i) = buf
+            .get(used..end)
+            .and_then(|s| s.iter().position(|&b| b == b'\n'))
+        {
             used += i + 1;
-            return_if!(visit(&mut buf[start..used]));
+            return_if!(visit(some_or_return!(buf.get_mut(start..used))));
             start = used;
         }
         used = end - start;
@@ -43,7 +46,14 @@ pub fn lines<const N: usize>(
             return_if!(visit(&mut buf));
             used = 0;
         } else if start != 0 && used != 0 {
-            buf.copy_within(start..end, 0);
+            for idx in 0..used {
+                let Some(&byte) = buf.get(start + idx) else {
+                    return;
+                };
+                if let Some(slot) = buf.get_mut(idx) {
+                    *slot = byte;
+                }
+            }
         }
     }
 }
@@ -63,6 +73,28 @@ pub fn range(s: &[u8]) -> Option<(u64, u64)> {
     let (a, b) = split(s, b'-')?;
     let (lo, hi) = (number(a, 16)?, number(b, 16)?);
     (lo < hi).then_some((lo, hi))
+}
+fn write_decimal(mut value: u64, negative: bool, out: &mut [u8; 24]) -> &[u8] {
+    let mut pos = out.len();
+    loop {
+        pos = pos.saturating_sub(1);
+        *some_or_return!(out.get_mut(pos), &[]) = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    if negative {
+        pos = pos.saturating_sub(1);
+        *some_or_return!(out.get_mut(pos), &[]) = b'-';
+    }
+    out.get(pos..).unwrap_or(&[])
+}
+pub fn decimal_u64(value: u64, out: &mut [u8; 24]) -> &[u8] {
+    write_decimal(value, false, out)
+}
+pub fn decimal_i64(value: i64, out: &mut [u8; 24]) -> &[u8] {
+    write_decimal(value.unsigned_abs(), value < 0, out)
 }
 
 // Only the first chunk contains a header; pathname continuations can resemble headers.
@@ -138,9 +170,11 @@ pub fn records(
         // A bad header invalidates the entire record across continuation chunks.
         let (v, used, start) = match pending.take() {
             Some((v, u)) => (v, u, 0),
-            None => parse(chunk).map_or((None, 0, 0), |(v, p)| (Some(v), 0, chunk.len() - p.len())),
+            None => parse(chunk).map_or((None, 0, 0), |(v, p)| {
+                (Some(v), 0, chunk.len().saturating_sub(p.len()))
+            }),
         };
-        let bytes = &mut chunk[start..];
+        let bytes = some_or_return!(chunk.get_mut(start..), false);
         let stop = v.as_ref().is_some_and(|v| visit(v, used, bytes));
         pending = (!done).then_some((v, used + bytes.len()));
         stop
@@ -159,16 +193,17 @@ pub fn decode(path: &mut [u8]) -> Option<&CStr> {
     let t = path.strip_suffix(b"\n")?;
     let (len, mut src, mut dst) = (t.strip_suffix(b"\r").unwrap_or(t).len(), 0, 0);
     while src < len {
-        let mut b = path[src];
+        let mut b = *path.get(src)?;
         src += 1;
         if b == b'\\' {
             if let Some(val) = path.get(src..src + 3).and_then(|s| number(s, 8)) {
                 (b, src) = (val as u8, src + 3);
             }
         }
-        (path[dst], dst) = (b, dst + 1);
+        *path.get_mut(dst)? = b;
+        dst += 1;
     }
-    path[dst] = 0;
+    *path.get_mut(dst)? = 0;
     let s = CStr::from_bytes_until_nul(path).ok()?;
     let b = s.to_bytes();
     (b.starts_with(b"/") && !b.ends_with(b" (deleted)")).then_some(s)
@@ -183,8 +218,11 @@ pub fn parse_target(
     let b = arg.to_bytes();
     let i = some_or_return!(b.iter().rposition(|&c| c == b':'), decimal(b).ok_or(-22));
     return_if!(i >= 4096 || i + 1 == b.len(), Err(-22));
-    join(path, &[&b[..i]]).ok_or(-22)?;
-    let addr = resolve(path, &arg[i + 1..])?;
+    let module = b.get(..i).ok_or(-22)?;
+    let symbol_bytes = arg.to_bytes_with_nul().get(i + 1..).ok_or(-22)?;
+    let symbol = CStr::from_bytes_with_nul(symbol_bytes).map_err(|_| -22)?;
+    join(path, &[module]).ok_or(-22)?;
+    let addr = resolve(path, symbol)?;
     (addr != 0).then_some(addr).ok_or(-2)
 }
 
@@ -260,9 +298,9 @@ mod proc_maps {
     }
 
     fn proc_path<'a>(pid: i32, tid: i32, name: &CStr, buf: &'a mut [u8; 64]) -> Option<&'a CStr> {
-        let (mut pbuf, mut tbuf) = (core::fmt::NumBuffer::new(), core::fmt::NumBuffer::new());
-        let pid_s = pid.format_into(&mut pbuf).as_bytes();
-        let task = (tid > 0).then(|| [b"/task/".as_slice(), tid.format_into(&mut tbuf).as_bytes()]);
+        let (mut pbuf, mut tbuf) = ([0u8; 24], [0u8; 24]);
+        let pid_s = decimal_i64(pid as i64, &mut pbuf);
+        let task = (tid > 0).then(|| [b"/task/".as_slice(), decimal_i64(tid as i64, &mut tbuf)]);
         let [dir, tid_s] = task.unwrap_or_default();
         join(buf, &[b"/proc/", pid_s, dir, tid_s, b"/", name.to_bytes()])?;
         CStr::from_bytes_until_nul(buf).ok()
@@ -310,10 +348,12 @@ mod proc_maps {
                 b
             } else {
                 let buf = some_or_return!(lp.get(), false);
-                let end = used + b.len();
-                some_or_return!(buf.get_mut(used..end), false).copy_from_slice(b);
+                let end = some_or_return!(used.checked_add(b.len()), false);
+                let dst = some_or_return!(buf.get_mut(used..end), false);
+                return_if!(dst.len() != b.len(), false);
+                dst.copy_from_slice(b);
                 return_if!(!done, false);
-                &mut buf[..end]
+                some_or_return!(buf.get_mut(..end), false)
             };
             res = visit(v, p);
             res.is_some()

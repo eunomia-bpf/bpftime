@@ -96,6 +96,21 @@ jobs:
           LD_PRELOAD="$BPFTIME_SYSCALL_SERVER_LIBRARY" BPFTIME_GLOBAL_SHM_NAME=bpftime-load-$$ BPFTIME_MAX_FD_COUNT=128 target/release/prog_load target/release/aot_host tests::aot_host --ignored --exact
           readelf -Ws "$BPFTIME_AGENT_LIBRARY" target/release/libbpftime_runtime.a | c++filt > target/host-symbols
           if grep -E 'libLLVM|llvm::|llvmbpf|[[:space:]]LLVM[A-Z]' target/host-symbols; then exit 1; fi
+          for artifact in \
+            "$BPFTIME_AGENT_LIBRARY" \
+            "$BPFTIME_SYSCALL_SERVER_LIBRARY" \
+            "$HOME/.bpftime/libbpftime-agent-transformer.so"; do
+            readelf -Ws "$artifact" | c++filt > target/artifact-symbols
+            if grep -Eq 'rust_begin_unwind|__bpftime_nostd_panic_forbidden|core::panicking|std::' target/artifact-symbols; then
+              echo "forbidden std/panic symbols found in $artifact" >&2
+              exit 1
+            fi
+          done
+          readelf -Ws target/release/libbpftime_runtime.a | c++filt > target/runtime-symbols
+          if grep -Eq 'core::panicking|std::' target/runtime-symbols; then
+            echo "forbidden std/panicking symbols found in target/release/libbpftime_runtime.a" >&2
+            exit 1
+          fi
           for lib in "$BPFTIME_AGENT_LIBRARY" "$BPFTIME_SYSCALL_SERVER_LIBRARY"; do
             if readelf -d "$lib" | grep -E 'libLLVM|libstdc\+\+'; then exit 1; fi
           done

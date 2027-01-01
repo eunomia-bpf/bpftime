@@ -11,13 +11,17 @@ extern crate std;
 
 include!("standalone.rs");
 
+#[cfg(not(feature = "standalone"))]
 #[cfg(all(any(test, feature = "context"), target_os = "linux"))]
 #[macro_use]
 mod context;
+#[cfg(not(feature = "standalone"))]
 #[cfg(all(linux_sampler, feature = "notifier"))]
 #[cfg(any(all(not(test), feature = "preload"), all(test, native_tests)))]
 mod seccomp_notifier;
+#[cfg(not(feature = "standalone"))]
 #[cfg(all(target_os = "linux", any(test, feature = "context")))]
 mod utils;
+#[cfg(not(feature = "standalone"))]
 #[cfg(all(target_os = "linux", any(test, feature = "context")))]
 use bpftime_runtime::Str as Name;

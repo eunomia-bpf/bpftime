@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
+#![cfg(feature = "native-tests")]
 #![allow(unsafe_code)]
-//! Shared fixtures for the serial native perf and tail-call suites.
 use crate::*;
 use bpftime_kernel_user_map as _;
 use bpftime_runtime::*;

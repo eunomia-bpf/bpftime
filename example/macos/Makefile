@@ -14,6 +14,7 @@ test: macos_uprobe_demo_interpreter macos_uprobe_demo_jit
 
 ifeq ($(shell uname),Darwin)
 CPPFLAGS += -I$(ROOT)/runtime/compat/darwin/include
+GC_LDFLAGS := -Wl,-dead_strip
 TARGET := libbpftime_macos_demo_target.dylib
 SHARED := -dynamiclib -install_name @loader_path/$(TARGET)
 macos_uprobe_demo: LDLIBS += -framework Foundation -framework CoreFoundation -lbsm -lresolv
@@ -23,17 +24,18 @@ test: macos_preload_constructor
 macos_preload_constructor: macos_preload_driver macos_preload_victim $(OUT)/libbpftime-agent.dylib
 	$(RUN) ./macos_preload_driver $(abspath $(OUT)/libbpftime-agent.dylib) $(CURDIR)/macos_preload_victim
 macos_preload_driver: preload_driver.cpp $(TARGET) $(OUT)/libbpftime_runtime.a
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $^ $(LDLIBS) -o $@
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(GC_LDFLAGS) $^ $(LDLIBS) -o $@
 macos_preload_victim: preload_victim.cpp $(TARGET)
 	$(CXX) $(CXXFLAGS) $^ -o $@
 else
+GC_LDFLAGS := -Wl,--gc-sections
 macos_uprobe_demo: LDLIBS += -Wl,-rpath,'$$ORIGIN'
 endif
 
 $(TARGET): target.cpp
 	$(CXX) $(CXXFLAGS) $(SHARED) $< -o $@
 macos_uprobe_demo: main.cpp $(TARGET) $(OUT)/libbpftime_frida.a $(OUT)/libbpftime_runtime.a
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $^ $(LDLIBS) -o $@
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(GC_LDFLAGS) $^ $(LDLIBS) -o $@
 macos_uprobe_demo_interpreter macos_uprobe_demo_jit: macos_uprobe_demo
 	$(RUN) ./macos_uprobe_demo $(@:macos_uprobe_demo_%=%)
 clean:
