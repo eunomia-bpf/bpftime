@@ -264,6 +264,34 @@ fn inner_map_ownership() {
 }
 
 #[test]
+fn inner_map_fork_no_process_lock() {
+    extern "C" {
+        fn fork() -> i32;
+        fn waitpid(pid: i32, status: &mut i32, options: i32) -> i32;
+        fn _exit(code: i32) -> !;
+    }
+    session(|| unsafe {
+        let mut inner = map(2, 4, 4, 1, 0, 0);
+        let outer = map(13, 4, 4, 1, inner, 1 << 4);
+        let mut key = 0u32;
+        let mut op = element(outer, &mut key, &mut inner);
+        assert_eq!(bpf(UPDATE, &mut op), 0);
+        let child = fork();
+        assert!(child >= 0);
+        if child == 0 {
+            alarm(2);
+            let result = bpf(DELETE, &mut op);
+            _exit(if result == 0 { 0 } else { 2 });
+        }
+        let mut status = 0;
+        assert_eq!(waitpid(child, &mut status, 0), child);
+        assert_eq!(status, 0, "child could not delete the inherited map entry");
+        release(outer);
+        release(inner);
+    })
+}
+
+#[test]
 fn prog_test_run_buffers() {
     session(|| unsafe {
         let read = prog(2, &[ins(0x79, 0x10, 0, 0), ins(7, 0, 0, 1), EXIT]);

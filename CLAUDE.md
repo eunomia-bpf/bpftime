@@ -245,11 +245,17 @@ same pull request.
    lookups; per-CPU maps and primary hash/array/bloom maps must never use a
    global `map_lock`). Host cross-process SHM locks use the Rust boundary
    proposed in `DECISIONS.md` for #1589. Only `runtime/src/sys/lock.rs` calls
-   `pthread_mutex_*` and handles robust owner recovery on Linux.
+   `pthread_mutex_trylock` / `pthread_mutex_*` (plus bounded relative-timeout
+   `FUTEX_WAIT_PRIVATE` / `__ulock_wait`) and handles robust owner recovery on Linux.
    `runtime/src/shm/lock.rs` owns timed and bounded trylock dispatch.
-   Native callers use the generated C ABI. Do not add parallel host lock
-   wrappers, pthread or custom spinlocks,
-   or Boost interprocess mutexes. GPU/PTX device spinlocks are out of scope.
+   Native callers use the generated C ABI. Unbounded blocking locks
+   (`pthread_mutex_lock`, `sys::lock::lock`, unbounded `Mutex::lock()` /
+   `RwLock::read()` / `RwLock::write()`, `Condvar`, `Barrier`, `Once`, `OnceLock`,
+   `LazyLock`), `std::sync::{Mutex, RwLock}`, parallel host lock wrappers, custom
+   spinlocks, and Boost interprocess mutexes are forbidden in production code and
+   enforced by `.github/scripts/check_rust_style.py` (process-local host locks
+   reuse `runtime/src/sys/lock.rs::{BoundedLock, BoundedOnce, try_with}`).
+   GPU/PTX device spinlocks are out of scope.
    Adding any new lock, new lock callsite, or changing any existing lock in the
    L0–L3 inventory requires recording the explicit reason in `DECISIONS.md` and
    obtaining prior maintainer approval. On Linux, all SHM mutexes, including

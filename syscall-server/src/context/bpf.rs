@@ -5,7 +5,7 @@
 //! unknown commands retain their original size.
 use super::*;
 use bpftime_runtime::status as or_return;
-use bpftime_runtime::sys::os::probe_read_into;
+use bpftime_runtime::sys::os::{probe_read_into, with_scratch};
 use core::ptr::copy_nonoverlapping as copy_raw;
 mod program;
 pub(super) use program::{attach, entries, entry};
@@ -68,37 +68,34 @@ fn query(fd: i32) -> Result<MapInfo, i32> {
     let rc = unsafe { hooks::bpf_attr(INFO, &mut Query { fd, size, data }, size_of::<Query>()) };
     (rc >= 0).then_some(info).ok_or(rc)
 }
-// Serialize replacement and retrieval of the previous owned inner fd.
-// The guard never spans disposal, which can re-enter descriptor handling.
-static INNER_LOCK: AtomicU32 = AtomicU32::new(0);
 fn outer(fd: i32) -> Option<MapAttr> {
     handler_fields(fd, 1, |ent| ent.attr).filter(|attr| matches!(attr.ty, 12 | 13))
 }
 pub(super) fn release_inner(fd: i32) {
     let attr = some_or_return!(outer(fd).filter(|_| bpftime_map_refs(fd) == 1));
-    let drain = |buf: &mut [u8]| {
-        let (prev_buf, next_buf) = buf.split_at_mut(buf.len() / 2);
-        let mut has_prev = false;
-        loop {
-            let guard = lock(&INNER_LOCK, 1);
-            let prev = has_prev.then_some(&prev_buf[..]);
-            let old = some_or_return!(map_next_val(fd, prev, next_buf, false)) as i32;
-            prev_buf.copy_from_slice(next_buf);
-            drop(guard);
-            has_prev = true;
-            if old > 0 {
-                fd::dispose(old);
+    let _ = with_scratch(attr.key_size as usize, |buf| {
+        for idx in 0..attr.max_ents {
+            let val = if attr.ty == 12 {
+                some_or_return!(buf.get_mut(..4)).copy_from_slice(&idx.to_ne_bytes());
+                Some(0)
+            } else {
+                return_if!(map_next_val(fd, buf, false).is_none());
+                None
+            };
+            match map_swap(fd, Some(buf), val, 0) {
+                Ok(old) if old > 0 => fd::dispose(old),
+                Err(err) if err != -ENOENT => break,
+                _ => {}
             }
         }
-    };
-    let size = attr.key_size as usize;
-    let _ = bpftime_runtime::sys::os::with_scratch(size * 2, drain);
+    });
 }
 // Apply an update or delete using validated user addresses copied from a `Call` frame.
 fn change(fd: i32, key: u64, value: Option<u64>, flags: u64) -> i32 {
-    let op = if value.is_some() { 1 } else { 2 };
-    let run = |val| unsafe { map_apply(fd, op, key as _, val, flags, true) as i32 };
-    let attr = some_or_return!(outer(fd), run(value.unwrap_or(0) as _));
+    let attr = some_or_return!(outer(fd), unsafe {
+        let op = if value.is_some() { 1 } else { 2 };
+        map_apply(fd, op, key as _, value.unwrap_or(0) as _, flags, true) as i32
+    });
     let mut new_fd = 0;
     if let Some(val_addr) = value {
         return_if!(attr.flags & 8 != 0, -1);
@@ -109,12 +106,17 @@ fn change(fd: i32, key: u64, value: Option<u64>, flags: u64) -> i32 {
         new_fd = maps_dup(i32::from_ne_bytes(raw), -1);
         return_if!(new_fd < 0, new_fd);
     }
-    let rep = value.map_or(null_mut(), |_| core::ptr::from_mut(&mut new_fd).cast());
-    let guard = lock(&INNER_LOCK, 1);
-    let old = unsafe { map_lookup(fd, key as _, i32::MIN, &mut 0) } as i32;
-    let rc = run(rep);
-    drop(guard);
-    let stale = if rc < 0 { new_fd } else { old };
+    let (klen, rep) = (
+        if key == 0 { 0 } else { attr.key_size as usize },
+        value.map(|_| new_fd),
+    );
+    let swap = |buf: &mut [u8]| {
+        let fault = key != 0 && probe_read_into(buf, key as usize) != 0;
+        return_if!(fault, Err(-EFAULT));
+        map_swap(fd, (key != 0).then_some(&*buf), rep, flags)
+    };
+    let swapped = with_scratch(klen, swap).unwrap_or_else(Err);
+    let (rc, stale) = swapped.map_or_else(|err| (err, new_fd), |old| (0, old));
     if stale > 0 {
         fd::dispose(stale);
     }

@@ -12,18 +12,10 @@ const SRC_SHIFT: u8 = if cfg!(target_endian = "little") { 4 } else { 0 };
 #[cfg(any(feature = "llvm-aot", feature = "verifier"))]
 fn provider(name: &CStr) -> Ptr {
     use bpftime_attach_common::linux::{dlsym, DlHandle};
-    use core::sync::atomic::AtomicPtr;
-    static MODULE: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
-    // SAFETY: the winning dlopen reference lives for the process. Only
-    // the redundant reference from a concurrent open is released.
-    let mut handle = MODULE.load(Acquire);
-    if handle.is_null() {
-        let so = c"$ORIGIN/libbpftime-syscall-backends.so";
-        let module = some_or_return!(unsafe { DlHandle::open(so, 2) }, null_mut());
-        let swap = MODULE.compare_exchange(null_mut(), module.as_raw(), AcqRel, Acquire);
-        handle = swap.map_or_else(|old| old, |_| core::mem::ManuallyDrop::new(module).as_raw());
-    }
-    unsafe { dlsym(handle, name.as_ptr()) }
+    static MODULE: BoundedOnce<DlHandle> = BoundedOnce::new();
+    let open = || unsafe { DlHandle::open(c"$ORIGIN/libbpftime-syscall-backends.so", 2) };
+    let module = some_or_return!(MODULE.get_or_try_init(open), null_mut());
+    unsafe { dlsym(module.as_raw(), name.as_ptr()) }
 }
 // Verify loaded BPF bytecode through the optional verifier backend per runtime verifier_mode.
 #[cfg(feature = "verifier")]

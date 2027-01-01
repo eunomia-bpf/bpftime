@@ -6,11 +6,12 @@ use bpftime_attach_common::linux::tid;
 use bpftime_runtime::sys::os::atexit;
 use bpftime_runtime::{
     bpftime_global_shm_is_initialized, map_value_size, return_if, some_or_return, state_mapping,
+    BoundedLock, BoundedOnce,
 };
 use std::sync::atomic::{
     fence, AtomicBool, AtomicI32, AtomicI64, AtomicU64, AtomicU8, AtomicUsize, Ordering::*,
 };
-use std::sync::{Arc, Mutex, Once};
+use std::sync::Arc;
 use std::{thread, time::Duration};
 
 const MAX: usize = 1 << 20;
@@ -61,25 +62,28 @@ fn translate(addr: usize, host: usize, len: usize, device: usize) -> Option<u64>
     (device != 0 && device != UNSET && offset < len).then_some((device + offset) as u64)
 }
 
-static REGISTER_LOCK: Mutex<()> = Mutex::new(());
+static STOP: AtomicBool = AtomicBool::new(false);
+static WATCHER: BoundedLock<Option<thread::JoinHandle<()>>> = BoundedLock::new(None);
+
 // Fault and pin the SHM segment once so GPU kernels can dereference host-backed maps.
 pub(crate) fn register() -> bool {
-    let _guard = crate::unpoison(REGISTER_LOCK.lock());
-    return_if!(DEVICE_BASE.load(Acquire) != UNSET, true);
-    DEVICE_BASE.store(some_or_return!(ffi::shm_pin(true), false), Release);
-    true
+    WATCHER
+        .try_lock(|_| {
+            return_if!(DEVICE_BASE.load(Acquire) != UNSET, true);
+            DEVICE_BASE.store(some_or_return!(ffi::shm_pin(true), false), Release);
+            true
+        })
+        .unwrap_or(false)
 }
 
-static STOP: AtomicBool = AtomicBool::new(false);
-static WATCHER: Mutex<Option<thread::JoinHandle<()>>> = Mutex::new(None);
-
 extern "C" fn stop() {
-    let mut watcher = crate::unpoison(WATCHER.lock());
-    STOP.store(true, Release);
-    let cur = thread::current().id();
-    if let Some(handle) = watcher.take().filter(|item| item.thread().id() != cur) {
-        let _ = handle.join();
-    }
+    let _ = WATCHER.try_lock(|watcher| {
+        STOP.store(true, Release);
+        let cur = thread::current().id();
+        if let Some(handle) = watcher.take().filter(|item| item.thread().id() != cur) {
+            let _ = handle.join();
+        }
+    });
 }
 
 fn bytes_at<const N: usize>(buf: &[AtomicU8], off: usize) -> [u8; N] {
@@ -137,19 +141,20 @@ pub(crate) fn create() -> Option<Context> {
     if bpftime_global_shm_is_initialized() {
         register();
     }
-    let mut watcher = crate::unpoison(WATCHER.lock());
-    return_if!(watcher.is_some(), Some(ctx));
-    // Only this watcher services this mailbox until `Context::drop` joins it.
-    STOP.store(false, Release);
-    let run = move || {
-        while !STOP.load(Acquire) {
-            serve(pinned.get());
-            thread::sleep(Duration::from_millis(1));
-        }
-    };
-    *watcher = thread::Builder::new().spawn(run).ok();
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| _ = atexit(stop));
+    WATCHER.try_lock(|watcher| {
+        return_if!(watcher.is_some());
+        // Only this watcher services this mailbox until `Context::drop` joins it.
+        STOP.store(false, Release);
+        let run = move || {
+            while !STOP.load(Acquire) {
+                serve(pinned.get());
+                thread::sleep(Duration::from_millis(1));
+            }
+        };
+        *watcher = thread::Builder::new().spawn(run).ok();
+        static ONCE: BoundedOnce<()> = BoundedOnce::new();
+        let _ = ONCE.get_or_init(|| _ = atexit(stop));
+    })?;
     Some(ctx)
 }
 
@@ -157,10 +162,11 @@ pub(crate) fn create() -> Option<Context> {
 pub(crate) fn quiesce() {
     stop();
     crate::device::release_views();
-    let _guard = crate::unpoison(REGISTER_LOCK.lock());
-    if DEVICE_BASE.swap(UNSET, AcqRel) != UNSET {
-        let _ = ffi::shm_pin(false);
-    }
+    let _ = WATCHER.try_lock(|_| {
+        if DEVICE_BASE.swap(UNSET, AcqRel) != UNSET {
+            let _ = ffi::shm_pin(false);
+        }
+    });
 }
 
 #[cfg(test)]

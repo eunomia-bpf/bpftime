@@ -87,9 +87,7 @@ impl MapPlan {
         sys: bool,
     ) -> i64 {
         let (per_cpu, all) = (self.ty == PERCPU_ARRAY, self.ty == PERCPU_ARRAY && sys);
-        let bad = (self.ty == ARRAY_OF_MAPS && (!sys || flags != 0))
-            || (all && (key.is_none() || self.ncpu > self.slots))
-            || flags as u32 > 2;
+        let bad = (all && (key.is_none() || self.ncpu > self.slots)) || flags as u32 > 2;
         return_if!(bad, -EINVAL);
         let key = some_or_return!(key, if per_cpu { -ENOENT } else { -EINVAL });
         let val = val.filter(|_| self.entries != 0 && !data.0.is_empty());
@@ -118,21 +116,29 @@ pub(crate) fn fd_store(
     key: Option<u32>,
     upd: bool,
     val: Option<u32>,
+    prev: Option<ShmSlice<'_>>,
 ) -> i64 {
-    let (kind, idx) = (slab.plan.ty, key.unwrap_or(u32::MAX));
-    let slot = (idx <= i32::MAX as u32).then(|| slab.descriptors(kind)?.get(idx as usize));
-    let slot = some_or_return!(slot.flatten(), -EINVAL);
+    let (kind, idx) = (slab.plan.ty, some_or_return!(key, -EINVAL));
+    let is_outer = kind == ARRAY_OF_MAPS;
+    let bad = (upd && val.is_none()) || (is_outer && slab.plan.entries == 0);
+    return_if!(bad, -EINVAL);
+    let slot =
+        (is_outer || idx <= i32::MAX as u32).then(|| slab.descriptors(kind)?.get(idx as usize));
+    let slot = some_or_return!(slot.flatten(), if is_outer { -E2BIG } else { -EINVAL });
     let entry = match (upd, val) {
         (false, _) => -1,
         (true, None) => return -EINVAL,
-        (true, Some(fd)) if kind == PERF_EVENT_ARRAY => fd as i32,
+        (true, Some(fd)) if matches!(kind, PERF_EVENT_ARRAY | ARRAY_OF_MAPS) => fd as i32,
         (true, Some(fd)) if crate::is_program(fd as i32) => prog_entry(fd as i32),
         (true, Some(fd)) => {
             let err = Err(-i64::from(EBADF));
             status!(backend(false).map_or(err, |imp| imp.prog_id(fd as i32)))
         }
     };
-    slot.store(entry, Release);
+    let old = slot.swap(entry, AcqRel);
+    if let Some(dst) = prev {
+        dst.store(&old.to_ne_bytes());
+    }
     if kind == PROG_ARRAY {
         bump_generation();
     }

@@ -148,7 +148,10 @@ pub(crate) mod imp {
                         }
                     })?;
                     if let Some(event) = ev {
-                        crate::unpoison(rt.session.events.lock()).insert(stream, event);
+                        let _ = rt
+                            .session
+                            .events
+                            .try_lock(|events| events.insert(stream, event));
                     }
                     (is_drv || rc == 0).then_some(rc)
                 });

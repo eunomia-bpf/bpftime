@@ -226,7 +226,7 @@ fn synthetic_files() {
         );
         assert_eq!(&buf[..data.len()], data);
         release(fd);
-        stream(hooks::open_stream(Some(path), c"re"), data);
+        stream(hooks::open_stream(Some(path), Some(c"re")), data);
         let name = CString::new(first.as_str()).expect("cstr");
         let mut stx = [0u32; 64];
         let p = name.as_ptr() as i64;
@@ -248,10 +248,13 @@ fn synthetic_files() {
             env::set_var(key, "");
         }
         assert_ne!(redirected(kall).as_ref(), Some(&first));
-        assert_eq!(
-            fs::read(redirected(btf_path).expect("read")).expect("read"),
-            btf::VMLINUX
-        );
+        let btf_out = redirected(btf_path).expect("read");
+        assert_eq!(fs::read(&btf_out).expect("read"), btf::VMLINUX);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| assert_eq!(redirected(btf_path).as_deref(), Some(btf_out.as_str())));
+            }
+        });
         let btf_dir = redirected(c"/sys/kernel/btf").expect("ok");
         assert_eq!(btf_dir, redirected(c"/sys/kernel/btf/").expect("ok"));
         assert_eq!(fs::read_dir(&btf_dir).expect("dir").count(), 0);
@@ -282,7 +285,7 @@ fn tracefs_event_lists() {
                 let mut file = open_at(&name);
                 assert_eq!(file.read(&mut [0]).expect("read"), 0);
                 assert_eq!(fcntl(file.as_raw_fd(), 1), 1);
-                stream(hooks::open_stream(Some(&name), c"re"), b"");
+                stream(hooks::open_stream(Some(&name), Some(c"re")), b"");
                 let native = io(Io::Open(&name, (CLOEXEC | 1).into(), 0));
                 let args = [
                     AT_FDCWD,
@@ -351,7 +354,7 @@ fn backing_paths() {
             File::from_raw_fd(fd).read_to_end(&mut buf).expect("ok");
             assert_eq!(buf, data);
             stream(fopen::call(accessible.as_ptr(), c"re".as_ptr()), data);
-            stream(hooks::open_stream(Some(&path), c"re"), data);
+            stream(hooks::open_stream(Some(&path), Some(c"re")), data);
             if pid == "self" {
                 continue;
             }
@@ -375,7 +378,7 @@ fn backing_paths() {
 fn tracepoint_ids() {
     #[export_name = "process_attach_callbacks_suppressed"]
     static SUPPRESSED: AtomicBool = AtomicBool::new(false);
-    use bpftime_syscall_trace::{parse, synthetic, trace, Probe};
+    use bpftime_syscall_trace::{bpftime_trace_register, parse, synthetic, trace, Probe};
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     unsafe fn dispatch(probe: &Probe) {
         fn count(p: usize, _: &mut [u8]) -> Result<u64, i32> {
@@ -472,7 +475,10 @@ fn tracepoint_ids() {
 
 #[test]
 fn trace_callbacks_refresh_snapshots_and_preserve_errno() {
-    use bpftime_syscall_trace::{install_syscall_hook, trace, Hook, Probe};
+    use bpftime_syscall_trace::{
+        bpftime_trace_end, bpftime_trace_register, bpftime_trace_start, install_syscall_hook,
+        trace, Hook, Probe,
+    };
     bpftime_attach_common::syscall_entry! { success(_args) { 0 } }
     fn probe(data: usize, _: &mut [u8]) -> Result<u64, i32> {
         let src = data as *mut u64;

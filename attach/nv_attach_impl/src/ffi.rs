@@ -9,13 +9,13 @@ use bpftime_attach_common::linux::{getpagesize, DlHandle, MappedRegion, OwnedFd}
 use bpftime_attach_common::raw::dlsym_scope;
 use bpftime_runtime::{
     log_emit, register_map_backend, return_if, some_or_return, state_mapping, sys, trace_printk,
-    MapOp, MapResult,
+    BoundedOnce, MapOp, MapResult,
 };
 use core::mem::DropGuard;
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::mem::{size_of_val, transmute, transmute_copy};
 use std::ptr::{with_exposed_provenance, with_exposed_provenance_mut, NonNull};
-use std::sync::{atomic::AtomicU8, Once, OnceLock};
+use std::sync::atomic::AtomicU8;
 use std::{num::NonZeroUsize, slice::from_raw_parts};
 
 type Sym = NonNull<c_char>;
@@ -260,7 +260,7 @@ impl CudaBuf {
 fn bpf_syscall(cmd: usize, attr: &mut [u64]) -> i32 {
     unsafe { sys!(SYS_BPF, cmd, attr.as_mut_ptr(), size_of_val(attr)) as i32 }
 }
-pub(crate) struct KernelMap(OwnedFd, Option<(MappedRegion, usize)>, OnceLock<bool>);
+pub(crate) struct KernelMap(OwnedFd, Option<(MappedRegion, usize)>, BoundedOnce<bool>);
 impl Drop for KernelMap {
     fn drop(&mut self) {
         #[cfg(any(not(test), native))]
@@ -285,7 +285,8 @@ impl KernelMap {
             .and_then(|step| step.checked_mul(count)?.checked_next_multiple_of(page))
             .ok_or(-7)?;
         let map = MappedRegion::shared(&fd, bytes, 3, 0).ok();
-        Ok(Self(fd, map.map(|region| (region, bytes)), OnceLock::new()))
+        let mapped = map.map(|region| (region, bytes));
+        Ok(Self(fd, mapped, BoundedOnce::new()))
     }
     #[cfg(test)]
     pub(crate) fn from_file_for_test(file: std::fs::File, len: usize) -> Option<(Self, usize)> {
@@ -293,14 +294,14 @@ impl KernelMap {
         let fd = unsafe { OwnedFd::from_raw(file.into_raw_fd()) }?;
         let map = MappedRegion::shared(&fd, len, 3, 0).ok()?;
         let base = map.as_ptr() as usize;
-        Some((Self(fd, Some((map, len)), OnceLock::new()), base))
+        Some((Self(fd, Some((map, len)), BoundedOnce::new()), base))
     }
     // Register the mapping once via Driver API; failed registrations stop retrying.
     pub(crate) fn device_address(&self) -> u64 {
         let (map, len) = some_or_return!(self.1.as_ref(), 0);
         let base = map.as_ptr() as usize;
         let reg = || unsafe { cuMemHostRegister_v2(base, *len, 3) == 0 };
-        return_if!(!*self.2.get_or_init(reg), 0);
+        return_if!(!self.2.get_or_init(reg).copied().unwrap_or(false), 0);
         dev_ptr(base, false)
     }
     // Read or mutate one external kernel-map entry via mmap when mapped, or via bpf() syscalls.
@@ -347,7 +348,7 @@ struct GdrLib {
     copy: unsafe extern "C" fn(usize, Buf, usize, usize) -> i32,
 }
 // Zero-initialized `.bss` cache for the optional `libgdrapi` shared library.
-static GDR_LIB: OnceLock<Option<GdrLib>> = OnceLock::new();
+static GDR_LIB: BoundedOnce<Option<GdrLib>> = BoundedOnce::new();
 fn gdr_lib() -> Option<&'static GdrLib> {
     let load = |path| {
         let lib = unsafe { DlHandle::open(path, 1) }?;
@@ -366,7 +367,7 @@ fn gdr_lib() -> Option<&'static GdrLib> {
         })
     };
     let init = || load(c"libgdrapi.so").or_else(|| load(c"libgdrapi.so.2"));
-    GDR_LIB.get_or_init(init).as_ref()
+    GDR_LIB.get_or_init(init)?.as_ref()
 }
 // Tuple fields: `(api, ctx, handle, bar, len, offset)`.
 pub(crate) struct GdrRegion(&'static GdrLib, usize, usize, usize, usize, usize);
@@ -572,7 +573,7 @@ pub(crate) mod hook {
     type GraphNodeSetFn = unsafe extern "C" fn(usize, NonNull<()>) -> i32;
     type NameQuery<'a> = &'a dyn Fn(usize, usize) -> Option<&'static [u8]>;
 
-    static CUDA_SYMS: OnceLock<[Option<GetNameFn>; 2]> = OnceLock::new();
+    static CUDA_SYMS: BoundedOnce<[Option<GetNameFn>; 2]> = BoundedOnce::new();
     fn query_name(func: usize, kern: usize) -> Option<&'static [u8]> {
         let syms = CUDA_SYMS.get()?;
         let (getter, target) = match (func, kern) {
@@ -589,7 +590,7 @@ pub(crate) mod hook {
         specs: &'static [(&'static CStr, u8)],
     ) -> Option<Vec<Hook<H, (&'static CStr, u8)>>> {
         // Keep global exports available through detach, including rollback.
-        CUDA_SYMS.get_or_init(|| {
+        let _ = CUDA_SYMS.get_or_init(|| {
             std::mem::forget(unsafe { DlHandle::open(c"libcuda.so.1", 0x102) });
             [c"cuFuncGetName", c"cuKernelGetName"]
                 .map(|nm| unsafe { sym_as(dlsym_scope(false, nm)) })
@@ -697,9 +698,9 @@ type SizeFn = unsafe extern "C" fn(usize, &mut usize) -> i32;
 type ReadFn = unsafe extern "C" fn(usize, Buf) -> i32;
 // Compile PTX directly via `libnvptxcompiler_static` (no separate compiler `.so`).
 pub(crate) fn compile_cubin(source: &[u8], sm: &str, optimize: bool) -> Option<Vec<u8>> {
-    static INIT_LOCALE: Once = Once::new();
+    static INIT_LOCALE: BoundedOnce<()> = BoundedOnce::new();
     // Early character classification in nvPTXCompiler can fault before locale initialization.
-    INIT_LOCALE.call_once(|| _ = unsafe { setlocale(6, cstr(c"")) });
+    let _ = INIT_LOCALE.get_or_init(|| _ = unsafe { setlocale(6, cstr(c"")) });
     let arch = CString::new(format!("--gpu-name={sm}")).ok()?;
     let args = [cstr(&arch), cstr(c"--verbose"), cstr(c"-O3")];
     let comp = handle(|out| unsafe { nvPTXCompilerCreate(out, source.len(), ptr(source)) })?;

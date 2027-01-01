@@ -164,7 +164,7 @@ pub use prog::vm::*;
 pub use shm::{
     async_ring::*,
     handler_manager::*,
-    lock::{bpftime_shm_lock_try_acquire, bpftime_shm_lock_trylock_skips},
+    lock::{bpftime_shm_lock_try_acquire, bpftime_shm_lock_trylock_skips, MAX_TRYLOCK_ATTEMPTS},
     perf::*,
     ring::*,
     segment::{created as bpftime_created, *},
@@ -172,7 +172,7 @@ pub use shm::{
 };
 #[cfg(target_os = "linux")]
 pub use sys::linux;
-pub use sys::lock::{init_once, lock, try_with, wait_while, wake, Bss};
+pub use sys::lock::{init_once, try_with, wait_while, wake, BoundedLock, BoundedOnce, Bss};
 pub use sys::platform::{bpftime_possible_cpus, tls as execution_tls};
 pub use sys::task::{
     bpftime_callback_state, set_override, suppress_callbacks, thread_state, with_callback,

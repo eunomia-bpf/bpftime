@@ -89,11 +89,11 @@ Block 7 checks a moved-from local and does no work.
 `ShmLockGuard::drop` through `release` to `pthread_mutex_unlock`. Failed
 repair can leave the OS mutex unrecoverable.
 
-`sys::lock::{wait_while, lock, init_once}` are unbounded, blocking
-process-private futex primitives. The proofs check acquisition order,
-the waiter bit on release and recursive entry. After setup returns,
-`init_once` calls `compare_exchange` to publish the result, then calls
-`wake` unconditionally, even if the exchange fails.
+`sys::lock::{wait_while, init_once}` are bounded process-private futex
+primitives (1 ms relative slices with a hard slice cap); `sys::lock::lock`
+is removed. The proofs check recursive entry and publication order. After
+setup returns, `init_once` calls `compare_exchange` to publish the result,
+then calls `wake` unconditionally, even if the exchange fails.
 If setup unwinds, `init_once` leaves the busy value in place. The busy
 reset in `try_with` and TLS restoration in `run_link` cover normal return.
 The workspace uses `panic = "abort"` for development and release builds.
@@ -182,9 +182,9 @@ standard library operations, drop glue and indirect calls relies on
 their stated semantics. The proofs do not execute MIR, establish pointer
 provenance or prove crash recovery of the whole shared segment.
 
-The unbounded, blocking process-private futex primitives
-`sys::lock::{wait_while, lock, init_once}` are outside the bounded SHM
-`retry` contract. No progress or unwind recovery is assumed for them.
+The bounded process-private futex helpers `sys::lock::{wait_while, init_once}`
+use relative timeouts and finite slice caps, and remain outside the SHM `retry`
+value proofs. No unwind recovery is assumed for them.
 An unwind from setup bypasses clearing `busy` in `init_once`. Unwinding
 through `try_with` or `run_link` would bypass the busy reset or TLS
 restoration. With `panic = "abort"`, a Rust panic terminates the process

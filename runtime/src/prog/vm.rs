@@ -474,7 +474,7 @@ extern "C" fn map_val(map: u64) -> u64 {
         let mut key = [0u8; 4096];
         let slot = some_or_return!(key.get_mut(..size), 0);
         // Both operations use the live map whose key fits this buffer.
-        map_next_val(fd, None, slot, true).unwrap_or_default() as u64
+        map_next_val(fd, slot, true).unwrap_or_default() as u64
     }
     let fd = map as i32;
     handler_fields(fd, 1, |hdr| hdr.attr.key_size as usize).map_or(0, |size| first(fd, size))
