@@ -201,7 +201,7 @@ fn tool_cmd(bin: &str, args: &[impl AsRef<OsStr>]) -> Result<i32> {
                 return Ok(0);
             };
             open_shm(false)?;
-            let up = |pid| ffi::kill_pid(pid, 0) == 0 || host_errno() != 3;
+            let up = |pid| ffi::kill_pid(pid, 0) != -3;
             let busy = with_pid_slots(true, |slots| live_pids(slots).any(up)).unwrap_or(false);
             ensure!(!busy, "loader running");
             ensure!(is_program(fd), "{fd} is not a program id");
@@ -257,66 +257,105 @@ pub fn run_tool(prog: &OsStr, args: &[impl AsRef<OsStr>]) -> i32 {
     })
 }
 
-#[cfg(all(test, feature = "verifier"))]
+#[cfg(test)]
 mod tests {
     use super::*;
-    use bpftime_verifier::{maps, MapDescriptor};
-    use std::{env, fs, process};
+    use std::{env, process};
 
-    #[test]
-    fn array_transactions() -> Result<()> {
-        let name = format!("bpftime-json-{}", process::id());
-        if env::var("BPFTIME_TEST_CHILD").as_deref() != Ok("array_transactions") {
+    struct Session;
+    impl Drop for Session {
+        fn drop(&mut self) {
+            ffi::shm_ctl(-2);
+            remove_global_shm();
+        }
+    }
+
+    fn run_isolated(case: &str, tag: &str, body: impl FnOnce(&str) -> Result<()>) -> Result<()> {
+        // macOS `shm_open` limits names to 31 bytes (PSHMNAMLEN).
+        let name = format!("bpftime-{tag}-{}", process::id());
+        if env::var("BPFTIME_TEST_CHILD").as_deref() != Ok(case) {
             let st = process::Command::new(env::current_exe()?)
-                .args(["--exact", "tests::array_transactions"])
-                .env("BPFTIME_TEST_CHILD", "array_transactions")
-                .env("BPFTIME_GLOBAL_SHM_NAME", name)
+                .args(["--exact", &format!("tests::{case}")])
+                .env("BPFTIME_TEST_CHILD", case)
+                .env("BPFTIME_GLOBAL_SHM_NAME", &name)
                 .env("BPFTIME_SHM_MEMORY_MB", "4")
                 .env("BPFTIME_MAX_FD_COUNT", "128")
                 .status()?;
             assert!(st.success());
             return Ok(());
         }
-        struct Session;
-        impl Drop for Session {
-            fn drop(&mut self) {
-                ffi::shm_ctl(-2);
-                remove_global_shm();
-            }
-        }
         ffi::shm_ctl(4);
         assert!(is_shm_initialized());
         let _sess = Session;
-        let array = concat!(
-            r#"{"type":"bpf_map_handler","name":"ordinary-array","#,
-            r#""attr":{"map_type":2,"key_size":4,"value_size":8,"max_entries":2}}"#,
-        );
-        shm_json::import(array, Some(8))?;
-        let orig = MapDescriptor::from([8, 2, 4, 8, 2]);
-        assert_eq!(maps(), [orig]);
-        let dir = env::temp_dir().join(name);
-        fs::create_dir(&dir)?;
-        let path = dir.join("input.json");
-        let batch = |last: &str| format!(r#"{{"40":{array},"41":{last}}}"#);
-        fs::write(
-            &path,
-            batch(&array.replace("entries\":2", "entries\":524289")),
-        )?;
-        assert!(shm_json::import(&fs::read_to_string(&path)?, None).is_err());
-        assert_eq!(maps(), [orig]);
-        assert!(!bpftime_runtime::has_handler(40, 0) && !bpftime_runtime::has_handler(41, 0));
-        fs::write(&path, batch(array))?;
-        shm_json::import(&fs::read_to_string(&path)?, None)?;
-        fs::remove_file(path)?;
-        fs::remove_dir(dir)?;
-        assert_eq!(
-            maps(),
-            [
-                orig,
-                MapDescriptor { fd: 40, ..orig },
-                MapDescriptor { fd: 41, ..orig }
-            ]
-        );
-        Ok(())
+        body(&name)
+    }
+
+    #[cfg(feature = "cli")]
+    #[test]
+    fn remove_prog_ignores_dead_loader_pid() -> Result<()> {
+        run_isolated("remove_prog_ignores_dead_loader_pid", "rm", |_| {
+            let insns = [0x95, 0, 0, 0, 0, 0, 0, 0];
+            assert_eq!(publish_program(8, &insns, b"demo", 1, &[]), 8);
+            assert_eq!(publish_program(9, &insns, b"live", 1, &[]), 9);
+            let mut dead = process::Command::new("/bin/sh")
+                .args(["-c", "exit 0"])
+                .spawn()?;
+            let dead_pid = dead.id() as i32;
+            assert!(dead.wait()?.success());
+            with_pid_slots(true, |slots| {
+                slots[0].store(dead_pid, std::sync::atomic::Ordering::Release);
+            })
+            .ok_or("missing server pid slots")?;
+            errno_slot().set(0);
+            assert_eq!(tool_cmd("bpftimetool", &["remove", "--prog", "8"])?, 0);
+            assert!(!is_program(8));
+            with_pid_slots(true, |slots| {
+                slots[0].store(process::id() as i32, std::sync::atomic::Ordering::Release);
+            })
+            .ok_or("missing server pid slots")?;
+            assert!(tool_cmd("bpftimetool", &["remove", "--prog", "9"]).is_err());
+            assert!(is_program(9));
+            Ok(())
+        })
+    }
+
+    #[cfg(feature = "verifier")]
+    #[test]
+    fn array_transactions() -> Result<()> {
+        use bpftime_verifier::{maps, MapDescriptor};
+        use std::fs;
+        run_isolated("array_transactions", "json", |name| {
+            let array = concat!(
+                r#"{"type":"bpf_map_handler","name":"ordinary-array","#,
+                r#""attr":{"map_type":2,"key_size":4,"value_size":8,"max_entries":2}}"#,
+            );
+            shm_json::import(array, Some(8))?;
+            let orig = MapDescriptor::from([8, 2, 4, 8, 2]);
+            assert_eq!(maps(), [orig]);
+            let dir = env::temp_dir().join(name);
+            fs::create_dir(&dir)?;
+            let path = dir.join("input.json");
+            let batch = |last: &str| format!(r#"{{"40":{array},"41":{last}}}"#);
+            fs::write(
+                &path,
+                batch(&array.replace("entries\":2", "entries\":524289")),
+            )?;
+            assert!(shm_json::import(&fs::read_to_string(&path)?, None).is_err());
+            assert_eq!(maps(), [orig]);
+            assert!(!bpftime_runtime::has_handler(40, 0) && !bpftime_runtime::has_handler(41, 0));
+            fs::write(&path, batch(array))?;
+            shm_json::import(&fs::read_to_string(&path)?, None)?;
+            fs::remove_file(path)?;
+            fs::remove_dir(dir)?;
+            assert_eq!(
+                maps(),
+                [
+                    orig,
+                    MapDescriptor { fd: 40, ..orig },
+                    MapDescriptor { fd: 41, ..orig }
+                ]
+            );
+            Ok(())
+        })
     }
 }

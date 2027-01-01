@@ -21,7 +21,14 @@ pub fn kill_pid(pid: i32, sig: i32) -> i32 {
     bpftime_runtime::linux::kill(pid, sig) as i32
 }
 #[cfg(target_os = "macos")]
-pub use bpftime_runtime::sys::os::kill as kill_pid;
+pub fn kill_pid(pid: i32, sig: i32) -> i32 {
+    let rc = bpftime_runtime::sys::os::kill(pid, sig);
+    if rc < 0 {
+        -host_errno()
+    } else {
+        0
+    }
+}
 
 #[cfg(frida)]
 unsafe extern "C" {
