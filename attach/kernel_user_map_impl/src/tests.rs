@@ -284,7 +284,10 @@ fn recycled_slot_leaves_reused_host_pipe_open() {
 fn concurrent_first_use_fails_open_until_publication() {
     let slot = &LOCAL[9];
     let make = || {
-        assert_eq!(slot.handle.load(Acquire), BUSY);
+        assert_eq!(
+            slot.handle.load(Acquire),
+            pack(u32::MAX, getpid().max(1) as u32)
+        );
         let err = thread::spawn(|| LOCAL[9].get_or_open(41, || Err(-ENOENT))).join();
         assert_eq!(err.expect("join"), Err(-EBUSY));
         open(41)

@@ -2,6 +2,7 @@
 use crate::perf::{self, Btf};
 #[cfg(not(test))]
 use bpftime_runtime::bpftime_possible_cpus as possible_cpus;
+use bpftime_runtime::sys::os::local_pid;
 use bpftime_runtime::{
     linux::{OwnedFd as Fd, *},
     return_if, some_or_return, sys,
@@ -11,6 +12,7 @@ use bpftime_runtime::{
     },
     Alloc, MapAttr as Attr, MapBackend, MapOp, MapRef, MapResult,
 };
+use core::mem::DropGuard;
 use core::ptr::from_ref;
 use core::slice::{from_raw_parts, from_raw_parts_mut};
 use core::sync::atomic::{Ordering::*, *};
@@ -86,7 +88,7 @@ fn perf_setup(slot: u32, map_id: i32) -> Option<i32> {
         && perf_ioctl(ev.as_raw(), PERF_EVENT_IOC_ENABLE, 0) >= 0;
     return_if!(!set, None);
     // PERF_EVENT_IOC_SET_BPF holds its own program reference until the event closes.
-    daemon.store(pack(ev.into_raw() as u32, getpid() as u32), Release);
+    daemon.store(pack(ev.into_raw() as u32, local_pid() as u32), Release);
     Some(ring_id)
 }
 // Flat .bss cache of Linux BPF_MAP_TYPE_USER_RINGBUF producer mappings (zero libbpf, zero heap).
@@ -157,17 +159,20 @@ impl RingSlot {
     }
 }
 static RINGS: [RingSlot; 64] = [const { RingSlot::empty() }; 64];
-// Non-blocking try-lock: probe re-entrancy or contention fails fast with -EBUSY (never blocks).
+// Non-blocking PID-tagged try-lock: re-entrancy/contention fails fast; fork child reclaims.
 fn publish(ring_id: i32, data: &[u8]) -> Result<(), i32> {
     return_if!(data.len() > perf::PAYLOAD as usize, Err(-7));
     let slot = RingSlot::claim(&RINGS, ring_id)?;
-    let acquired = slot.lock.compare_exchange(0, 1, Acquire, Relaxed).is_ok();
-    return_if!(!acquired, Err(-EBUSY));
-    let res = slot
-        .ensure_mapped(ring_id)
-        .and_then(|()| slot.write_record(data));
-    slot.lock.store(0, Release);
-    res
+    let (pid, cur) = (local_pid().max(1) as u32, slot.lock.load(Acquire));
+    let cas = || {
+        slot.lock
+            .compare_exchange(cur, pid, AcqRel, Acquire)
+            .is_ok()
+    };
+    return_if!(cur == pid || !cas(), Err(-EBUSY));
+    let _unlock = DropGuard::new(&slot.lock, |lock| lock.store(0, Release));
+    slot.ensure_mapped(ring_id)
+        .and_then(|()| slot.write_record(data))
 }
 // bpf_map_info prefix (type, id, key_size, value_size, max_entries, map_flags).
 type Info = [u32; 6];
@@ -232,7 +237,6 @@ fn map(slot: u32, attr: Attr) -> Map {
     state
 }
 
-const BUSY: u64 = u64::MAX;
 const RETIRED: u32 = 1 << 31;
 // base packs (region | readonly), meta packs (value_size, max_entries).
 // Only BUSY or the last retiring pin writes the mapping. Readers pin before
@@ -270,7 +274,7 @@ impl Local {
         self.users.store(0, Release);
     }
     fn clear(&self, packed: u64) {
-        return_if!(packed == 0);
+        return_if!(packed == 0 || packed as u32 == u32::MAX);
         self.base.store(0, Relaxed);
         self.meta.store(0, Relaxed);
         let fd = (packed as u32 - 1) as i32;
@@ -281,19 +285,21 @@ impl Local {
     }
     fn get_or_open(&self, id: i32, make: impl FnOnce() -> Result<Fd, i32>) -> Result<i32, i32> {
         let cur = self.handle.load(SeqCst);
-        return_if!(cur == BUSY, Err(-EBUSY));
-        let hit = cur != 0 && (cur >> 32) as i32 == id;
-        return_if!(hit, Ok((cur as u32 - 1) as i32));
-        let cas = self.handle.compare_exchange(cur, BUSY, SeqCst, Acquire);
+        let prev = if cur as u32 == u32::MAX { 0 } else { cur };
+        let hit = prev != 0 && (prev >> 32) as i32 == id;
+        return_if!(hit, Ok((prev as u32 - 1) as i32));
+        let busy = pack(u32::MAX, local_pid().max(1) as u32);
+        return_if!(cur == busy, Err(-EBUSY));
+        let cas = self.handle.compare_exchange(cur, busy, SeqCst, Acquire);
         return_if!(cas.is_err(), Err(-EBUSY));
-        if cur != 0 && self.users.load(SeqCst) > 1 {
-            self.handle.store(cur, Release);
-            return Err(-EBUSY);
-        }
-        self.clear(cur);
+        let mut guard = DropGuard::new(prev, |val| self.handle.store(val, Release));
+        return_if!(prev != 0 && self.users.load(SeqCst) > 1, Err(-EBUSY));
+        *guard = 0;
+        self.clear(prev);
         let fd = make().map(Fd::into_raw);
-        let next = fd.map_or(0, |raw| pack(raw as u32 + 1, id as u32));
-        self.handle.store(next, Release);
+        if let Ok(raw) = fd {
+            *guard = pack(raw as u32 + 1, id as u32);
+        }
         fd
     }
 }
@@ -361,7 +367,7 @@ impl MapBackend for KernelMaps {
         return_if!(map_ref.ty != PERF, retire());
         let packed = some_or_return!(DAEMONS.get(slot)).swap(0, AcqRel);
         return_if!(packed == 0);
-        if (packed >> 32) as i32 == getpid() {
+        if (packed >> 32) as i32 == local_pid() {
             perf_ioctl(packed as i32, PERF_EVENT_IOC_DISABLE, 0);
         }
         close(packed as i32);
@@ -483,7 +489,7 @@ impl MapBackend for KernelMaps {
         // No other thread survives. Forget interrupted writes without dropping them.
         let used = LOCAL.iter().take(LOCAL_END.load(Relaxed));
         for local in used.filter(|entry| entry.users.load(Relaxed) != 0) {
-            if matches!(local.handle.load(Relaxed), 0 | BUSY) {
+            if matches!(local.handle.load(Relaxed) as u32, 0 | u32::MAX) {
                 local.base.store(0, Relaxed);
                 local.meta.store(0, Relaxed);
                 local.handle.store(0, Relaxed);

@@ -15,6 +15,32 @@ Newest first. Read before starting a change. A pull request that reverses an
 entry is a design problem until a maintainer decides again. Every entry quotes
 the maintainer verbatim; changing a decision means adding a new entry.
 
+- **2026-12-30: remove `sys::lock::lock` and forbid unbounded or unapproved lock primitives**
+  > runtime/src/sys/lock.rs::lock(word, owner)。 是啥??? 为啥会有这个? 这个要不要删掉? 本身就不应该任何会引起死锁的 lock 吧? 尤其是 runtime 里面
+  > 必须删掉, 而且我们也要确保整个仓库不能出现任何除了 approve 以外的锁源于. 用 try lock 那一套. 禁止任何无解说, 原味改动, 包括依赖哭比如说 verihook 也要升级和🪞
+  > 禁止
+  > 把 attach/nv_attach_impl/ 剩下的 6 把 Mutex/RwLock？为啥有 mutex？当然合并
+
+  `runtime/src/sys/lock.rs::lock` (and `WordGuard`), `syscall-server`'s process-local
+  `INNER_LOCK` and blocking `synth_dir` lock, and all `std::sync::{Mutex, RwLock, Once,
+  OnceLock, LazyLock, Condvar, Barrier}` and unbounded blocking `.lock()` / `.read()` /
+  `.write()` calls in production Rust code are removed. `runtime/src/sys/lock.rs::wait_while`
+  uses bounded relative timeouts and slice caps rather than infinite futex/ulock waits.
+  `synth_dir` reuses `wait_while`/`wake` for one-time per-PID directory creation while synthetic
+  file generation runs lock-free via temp file and atomic `rename`. Outer-map inner-fd replacement
+  (`ARRAY_OF_MAPS` / `HASH_OF_MAPS`) runs atomically via `map_swap` over the existing `apply_safe`
+  path (`AtomicI32::swap` and bounded `ShmLock`). All process-local host locks in `nv_attach_impl`
+  (removing `REGISTER_LOCK`, `ACTIVE`'s outer `Mutex<Option<Arc<...>>>`, and `lib.rs::{bounded,
+  acquire}`) are unified onto `runtime/src/sys/lock.rs::BoundedLock` (zero-init, fork-safe
+  reader-writer lock backed by bounded private futex/ulock) and `BoundedOnce` (backed by
+  Lean-verified `init_once`, which also replaces parallel `Bss`/`AtomicPtr` once caches in
+  `dispatch` and `syscall-server`). `perf_event` reuses `runtime::try_with`, and
+  `kernel_user_map` guards its non-blocking claims with PID-tagged `DropGuard`s. The
+  `third_party/bpftime-inline-hook` (`verihook`) submodule is upgraded to `e5f94c9` (bounded
+  `BoundedMutex`, verified call allowlists, and zero unbounded loops), and
+  `.github/scripts/check_rust_style.py` enforces this zero-`std::sync`-lock allowlist across all
+  production Rust code via tree-sitter AST checks.
+
 - **2026-12-28: keep `perf_event` on-CPU only** (supersedes 2026-12-19 #1356).
   > bpftime perf 启动 on cpu 的时候不应该采集 off cpu 的吧? off cpu 应该是 bpf iter 来做的?
   > wall 这个应该单独开一个 PR 删掉, 并且应该要支持在 bpf iter 的时候采样? 说说是吧?

@@ -6,8 +6,10 @@ pub(super) use bpftime_runtime::maps::join;
 pub(crate) use bpftime_runtime::sys::abi::*;
 pub(super) use bpftime_runtime::sys::os::{atexit, getpid, stat};
 use core::sync::atomic::AtomicBool;
-#[cfg(any(test, target_os = "linux"))]
+#[cfg(any(test, all(target_os = "linux", feature = "context")))]
 use core::sync::atomic::AtomicU32;
+#[cfg(all(target_os = "linux", any(test, feature = "context")))]
+use core::{fmt::NumBuffer, sync::atomic::Ordering::*};
 #[cfg(target_os = "linux")]
 pub(super) use core::{mem::MaybeUninit, ptr::from_mut};
 
@@ -44,15 +46,40 @@ pub(super) fn with_output(f: impl FnOnce(&mut log_output::Output<64>)) {
     try_with(&BUSY, || f(unsafe { &mut *OUTPUT.0.get() }))
 }
 
-// Only the owner of LOCK accesses the path and its creator PID.
-#[cfg(target_os = "linux")]
-pub(super) fn synth_dir<T>(f: impl FnOnce(&mut Path, &mut i32, i32) -> T) -> T {
-    static LOCK: AtomicU32 = AtomicU32::new(0);
-    static DIR: Bss<(Path, i32)> = Bss::new(([0; 4096], 0));
-    let pid = getpid();
-    let _guard = lock(&LOCK, pid as u32);
-    let (path, owner) = unsafe { &mut *DIR.0.get() };
-    f(path, owner, pid)
+// 0 = idle, (pid << 1) = initializing, (pid << 1) | 1 = ready for pid, u32::MAX = torn down.
+// Reuses runtime's bounded wait_while/wake; a forked child claims its own directory.
+#[cfg(all(target_os = "linux", any(test, feature = "context")))]
+pub(super) fn synth_dir(cleanup: Option<extern "C" fn()>) -> Option<&'static CStr> {
+    static STATE: AtomicU32 = AtomicU32::new(0);
+    static DIR: Bss<Path> = Bss::new([0; 4096]);
+    let pid = getpid() as u32;
+    let (busy, ready) = (pid << 1, (pid << 1) | 1);
+    let path = || cstr(unsafe { &*DIR.0.get() });
+    let Some(on_exit) = cleanup else {
+        let cleared = STATE.compare_exchange(ready, u32::MAX, AcqRel, Acquire);
+        return cleared.ok().and_then(|_| path());
+    };
+    let cur = STATE.load(Acquire);
+    return_if!(cur == ready, path());
+    if cur != busy && cur != u32::MAX && STATE.compare_exchange(cur, busy, AcqRel, Acquire).is_ok()
+    {
+        let (mut rng, mut pid_buf, mut rng_buf) = ([0; 4], NumBuffer::new(), NumBuffer::new());
+        let ok = linux::getrandom(&mut rng) == 4 && {
+            let id = pid.format_into(&mut pid_buf).as_bytes();
+            let tag = u32::from_ne_bytes(rng).format_into(&mut rng_buf).as_bytes();
+            let dir = unsafe { &mut *DIR.0.get() };
+            let pfx = b"/bpftime-synthetic-fs-";
+            let put = |tmp: Option<&[u8]>| join(dir, &[tmp.unwrap_or(b"/tmp"), pfx, id, b"-", tag]);
+            env(c"TMPDIR", put).is_some() && cstr(dir).is_some_and(|p| io(Io::Mkdir(p, 0o700)) == 0)
+        };
+        if ok && cur == 0 {
+            let _ = atexit(on_exit);
+        }
+        STATE.store(if ok { ready } else { 0 }, Release);
+        wake(&STATE, true);
+        return ok.then(path).flatten();
+    }
+    (wait_while(&STATE, busy) == ready).then(path).flatten()
 }
 
 // The runtime accepts arbitrary descriptor numbers. Returned addresses

@@ -254,19 +254,31 @@ pub(crate) fn retry_busy(mut op: impl FnMut() -> i64) {
     }
     assert_eq!(rc, 0);
 }
-// The child inherits the parent's contended word, but none of its waiters.
+// Bounded private futex wait returns immediately when the word no longer matches `busy`.
 #[test]
-fn inherited_owner_is_replaced_once() {
-    let word = AtomicU32::new(17 | (1 << 31));
-    let count = AtomicU32::new(0);
-    parallel(4, |_| {
-        let _guard = lock(&word, 23);
-        let before = count.load(Relaxed);
-        std::thread::yield_now();
-        count.store(before + 1, Relaxed);
+fn wait_while_returns_on_mismatch() {
+    assert_eq!(wait_while(&AtomicU32::new(7), 9), 7);
+}
+#[test]
+fn bounded_lock_rw_and_foreign_pid_fail_closed() {
+    let mut lock = BoundedLock::new(1u32);
+    *lock.get_mut() = 2;
+    std::thread::scope(|scope| {
+        let writer = lock
+            .try_read(|first| {
+                assert_eq!(lock.try_read(|second| (*first, *second)), Some((2, 2)));
+                let handle = scope.spawn(|| lock.try_lock(|val| *val = 9));
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                handle
+            })
+            .expect("read");
+        assert_eq!(writer.join().expect("join"), Some(()));
     });
-    assert_eq!(count.load(Relaxed), 4);
-    assert_eq!(word.load(Relaxed), 0);
+    assert_eq!(lock.try_read(|val| *val), Some(9));
+    // A foreign-PID writer tag (inherited across fork) fails closed immediately without waiting.
+    let foreign = (1u32 << 31) | ((sys::os::local_pid() as u32 ^ 1) & ((1 << 30) - 1)).max(1);
+    lock.0.store(foreign, Release);
+    assert!(lock.try_lock(|_| ()).is_none() && lock.try_read(|_| ()).is_none());
 }
 fixture!(with_lock, serialized_updates, |lock| {
     let count = AtomicU32::new(0);

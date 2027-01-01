@@ -1,7 +1,8 @@
 use super::*;
 
 #[cfg(not(native))]
-static TEST_WEAKS: [Mutex<Option<std::sync::Weak<View>>>; 16] = [const { Mutex::new(None) }; 16];
+static TEST_WEAKS: [BoundedLock<Option<std::sync::Weak<View>>>; 16] =
+    [const { BoundedLock::new(None) }; 16];
 
 #[cfg(not(native))]
 pub(crate) fn publish_test_view(slot: usize, token: u64, base: u64) {
@@ -9,18 +10,47 @@ pub(crate) fn publish_test_view(slot: usize, token: u64, base: u64) {
     view.base = base;
     let arc = Arc::new(view);
     HIGH_SLOT.fetch_max(slot + 1, Release);
-    *TEST_WEAKS[slot].lock().expect("lock state") = Some(Arc::downgrade(&arc));
-    *VIEWS[slot].lock().expect("lock state") = SlotState::Device(token, arc);
+    TEST_WEAKS[slot]
+        .try_lock(|entry| *entry = Some(Arc::downgrade(&arc)))
+        .expect("lock state");
+    VIEWS[slot]
+        .try_lock(|entry| *entry = SlotState::Device(token, arc))
+        .expect("lock state");
+    STATES[slot].store(token, Release);
 }
 
 #[cfg(not(native))]
 pub(crate) fn view_released(slot: usize) -> bool {
-    matches!(*VIEWS[slot].lock().expect("lock state"), SlotState::Empty)
+    STATES[slot].load(Acquire) == 0
+        && VIEWS[slot].try_read(|entry| matches!(*entry, SlotState::Empty)) == Some(true)
         && TEST_WEAKS[slot]
-            .lock()
-            .expect("lock state")
-            .as_ref()
-            .is_none_or(|weak| weak.strong_count() == 0)
+            .try_read(|weak| weak.as_ref().is_none_or(|item| item.strong_count() == 0))
+            == Some(true)
+}
+
+#[test]
+fn failed_import_rolls_back_importing_claim() {
+    let mut map = Map::default();
+    map.slot = 15;
+    map.token = 76;
+    assert!(with_view(&map, true, |_| ()).is_none());
+    assert_eq!(STATES[15].load(Acquire), 0);
+}
+
+#[cfg(not(native))]
+#[test]
+fn reimport_reclaims_stale_generation_and_respects_inflight_claim() {
+    publish_test_view(14, 70, 0x1000);
+    let mut map = Map::default();
+    map.slot = 14;
+    map.token = 72;
+    assert!(with_view(&map, true, |_| ()).is_none());
+    assert_eq!(STATES[14].load(Acquire), 0);
+    STATES[14].store(71, Release);
+    assert!(with_view(&map, true, |_| ()).is_none());
+    assert_eq!(STATES[14].load(Acquire), 71);
+    STATES[14].store(0, Release);
+    release(14, 70);
 }
 
 #[test]

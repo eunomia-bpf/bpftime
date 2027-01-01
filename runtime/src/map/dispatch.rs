@@ -158,37 +158,25 @@ pub(crate) fn value_size(t: i32, size: u32, ncpu: u32, gpu_threads: u64) -> Resu
     bytes.ok_or(-EINVAL as i32)
 }
 
-struct Slot(AtomicU32, Bss<Option<&'static dyn MapBackend>>);
-impl Slot {
-    fn install(&self, imp: &'static dyn MapBackend) -> bool {
-        let put = || {
-            unsafe { *self.1 .0.get() = Some(imp) };
-            true
-        };
-        init_once(&self.0, || false, put);
-        self.get().is_some_and(|cur| core::ptr::addr_eq(cur, imp))
-    }
-    fn get(&self) -> Option<&'static dyn MapBackend> {
-        (self.0.load(Acquire) == 2).then(|| unsafe { *self.1 .0.get() })?
-    }
-}
-static BACKENDS: [Slot; 2] = [const { Slot(AtomicU32::new(0), Bss::new(None)) }; 2];
+type Slot = BoundedOnce<&'static dyn MapBackend>;
+static BACKENDS: [Slot; 2] = [const { BoundedOnce::new() }; 2];
 #[cfg(test)]
-static EXT_SLOT: (AtomicI32, Slot) = (AtomicI32::new(-1), Slot(AtomicU32::new(0), Bss::new(None)));
+static EXT_SLOT: (AtomicI32, Slot) = (AtomicI32::new(-1), BoundedOnce::new());
 
 /// Install the process-wide map backend (`device = true` for GPU, `false` for kernel-shared).
 /// Returns false if a different backend already owns that slot.
 pub fn register_map_backend(device: bool, backend_impl: &'static dyn MapBackend) -> bool {
-    BACKENDS[usize::from(device)].install(backend_impl)
+    let cur = BACKENDS[usize::from(device)].get_or_init(|| backend_impl);
+    cur.is_some_and(|&imp| core::ptr::addr_eq(imp, backend_impl))
 }
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) fn register_extension_backend(map_type: i32, backend_impl: &'static dyn MapBackend) {
     EXT_SLOT.1 .0.store(0, Release);
     EXT_SLOT.0.store(map_type, Release);
-    EXT_SLOT.1.install(backend_impl);
+    let _ = EXT_SLOT.1.get_or_init(|| backend_impl);
 }
 pub(crate) fn backend(device: bool) -> Option<&'static dyn MapBackend> {
-    BACKENDS[usize::from(device)].get()
+    BACKENDS[usize::from(device)].get().copied()
 }
 pub fn poll_gpu_ringbuf(id: i32, mut emit: impl FnMut(&[u8])) -> i32 {
     match backend(true) {
@@ -201,7 +189,7 @@ fn map_backend(plan: &MapPlan) -> Option<&'static dyn MapBackend> {
         DEVICE_MAP => backend(true),
         KERNEL_USER_ARRAY => backend(false),
         #[cfg(test)]
-        EXTENSION if EXT_SLOT.0.load(Acquire) == plan.ty => EXT_SLOT.1.get(),
+        EXTENSION if EXT_SLOT.0.load(Acquire) == plan.ty => EXT_SLOT.1.get().copied(),
         _ => None,
     }
 }
@@ -386,6 +374,7 @@ impl<'a> View<'a, Slab> {
         (id, op, fl, sys): (i32, u32, u64, bool),
         key_in: Option<Input<'_>>,
         out: Option<ShmSlice<'_>>,
+        prev: Option<ShmSlice<'_>>,
     ) -> i64 {
         let fam = status!(self.plan.route(op, sys, out.is_some()));
         let (plan, val_in) = (&self.plan, out.map(ShmSlice::input));
@@ -395,8 +384,9 @@ impl<'a> View<'a, Slab> {
                 .err()
                 .unwrap_or(0),
             ARRAY | STACK_TRACE if op == 4 => array::next_key(self, key_u32(key_in), out),
-            ARRAY if matches!(plan.ty, PERF_EVENT_ARRAY | PROG_ARRAY) => {
-                array::fd_store(self, key_u32(key_in), op == 1, key_u32(val_in))
+            ARRAY if matches!(plan.ty, PERF_EVENT_ARRAY | PROG_ARRAY | ARRAY_OF_MAPS) => {
+                return_if!(plan.ty == ARRAY_OF_MAPS && (op != 1 || fl != 0), -EINVAL);
+                array::fd_store(self, key_u32(key_in), op == 1, key_u32(val_in), prev)
             }
             ARRAY if op == 1 => plan.update(self.bytes(), key_u32(key_in), val_in, fl, sys),
             HASH => {
@@ -416,8 +406,9 @@ impl<'a> View<'a, Slab> {
                 let key = some_or_return!(key_in, if upd { -EINVAL } else { -ENOENT });
                 let bad = upd && (masked > 2 || val_in.is_none());
                 return_if!(bad || off + width > this.value_size as usize, -EINVAL);
-                let change = val_in.filter(|_| upd).map_or(Err(out), |v| Ok((v, masked)));
-                this.mutate(self.locks(), key, change, (off, width), sys)
+                let change = val_in.filter(|_| upd).map(|v| (v, masked));
+                let dst = if upd { prev } else { prev.or(out) };
+                this.mutate(self.locks(), key, change, dst, (off, width), sys)
             }
             LPM_TRIE => {
                 let trie = some_or_return!(Trie::at(self), -EINVAL);
@@ -518,17 +509,28 @@ fn with_bytes<R>(
         .map_err(i64::from)?,
     }
 }
-/// Advance past `prev` into `next`, then look up the resulting key in one slab borrow.
+/// Advance to the first key into `next`, then look up the resulting key in one slab borrow.
 #[inline(always)]
-pub fn map_next_val(fd: i32, prev: Option<&[u8]>, next: &mut [u8], sys: bool) -> Option<Data> {
+pub fn map_next_val(fd: i32, next: &mut [u8], sys: bool) -> Option<Data> {
     with_slab(fd, |slab| {
-        let klen = slab.io_lens(fd, 4, sys).0;
-        let prev_in = prev.and_then(|p| p.get(..klen)).map(Input::Local);
-        let dst = next.get_mut(..klen)?;
-        let out = Some(ShmSlice::from_mut(dst));
-        let rc = slab.apply_safe((fd, 4, 0, sys), prev_in, out);
+        let dst = next.get_mut(..slab.io_lens(fd, 4, sys).0)?;
+        let rc = slab.apply_safe((fd, 4, 0, sys), None, Some(ShmSlice::from_mut(dst)), None);
         (rc == 0).then(|| slab.lookup_in(fd, Some(Input::Local(dst)), i32::MIN, &mut 0))
     })?
+}
+/// Atomically update or delete an outer-map entry and return the previous inner fd.
+pub fn map_swap(fd: i32, key: Option<&[u8]>, new_fd: Option<i32>, flags: u64) -> Result<i32, i32> {
+    with_slab(fd, |slab| {
+        let (op, mut old) = (if new_fd.is_some() { 1 } else { 2 }, [0u8; 4]);
+        let mut raw = new_fd.unwrap_or(0).to_ne_bytes();
+        let klen = slab.plan.key as usize;
+        let key_in = key.and_then(|src| src.get(..klen)).map(Input::Local);
+        let val = new_fd.map(|_| ShmSlice::from_mut(&mut raw));
+        let prev = Some(ShmSlice::from_mut(&mut old));
+        let rc = slab.apply_safe((fd, op, flags, true), key_in, val, prev);
+        (rc == 0).then(|| i32::from_ne_bytes(old)).ok_or(rc as i32)
+    })
+    .unwrap_or(Err(MISSING))
 }
 /// # Safety
 /// `key` must be valid for the map's key size (or null when the map type allows it).
@@ -549,7 +551,7 @@ pub unsafe fn map_apply(id: i32, op: u32, key: Key, val: Data, fl: u64, sys: boo
         let (klen, vlen) = slab.io_lens(id, op, sys);
         let key_in = (!key.is_null()).then(|| unsafe { Input::new(key, klen) });
         let out = (!val.is_null()).then(|| unsafe { ShmSlice::new(val, vlen) });
-        slab.apply_safe((id, op, fl, sys), key_in, out)
+        slab.apply_safe((id, op, fl, sys), key_in, out, None)
     })
     .unwrap_or(-ENOENT)
 }

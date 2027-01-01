@@ -46,7 +46,6 @@ fn backend_can_register_again_after_teardown() {
     struct OtherBackend;
     impl bpftime_runtime::MapBackend for OtherBackend {}
     static OTHER: OtherBackend = OtherBackend;
-    let active = || ACTIVE.lock().expect("lock state");
     let _lock = crate::native::SHM.lock().expect("lock SHM");
     assert!(crate::register());
     assert!(!bpftime_runtime::register_map_backend(true, &OTHER));
@@ -55,10 +54,8 @@ fn backend_can_register_again_after_teardown() {
         assert!(!raw.is_null());
         let ctx = core::mem::DropGuard::new(raw, |raw| _ = close_context(raw));
         assert_eq!(crate::bpftime_cuda_factory(raw), 0);
-        assert!(active()
-            .as_ref()
-            .is_some_and(|backend| backend.read().expect("read backend").is_some()));
+        assert!(ACTIVE.try_read(Option::is_some) == Some(true));
         drop(ctx);
-        assert!(ACTIVE.lock().expect("lock state").is_none());
+        assert!(ACTIVE.try_read(Option::is_none) == Some(true));
     }
 }
