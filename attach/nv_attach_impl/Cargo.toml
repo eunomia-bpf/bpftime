@@ -2,8 +2,13 @@
 name = "bpftime-nv-attach-impl"
 version.workspace = true
 edition.workspace = true
-publish.workspace = true
-
+publish = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "CUDA/NVIDIA PTX attach implementation for bpftime"
 [lib]
 crate-type = ["staticlib", "rlib"]
 
@@ -11,8 +16,8 @@ crate-type = ["staticlib", "rlib"]
 workspace = true
 
 [dependencies]
-bpftime_attach_common = { path = "../common" }
-bpftime_runtime = { path = "../../runtime", features = ["std"] }
+bpftime_attach_common = { version = "0.9.9", path = "../common"  }
+bpftime_runtime = { version = "0.9.9", path = "../../runtime", features = ["std"]  }
 
 [target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
-verihook = { path = "../../third_party/bpftime-inline-hook" }
+verihook = { version = "0.1.0", path = "../../third_party/bpftime-inline-hook"  }

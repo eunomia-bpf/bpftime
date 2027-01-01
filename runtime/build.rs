@@ -208,8 +208,8 @@ fn main() {
 
     // The pinned 6.1 UAPI table is identical on all targets, including Darwin.
     // #1404: DO NOT delete or trim entries from enum bpf_func_id.
-    println!("cargo:rerun-if-changed=../third_party/vmlinux/x86/vmlinux_601.h\ncargo:rerun-if-changed=btf.rs");
-    let uapi = include_str!("../third_party/vmlinux/x86/vmlinux_601.h");
+    println!("cargo:rerun-if-changed=vmlinux_601.h\ncargo:rerun-if-changed=btf.rs");
+    let uapi = include_str!("vmlinux_601.h");
     let table = between(uapi, "enum bpf_func_id {", "};");
     assert!(table.contains("__BPF_FUNC_MAX_ID = 212,"));
     assert_eq!(table.matches("BPF_FUNC_").count(), 213);

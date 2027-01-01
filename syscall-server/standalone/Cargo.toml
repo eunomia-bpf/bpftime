@@ -2,17 +2,22 @@
 name = "bpftime_standalone"
 version.workspace = true
 edition.workspace = true
-publish.workspace = true
-
+publish = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Standalone descriptor and logging helpers for bpftime CLI"
 # Share descriptor and logging code without unifying preload features into executables.
 [lib]
-path = "../src/standalone.rs"
+path = "src/lib.rs"
 crate-type = ["rlib", "staticlib"]
 test = false
 doctest = false
 
 [dependencies]
-bpftime_runtime = { path = "../../runtime", features = ["std"] }
+bpftime_runtime = { version = "0.9.9", path = "../../runtime", features = ["std"]  }
 
 [lints]
 workspace = true

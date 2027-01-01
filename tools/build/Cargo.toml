@@ -2,8 +2,13 @@
 name = "bpftime_build"
 version.workspace = true
 edition.workspace = true
-publish.workspace = true
-
+publish = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Internal native build and linking helpers for bpftime crates"
 [lib]
 path = "lib.rs"
 

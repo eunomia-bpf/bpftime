@@ -2,14 +2,19 @@
 name = "bpftime_kernel_user_map"
 version.workspace = true
 edition.workspace = true
-publish.workspace = true
-
+publish = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Kernel-user shared BPF map attach implementation for bpftime"
 [lib]
 crate-type = ["rlib", "staticlib"]
 
 [dependencies]
-bpftime_vm = { path = "../../vm/vm-core" }
-bpftime_runtime = { path = "../../runtime" }
+bpftime_vm = { version = "0.9.9", path = "../../vm/vm-core"  }
+bpftime_runtime = { version = "0.9.9", path = "../../runtime"  }
 
 [lints]
 workspace = true

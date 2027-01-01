@@ -2,16 +2,21 @@
 name = "bpftime_trap"
 version.workspace = true
 edition.workspace = true
-publish.workspace = true
-
+publish = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Trap-based userspace uprobe attach implementation for bpftime"
 [lib]
 crate-type = ["rlib", "staticlib"]
 
 [dependencies]
-bpftime_runtime = { path = "../../runtime" }
+bpftime_runtime = { version = "0.9.9", path = "../../runtime"  }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-bpftime_attach_common = { path = "../common", features = ["uprobe"] }
+bpftime_attach_common = { version = "0.9.9", path = "../common", features = ["uprobe"]  }
 
 [lints]
 workspace = true

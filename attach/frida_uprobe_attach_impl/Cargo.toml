@@ -2,18 +2,24 @@
 name = "bpftime_frida"
 version.workspace = true
 edition.workspace = true
-publish.workspace = true
+publish = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Frida-based userspace uprobe attach implementation for bpftime"
 autotests = false
 
 [lib]
 crate-type = ["rlib", "staticlib"]
 
 [dependencies]
-bpftime_runtime = { path = "../../runtime" }
-bpftime_attach_common = { path = "../common", features = ["uprobe"] }
+bpftime_runtime = { version = "0.9.9", path = "../../runtime"  }
+bpftime_attach_common = { version = "0.9.9", path = "../common", features = ["uprobe"]  }
 
 [dev-dependencies]
-bpftime_runtime = { path = "../../runtime", features = ["std"] }
+bpftime_runtime = { version = "0.9.9", path = "../../runtime", features = ["std"]  }
 
 [[test]]
 name = "bpftime_frida_uprobe_attach_tests"
@@ -21,7 +27,7 @@ path = "tests/attach.rs"
 harness = false
 
 [build-dependencies]
-bpftime_build = { path = "../../tools/build" }
+bpftime_build = { version = "0.9.9", path = "../../tools/build"  }
 
 [lints]
 workspace = true

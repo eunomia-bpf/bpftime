@@ -35,11 +35,16 @@ exclude = [
 ]
 
 [workspace.metadata]
-release = "0.9.0"
+release = "0.9.9"
 
 [workspace.package]
-version = "0.1.0"
+version = "0.9.9"
 edition = "2021"
+license = "MIT"
+repository = "https://github.com/eunomia-bpf/bpftime"
+homepage = "https://eunomia.dev/bpftime/"
+keywords = ["ebpf", "bpf", "uprobe", "tracing", "runtime"]
+categories = ["development-tools::profiling", "os::linux-apis"]
 publish = false
 
 [workspace.lints.rust]

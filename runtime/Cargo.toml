@@ -2,7 +2,13 @@
 name = "bpftime_runtime"
 version.workspace = true
 edition.workspace = true
-publish.workspace = true
+publish = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Userspace eBPF shared-memory runtime and map/program manager for bpftime"
 build = "build.rs"
 
 [features]
@@ -15,7 +21,7 @@ path = "src/lib.rs"
 crate-type = ["rlib", "staticlib"]
 
 [dependencies]
-bpftime_vm = { path = "../vm/vm-core" }
+bpftime_vm = { version = "0.9.9", path = "../vm/vm-core"  }
 
 [lints]
 workspace = true

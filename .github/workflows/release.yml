@@ -1,0 +1,193 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Release tag (vX.Y.Z)
+        required: true
+        type: string
+      dry_run:
+        description: Validate and build without publishing
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bpftime-release
+  cancel-in-progress: false
+
+env:
+  TAG: ${{ inputs.version || github.ref_name }}
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Validate workspace release version and publishable crates
+        run: |
+          set -euo pipefail
+          ver="${TAG#v}"
+          meta_ver=$(awk -F'"' '/^release = / {print $2}' Cargo.toml)
+          test "$meta_ver" = "$ver"
+          cargo metadata --locked --no-deps --format-version 1 | jq -e --arg ver "$ver" '
+            [.packages[] | select(.publish == null or (.publish | length) > 0)]
+            | length > 0 and all(.[]; .version == $ver)'
+          if git show-ref --verify --quiet "refs/tags/$TAG"; then
+            test "$(git rev-parse "refs/tags/$TAG^{commit}")" = "$(git rev-parse HEAD)"
+          fi
+      - name: Verify crate packaging
+        run: ./tools/package.sh
+
+  build:
+    needs: validate
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends             build-essential pkg-config libelf-dev zlib1g-dev libboost-dev clang llvm python3
+
+      - name: Build and package release archive
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          ver="${TAG#v}"
+          make release
+          name="bpftime-${ver}-linux-${ARCH}"
+          mkdir -p "dist" "staging/${name}"
+          make install DESTDIR="" PREFIX="$PWD/staging/${name}"
+          cp LICENSE README.md "staging/${name}/"
+          "staging/${name}/bpftime" --help >/dev/null
+          tar -C staging --owner=0 --group=0 --numeric-owner             -czf "dist/${name}.tar.gz" "${name}"
+          if [ "$ARCH" = "x86_64" ]; then
+            git ls-files --recurse-submodules -z               | tar --null --no-recursion -T -                   --transform "s,^,bpftime-${ver}/,"                   --owner=0 --group=0 --numeric-owner                   -czf "dist/bpftime-${ver}-src.tar.gz"
+          fi
+      - uses: actions/attest-build-provenance@v3
+        if: ${{ !inputs.dry_run }}
+        with:
+          subject-path: dist/*.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.arch }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  publish-crates:
+    needs: build
+    if: ${{ !inputs.dry_run }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends             build-essential pkg-config libelf-dev zlib1g-dev libboost-dev clang llvm
+
+      - id: registry
+        env:
+          HAS_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN != '' }}
+        run: echo "configured=$HAS_TOKEN" >> "$GITHUB_OUTPUT"
+      - id: auth
+        if: steps.registry.outputs.configured != 'true'
+        uses: rust-lang/crates-io-auth-action@v1
+      - name: Publish crates in dependency order
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN || steps.auth.outputs.token }}
+        run: |
+          set -euo pipefail
+          ver="${TAG#v}"
+          status() {
+            curl -sS --retry 3 -o /dev/null -w '%{http_code}'               -A 'bpftime-release (https://github.com/eunomia-bpf/bpftime)'               "https://crates.io/api/v1/crates/$1/${ver}"
+          }
+          wait_visible() {
+            local crate="$1"
+            for _ in $(seq 1 24); do
+              if [ "$(status "$crate")" = "200" ]; then
+                return 0
+              fi
+              sleep 5
+            done
+            echo "Timed out waiting for $crate $ver on crates.io" >&2
+            exit 1
+          }
+          publish() {
+            local crate="$1"
+            local code
+            code=$(status "$crate")
+            case "$code" in
+              200) echo "$crate $ver already published" ;;
+              404)
+                for attempt in 1 2 3; do
+                  if cargo publish --locked -p "$crate"; then
+                    break
+                  fi
+                  if [ "$attempt" -eq 3 ]; then exit 1; fi
+                  sleep 20
+                done
+                wait_visible "$crate"
+                ;;
+              *) echo "Unexpected registry status $code for $crate" >&2; exit 1 ;;
+            esac
+          }
+          for crate in             bpftime_build             bpftime_vm             bpftime_runtime             bpftime_standalone             bpftime_kernel_user_map             bpftime-verifier             bpftime_perf_event             bpftime_attach_common             bpftime_trap             bpftime_frida             bpftime-nv-attach-impl             bpftime; do
+            publish "$crate"
+          done
+
+  publish-release:
+    needs: [build, publish-crates]
+    if: ${{ !inputs.dry_run }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish GitHub Release and checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum *.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+          if gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" *.tar.gz SHA256SUMS --clobber --repo "$GH_REPO"
+          else
+            gh release create "$TAG" --repo "$GH_REPO" --target "$GITHUB_SHA" --generate-notes --latest *.tar.gz SHA256SUMS
+          fi
