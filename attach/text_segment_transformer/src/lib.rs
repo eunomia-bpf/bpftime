@@ -6,7 +6,7 @@
 extern crate bpftime_runtime;
 #[cfg(target_arch = "x86_64")]
 use {bpftime_runtime::maps, core::ops::Range};
-#[cfg(all(target_arch = "x86_64", not(test)))]
+#[cfg(target_arch = "x86_64")]
 mod trampoline;
 #[cfg(not(test))]
 mod transformer;
