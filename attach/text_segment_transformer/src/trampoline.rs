@@ -107,6 +107,9 @@ core::arch::global_asm!(
     movq (%rsp), %r11
     subq $8, %rsi
     movq %r11, (%rsi)
+    syscall
+    addq $8, %rsi
+    ret
 
     # A changed child stack cannot return through a Rust call frame.
     .globl syscall_addr
@@ -117,3 +120,94 @@ core::arch::global_asm!(
     "#,
     options(att_syntax)
 );
+
+#[cfg(test)]
+mod tests {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    // Provide the symbols normally emitted by `transformer.rs` (omitted under cfg(test)).
+    core::arch::global_asm!(
+        r#"
+        .pushsection .tbss,"awT",@nobits
+        .balign 8
+        .globl bpftime_vfork_return_ip, bpftime_syscall_dispatch_active
+        .type bpftime_vfork_return_ip,@tls_object
+        .type bpftime_syscall_dispatch_active,@tls_object
+        bpftime_vfork_return_ip: .zero 8
+        bpftime_syscall_dispatch_active: .zero 4
+        .popsection
+        "#
+    );
+
+    #[no_mangle]
+    extern "C" fn syscall_hooker_cxx() -> i64 {
+        -38
+    }
+
+    #[test]
+    fn clone_preserves_rsi_in_parent_and_child() {
+        static CHILD_RSI: AtomicUsize = AtomicUsize::new(0);
+        let mut stack = [0u8; 4096];
+        let stack_top = (stack.as_mut_ptr() as usize + stack.len()) & !0xf;
+        // 1. Error path: CLONE_THREAD (0x10000) without CLONE_SIGHAND returns -EINVAL (-22).
+        let (ret_err, rsi_err): (isize, usize);
+        unsafe {
+            core::arch::asm!(
+                "lea 2f(%rip), %r11",
+                "push %r11",
+                "push $56",
+                "jmp syscall_hooker_asm",
+                "2:",
+                in("rdi") 0x0001_0000usize,
+                inout("rsi") stack_top => rsi_err,
+                out("rax") ret_err,
+                out("rcx") _,
+                out("r11") _,
+                options(att_syntax)
+            );
+        }
+        assert_eq!(ret_err, -22);
+        assert_eq!(rsi_err, stack_top);
+
+        // 2. Real child path: CLONE_VM (0x100) | SIGCHLD (17).
+        let (child_pid, rsi_parent): (isize, usize);
+        unsafe {
+            core::arch::asm!(
+                "lea 3f(%rip), %r11",
+                "push %r11",
+                "push $56",
+                "jmp syscall_hooker_asm",
+                "3:",
+                "test %rax, %rax",
+                "jnz 4f",
+                "mov %rsi, (%r9)",
+                "mov $60, %rax",
+                "xor %rdi, %rdi",
+                "syscall",
+                "4:",
+                in("r9") core::ptr::from_ref(&CHILD_RSI),
+                in("rdi") 0x0000_0111usize,
+                inout("rsi") stack_top => rsi_parent,
+                out("rax") child_pid,
+                out("rcx") _,
+                out("r11") _,
+                options(att_syntax)
+            );
+        }
+        assert!(child_pid > 0, "clone failed with {child_pid}");
+        let mut status = 0i32;
+        let waited = unsafe {
+            bpftime_runtime::sys!(
+                SYS_WAIT4,
+                child_pid as usize,
+                &mut status as *mut i32 as usize,
+                0usize,
+                0usize
+            )
+        };
+        assert_eq!(waited, child_pid);
+        assert_eq!(status, 0);
+        assert_eq!(rsi_parent, stack_top);
+        assert_eq!(CHILD_RSI.load(Ordering::Acquire), stack_top);
+    }
+}
