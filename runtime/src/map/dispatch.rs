@@ -190,6 +190,12 @@ pub(crate) fn register_extension_backend(map_type: i32, backend_impl: &'static d
 pub(crate) fn backend(device: bool) -> Option<&'static dyn MapBackend> {
     BACKENDS[usize::from(device)].get()
 }
+pub fn poll_gpu_ringbuf(id: i32, mut emit: impl FnMut(&[u8])) -> i32 {
+    match backend(true) {
+        Some(device_backend) => device_backend.poll_ringbuf(id, &mut emit),
+        None => -ENOTSUP as i32,
+    }
+}
 fn map_backend(plan: &MapPlan) -> Option<&'static dyn MapBackend> {
     match plan.backend {
         DEVICE_MAP => backend(true),

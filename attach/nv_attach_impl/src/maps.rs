@@ -232,6 +232,16 @@ impl MapBackend for GpuMaps {
     fn before_unmap(&self) {
         mailbox::quiesce();
     }
+    fn poll_ringbuf(&self, id: i32, emit: &mut dyn FnMut(&[u8])) -> i32 {
+        let run = with_map_storage(id, |map_ref| {
+            let (map, tail) = ffi::shm_prefix::<Map>(map_ref.storage)?;
+            (map.kind == RING).then(|| {
+                drain(map, tail, emit);
+                0
+            })
+        });
+        run.flatten().unwrap_or(EBADF)
+    }
 }
 
 // Mark retired before removing the view so concurrent lookups cannot resurrect it.
@@ -271,16 +281,9 @@ fn drain(map: &Map, data: &[AtomicU8], mut emit: impl FnMut(&[u8])) {
     }
 }
 
-pub fn poll_ringbuf(id: i32, emit: impl FnMut(&[u8])) -> i32 {
+pub fn poll_ringbuf(id: i32, mut emit: impl FnMut(&[u8])) -> i32 {
     return_if!(!crate::register(), -ENOTSUP);
-    let run = with_map_storage(id, |map_ref| {
-        let (map, tail) = ffi::shm_prefix::<Map>(map_ref.storage)?;
-        (map.kind == RING).then(|| {
-            drain(map, tail, emit);
-            0
-        })
-    });
-    run.flatten().unwrap_or(EBADF)
+    BACKEND.poll_ringbuf(id, &mut emit)
 }
 
 // Export the 1,024-entry constant descriptor table uploaded into patched cubins.

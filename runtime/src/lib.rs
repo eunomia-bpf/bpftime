@@ -157,7 +157,7 @@ pub use ffi::*;
 pub use helper::{adapters::*, valid_buffer};
 pub(crate) use logger::log_named;
 pub use logger::{level as log_threshold, log_level, LogRecord, LogRing, LOG_LEVELS};
-pub use map::dispatch::{is_gpu as map_is_gpu, ARRAY as ARRAY_MAP};
+pub use map::dispatch::{is_gpu as map_is_gpu, poll_gpu_ringbuf, ARRAY as ARRAY_MAP};
 pub use map::hash::hash_bytes;
 pub use map::*;
 pub use prog::vm::*;

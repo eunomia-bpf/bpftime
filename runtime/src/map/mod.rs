@@ -44,6 +44,9 @@ pub trait MapBackend: Sync {
     fn output(&self, _storage: &[core::sync::atomic::AtomicU8], _data: &[u8]) -> i32 {
         -crate::sys::ENOTSUP as i32
     }
+    fn poll_ringbuf(&self, _id: i32, _emit: &mut dyn FnMut(&[u8])) -> i32 {
+        -crate::sys::ENOTSUP as i32
+    }
     fn run_prog(&self, _fd: i32, _ctx: &[u8]) -> Result<u64, i32> {
         Err(-crate::sys::ENOTSUP as i32)
     }
