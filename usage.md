@@ -195,7 +195,7 @@ Log can also be controled at compile time by specifying `-DSPDLOG_ACTIVE_LEVEL=S
 
 ### Controlling the Log Path
 
-Logging is silent by default. Set `BPFTIME_LOG_OUTPUT` to `console` or a file path. Files rotate at 5 MiB with two backups.
+Logging is silent by default except warnings and errors from the syscall server, which are printed to `stderr`. Set `BPFTIME_LOG_OUTPUT` to `console` or a file path to enable the full log stream (including info/debug and `bpf_trace_printk` output). Files rotate at 5 MiB with two backups.
 
 To send logs to `stderr`:
 

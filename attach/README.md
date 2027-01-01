@@ -62,9 +62,11 @@ calls skip return callbacks. On x86-64, saving extended registers takes
 One context holds up to 1024 distinct target sites (`verihook` registry
 capacity). A 1025th site fails with `-ENOSPC` (`-28`); the agent keeps the
 other probes armed and logs `handler(s) could not be instantiated` and
-`Attach finished with … handler(s) not instantiated`. The log ring is
-silent unless `BPFTIME_LOG_OUTPUT` is set (for example `console`; see
-`runtime/README.md`).
+`Attach finished with … handler(s) not instantiated`. The syscall server
+prints warnings and errors (including these dropped-handler messages) to
+`stderr` by default; info, debug and raw trace text stay silent. Set
+`BPFTIME_LOG_OUTPUT` (for example `console`) for the full log stream; see
+`runtime/README.md`.
 
 The `no_std` backend registers all four probe types through
 `bpftime_inline_hook::register`. Targets accept a decimal address,
