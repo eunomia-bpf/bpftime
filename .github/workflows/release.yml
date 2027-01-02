@@ -43,7 +43,7 @@ jobs:
             [.packages[] | select(.publish == null or (.publish | length) > 0)]
             | length > 0 and all(.[]; .version == $ver)'
           cargo metadata --locked --offline --manifest-path syscall-server/aot/Cargo.toml --format-version 1 >/dev/null
-          ./tools/release/check_tag.sh "$TAG" "${{ inputs.dry_run }}"
+          ./tools/release/check_tag.sh "$TAG" "${{ inputs.dry_run || 'false' }}"
       - name: Verify crate packaging
         run: ./tools/package.sh
 
@@ -155,8 +155,13 @@ jobs:
             case "$code" in
               200) echo "$crate $ver already published" ;;
               404)
+                local extra=()
+                if [ "$crate" = "bpftime_frida" ]; then
+                  # frida-gum devkit is fetched via `make deps` rather than bundled in the crate tarball.
+                  extra=(--no-verify)
+                fi
                 for attempt in 1 2 3; do
-                  if cargo publish --locked -p "$crate"; then
+                  if cargo publish --locked "${extra[@]}" -p "$crate"; then
                     break
                   fi
                   if [ "$attempt" -eq 3 ]; then exit 1; fi

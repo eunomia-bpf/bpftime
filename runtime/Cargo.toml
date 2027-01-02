@@ -21,7 +21,7 @@ path = "src/lib.rs"
 crate-type = ["rlib", "staticlib"]
 
 [dependencies]
-bpftime_vm = { version = "0.9.9", path = "../vm/vm-core"  }
+bpftime_vm = { version = "0.9.9", path = "../vm/vm-core" }
 
 [lints]
 workspace = true

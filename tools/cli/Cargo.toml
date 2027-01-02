@@ -33,17 +33,17 @@ rocm = []
 verifier = ["dep:bpftime-verifier"]
 
 [dependencies]
-bpftime_runtime = { version = "0.9.9", path = "../../runtime", features = ["std"]  }
-bpftime_standalone = { version = "0.9.9", path = "../../syscall-server/standalone"  }
-bpftime-nv-attach-impl = { version = "0.9.9", path = "../../attach/nv_attach_impl", optional = true  }
-bpftime-verifier = { version = "0.9.9", path = "../../bpftime-verifier", optional = true  }
-bpftime_kernel_user_map = { version = "0.9.9", path = "../../attach/kernel_user_map_impl", optional = true  }
-bpftime_trap = { version = "0.9.9", path = "../../attach/trap_uprobe_attach_impl", optional = true  }
-bpftime_frida = { version = "0.9.9", path = "../../attach/frida_uprobe_attach_impl", optional = true  }
+bpftime_runtime = { version = "0.9.9", path = "../../runtime", features = ["std"] }
+bpftime_standalone = { version = "0.9.9", path = "../../syscall-server/standalone" }
+bpftime-nv-attach-impl = { version = "0.9.9", path = "../../attach/nv_attach_impl", optional = true }
+bpftime-verifier = { version = "0.9.9", path = "../../bpftime-verifier", optional = true }
+bpftime_kernel_user_map = { version = "0.9.9", path = "../../attach/kernel_user_map_impl", optional = true }
+bpftime_trap = { version = "0.9.9", path = "../../attach/trap_uprobe_attach_impl", optional = true }
+bpftime_frida = { version = "0.9.9", path = "../../attach/frida_uprobe_attach_impl", optional = true }
 
 
 [build-dependencies]
-bpftime_build = { version = "0.9.9", path = "../build"  }
+bpftime_build = { version = "0.9.9", path = "../build" }
 
 [lints]
 workspace = true

@@ -17,7 +17,7 @@ test = false
 doctest = false
 
 [dependencies]
-bpftime_runtime = { version = "0.9.9", path = "../../runtime", features = ["std"]  }
+bpftime_runtime = { version = "0.9.9", path = "../../runtime", features = ["std"] }
 
 [lints]
 workspace = true

@@ -25,4 +25,7 @@ expect "mismatched tag fails (dry run)" 1 env TAG_REF=refs/tags/v1.2.3 "$guard" 
 expect "mismatched tag fails (live)" 1 env TAG_REF=refs/tags/v1.2.3 "$guard" v1.2.3 false
 expect "matching tag passes (dry run)" 0 env TAG_REF=refs/tags/v1.2.3 "$guard" v1.2.3 true "$head"
 expect "matching tag passes (live)" 0 env TAG_REF=refs/tags/v1.2.3 "$guard" v1.2.3 false "$head"
+expect "tag push empty dry_run + absent tag fails" 1 env TAG_REF=refs/tags/v9.9.9 "$guard" v9.9.9 ""
+expect "tag push empty dry_run + mismatched tag fails" 1 env TAG_REF=refs/tags/v1.2.3 "$guard" v1.2.3 "" "$other"
+expect "tag push empty dry_run + matching tag passes" 0 env TAG_REF=refs/tags/v1.2.3 "$guard" v1.2.3 "" "$head"
 echo "all check_tag tests passed"

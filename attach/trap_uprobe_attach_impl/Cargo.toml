@@ -13,10 +13,10 @@ description = "Trap-based userspace uprobe attach implementation for bpftime"
 crate-type = ["rlib", "staticlib"]
 
 [dependencies]
-bpftime_runtime = { version = "0.9.9", path = "../../runtime"  }
+bpftime_runtime = { version = "0.9.9", path = "../../runtime" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-bpftime_attach_common = { version = "0.9.9", path = "../common", features = ["uprobe"]  }
+bpftime_attach_common = { version = "0.9.9", path = "../common", features = ["uprobe"] }
 
 [lints]
 workspace = true

@@ -6,10 +6,18 @@
 # Overrides for tests: TAG_REF (default refs/tags/<tag>), HEAD_SHA (default HEAD).
 set -euo pipefail
 
-tag="${1:?usage: check_tag.sh <tag> <dry_run> [head-sha]}"
-dry_run="${2:?usage: check_tag.sh <tag> <dry_run> [head-sha]}"
+tag="${1:?usage: check_tag.sh <tag> [dry_run:true|false] [head-sha]}"
+dry_run="${2:-false}"
 head_sha="${3:-${HEAD_SHA:-HEAD}}"
 ref="${TAG_REF:-refs/tags/$tag}"
+
+case "$dry_run" in
+  true|false) ;;
+  *)
+    echo "invalid dry_run '$dry_run' (expected true, false, or empty)" >&2
+    exit 1
+    ;;
+esac
 
 if ! git show-ref --verify --quiet "$ref"; then
   if [ "$dry_run" = "true" ]; then

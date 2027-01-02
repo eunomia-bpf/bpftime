@@ -17,7 +17,7 @@ native-tests = []
 crate-type = ["rlib", "staticlib"]
 
 [build-dependencies]
-bpftime_build = { version = "0.9.9", path = "../../tools/build"  }
+bpftime_build = { version = "0.9.9", path = "../../tools/build" }
 
 [lints]
 workspace = true

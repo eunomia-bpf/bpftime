@@ -20,8 +20,8 @@ native-tests = ["dep:bpftime_kernel_user_map", "bpftime_runtime/std"]
 
 
 [dependencies]
-bpftime_kernel_user_map = { version = "0.9.9", path = "../kernel_user_map_impl", optional = true  }
-bpftime_runtime = { version = "0.9.9", path = "../../runtime"  }
+bpftime_kernel_user_map = { version = "0.9.9", path = "../kernel_user_map_impl", optional = true }
+bpftime_runtime = { version = "0.9.9", path = "../../runtime" }
 
 [lints]
 workspace = true

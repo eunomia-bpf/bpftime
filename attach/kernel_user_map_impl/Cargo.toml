@@ -13,8 +13,8 @@ description = "Kernel-user shared BPF map attach implementation for bpftime"
 crate-type = ["rlib", "staticlib"]
 
 [dependencies]
-bpftime_vm = { version = "0.9.9", path = "../../vm/vm-core"  }
-bpftime_runtime = { version = "0.9.9", path = "../../runtime"  }
+bpftime_vm = { version = "0.9.9", path = "../../vm/vm-core" }
+bpftime_runtime = { version = "0.9.9", path = "../../runtime" }
 
 [lints]
 workspace = true
