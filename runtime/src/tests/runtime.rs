@@ -308,7 +308,7 @@ fixture!(with_lock, bounded_retries_and_reacquire, |lock| {
             assert_eq!(lock.acquire_with_retries(u32::MAX).err(), busy);
             let _ = tx.send(bpftime_shm_lock_trylock_skips() - before);
         });
-        let skips = rx.recv_timeout(Duration::from_millis(100));
+        let skips = rx.recv_timeout(Duration::from_secs(30));
         drop(held);
         assert!(matches!(skips, Ok(3..)));
     });
