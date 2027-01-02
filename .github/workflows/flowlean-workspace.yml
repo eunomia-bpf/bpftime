@@ -63,6 +63,9 @@ jobs:
           git -C third_party/bpftool submodule update --init --depth 1 libbpf
           git -C third_party/ubpf submodule update --init --depth 1 external/bpf_conformance
           git submodule update --init --depth 1 --recursive bpftime-verifier/ebpf-verifier
+      - name: Install Boost headers for verifier PREVAIL build
+        if: matrix.config == 'verifier'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libboost-dev
       - uses: eunomia-bpf/flowlean@v0.2.0
         with:
           config: tools/verification/workspace/${{ matrix.config }}.toml
