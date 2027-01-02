@@ -139,6 +139,20 @@ pub fn abandoned(owner: u64) -> bool {
 fn abandoned(_: u64) -> bool {
     false
 }
+fn local_owner() -> u64 {
+    #[cfg(not(target_os = "linux"))]
+    let owner = 1;
+    #[cfg(target_os = "linux")]
+    let owner = (crate::sys::os::procfs::pid_namespace() << 32)
+        | ((crate::local_identity() as u32 as u64) << 1)
+        | 1;
+    owner
+}
+fn transfer_owner(owner: &AtomicU64, expected: u64) -> bool {
+    owner
+        .compare_exchange(expected, local_owner(), AcqRel, Acquire)
+        .is_ok()
+}
 impl Claims {
     // The CAS selects both the end (in eight-byte units) and the winner.
     // Before replacing it, any producer can finish recording that end.
@@ -161,7 +175,7 @@ type Parts<'a> = (Ring, &'a AtomicU64, &'a AtomicU64, &'a Claims);
 impl RingView {
     // The producer page contains the head and the private claim table.
     #[inline(always)]
-    fn parts(&self) -> Option<Parts<'_>> {
+    pub(crate) fn parts(&self) -> Option<Parts<'_>> {
         let ok = self.cap >= HEADER as u32 && !self.tail.is_null() && !self.head.is_null();
         let ring = ok.then(|| Ring::new(self.cap as usize)).flatten()?;
         let (tail, head) = unsafe { (atom64(self.tail), atom64(self.head)) };
@@ -198,12 +212,7 @@ impl RingView {
     pub(crate) fn claim(&self, size: usize) -> Result<(Parts<'_>, Range<u64>, &Claim), i64> {
         let parts = self.parts().ok_or(-EINVAL)?;
         let (ref ring, tail, _, claims) = parts;
-        #[cfg(target_os = "linux")]
-        let owner = (crate::sys::os::procfs::pid_namespace() << 32)
-            | ((crate::local_identity() as u32 as u64) << 1)
-            | 1;
-        #[cfg(not(target_os = "linux"))]
-        let owner = 1;
+        let owner = local_owner();
         let n = record_size(size)?;
         return_if!(n > ring.0, Err(-E2BIG));
         // Spread consecutive thread IDs across cache lines. Only the second
@@ -278,37 +287,55 @@ impl RingView {
         self.advance(&ring, head, claims);
         Ok(self.data.wrapping_add(off + HEADER))
     }
-    // Readiness observes the same BUSY and recovery decisions without advancing either cursor.
     #[inline(always)]
     pub(crate) fn consume(&self, ctx: Ptr, cb: Option<RingbufFetchCb>) -> i32 {
         let (ring, tail, head, claims) = some_or_return!(self.parts(), INVALID);
         let (mut cons, mut count) = (tail.load(Acquire), 0i32);
         while cons.is_multiple_of(8) {
             let (off, remaining) = ring.span(cons);
-            if cons >= head.load(Acquire) {
+            let prod = head.load(Acquire);
+            return_if!(cons > prod, count);
+            if cons == prod {
                 return_if!(position(claims.cursor.load(Acquire)) <= cons, count);
                 let ready = || self.ready_end(off, cons).is_some();
-                let mut gap = None;
                 if !ready() {
                     claims.confirm();
-                    gap = claims.slots.iter().find_map(|c| {
-                        let end = c.end.load(Acquire);
-                        return_if!(end <= cons || c.start.load(Acquire) != cons, None);
-                        let owner = c.owner.load(Acquire);
-                        (abandoned(owner) && c.owner.load(Acquire) == owner).then_some((end, c))
+                    let gap = claims.slots.iter().find_map(|claim| {
+                        let end = claim.end.load(Acquire);
+                        return_if!(end <= cons || claim.start.load(Acquire) != cons, None);
+                        let owner = claim.owner.load(Acquire);
+                        (abandoned(owner)
+                            && claim.start.load(Acquire) == cons
+                            && claim.end.load(Acquire) == end
+                            && claim.owner.load(Acquire) == owner)
+                            .then_some((end, claim, owner))
                     });
-                    // A dying writer can publish via head or tag. Recheck both before skipping.
-                    let skip = gap.is_some() && !ready() && head.load(Acquire) == cons;
-                    return_if!(!skip, count);
-                }
-                return_if!(cb.is_none(), 1);
-                if let Some((end, claim)) = gap {
-                    cons = end;
-                    head.store(cons, Release);
-                    claim.owner.store(0, Release);
-                    tail.store(cons, Release);
+                    if let Some((end, claim, owner)) = gap {
+                        let (total, wrap_size) = (end - cons, remaining as u64);
+                        let padding = if total > wrap_size { wrap_size } else { 0 };
+                        let payload = total.checked_sub(padding + HEADER as u64);
+                        let record_offset = ring.span(cons + padding).0;
+                        let record = payload.zip(self.slot_ref::<AtomicU32>(record_offset, false));
+                        let pad = padding
+                            .checked_sub(HEADER as u64)
+                            .zip(self.slot_ref::<AtomicU32>(off, false));
+                        if !transfer_owner(&claim.owner, owner) {
+                            continue;
+                        }
+                        if !ready() && head.load(Acquire) == cons {
+                            if let Some((payload, header)) = record {
+                                if let Some((pad_len, pad_header)) = pad {
+                                    pad_header.store(pad_len as u32 | DISCARD, Release);
+                                }
+                                header.store(payload as u32 | DISCARD, Release);
+                                let _ = head.compare_exchange(cons, end, AcqRel, Acquire);
+                            }
+                        }
+                        claim.owner.store(0, Release);
+                    }
                 }
                 self.advance(&ring, head, claims);
+                return_if!(head.load(Acquire) <= cons, count);
                 continue;
             }
             let [header, _] = some_or_return!(self.slot_ref::<[AtomicU32; 2]>(off, false), count);
@@ -316,16 +343,21 @@ impl RingView {
             if len & BUSY != 0 {
                 return_if!(len == BUSY || remaining < 2 * HEADER, count);
                 let slot = some_or_return!(self.slot_ref::<AtomicU64>(off + HEADER, true), count);
-                return_if!(!abandoned(slot.load(Acquire)), count);
-                // A final submit may have raced the owner check.
-                if header.load(Acquire) != len {
+                let owner = slot.load(Acquire);
+                return_if!(!abandoned(owner), count);
+                let discarded = (len & !BUSY) | DISCARD;
+                if !transfer_owner(slot, owner)
+                    || header
+                        .compare_exchange(len, discarded, AcqRel, Acquire)
+                        .is_err()
+                {
                     continue;
                 }
-                len = (len & !BUSY) | DISCARD;
+                len = discarded;
             }
-            let callback = some_or_return!(cb, 1);
             let size = (len & !DISCARD) as usize;
             let n = record_size(size).ok().filter(|&n| n <= remaining);
+            let callback = some_or_return!(cb, 1);
             cons = some_or_return!(n.and_then(|n| cons.checked_add(n as u64)), count);
             let mut rc = 0;
             if len & DISCARD == 0 {
@@ -337,13 +369,15 @@ impl RingView {
         }
         count
     }
-    // Safe record publication after bounds/alignment validation against the ring view.
+    // Validate bounds, then clear BUSY without erasing a recovery DISCARD bit.
     pub(crate) fn submit(&self, addr: usize, discard: i32) {
         let off = addr.saturating_sub(self.data.addr());
         return_if!(!addr.is_multiple_of(4) || !(HEADER..=self.cap as usize).contains(&off));
         let [hdr, _] = some_or_return!(self.slot_ref::<[AtomicU32; 2]>(off - HEADER, false));
-        let bits = (hdr.load(Acquire) & !BUSY) | if discard != 0 { DISCARD } else { 0 };
-        hdr.store(bits, Release);
+        if discard != 0 {
+            hdr.fetch_or(DISCARD, Release);
+        }
+        hdr.fetch_and(!BUSY, Release);
     }
 }
 pub fn bpftime_ringbuf_submit(fd: i32, sample: Data, discard: i32) {
