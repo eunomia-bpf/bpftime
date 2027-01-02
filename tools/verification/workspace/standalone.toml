@@ -1,0 +1,98 @@
+# Declarative control-flow contracts for `bpftime_standalone`.
+[flowlean]
+project_root = "../../.."
+work_dir = ".flowlean/standalone"
+cargo_args = ["--lib", "-p", "bpftime_standalone"]
+
+# Standalone syscall helper stays lock-free, allocation-free and panic-free.
+[[pack]]
+name = "no-std-sync-locks"
+targets = ["@all"]
+scope = "locks"
+
+[[pack]]
+name = "no-heap-alloc"
+targets = ["@all"]
+scope = "alloc"
+
+[[pack]]
+name = "no-panic-exports"
+targets = ["@all"]
+scope = "panic"
+
+[[rule]]
+name = "generation_checked_before_instance_lookup"
+kind = "requires"
+fn = "bpftime_standalone::local_epoll::instance"
+before = "bpftime_runtime::shm::session::bpftime_generation"
+target = "bpftime_runtime::shm::handler_manager::has_handler"
+
+[[rule]]
+name = "pair_computed_before_live_check"
+kind = "requires"
+fn = "bpftime_standalone::local_epoll::add"
+before = "bpftime_standalone::local_epoll::pair"
+target = "bpftime_standalone::local_epoll::live"
+
+[[rule]]
+name = "source_resolved_before_replace"
+kind = "requires"
+fn = "bpftime_standalone::local_epoll::add"
+before = "bpftime_standalone::local_epoll::source"
+target = "bpftime_standalone::local_epoll::replace"
+
+[[rule]]
+name = "ready_checked_before_event_reported"
+kind = "requires"
+fn = "bpftime_standalone::local_epoll::poll"
+before = "bpftime_runtime::shm::ring::bpftime_ready"
+target = "core::ops::function::FnMut::call_mut"
+
+[[rule]]
+name = "live_checked_before_event_reported"
+kind = "requires"
+fn = "bpftime_standalone::local_epoll::poll"
+before = "bpftime_standalone::local_epoll::live"
+target = "core::ops::function::FnMut::call_mut"
+
+[[rule]]
+name = "fd_reserved_before_epoll_create"
+kind = "requires"
+fn = "bpftime_standalone::sys::bpftime_epoll_create"
+before = "bpftime_runtime::shm::handler_manager::bpftime_reserve_fd"
+target = "bpftime_standalone::local_epoll::create"
+
+[[rule]]
+name = "failed_create_releases_fd"
+kind = "requires"
+fn = "bpftime_standalone::sys::bpftime_epoll_create"
+before = "bpftime_standalone::local_epoll::create"
+target = "bpftime_runtime::shm::handler_manager::bpftime_release_fd"
+
+[[rule]]
+name = "owner_checked_before_wait_events"
+kind = "requires"
+fn = "bpftime_standalone::sys::bpftime_epoll_wait"
+before = "bpftime_standalone::local_epoll::owner"
+target = "bpftime_standalone::sys::wait_events"
+
+[[rule]]
+name = "events_slice_built_before_wait"
+kind = "requires"
+fn = "bpftime_standalone::sys::bpftime_epoll_wait"
+before = "core::slice::raw::from_raw_parts_mut"
+target = "bpftime_standalone::sys::wait_events"
+
+[[rule]]
+name = "hook_checked_before_create"
+kind = "requires"
+fn = "bpftime_standalone::sys::bpftime_epoll_create"
+before = "bpftime_runtime::shm::handler_manager::bpftime_epoll_hook"
+target = "bpftime_standalone::local_epoll::create"
+
+[[rule]]
+name = "describe_path_checked_before_file_write"
+kind = "requires"
+fn = "bpftime_standalone::log_output::flush"
+before = "core::option::is_some"
+target = "bpftime_standalone::log_output::write_file"

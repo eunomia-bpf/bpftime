@@ -1,0 +1,50 @@
+# Declarative control-flow contracts for `bpftime-verifier`.
+[flowlean]
+project_root = "../../.."
+work_dir = ".flowlean/verifier"
+cargo_args = ["--lib", "-p", "bpftime-verifier"]
+strip_prefix = "bpftime_verifier::"
+
+# No blocking locks, heap allocation or panic paths reachable in the verifier library.
+[[pack]]
+name = "no-std-sync-locks"
+targets = ["@all"]
+scope = "locks"
+
+[[pack]]
+name = "no-heap-alloc"
+targets = ["@all"]
+scope = "alloc"
+
+[[pack]]
+name = "no-panic-exports"
+targets = ["@all"]
+scope = "panic"
+
+[[rule]]
+name = "empty_program_checked_before_prevail_result"
+kind = "requires"
+fn = "verify_with"
+before = "core::slice::is_empty"
+target = "core::ffi::c_str::from_ptr"
+
+[[rule]]
+name = "section_prefix_checked_before_prevail_result"
+kind = "requires"
+fn = "verify_with"
+before = "core::slice::iter::any"
+target = "core::ffi::c_str::from_ptr"
+
+[[rule]]
+name = "descriptors_reserved_before_copy"
+kind = "requires"
+fn = "snapshot_maps::call_once"
+before = "alloc::vec::try_reserve_exact"
+target = "alloc::vec::extend_from_slice"
+
+[[rule]]
+name = "descriptors_reserved_before_push"
+kind = "requires"
+fn = "snapshot_maps::call_once"
+before = "alloc::vec::try_reserve_exact"
+target = "alloc::vec::push"
