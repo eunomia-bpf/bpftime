@@ -43,9 +43,7 @@ jobs:
             [.packages[] | select(.publish == null or (.publish | length) > 0)]
             | length > 0 and all(.[]; .version == $ver)'
           cargo metadata --locked --offline --manifest-path syscall-server/aot/Cargo.toml --format-version 1 >/dev/null
-          if git show-ref --verify --quiet "refs/tags/$TAG"; then
-            test "$(git rev-parse "refs/tags/$TAG^{commit}")" = "$(git rev-parse HEAD)"
-          fi
+          ./tools/release/check_tag.sh "$TAG" "${{ inputs.dry_run }}"
       - name: Verify crate packaging
         run: ./tools/package.sh
 
@@ -196,5 +194,5 @@ jobs:
           if gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
             gh release upload "$TAG" *.tar.gz SHA256SUMS --clobber --repo "$GH_REPO"
           else
-            gh release create "$TAG" --repo "$GH_REPO" --target "$GITHUB_SHA" --generate-notes --latest *.tar.gz SHA256SUMS
+            gh release create "$TAG" --verify-tag --repo "$GH_REPO" --target "$GITHUB_SHA" --generate-notes --latest *.tar.gz SHA256SUMS
           fi
