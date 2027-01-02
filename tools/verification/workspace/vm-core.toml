@@ -1,0 +1,84 @@
+# Declarative control-flow contracts for `bpftime_vm`.
+[flowlean]
+project_root = "../../.."
+work_dir = ".flowlean/vm-core"
+cargo_args = ["--lib", "-p", "bpftime_vm"]
+
+# Opaque VM wrapper keeps lock-free, allocation-free, panic-free path.
+[[pack]]
+name = "no-std-sync-locks"
+targets = ["@all"]
+scope = "locks"
+
+[[pack]]
+name = "no-heap-alloc"
+targets = ["@all"]
+scope = "alloc"
+
+[[pack]]
+name = "no-panic-exports"
+targets = ["bpftime_vm::ubpf::*"]
+scope = "panic"
+
+[[rule]]
+name = "vm_slot_claimed_before_ubpf_create"
+kind = "requires"
+fn = "bpftime_vm::ubpf::create"
+before = "bpftime_vm::ubpf::claim"
+target = "bpftime_vm::ubpf::ubpf_create"
+
+[[rule]]
+name = "ubpf_vm_created_before_limit_set"
+kind = "requires"
+fn = "bpftime_vm::ubpf::create"
+before = "bpftime_vm::ubpf::ubpf_create"
+target = "bpftime_vm::ubpf::ubpf_set_instruction_limit"
+
+[[rule]]
+name = "vm_slot_claimed_before_publish"
+kind = "requires"
+fn = "bpftime_vm::ubpf::create"
+before = "bpftime_vm::ubpf::claim"
+target = "core::ptr::non_null::write"
+
+[[rule]]
+name = "size_classes_scanned_before_result_branch"
+kind = "requires"
+fn = "bpftime_vm::ubpf::retry_jit"
+before = "core::iter::traits::iterator::Iterator::find_map"
+target = "core::option::branch"
+
+[[rule]]
+name = "host_length_queried_before_exec"
+kind = "requires"
+fn = "bpftime_vm::ubpf::exec"
+before = "core::slice::len"
+target = "bpftime_vm::ubpf::ubpf_exec"
+
+[[rule]]
+name = "big_buffer_claimed_before_use"
+kind = "requires"
+fn = "bpftime_vm::ubpf::load"
+before = "bpftime_vm::ubpf::claim"
+target = "core::option::insert"
+
+[[rule]]
+name = "program_length_validated_before_load"
+kind = "requires"
+fn = "bpftime_vm::ubpf::load_bytes"
+before = "core::slice::iter"
+target = "bpftime_vm::ubpf::load"
+
+[[rule]]
+name = "helper_bounds_checked_before_slot_use"
+kind = "requires"
+fn = "bpftime_vm::patch::register"
+before = "core::slice::get_mut"
+target = "core::intrinsics::add_with_overflow"
+
+[[rule]]
+name = "lddw_src_decoded_before_target_lookup"
+kind = "requires"
+fn = "bpftime_vm::patch::patch"
+before = "bpftime_vm::patch::src"
+target = "bpftime_vm::patch::target"

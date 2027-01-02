@@ -1,0 +1,63 @@
+# Declarative control-flow contracts for `bpftime_attach_common`.
+[flowlean]
+project_root = "../../.."
+work_dir = ".flowlean/attach-common"
+cargo_args = ["--lib", "-p", "bpftime_attach_common"]
+
+# Shared attach helpers keep the zero-lock, zero-allocation, panic-free path.
+[[pack]]
+name = "no-std-sync-locks"
+targets = ["@all"]
+scope = "locks"
+
+[[pack]]
+name = "no-heap-alloc"
+targets = ["@all"]
+scope = "alloc"
+
+[[pack]]
+name = "no-panic-exports"
+targets = ["@all"]
+scope = "panic"
+
+[[rule]]
+name = "operand_length_checked_before_result"
+kind = "requires"
+fn = "modrm_end"
+before = "core::slice::len"
+target = "core::bool::then_some"
+
+[[rule]]
+name = "operand_byte_loaded_before_result"
+kind = "requires"
+fn = "modrm_end"
+before = "core::slice::get"
+target = "core::bool::then_some"
+
+[[rule]]
+name = "dlopen_before_option_map"
+kind = "requires"
+fn = "raw::linux_raw::open"
+before = "bpftime_attach_common::raw::linux_raw::dlopen"
+target = "core::option::map"
+
+[[rule]]
+name = "link_count_checked_before_attach"
+kind = "requires"
+fn = "raw::linux_raw::attach"
+before = "bpftime_runtime::attach::link_count"
+target = "bpftime_runtime::attach::attach"
+
+[[rule]]
+name = "hook_loaded_before_call"
+kind = "requires"
+fn = "raw::linux_raw::call"
+before = "core::sync::atomic::load"
+target = "bpftime_attach_common::raw::linux_raw::call_hook"
+
+[[rule]]
+name = "module_published_before_visit"
+kind = "requires"
+fn = "raw::linux_raw::for_each_module"
+before = "core::ptr::non_null::from"
+target = "bpftime_attach_common::raw::linux_raw::dl_iterate_phdr"

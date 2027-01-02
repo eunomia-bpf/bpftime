@@ -1,0 +1,105 @@
+# Declarative control-flow contracts for `bpftime_trap`.
+[flowlean]
+project_root = "../../.."
+work_dir = ".flowlean/trap-uprobe"
+cargo_args = ["--lib", "-p", "bpftime_trap"]
+
+# Signal-context trap attach stays lock-free, allocation-free and panic-free.
+[[pack]]
+name = "no-std-sync-locks"
+targets = ["@all"]
+scope = "locks"
+
+[[pack]]
+name = "no-heap-alloc"
+targets = ["@all"]
+scope = "alloc"
+
+[[pack]]
+name = "no-panic-exports"
+targets = ["@all"]
+scope = "panic"
+
+[[rule]]
+name = "signal_installed_before_attach"
+kind = "requires"
+fn = "bpftime_trap::attach"
+before = "bpftime_trap::signal::install"
+target = "bpftime_runtime::attach::attach"
+
+[[rule]]
+name = "site_checked_before_attach"
+kind = "requires"
+fn = "bpftime_trap::attach"
+before = "bpftime_trap::patch::code_for"
+target = "bpftime_runtime::attach::attach"
+
+[[rule]]
+name = "mapping_readable_before_decode"
+kind = "requires"
+fn = "bpftime_trap::patch::decode"
+before = "bpftime_runtime::maps::readable"
+target = "bpftime_trap::arch::instruction"
+
+[[rule]]
+name = "decode_before_buffer_bounds"
+kind = "requires"
+fn = "bpftime_trap::arch::instruction"
+before = "bpftime_trap::arch::isa::decode"
+target = "core::slice::get_mut"
+
+[[rule]]
+name = "instruction_decoded_before_retain"
+kind = "requires"
+fn = "bpftime_trap::patch::prepare"
+before = "bpftime_trap::patch::decode"
+target = "bpftime_trap::patch::retain"
+
+[[rule]]
+name = "page_size_checked_before_retain"
+kind = "requires"
+fn = "bpftime_trap::patch::prepare"
+before = "bpftime_runtime::sys::os::getpagesize"
+target = "bpftime_trap::patch::retain"
+
+[[rule]]
+name = "fork_reset_before_previous_saved"
+kind = "requires"
+fn = "bpftime_trap::signal::install"
+before = "bpftime_runtime::attach::signal_fork_reset"
+target = "bpftime_trap::patch::retain"
+
+[[rule]]
+name = "existing_slot_reused_before_scan"
+kind = "requires"
+fn = "bpftime_trap::state::claim"
+before = "core::option::is_some"
+target = "core::slice::iter::find"
+
+[[rule]]
+name = "slot_claimed_before_publish"
+kind = "requires"
+fn = "bpftime_trap::state::claim"
+before = "core::slice::iter::find"
+target = "core::cell::set"
+
+[[rule]]
+name = "slot_cleared_before_owner_released"
+kind = "requires"
+fn = "bpftime_trap::state::release"
+before = "core::cell::set"
+target = "core::sync::atomic::store"
+
+[[rule]]
+name = "slot_resolved_before_release"
+kind = "requires"
+fn = "bpftime_trap::signal::trap"
+before = "bpftime_trap::signal::tls"
+target = "bpftime_trap::state::release"
+
+[[rule]]
+name = "trap_dispatch_before_forwarding"
+kind = "requires"
+fn = "bpftime_trap::signal::on_trap"
+before = "bpftime_trap::signal::trap"
+target = "Return"

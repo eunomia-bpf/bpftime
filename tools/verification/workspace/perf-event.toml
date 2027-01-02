@@ -1,0 +1,84 @@
+# Declarative control-flow contracts for `bpftime_perf_event`.
+[flowlean]
+project_root = "../../.."
+work_dir = ".flowlean/perf-event"
+cargo_args = ["--lib", "-p", "bpftime_perf_event"]
+
+# Sampler hot paths stay lock-free, allocation-free and panic-free.
+[[pack]]
+name = "no-std-sync-locks"
+targets = ["@all"]
+scope = "locks"
+
+[[pack]]
+name = "no-heap-alloc"
+targets = ["@all"]
+scope = "alloc"
+
+[[pack]]
+name = "no-panic-exports"
+targets = ["@all"]
+scope = "panic"
+
+[[rule]]
+name = "sample_length_checked_before_words"
+kind = "requires"
+fn = "bpftime_perf_event::linux::unwind::words"
+before = "core::slice::split_off"
+target = "core::slice::as_chunks"
+
+[[rule]]
+name = "sample_chunk_checked_before_map"
+kind = "requires"
+fn = "bpftime_perf_event::linux::unwind::words"
+before = "core::slice::first_chunk"
+target = "core::array::map"
+
+[[rule]]
+name = "unwind_words_before_nonzero_check"
+kind = "requires"
+fn = "bpftime_perf_event::linux::unwind::sample"
+before = "bpftime_perf_event::linux::unwind::words"
+target = "bpftime_perf_event::linux::nonzero"
+
+[[rule]]
+name = "sample_bounds_before_region_resolve"
+kind = "requires"
+fn = "bpftime_perf_event::linux::unwind::sample"
+before = "bpftime_perf_event::linux::unwind::words"
+target = "bpftime_perf_event::linux::unwind::sample::call_mut"
+
+[[rule]]
+name = "ring_bounds_checked_before_cycle"
+kind = "requires"
+fn = "bpftime_perf_event::linux::drain"
+before = "core::cmp::impls::max"
+target = "core::iter::traits::iterator::Iterator::cycle"
+
+[[rule]]
+name = "sampler_table_exclusive_before_collect"
+kind = "requires"
+fn = "bpftime_perf_event::linux::finish"
+before = "core::sync::atomic::swap"
+target = "bpftime_runtime::attach::owner::release_samples"
+
+[[rule]]
+name = "match_slot_before_push"
+kind = "requires"
+fn = "bpftime_perf_event::linux::insert"
+before = "core::slice::iter::position"
+target = "bpftime_perf_event::linux::push"
+
+[[rule]]
+name = "pid_checked_before_reconcile"
+kind = "requires"
+fn = "bpftime_perf_event::linux::reconcile::reconcile"
+before = "bpftime_runtime::sys::linux::pid"
+target = "bpftime_runtime::shm::session::live_pids"
+
+[[rule]]
+name = "sample_ring_drained_before_run"
+kind = "requires"
+fn = "bpftime_perf_event::linux::drain_async"
+before = "core::sync::atomic::swap"
+target = "bpftime_perf_event::linux::run_sample"

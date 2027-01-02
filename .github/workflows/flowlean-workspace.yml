@@ -1,0 +1,72 @@
+name: FlowLean workspace contracts
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - ".github/workflows/flowlean-workspace.yml"
+      - "tools/verification/workspace/**"
+      - "bpftime-verifier/src/**"
+      - "attach/common/src/**"
+      - "attach/trap_uprobe_attach_impl/src/**"
+      - "attach/perf_event_attach_impl/src/**"
+      - "attach/kernel_user_map_impl/src/**"
+      - "syscall-server/src/standalone.rs"
+      - "syscall-server/src/local_epoll.rs"
+      - "syscall-server/src/log_output.rs"
+      - "syscall-server/src/sys.rs"
+      - "vm/vm-core/src/**"
+      - "runtime/src/**"
+  pull_request:
+    branches: [master]
+    paths:
+      - ".github/workflows/flowlean-workspace.yml"
+      - "tools/verification/workspace/**"
+      - "bpftime-verifier/src/**"
+      - "attach/common/src/**"
+      - "attach/trap_uprobe_attach_impl/src/**"
+      - "attach/perf_event_attach_impl/src/**"
+      - "attach/kernel_user_map_impl/src/**"
+      - "syscall-server/src/standalone.rs"
+      - "syscall-server/src/local_epoll.rs"
+      - "syscall-server/src/log_output.rs"
+      - "syscall-server/src/sys.rs"
+      - "vm/vm-core/src/**"
+      - "runtime/src/**"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: flowlean-workspace-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  contracts:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        config:
+          - verifier
+          - attach-common
+          - trap-uprobe
+          - kernel-user-map
+          - perf-event
+          - standalone
+          - vm-core
+    steps:
+      - uses: actions/checkout@v4
+      - name: Initialize required submodules
+        run: |
+          git submodule update --init --depth 1 third_party/bpftool third_party/spdlog third_party/ubpf third_party/bpftime-inline-hook vm/llvm-jit
+          git -C third_party/bpftool submodule update --init --depth 1 libbpf
+          git -C third_party/ubpf submodule update --init --depth 1 external/bpf_conformance
+          git submodule update --init --depth 1 --recursive bpftime-verifier/ebpf-verifier
+      - name: Install Boost headers for verifier PREVAIL build
+        if: matrix.config == 'verifier'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libboost-dev
+      - uses: eunomia-bpf/flowlean@v0.2.0
+        with:
+          config: tools/verification/workspace/${{ matrix.config }}.toml
+          working-directory: .

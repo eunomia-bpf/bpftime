@@ -1,0 +1,79 @@
+# Declarative control-flow contracts for `bpftime_kernel_user_map`.
+[flowlean]
+project_root = "../../.."
+work_dir = ".flowlean/kernel-user-map"
+cargo_args = ["--lib", "-p", "bpftime_kernel_user_map"]
+
+# Map backend hot paths stay lock-free, allocation-free and panic-free.
+[[pack]]
+name = "no-std-sync-locks"
+targets = ["@all"]
+scope = "locks"
+
+[[pack]]
+name = "no-heap-alloc"
+targets = ["@all"]
+scope = "alloc"
+
+[[pack]]
+name = "no-panic-exports"
+targets = ["@all"]
+scope = "panic"
+
+[[rule]]
+name = "ring_claimed_before_trylock"
+kind = "requires"
+fn = "bpftime_kernel_user_map::maps::publish"
+before = "bpftime_kernel_user_map::maps::claim"
+target = "bpftime_kernel_user_map::maps::publish::call"
+
+[[rule]]
+name = "pid_trylock_before_guard"
+kind = "requires"
+fn = "bpftime_kernel_user_map::maps::publish"
+before = "bpftime_kernel_user_map::maps::publish::call"
+target = "core::mem::drop_guard::new"
+
+[[rule]]
+name = "ring_guard_released_on_exit"
+kind = "must_release"
+fn = "bpftime_kernel_user_map::maps::publish"
+from = "core::mem::drop_guard::new"
+release = "Drop(core::mem::drop_guard::DropGuard::DropGlue)"
+exits = ["Return"]
+
+[[rule]]
+name = "ring_opened_before_query"
+kind = "requires"
+fn = "bpftime_kernel_user_map::maps::ensure_mapped"
+before = "bpftime_kernel_user_map::maps::open"
+target = "bpftime_kernel_user_map::maps::query"
+
+[[rule]]
+name = "capacity_checked_before_first_mapping"
+kind = "requires"
+fn = "bpftime_kernel_user_map::maps::ensure_mapped"
+before = "core::num::is_power_of_two"
+target = "bpftime_runtime::sys::linux::shared"
+
+[[rule]]
+name = "span_checked_before_first_mapping"
+kind = "requires"
+fn = "bpftime_kernel_user_map::maps::ensure_mapped"
+before = "core::num::checked_add"
+target = "bpftime_runtime::sys::linux::shared"
+
+[[rule]]
+name = "ring_cleared_before_close"
+kind = "requires"
+fn = "bpftime_kernel_user_map::maps::clear"
+before = "core::sync::atomic::store"
+target = "bpftime_runtime::sys::linux::close"
+
+[[rule]]
+name = "pin_trylock_is_guarded"
+kind = "guarded"
+fn = "bpftime_kernel_user_map::maps::get_or_open"
+acquire = "core::sync::atomic::load"
+release = "Drop(core::mem::drop_guard::DropGuard::DropGlue)"
+target = "bpftime_kernel_user_map::maps::clear"
