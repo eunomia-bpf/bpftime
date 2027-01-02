@@ -21,9 +21,6 @@ pub(crate) fn mapped() -> Option<&'static Mapped> {
 pub unsafe fn close_session() {
     unsafe { SESSION.close() };
 }
-pub fn created() -> bool {
-    mapped().is_some_and(|seg| seg.created)
-}
 pub(crate) fn table() -> super::handler_manager::Slots<'static> {
     mapped().map_or(&[], |seg| seg.table)
 }
@@ -37,9 +34,9 @@ pub(super) fn open_mapped(mode: i32, name: &[u8], cfg: RuntimeConfig) -> Result<
     let mut buf = [0; 265];
     let path = session::path(&mut buf, name)?;
     let bytes = (cfg.shm_memory_size as usize) << 20;
-    let (region, created) = shm::open(path, mode, bytes, size_of::<Header>() + 8)?;
-    let (len, page) = (region.len, crate::sys::os::getpagesize() as usize);
-    let build = || {
+    let page = crate::sys::os::getpagesize() as usize;
+    let build = |region: shm::Mapping, created: bool| {
+        let len = region.len;
         // Header is zero-valid on creation; openers validate magic before trusting layout.
         let hdr = unsafe { region.ptr.cast::<Header>().as_ref() };
         if created {
@@ -88,7 +85,7 @@ pub(super) fn open_mapped(mode: i32, name: &[u8], cfg: RuntimeConfig) -> Result<
         }
         Some(seg)
     };
-    shm::or_unlink(path, created, build())
+    shm::open(path, mode, bytes, size_of::<Header>() + 8, build)
 }
 record! { Slab {
     refs: AtomicU32, seed: u32, state: AtomicU64, offset: usize, locks: usize, plan: MapPlan,

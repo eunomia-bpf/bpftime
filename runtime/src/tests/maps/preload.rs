@@ -216,9 +216,9 @@ fixture!(session, unpublished_and_borrowed_segments, || unsafe {
     }
     clear();
     bpftime_initialize_global_shm(4);
-    assert!(bpftime_created());
+    assert!(segment::mapped().is_some_and(|seg| seg.created));
     bpftime_initialize_global_shm(3);
-    assert!(!bpftime_created() && bpftime_capacity() > 0);
+    assert!(!segment::mapped().is_some_and(|seg| seg.created) && bpftime_capacity() > 0);
     bpftime_destroy_global_shm();
     run(&mut server("startup-ok"), 0);
     assert!(exists());

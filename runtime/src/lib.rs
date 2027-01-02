@@ -167,7 +167,7 @@ pub use shm::{
     lock::{bpftime_shm_lock_try_acquire, bpftime_shm_lock_trylock_skips, MAX_TRYLOCK_ATTEMPTS},
     perf::*,
     ring::*,
-    segment::{created as bpftime_created, *},
+    segment::*,
     session::{rules as async_rules, *},
 };
 #[cfg(target_os = "linux")]

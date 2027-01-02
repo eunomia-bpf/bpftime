@@ -192,30 +192,81 @@ impl<H: 'static, S: 'static, Q: 'static> Region<H, S, Q> {
         }
     }
 }
-pub(crate) fn or_unlink<T>(path: &CStr, created: bool, res: Option<T>) -> Result<T, i32> {
-    res.ok_or_else(|| {
-        if created {
+#[cfg(target_os = "linux")]
+fn link_fd(fd: i32, path: &CStr) -> i32 {
+    let mut buf = [0u8; 32];
+    let mut num = core::fmt::NumBuffer::new();
+    let digits = (fd as u32).format_into(&mut num).as_bytes();
+    some_or_return!(
+        crate::maps::join(&mut buf, &[b"/proc/self/fd/", digits]),
+        -super::EINVAL as i32
+    );
+    unsafe {
+        crate::sys!(
+            SYS_LINKAT,
+            AT_FDCWD,
+            buf.as_ptr(),
+            AT_FDCWD,
+            path.as_ptr(),
+            AT_SYMLINK_FOLLOW
+        ) as i32
+    }
+}
+// Open an existing segment, or initialize an unnamed Linux tmpfile before publishing `path`.
+pub(crate) fn open<T>(
+    path: &CStr,
+    mode: i32,
+    cap: usize,
+    min: usize,
+    mut build: impl FnMut(Mapping, bool) -> Option<T>,
+) -> Result<T, i32> {
+    let mut finish = |fd: i32, created: bool| {
+        map(Fd(fd), if created { cap } else { 0 }, min)
+            .ok()
+            .and_then(|mapping| build(mapping, created))
+            .ok_or(-super::EINVAL as i32)
+    };
+    if mode != 0 {
+        let fd = segment(path, false, false);
+        return_if!(fd >= 0, finish(fd, false));
+        return_if!(mode == 1 || fd != -super::ENOENT as i32, Err(fd));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if mode == 0 {
             let _ = unlink(path);
         }
-        -super::EINVAL as i32
-    })
-}
-// Open and size a POSIX shared-memory mapping without interpreting its payload.
-pub(crate) fn open(path: &CStr, mode: i32, cap: usize, min: usize) -> Result<(Mapping, bool), i32> {
-    if mode == 0 {
-        let _ = unlink(path);
+        let fd = segment(path, true, false);
+        return_if!(
+            fd == -super::EEXIST as i32 && mode == 3,
+            open(path, 1, cap, min, build)
+        );
+        return_if!(fd < 0, Err(fd));
+        finish(fd, true).inspect_err(|_| {
+            let _ = unlink(path);
+        })
     }
-    // Only the exclusive creator sizes or rolls back a mapping.
-    let excl = mode != 1;
-    let (fd, created) = match segment(path, excl, false) {
-        rc if mode == 3 && rc == -super::EEXIST as i32 => (segment(path, false, false), false),
-        fd => (fd, excl),
-    };
-    return_if!(fd < 0, Err(fd));
-    // The mapping owns the memory. Only the exclusive creator owns the name.
-    let req = if created { cap } else { 0 };
-    let reg = or_unlink(path, created, map(Fd(fd), req, min).ok())?;
-    Ok((reg, created))
+    #[cfg(target_os = "linux")]
+    {
+        let flags = O_TMPFILE | O_RDWR | O_CLOEXEC;
+        let file = Fd(unsafe {
+            crate::sys!(SYS_OPENAT, AT_FDCWD, c"/dev/shm".as_ptr(), flags, 0o600) as i32
+        });
+        return_if!(file.0 < 0, Err(file.0));
+        let fd = super::linux::fcntl(file.0, F_DUPFD_CLOEXEC as usize, 0) as i32;
+        return_if!(fd < 0, Err(fd));
+        let value = finish(fd, true)?;
+        if mode == 0 {
+            let _ = unlink(path);
+        }
+        let rc = link_fd(file.0, path);
+        return_if!(
+            rc == -super::EEXIST as i32 && mode == 3,
+            open(path, 1, cap, min, build)
+        );
+        return_if!(rc < 0, Err(rc));
+        Ok(value)
+    }
 }
 #[cfg(target_os = "linux")]
 pub use super::linux::{close, munmap, unlink};
@@ -282,41 +333,41 @@ pub(crate) fn map(file: Fd, create: usize, min: usize) -> Result<Mapping, i32> {
     let ptr = NonNull::new(raw).filter(ok).ok_or(MAP_FAILED)?;
     Ok(Mapping { ptr, len, identity })
 }
-// Decision: runtime only opens/closes /dev/shm/<name>; no /tmp lock files.
-#[cfg(target_os = "linux")]
-pub fn segment(path: &CStr, create: bool, ro: bool) -> i32 {
-    let base = if ro { O_RDONLY } else { O_RDWR };
-    let flags = (if create {
-        O_CREAT | O_EXCL | O_RDWR
-    } else {
-        base
-    }) | O_CLOEXEC
-        | O_NOFOLLOW;
-    unsafe { crate::sys!(SYS_OPENAT, AT_FDCWD, path.as_ptr(), flags, 0o600) as i32 }
-}
 // EPERM still denotes a live PID. Only ESRCH permits reclamation.
-#[cfg(target_os = "linux")]
 pub fn dead(pid: i32) -> bool {
-    super::linux::kill(pid, 0) == -(ESRCH as isize)
+    #[cfg(target_os = "linux")]
+    return super::linux::kill(pid, 0) == -(ESRCH as isize);
+    #[cfg(target_os = "macos")]
+    return super::os::kill(pid, 0) < 0 && super::host_errno() == ESRCH;
 }
-#[cfg(target_os = "macos")]
-pub fn dead(pid: i32) -> bool {
-    super::os::kill(pid, 0) < 0 && super::host_errno() == ESRCH
-}
-#[cfg(target_os = "macos")]
+// Decision: runtime only opens/closes /dev/shm/<name>; no /tmp lock files.
 pub fn segment(path: &CStr, create: bool, ro: bool) -> i32 {
-    let base = if ro { O_RDONLY } else { O_RDWR };
     let flags = if create {
         O_CREAT | O_EXCL | O_RDWR
+    } else if ro {
+        O_RDONLY
     } else {
-        base
+        O_RDWR
     };
-    let fd = unsafe { shm_open(path.as_ptr().cast(), flags, 0o600u32) };
-    return_if!(fd < 0, -super::host_errno());
-    return_if!(unsafe { fcntl(fd, F_SETFD, FD_CLOEXEC) } >= 0, fd);
-    let err = -super::host_errno();
-    drop(Fd(fd));
-    err
+    #[cfg(target_os = "linux")]
+    return unsafe {
+        crate::sys!(
+            SYS_OPENAT,
+            AT_FDCWD,
+            path.as_ptr(),
+            flags | O_CLOEXEC | O_NOFOLLOW,
+            0o600
+        ) as i32
+    };
+    #[cfg(target_os = "macos")]
+    {
+        let fd = unsafe { shm_open(path.as_ptr().cast(), flags, 0o600u32) };
+        return_if!(fd < 0, -super::host_errno());
+        return_if!(unsafe { fcntl(fd, F_SETFD, FD_CLOEXEC) } >= 0, fd);
+        let err = -super::host_errno();
+        drop(Fd(fd));
+        err
+    }
 }
 #[cfg(target_os = "macos")]
 pub fn unlink(path: &CStr) -> i32 {
@@ -367,5 +418,47 @@ fn reject_unsized_shm_before_mapping() -> Result<(), i32> {
         ptr.as_ptr().add(4095).write_volatile(1);
         assert_eq!(ptr.as_ptr().add(4095).read_volatile(), 1);
     }
+    Ok(())
+}
+#[cfg(target_os = "linux")]
+#[test]
+fn atomic_publish_hides_uninitialized_segment() -> Result<(), i32> {
+    extern crate std;
+    const SENTINEL: u64 = 0x5152_5354_5556_5758;
+    let name = std::ffi::CString::new(std::format!(
+        "/dev/shm/bpftime-atomic-{}",
+        std::process::id()
+    ))
+    .map_err(|_| -super::EINVAL as i32)?;
+    let path = name.as_c_str();
+    let _ = unlink(path);
+    assert_eq!(
+        open(path, 0, 4096, 8, |_, _| None::<Mapping>),
+        Err(-super::EINVAL as i32)
+    );
+    assert_eq!(segment(path, false, true), -super::ENOENT as i32);
+    let published = open(path, 0, 4096, 8, |mapping, created| {
+        assert!(created);
+        unsafe {
+            mapping
+                .ptr
+                .cast::<AtomicU64>()
+                .as_ref()
+                .store(SENTINEL, Release)
+        };
+        Some(mapping)
+    })?;
+    // A failed replacement must preserve the already-published initialized segment.
+    assert_eq!(
+        open(path, 0, 4096, 8, |_, _| None::<Mapping>),
+        Err(-super::EINVAL as i32)
+    );
+    let observed = open(path, 3, 4096, 8, |mapping, created| {
+        assert!(!created);
+        Some(unsafe { mapping.ptr.cast::<AtomicU64>().as_ref().load(Acquire) })
+    })?;
+    assert_eq!(observed, SENTINEL);
+    drop(published);
+    assert_eq!(unlink(path), 0);
     Ok(())
 }
