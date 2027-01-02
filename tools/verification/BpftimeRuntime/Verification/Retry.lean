@@ -5,41 +5,6 @@ namespace Flow
 open Flow.Runtime bpftime_runtime.shm.lock
 set_option maxHeartbeats 1000000
 
--- A nonnegative potential pays for every step, including cleanup edges.
-def pays (f : Body) (cost credit rank : Nat → Nat) : Bool :=
-  (List.range f.code.length).all fun i =>
-    match f.code[i]? with
-    | none => false
-    | some b => b.next.all fun j => cost i + rank j ≤ rank i + credit i
-
-theorem account {f : Body} {cost credit rank : Nat → Nat}
-    (cert : pays f cost credit rank = true)
-    {total budget : List Nat → Nat}
-    (empty : total [] = 0)
-    (step : ∀ i t, total (i :: t) = total t + cost i)
-    (pay : ∀ i t, budget (i :: t) = budget t + credit i)
-    {i t k} (path : Walk f i t k) : total t ≤ rank i + budget t := by
-  induction path with
-  | nil => simp [empty]
-  | @step i j k b t atBlock edge _ ih =>
-    have valid : i < f.code.length := by
-      apply Nat.lt_of_not_ge; intro h
-      simp [List.getElem?_eq_none h] at atBlock
-    have ok := List.all_eq_true.mp cert i (List.mem_range.mpr valid)
-    simp [atBlock] at ok
-    have bound := ok j edge
-    rw [step,pay]
-    omega
-
-def visit (pc i : Nat) := if i == pc then 1 else 0
-
-theorem charge {pc init : Nat} (region : List Nat)
-    (cert : pays shm_lock_retry (visit pc) (visit init)
-      (fun i => if region.contains i then 1 else 0) = true ∧ region.contains 0 = false)
-    {t k} (p : Walk shm_lock_retry 0 t k) : t.count pc ≤ t.count init := by
-  have h := account (total := List.count pc) (budget := List.count init) cert.1 rfl
-    (fun _ _ => List.count_cons) (fun _ _ => List.count_cons) p
-  simp only [cert.2] at h; simpa using h
 
 def potential (i : Nat) : Nat :=
   [4,3,2,1,0,5,3,2,1,0,9,8,7,6,5,4,3,1,5,5,4,3,2,1,0,17,16,15,5,4,3,2,3,2,1,1,
@@ -57,30 +22,6 @@ theorem progress {t k} (p : Walk shm_lock_retry 0 t k) :
     simp only [List.count_cons, visit]
     omega
 
--- A range receives fresh fuel at construction. A successful next consumes
--- one unit. Early break, a failed next and any prefix are permitted.
-inductive Iterates (init item limit : Nat) : Nat → List Nat → Prop
-  | nil {fuel} : Iterates init item limit fuel []
-  | reset {fuel t n} : init ≠ item → n ≤ limit → Iterates init item limit n t →
-      Iterates init item limit fuel (init :: t)
-  | yield {fuel t} : Iterates init item limit fuel t →
-      Iterates init item limit (fuel+1) (item :: t)
-  | other {fuel t i} : i ≠ item → Iterates init item limit fuel t →
-      Iterates init item limit fuel (i :: t)
-
-theorem range_bound {init item limit fuel t} (h : Iterates init item limit fuel t) :
-    t.count item ≤ fuel + limit * t.count init := by
-  induction h with
-  | nil => simp
-  | reset neq bound _ ih =>
-    simp [neq, Nat.mul_add]
-    omega
-  | yield _ ih =>
-    simp [List.count_cons, Nat.mul_add]
-    omega
-  | other neq _ ih =>
-    simp [List.count_cons, neq, Nat.mul_add]
-    omega
 
 structure RangeSemantics (batch : Nat) (t : List Nat) : Prop where
   batches : Iterates 2 4 (min (MAX_TRYLOCK_ATTEMPTS / batch) DEFAULT_TRYLOCK_ATTEMPTS) 0 t

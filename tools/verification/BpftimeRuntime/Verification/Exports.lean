@@ -1,7 +1,7 @@
 import BpftimeRuntime.Runtime
 
 namespace Flow
-open Flow.Runtime
+open Flow.Runtime FlowLean
 set_option maxHeartbeats 4000000
 
 -- Exhaustive direct targets for the C exports, including MIR terminators.

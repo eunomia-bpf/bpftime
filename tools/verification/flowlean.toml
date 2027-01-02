@@ -1,0 +1,145 @@
+[flowlean]
+cargo_args = ["--locked", "--offline", "-p", "bpftime_runtime", "--lib"]
+strip_prefix = "bpftime_runtime::"
+
+[[rule]]
+name = "lock_init_cas_before_attr_init"
+kind = "requires"
+fn = "sys::lock::init"
+before = "core::sync::atomic::compare_exchange"
+target = "sys::lock::pthread_mutexattr_init"
+
+[[rule]]
+name = "lock_init_attr_before_pshared"
+kind = "requires"
+fn = "sys::lock::init"
+before = "sys::lock::pthread_mutexattr_init"
+target = "sys::lock::pthread_mutexattr_setpshared"
+
+[[rule]]
+name = "lock_init_pshared_before_robust"
+kind = "requires"
+fn = "sys::lock::init"
+before = "sys::lock::pthread_mutexattr_setpshared"
+target = "sys::lock::pthread_mutexattr_setrobust"
+
+[[rule]]
+name = "lock_init_pshared_before_mutex_init"
+kind = "requires"
+fn = "sys::lock::init"
+before = "sys::lock::pthread_mutexattr_setpshared"
+target = "sys::lock::pthread_mutex_init"
+
+[[rule]]
+name = "lock_init_attr_destroyed_before_return"
+kind = "must_release"
+fn = "sys::lock::init"
+from = "sys::lock::pthread_mutexattr_setpshared"
+release = "sys::lock::pthread_mutexattr_destroy"
+exits = ["Return"]
+
+[[rule]]
+name = "lock_take_checks_ready_before_trylock"
+kind = "requires"
+fn = "sys::lock::take"
+before = "sys::lock::ready"
+target = "sys::lock::pthread_mutex_trylock"
+
+[[rule]]
+name = "lock_take_trylock_before_consistent"
+kind = "requires"
+fn = "sys::lock::take"
+before = "sys::lock::pthread_mutex_trylock"
+target = "sys::lock::pthread_mutex_consistent"
+
+[[rule]]
+name = "lock_destroy_checks_ready"
+kind = "requires"
+fn = "sys::lock::destroy"
+before = "sys::lock::ready"
+target = "sys::lock::pthread_mutex_destroy"
+
+[[rule]]
+name = "lock_destroy_before_atomic_clear"
+kind = "requires"
+fn = "sys::lock::destroy"
+before = "sys::lock::pthread_mutex_destroy"
+target = "core::sync::atomic::store"
+
+[[rule]]
+name = "lock_release_cell_before_unlock"
+kind = "requires"
+fn = "sys::lock::release"
+before = "core::cell::get"
+target = "sys::lock::pthread_mutex_unlock"
+
+[[rule]]
+name = "lock_release_unlock_before_return"
+kind = "requires"
+fn = "sys::lock::release"
+before = "sys::lock::pthread_mutex_unlock"
+target = "Return"
+
+[[rule]]
+name = "lock_ready_loads_atomic"
+kind = "requires"
+fn = "sys::lock::ready"
+before = "core::sync::atomic::load"
+target = "Return"
+
+[[rule]]
+name = "create_link_guards_with_then_some"
+kind = "requires"
+fn = "shm::handler_manager::create_link"
+before = "core::bool::then_some"
+target = "shm::handler_manager::link"
+
+
+[[rule]]
+name = "ffi_progs_create_validates_insns"
+kind = "requires"
+fn = "ffi::bpftime_progs_create"
+before = "prog::instruction_bytes"
+target = "shm::handler_manager::publish_program"
+
+[[rule]]
+name = "ffi_progs_create_reads_name"
+kind = "requires"
+fn = "ffi::bpftime_progs_create"
+before = "ffi::name_bytes"
+target = "shm::handler_manager::publish_program"
+
+[[rule]]
+name = "ffi_map_lookup_delegates"
+kind = "requires"
+fn = "ffi::bpftime_map_lookup_elem"
+before = "map::dispatch::map_lookup"
+target = "Return"
+
+[[rule]]
+name = "ffi_map_update_delegates"
+kind = "requires"
+fn = "ffi::bpftime_map_update_elem"
+before = "map::dispatch::map_apply"
+target = "Return"
+
+[[rule]]
+name = "ffi_close_unpublishes"
+kind = "requires"
+fn = "ffi::bpftime_close"
+before = "shm::handler_manager::unpublish"
+target = "Return"
+
+[[rule]]
+name = "ffi_poll_ringbuf_delegates"
+kind = "requires"
+fn = "ffi::bpftime_poll_from_ringbuf"
+before = "shm::ring::poll_ringbuf"
+target = "Return"
+
+[[rule]]
+name = "ffi_attach_ctx_destroy_closes"
+kind = "requires"
+fn = "ffi::bpftime_attach_ctx_destroy"
+before = "attach::owner::close_context"
+target = "Return"

@@ -12,26 +12,6 @@ set_option maxRecDepth 4096
 def ok_respecting (t : List Nat) : Prop :=
   ∀ pre post, t ≠ pre ++ 7 :: 10 :: 11 :: post
 
-theorem suffix_at {f i t k pc} (p : Walk f i t k) (h : pc ∈ t) :
-    ∃ pre rest, t = pre ++ rest ∧ Walk f pc rest k := by
-  induction p with
-  | nil => simp at h
-  | @step i j k b t here edge path ih =>
-    rcases List.mem_cons.mp h with rfl | mem
-    · exact ⟨[], _, rfl, .step here edge path⟩
-    obtain ⟨pre, rest, rfl, tail⟩ := ih mem
-    exact ⟨i :: pre, rest, rfl, tail⟩
-
-theorem next_step {f i t k edges} (p : Walk f i t k) (ne : i ≠ k)
-    (h : (f.code[i]?).map Block.next = some edges) :
-    ∃ j rest, t = i :: rest ∧ j ∈ edges ∧ Walk f j rest k := by
-  cases p with
-  | nil => contradiction
-  | step here edge path =>
-    simp [here] at h
-    subst edges
-    exact ⟨_, _, rfl, edge, path⟩
-
 theorem robust_before_init {t} (p : Walk sys_lock_init 0 t 12) (ok : ok_respecting t) :
     8 ∈ t := by
   have test : Requires sys_lock_init 0 12 "sys::lock::pthread_mutex_init" 7 "Switch" :=

@@ -365,3 +365,10 @@ jobs:
       - name: Build proofs and audit axioms
         working-directory: tools/verification
         run: lake build
+      - name: Run declarative FlowLean control-flow CI check
+        run: |
+          PYTHONPATH=tools/verification/.lake/packages/flowlean \
+            python3 -m flowlean check \
+            -c tools/verification/flowlean.toml \
+            --ullbc tools/verification/.lake/runtime.ullbc \
+            --flowlean-pkg tools/verification/.lake/packages/flowlean
