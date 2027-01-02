@@ -3,13 +3,20 @@
 #include <atomic>
 #include <cerrno>
 #include <climits>
+#include <pthread.h>
 
 namespace bpftime::attach
 {
 namespace
 {
+using enum std::memory_order;
 std::mutex registry_mutex;
-std::atomic<bool> active;
+// 0 = idle, 1 = used, 2 = active probes, -1 = forked child after parent use.
+std::atomic<int> state{ 0 };
+const int atfork_rc = pthread_atfork(nullptr, nullptr, [] {
+	if (state.load(relaxed) > 0)
+		state.store(-1, release);
+});
 int next_id = 1;
 
 // IDs increase under registry_mutex. Keep probes in dispatch order so a
@@ -23,23 +30,27 @@ rocm_probe_snapshot &registry()
 
 bool has_rocm_probes() noexcept
 {
-	return active.load();
+	return state.load(acquire) == 2;
 }
 
 rocm_probe_snapshot snapshot_rocm_probes()
 {
+	if (state.load(acquire) < 0)
+		return {};
 	std::lock_guard lock(registry_mutex);
 	return registry();
 }
 
 rocm_attach_impl::~rocm_attach_impl()
 {
-	while (!ids.empty())
+	while (state.load(acquire) >= 0 && !ids.empty())
 		detach_by_id(*ids.begin());
 }
 
 int rocm_attach_impl::detach_by_id(int id)
 {
+	if (state.load(acquire) < 0)
+		return -EPERM;
 	std::lock_guard lock(mutex);
 	if (!ids.erase(id))
 		return -ENOENT;
@@ -48,7 +59,7 @@ int rocm_attach_impl::detach_by_id(int id)
 	live.probes.erase(
 		std::ranges::lower_bound(live.probes, id, {}, &rocm_probe::id));
 	++live.generation;
-	active.store(!live.probes.empty());
+	state.store(live.probes.empty() ? 1 : 2, release);
 	return 0;
 }
 
@@ -56,6 +67,12 @@ int rocm_attach_impl::attach(const rocm_attach_data &data)
 {
 	if (data.func_name.empty())
 		return -EINVAL;
+	if (atfork_rc != 0)
+		return -ENOMEM;
+	if (int idle = 0;
+	    !state.compare_exchange_strong(idle, 1, acq_rel, acquire) &&
+	    idle < 0)
+		return -EPERM;
 	std::lock_guard lock(mutex);
 	std::lock_guard guard(registry_mutex);
 	if (next_id == INT_MAX)
@@ -72,7 +89,7 @@ int rocm_attach_impl::attach(const rocm_attach_data &data)
 		std::move(*ir), data.maps));
 	ids.insert(id);
 	++live.generation;
-	active.store(true);
+	state.store(2, release);
 	return id;
 }
 } // namespace bpftime::attach

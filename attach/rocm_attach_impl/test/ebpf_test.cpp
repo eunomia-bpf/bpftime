@@ -6,6 +6,9 @@
 #include <spdlog/spdlog.h>
 #include <cstdio>
 #include <cerrno>
+#include <thread>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #define CHECK(x)                                                               \
 	do {                                                                   \
@@ -29,6 +32,20 @@ int main()
 			      { EBPF_OP_CALL, 0, 0, 0, 506 },
 			      { EBPF_OP_MOV64_IMM, 0, 0, 0, 0 },
 			      { EBPF_OP_EXIT, 0, 0, 0, 0 } };
+	const auto simple = data;
+	// Before the parent attaches any ROCm probe, a forked child can still claim and use ROCm.
+	const pid_t pre_pid = fork();
+	CHECK(pre_pid >= 0);
+	if (pre_pid == 0) {
+		alarm(2);
+		const int child_id = backend.attach(simple);
+		const bool ok = child_id > 0 && has_rocm_probes() &&
+				backend.detach_by_id(child_id) == 0;
+		_exit(ok ? 0 : 1);
+	}
+	int pre_status = 0;
+	CHECK(waitpid(pre_pid, &pre_status, 0) == pre_pid);
+	CHECK(WIFEXITED(pre_status) && WEXITSTATUS(pre_status) == 0);
 	const int entry = backend.attach(data);
 	CHECK(entry > 0);
 	data.is_ret_probe = true;
@@ -127,5 +144,23 @@ int main()
 	data.maps[0].info.value_size = 4097;
 	CHECK(backend.attach(data) == -EINVAL);
 	CHECK(backend.detach_by_id(map_probe) == 0);
+
+	int blocked_entry = 0;
+	std::thread compiler([&] { blocked_entry = backend.attach(simple); });
+	usleep(50000);
+	const pid_t pid = fork();
+	CHECK(pid >= 0);
+	if (pid == 0) {
+		alarm(2);
+		bool valid = !has_rocm_probes() && snapshot_rocm_probes().probes.empty();
+		valid = backend.attach(simple) == -EPERM && valid;
+		valid = backend.detach_by_id(entry) == -EPERM && valid;
+		_exit(valid ? 0 : 1);
+	}
+	int fork_status = 0;
+	CHECK(waitpid(pid, &fork_status, 0) == pid);
+	compiler.join();
+	CHECK(WIFEXITED(fork_status) && WEXITSTATUS(fork_status) == 0);
+	CHECK(blocked_entry > 0 && backend.detach_by_id(blocked_entry) == 0);
 	return 0;
 }
