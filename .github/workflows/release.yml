@@ -42,6 +42,7 @@ jobs:
           cargo metadata --locked --no-deps --format-version 1 | jq -e --arg ver "$ver" '
             [.packages[] | select(.publish == null or (.publish | length) > 0)]
             | length > 0 and all(.[]; .version == $ver)'
+          cargo metadata --locked --offline --manifest-path syscall-server/aot/Cargo.toml --format-version 1 >/dev/null
           if git show-ref --verify --quiet "refs/tags/$TAG"; then
             test "$(git rev-parse "refs/tags/$TAG^{commit}")" = "$(git rev-parse HEAD)"
           fi
@@ -87,7 +88,13 @@ jobs:
           "staging/${name}/bpftime" --help >/dev/null
           tar -C staging --owner=0 --group=0 --numeric-owner             -czf "dist/${name}.tar.gz" "${name}"
           if [ "$ARCH" = "x86_64" ]; then
-            git ls-files --recurse-submodules -z               | tar --null --no-recursion -T -                   --transform "s,^,bpftime-${ver}/,"                   --owner=0 --group=0 --numeric-owner                   -czf "dist/bpftime-${ver}-src.tar.gz"
+            git ls-files --recurse-submodules -z               | tar --null --no-recursion -T -                   --transform "flags=r;s,^,bpftime-${ver}/,"                   --owner=0 --group=0 --numeric-owner                   -czf "dist/bpftime-${ver}-src.tar.gz"
+            src_check=$(mktemp -d)
+            tar -xzf "dist/bpftime-${ver}-src.tar.gz" -C "$src_check"
+            test -f "$src_check/bpftime-${ver}/runtime/vmlinux_601.h"
+            test -d "$src_check/bpftime-${ver}/vm/vm-core/ubpf_vm"
+            test -f "$src_check/bpftime-${ver}/syscall-server/standalone/src/lib.rs"
+            rm -rf "$src_check"
           fi
       - uses: actions/attest-build-provenance@v3
         if: ${{ !inputs.dry_run }}
