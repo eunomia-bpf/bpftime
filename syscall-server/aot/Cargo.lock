@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "bpftime-verifier"
-version = "0.1.0"
+version = "0.9.9"
 dependencies = [
  "bpftime_build",
 ]
@@ -19,21 +19,20 @@ dependencies = [
  "llvmbpf-compiler",
 ]
 
-
 [[package]]
 name = "bpftime_build"
-version = "0.1.0"
+version = "0.9.9"
 
 [[package]]
 name = "bpftime_runtime"
-version = "0.1.0"
+version = "0.9.9"
 dependencies = [
  "bpftime_vm",
 ]
 
 [[package]]
 name = "bpftime_vm"
-version = "0.1.0"
+version = "0.9.9"
 dependencies = [
  "bpftime_build",
 ]

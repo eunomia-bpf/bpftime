@@ -1,9 +1,15 @@
 [package]
 name = "bpftime"
-version = "1.0.0"
+version.workspace = true
 edition.workspace = true
-publish.workspace = true
-
+publish = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Userspace eBPF runtime CLI for observability, network, GPU, and general extensions"
+readme = "../../README.md"
 [lib]
 name = "bpftimetool"
 crate-type = ["rlib", "staticlib"]
@@ -27,17 +33,17 @@ rocm = []
 verifier = ["dep:bpftime-verifier"]
 
 [dependencies]
-bpftime_runtime = { path = "../../runtime", features = ["std"] }
-bpftime_standalone = { path = "../../syscall-server/standalone" }
-bpftime-nv-attach-impl = { path = "../../attach/nv_attach_impl", optional = true }
-bpftime-verifier = { path = "../../bpftime-verifier", optional = true }
-bpftime_kernel_user_map = { path = "../../attach/kernel_user_map_impl", optional = true }
-bpftime_trap = { path = "../../attach/trap_uprobe_attach_impl", optional = true }
-bpftime_frida = { path = "../../attach/frida_uprobe_attach_impl", optional = true }
+bpftime_runtime = { version = "0.9.9", path = "../../runtime", features = ["std"] }
+bpftime_standalone = { version = "0.9.9", path = "../../syscall-server/standalone" }
+bpftime-nv-attach-impl = { version = "0.9.9", path = "../../attach/nv_attach_impl", optional = true }
+bpftime-verifier = { version = "0.9.9", path = "../../bpftime-verifier", optional = true }
+bpftime_kernel_user_map = { version = "0.9.9", path = "../../attach/kernel_user_map_impl", optional = true }
+bpftime_trap = { version = "0.9.9", path = "../../attach/trap_uprobe_attach_impl", optional = true }
+bpftime_frida = { version = "0.9.9", path = "../../attach/frida_uprobe_attach_impl", optional = true }
 
 
 [build-dependencies]
-bpftime_build = { path = "../build" }
+bpftime_build = { version = "0.9.9", path = "../build" }
 
 [lints]
 workspace = true

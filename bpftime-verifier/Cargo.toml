@@ -1,14 +1,20 @@
 [package]
 name = "bpftime-verifier"
-version = "0.1.0"
-edition = "2021"
-publish = false
-
+version.workspace = true
+edition.workspace = true
+publish = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Userspace PREVAIL eBPF verifier bridge for bpftime"
+include = ["Cargo.toml", "build.rs", "src/**", "native/**", "ebpf-verifier/src/**", "ebpf-verifier/external/ELFIO/elfio/**", "ebpf-verifier/external/libbtf/libbtf/**", "ebpf-verifier/external/radix_tree/**"]
 [lib]
 crate-type = ["rlib"]
 
 [build-dependencies]
-bpftime_build = { path = "../tools/build" }
+bpftime_build = { version = "0.9.9", path = "../tools/build" }
 
 [lints]
 workspace = true

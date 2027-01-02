@@ -2,8 +2,13 @@
 name = "bpftime_vm"
 version.workspace = true
 edition.workspace = true
-publish.workspace = true
-
+publish = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Userspace eBPF virtual machine and JIT core for bpftime"
 [features]
 std = []
 native-tests = []
@@ -12,7 +17,7 @@ native-tests = []
 crate-type = ["rlib", "staticlib"]
 
 [build-dependencies]
-bpftime_build = { path = "../../tools/build" }
+bpftime_build = { version = "0.9.9", path = "../../tools/build" }
 
 [lints]
 workspace = true

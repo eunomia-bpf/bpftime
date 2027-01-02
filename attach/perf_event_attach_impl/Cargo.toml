@@ -1,9 +1,15 @@
 [package]
 name = "bpftime_perf_event"
-build = "../../tools/build/native_tests.rs"
+build = "build.rs"
 version.workspace = true
 edition.workspace = true
-publish.workspace = true
+publish = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Userspace perf event attach implementation for bpftime"
 autotests = false
 
 [lib]
@@ -14,8 +20,8 @@ native-tests = ["dep:bpftime_kernel_user_map", "bpftime_runtime/std"]
 
 
 [dependencies]
-bpftime_kernel_user_map = { path = "../kernel_user_map_impl", optional = true }
-bpftime_runtime = { path = "../../runtime" }
+bpftime_kernel_user_map = { version = "0.9.9", path = "../kernel_user_map_impl", optional = true }
+bpftime_runtime = { version = "0.9.9", path = "../../runtime" }
 
 [lints]
 workspace = true
