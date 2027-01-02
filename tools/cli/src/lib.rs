@@ -14,6 +14,8 @@ use bpftime_kernel_user_map as _;
 #[cfg(feature = "bpftime_trap")]
 use bpftime_trap as _;
 
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+pub mod cuda_patch;
 pub mod ffi;
 mod json;
 mod shm_json;
@@ -138,7 +140,7 @@ fn range(val: &OsStr, min: u32, name: &str) -> Result<i32> {
 
 #[cfg(feature = "cli")]
 fn tool_usage(bin: &str, sub: &str) -> String {
-    let tail = if cfg!(feature = "cuda") {
+    let tail = if cfg!(all(feature = "cuda", target_os = "linux")) {
         "run,run-on-cuda"
     } else {
         "run"
@@ -165,7 +167,7 @@ fn tool_cmd(bin: &str, args: &[impl AsRef<OsStr>]) -> Result<i32> {
     return_if!(help(first, ""), Ok(0));
     let cmd = first.to_str().unwrap_or_default();
     let ok = matches!(cmd, "export" | "import" | "load" | "remove" | "run")
-        || (cfg!(feature = "cuda") && cmd == "run-on-cuda");
+        || (cfg!(all(feature = "cuda", target_os = "linux")) && cmd == "run-on-cuda");
     ensure!(ok, "Unknown command: {cmd}");
     let (mut pos, mut fd, mut rep, mut mode) = (Vec::new(), None, None, None);
     while let Some(raw) = rem.pop_front() {
@@ -237,7 +239,7 @@ fn tool_cmd(bin: &str, args: &[impl AsRef<OsStr>]) -> Result<i32> {
             println!("Time taken: {ns} ns\nReturn value: {val}");
             Ok(0)
         }
-        #[cfg(feature = "cuda")]
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
         ("run-on-cuda", [prog, vals @ ..]) if matches!(vals.len(), 0 | 1 | 7) => {
             let mut dims = [1; 7];
             for (dim, val) in dims.iter_mut().zip(vals) {
@@ -245,7 +247,10 @@ fn tool_cmd(bin: &str, args: &[impl AsRef<OsStr>]) -> Result<i32> {
             }
             open_shm(false)?;
             let name = std::ffi::CString::new(prog.as_bytes())?;
-            Ok(bpftime_nv_attach_impl::bpftime_cuda_run(&name, &dims))
+            let status = bpftime_nv_attach_impl::bpftime_cuda_run(&name, &dims, |words, sm| {
+                cuda_patch::compile_direct(words, sm).ok()
+            });
+            Ok(status)
         }
         _ => Err("Too few or extra arguments".into()),
     }

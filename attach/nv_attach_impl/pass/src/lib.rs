@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: MIT
+#![no_std]
 #![deny(unsafe_code)]
 #![deny(clippy::unwrap_used)]
 #![cfg_attr(not(test), deny(clippy::expect_used))]
-use std::ffi::{c_char, c_void, CStr, CString};
-use std::fmt::Write;
-use std::ptr::NonNull;
-use std::slice::from_raw_parts;
+extern crate alloc;
+
+use alloc::string::String;
+use core::ffi::{c_char, c_void, CStr};
+use core::fmt::Write;
+use core::ptr::NonNull;
+use core::slice::from_raw_parts;
 
 mod patch;
 pub use patch::{compile, kernel, process, reads};
@@ -17,7 +21,7 @@ pub fn headers(ptx: &str, keep_first: bool) -> String {
         let dup = [".version", ".target", ".address_size", "//"]
             .iter()
             .position(|prefix| line.starts_with(prefix))
-            .is_some_and(|idx| std::mem::replace(&mut seen[idx], true));
+            .is_some_and(|idx| core::mem::replace(&mut seen[idx], true));
         if !dup {
             let _ = writeln!(out, "{line}");
         }
@@ -66,7 +70,7 @@ pub(crate) fn emit(ir: &CStr, sm: &CStr, name: &CStr, sites: &str) -> Option<Str
     extern "C" fn receive(out: Ptr, data: Opt<u8>, len: usize) {
         let raw = valid(data, len, false).flatten();
         let bytes = raw.map(|ptr| unsafe { from_raw_parts(ptr.as_ptr(), len) });
-        if let Some(ptx) = bytes.and_then(|slice| std::str::from_utf8(slice).ok()) {
+        if let Some(ptx) = bytes.and_then(|slice| core::str::from_utf8(slice).ok()) {
             unsafe { *out.cast::<String>().as_mut() = compiled(ptx) };
         }
     }
@@ -117,7 +121,7 @@ unsafe extern "C" fn ptx_pass(
     write: EmitFn,
 ) -> i32 {
     let text = |raw, len| {
-        std::str::from_utf8(unsafe { from_raw_parts(valid(raw, len, false)??.as_ptr(), len) }).ok()
+        core::str::from_utf8(unsafe { from_raw_parts(valid(raw, len, false)??.as_ptr(), len) }).ok()
     };
     let insns = |ptr: Ptr<u64>| unsafe { from_raw_parts(ptr.as_ptr(), words_len) };
     let res = (|| {

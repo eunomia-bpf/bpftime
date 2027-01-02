@@ -20,11 +20,15 @@ mod imp {
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 pub(crate) mod imp {
-    use crate::ffi::hook::{self, arg};
-    use crate::{device, elf, ptx, runtime};
+    use crate::ffi::{
+        self,
+        hook::{self, arg},
+        Buf, Bytes,
+    };
+    use crate::{device, elf, runtime};
     use bpftime_attach_common::elf::MAGIC;
     use bpftime_runtime::{return_if, some_or_return};
-    use std::{cell::RefCell, ffi::CStr};
+    use core::ffi::CStr;
     use verihook::{Context, Handler, Hook};
 
     // The two node layouts share an identical prefix. Only v2 has kern and ctx.
@@ -65,10 +69,8 @@ pub(crate) mod imp {
         (c"cudaMemcpyFromSymbolAsync", 19),
     ];
 
-    thread_local!(static ARGS: RefCell<Vec<[usize; 3]>> = const { RefCell::new(Vec::new()) });
-
     #[derive(Default)]
-    pub(crate) struct Hooks(Vec<Hook<NvHook, Spec>>);
+    pub(crate) struct Hooks(Buf<Hook<NvHook, Spec>>);
     struct NvHook;
 
     impl Hooks {
@@ -80,7 +82,9 @@ pub(crate) mod imp {
     impl Drop for Hooks {
         fn drop(&mut self) {
             // Leave trampolines mapped: CUDA threads may still hold an active entry/return frame.
-            self.0.drain(..).for_each(|item| _ = item.detach());
+            for item in self.0.iter_mut() {
+                let _ = item.detach();
+            }
         }
     }
 
@@ -103,7 +107,7 @@ pub(crate) mod imp {
     fn redirect_graph<const E: usize>(ctx: &Context, param_arg: usize) -> Option<i32> {
         runtime::read_symbol(0, |rt, _| {
             hook::redirect_graph_call::<Node<E>>(ctx, param_arg, |node, query| {
-                let kern = node.kern.first_mut().map_or(0, std::mem::take);
+                let kern = node.kern.first_mut().map_or(0, core::mem::take);
                 let found = driver(rt, node.func, || query(node.func, kern));
                 found.is_some_and(|target| {
                     node.func = target;
@@ -133,10 +137,9 @@ pub(crate) mod imp {
                 });
                 return_if!(!write, rc);
             }
-            0 | 6..=8 => ARGS.with(|stk| {
-                stk.borrow_mut()
-                    .push([arg(ctx, 0), arg(ctx, 1), arg(ctx, 2)])
-            }),
+            0 | 6..=8 => {
+                let _ = ffi::tls_push([arg(ctx, 0), arg(ctx, 1), arg(ctx, 2)]);
+            }
             10 | 11 => {
                 let (is_drv, func) = (kind == 11, arg(ctx, 0));
                 return runtime::read_symbol(if is_drv { 0 } else { func }, |rt, sym| {
@@ -144,7 +147,11 @@ pub(crate) mod imp {
                         if is_drv {
                             driver(rt, func, || query(func, 0)).filter(|&dst| dst != func)
                         } else {
-                            rt.host(func, sym).inspect(|_| device::ensure_context())
+                            let found = rt.host(func, sym);
+                            if found.is_some() {
+                                device::ensure_context();
+                            }
+                            found
                         }
                     })?;
                     if let Some(event) = ev {
@@ -156,8 +163,26 @@ pub(crate) mod imp {
                     (is_drv || rc == 0).then_some(rc)
                 });
             }
-            12 | 14 | 16 => return redirect_graph::<0>(ctx, [4, 2, 1][(kind - 12) as usize / 2]),
-            13 | 15 | 17 => return redirect_graph::<1>(ctx, [4, 2, 1][(kind - 13) as usize / 2]),
+            12 | 14 | 16 => {
+                return redirect_graph::<0>(
+                    ctx,
+                    match kind {
+                        12 => 4,
+                        14 => 2,
+                        _ => 1,
+                    },
+                );
+            }
+            13 | 15 | 17 => {
+                return redirect_graph::<1>(
+                    ctx,
+                    match kind {
+                        13 => 4,
+                        15 => 2,
+                        _ => 1,
+                    },
+                );
+            }
             _ => {}
         }
         None
@@ -171,20 +196,20 @@ pub(crate) mod imp {
         }
 
         fn on_leave(ctx: &mut Context, spec: &'static Spec) {
-            let [out, image, name] = some_or_return!(ARGS.with(|stk| stk.borrow_mut().pop()));
+            let [out, image, name] = some_or_return!(ffi::tls_pop());
             return_if!(out == 0);
             let (kind, result) = (spec.1, ctx.retval as usize);
-            let extract_fat =
-                |addr| elf::read_fatbin(addr, elf::MAX_FATBIN).map(|bin| ptx::extract(&bin));
-            // CUDA owns the image until return. Never read past its mapping.
-            // CUDA may concatenate multiple fat binaries. Bound the walk to the
-            // readable mapping containing the wrapper's data.
             runtime::write(|rt| {
                 if kind == 0 {
                     let data = some_or_return!(elf::read_word(out, 1));
                     return_if!(result == 0 || data == 0);
-                    let entry = rt.session.registrations.entry(result).or_default();
-                    return entry.0 = Some(extract_fat(data).unwrap_or_default());
+                    let fatbin = elf::read_fatbin(data, elf::MAX_FATBIN);
+                    if let Some(entry) = rt.session.registrations.get_mut(&result) {
+                        entry.0 = fatbin;
+                    } else {
+                        let _ = rt.session.registrations.insert(result, (fatbin, 0..0));
+                    }
+                    return;
                 }
                 return_if!(result as i32 != 0);
                 return_if!(kind == 8, rt.driver_unload(out));
@@ -194,25 +219,35 @@ pub(crate) mod imp {
                     let sym = some_or_return!(elf::read_cstr(name, 65536));
                     let mods = some_or_return!(rt.session.driver_modules.get(&image));
                     let dst = mods.iter().find_map(|m| m.function(&sym));
-                    rt.session.driver_functions.insert(handle, (image, dst));
+                    let _ = rt.session.driver_functions.insert(handle, (image, dst));
                     return;
                 }
                 let magic = some_or_return!(elf::read_exact(image, 4));
-                let src = match magic.as_slice() {
-                    val if val == elf::FATBIN_MAGIC.to_le_bytes() => extract_fat(image),
-                    val if val == MAGIC => Some(ptx::Sources::new()),
-                    // Inline raw PTX source passed directly to `cuModuleLoadData{,Ex}`.
-                    _ => elf::read_cstr(image, elf::MAX_FATBIN)
-                        .filter(|text| ptx::find(text.as_bytes(), b".version").is_some())
-                        .map(|text| ptx::Sources::from([("module.ptx".into(), text.into_bytes())])),
+                let empty_dyn = |rt: &mut runtime::Runtime| {
+                    rt.driver_unload(handle);
+                    let _ = rt.session.driver_modules.insert(handle, Buf::new());
+                };
+                let (mode, payload) = if magic.as_ref() == elf::FATBIN_MAGIC.to_le_bytes() {
+                    if ffi::cuobjdump_disabled() {
+                        return empty_dyn(rt);
+                    }
+                    let bin = some_or_return!(elf::read_fatbin(image, elf::MAX_FATBIN));
+                    (runtime::MODE_FATBIN_DYNAMIC, bin)
+                } else if magic.as_ref() == MAGIC {
+                    return empty_dyn(rt);
+                } else {
+                    let text = elf::read_cstr(image, elf::MAX_FATBIN)
+                        .filter(|text| text.to_bytes().windows(8).any(|word| word == b".version"));
+                    let payload =
+                        some_or_return!(Bytes::from_slice(some_or_return!(text).to_bytes()));
+                    (runtime::MODE_PTX, payload)
                 };
                 // Driver handles own their patched copies, including module globals.
                 // Never reuse a module across independent dynamic loads.
                 // Keep an empty entry even on failure to suppress static fallback.
-                let src = some_or_return!(src);
                 rt.driver_unload(handle);
-                let mods = rt.load_modules(src).unwrap_or_default();
-                rt.session.driver_modules.insert(handle, mods);
+                let mods = rt.load_modules(mode, &payload).unwrap_or_else(Buf::new);
+                let _ = rt.session.driver_modules.insert(handle, mods);
             });
         }
     }

@@ -146,6 +146,22 @@ fn child_command(program: &OsStr) -> io::Result<(Command, bool)> {
     Ok((Command::new(program), keep))
 }
 
+#[cfg(any(test, all(target_os = "linux", feature = "cuda")))]
+fn resolve_program(program: &OsStr) -> Option<PathBuf> {
+    let is_exec = |path: &Path| {
+        fs::metadata(path)
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    };
+    let path = Path::new(program);
+    if program.as_bytes().contains(&b'/') {
+        return is_exec(path).then(|| path.to_path_buf());
+    }
+    env::split_paths(&env::var_os("PATH")?)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .map(|dir| dir.join(program))
+        .find(|candidate| is_exec(candidate))
+}
+
 fn spawn(cmd: &mut Command) -> io::Result<Guard> {
     let child = cmd.spawn()?;
     CHILD.store(child.id() as i32, Relaxed);
@@ -298,6 +314,16 @@ fn run(mut opt: Options<'_>, had_input: bool) -> Exit {
     let (mut cmd, keep) = child_command(prog).map_err(|err| format!("SIGPIPE: {err}"))?;
     cmd.args(opt.args);
     return_if!(sub == "trace", trace::run(pid, keep, &arg, path, cmd));
+    #[cfg(all(target_os = "linux", feature = "cuda"))]
+    let _cuda_ptx_dir = (sub == "start"
+        && env::var_os("BPFTIME_CUDA_LATE_PTX_DIR").is_none()
+        && env::var_os("BPFTIME_CUDA_DISABLE_CUOBJDUMP").as_deref() != Some(OsStr::new("1")))
+    .then(|| resolve_program(prog).and_then(|exe| trace::cuda::extract_executable(&exe)))
+    .flatten()
+    .inspect(|dir| {
+        opt.vars
+            .push(("BPFTIME_CUDA_LATE_PTX_DIR", dir.as_os_str().to_owned()))
+    });
     #[cfg(all(frida, target_os = "linux", target_arch = "x86_64"))]
     if sub == "load" {
         if let Some(srv) = frida::static_loader::images(&cmd, &path) {
@@ -344,6 +370,15 @@ fn main() {
     #[cfg(feature = "verifier")]
     if first == Some("verify") {
         std::process::exit(bpftimetool::verify::run(&args[1..]));
+    }
+    if first == Some("cuda-patch") {
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        std::process::exit(bpftimetool::cuda_patch::main());
+        #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+        {
+            eprintln!("cuda-patch requires the cuda feature");
+            std::process::exit(1);
+        }
     }
     let alias = Path::new(&prog).file_stem() == Some(OsStr::new("bpftimetool"));
     let tools = ["export", "import", "remove", "run", "run-on-cuda", "tool"];

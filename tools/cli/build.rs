@@ -4,7 +4,7 @@ use std::env::var_os;
 use std::process::Command;
 
 fn main() {
-    link_cuda(Some("bpftime"));
+    link_cuda(None);
     let arch = var("CARGO_CFG_TARGET_ARCH");
     if arch == "riscv64" || !link_frida("core", Some("bpftime")) {
         return;

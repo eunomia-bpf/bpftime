@@ -1,6 +1,5 @@
-// SPDX-License-Identifier: MIT
 fn main() {
-    bpftime_build::link_cuda(None);
+    bpftime_build::link_cuda_runtime();
     // Features are additive. An explicit backend takes priority over the default.
     use bpftime_build::var;
     let (os, arch) = (var("CARGO_CFG_TARGET_OS"), var("CARGO_CFG_TARGET_ARCH"));

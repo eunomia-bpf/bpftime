@@ -2,7 +2,7 @@
 use std::env;
 
 fn main() {
-    bpftime_build::link_cuda(None);
+    bpftime_build::link_cuda_runtime();
     bpftime_build::library("bpftime-syscall-server");
     // Match the Linux targets with software sampling and iterator support.
     println!(

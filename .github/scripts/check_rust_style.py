@@ -20,16 +20,13 @@ DEFAULT_DIRS = (
     "bpftime-verifier",
 )
 SKIP_PARTS = ("rocm_attach_impl", "ebpf-verifier", "target", "third_party")
-# The NVIDIA backend is converted to no_std by the companion PR; remove this
-# temporary exemption when that migration lands. `syscall-server/aot/Cargo.toml`
-# is an excluded host LLVM compiler package whose optional `llvmbpf-compiler`
-# feature links `libLLVM` and Rust `std`.
+# `syscall-server/aot/Cargo.toml` is an excluded host LLVM compiler package
+# whose optional `llvmbpf-compiler` feature links `libLLVM` and Rust `std`.
 NO_STD_PATH_EXEMPTIONS = (
     "tools/cli",
     "tools/build",
     "bpftime-verifier",
     "syscall-server/aot/Cargo.toml",
-    "attach/nv_attach_impl",
 )
 NO_STD_EXAMPLE_FILES = frozenset(("vm/vm-core/aot_conformance.rs",))
 NO_STD_TEST_PATH_PARTS = frozenset({"test", "tests"})
@@ -250,7 +247,6 @@ def is_lock_exempt_file(rel: str) -> bool:
         is_test_path(rel)
         or Path(rel).name == "build.rs"
         or rel.startswith("tools/build/")
-        or rel == "attach/nv_attach_impl/src/native.rs"
     )
 
 
@@ -445,7 +441,6 @@ def run_self_test(parser: Parser) -> int:
         ("agent/build.rs", b"use std::process::Command;\n"),
         ("tools/cli/src/lib.rs", b"fn f() { let _ = std::io::stdout().lock(); std::process::id(); }\n"),
         ("tools/build/lib.rs", b"use std::env;\n"),
-        ("attach/nv_attach_impl/src/lib.rs", b"fn f() { std::process::id(); }\n"),
     ]
     bad_cases.extend([
         ("no-std-std-path", b"#![cfg_attr(not(test), deny(clippy::unwrap_used))]\nfn f() { std::process::id(); }\n"),
@@ -473,12 +468,12 @@ def run_self_test(parser: Parser) -> int:
         ("cargo-std-feature", "syscall-server/Cargo.toml", '[target.\'cfg(target_os = "linux")\'.dependencies.bpftime_vm]\nfeatures = ["std"]\n'),
         ("cargo-std-feature", "agent/Cargo.toml", '[features]\ndefault = ["bpftime_runtime/std"]\n'),
         ("cargo-verifier-cli-only", "syscall-server/Cargo.toml", '[target.\'cfg(target_os = "linux")\'.dependencies]\nbpftime-verifier = { path = "../bpftime-verifier" }\n'),
+        ("cargo-std-feature", "attach/nv_attach_impl/Cargo.toml", '[dependencies]\nbpftime_runtime = { path = "../../runtime", features = ["std"] }\n'),
     ]
     cargo_good = [
         ("agent/Cargo.toml", '[dev-dependencies]\nbpftime_runtime = { path = "../runtime", features = ["std"] }\n'),
         ("tools/cli/Cargo.toml", '[dependencies]\nbpftime_runtime = { path = "../runtime", features = ["std"] }\nbpftime-verifier = { path = "../bpftime-verifier" }\n'),
         ("syscall-server/aot/Cargo.toml", '[features]\nllvmbpf-compiler = ["dep:llvmbpf-compiler", "dep:bpftime_runtime", "bpftime_runtime/std"]\n'),
-        ("attach/nv_attach_impl/Cargo.toml", '[dependencies]\nbpftime_runtime = { path = "../../runtime", features = ["std"] }\n'),
         ("bpftime-verifier/Cargo.toml", '[dependencies]\nbpftime_build = { path = "../tools/build" }\n'),
     ]
     for rule, rel, text in cargo_bad:

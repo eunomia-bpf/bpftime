@@ -3,25 +3,623 @@
 //! kernel-map syscalls, dynamic loader, and inline-hook ABI bridges.
 //! Scalar/output-only calls are `safe` in `unsafe extern "C"`; handle/pointer
 //! calls stay private behind opaque typed Rust handles and `&Context` bridges.
-use crate::{device::Handle, mailbox::Mailbox, maps, Addr};
+use crate::{device::Handle, mailbox::Mailbox, maps};
 pub(crate) use bpftime_attach_common::linux::{for_each_module, with_dynamic_symbol};
-use bpftime_attach_common::linux::{getpagesize, DlHandle, MappedRegion, OwnedFd};
+use bpftime_attach_common::linux::{
+    getpagesize, run_cli_subcommand, DlHandle, MappedRegion, OwnedFd,
+};
 use bpftime_attach_common::raw::dlsym_scope;
 use bpftime_runtime::{
     log_emit, register_map_backend, return_if, some_or_return, state_mapping, sys, trace_printk,
-    BoundedOnce, MapOp, MapResult,
+    BoundedLock, BoundedOnce, MapOp, MapResult,
 };
-use core::mem::DropGuard;
-use std::ffi::{c_char, c_void, CStr, CString};
-use std::mem::{size_of_val, transmute, transmute_copy};
-use std::ptr::{with_exposed_provenance, with_exposed_provenance_mut, NonNull};
-use std::sync::atomic::AtomicU8;
-use std::{num::NonZeroUsize, slice::from_raw_parts};
+use core::borrow::Borrow;
+use core::ffi::{c_char, c_void, CStr};
+use core::mem::{size_of_val, transmute, transmute_copy, DropGuard};
+use core::num::NonZeroUsize;
+use core::ptr::{with_exposed_provenance, with_exposed_provenance_mut, NonNull};
+use core::slice::{from_raw_parts, from_raw_parts_mut};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+extern "C" {
+    fn malloc(size: usize) -> *mut c_void;
+    fn realloc(ptr: *mut c_void, size: usize) -> *mut c_void;
+    fn free(ptr: *mut c_void);
+    fn pthread_key_create(key: *mut u32, dtor: Option<unsafe extern "C" fn(*mut c_void)>) -> i32;
+    fn pthread_getspecific(key: u32) -> *mut c_void;
+    fn pthread_setspecific(key: u32, value: *const c_void) -> i32;
+    fn pthread_create(
+        thread: *mut usize,
+        attr: *const c_void,
+        start: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
+        arg: *mut c_void,
+    ) -> i32;
+    fn pthread_join(thread: usize, retval: *mut *mut c_void) -> i32;
+    fn pthread_self() -> usize;
+    fn pthread_equal(first: usize, second: usize) -> i32;
+    fn nanosleep(request: *const [i64; 2], remaining: *mut [i64; 2]) -> i32;
+    fn pread(fd: i32, buf: *mut c_void, count: usize, offset: i64) -> isize;
+}
 
 type Sym = NonNull<c_char>;
-type Buf = NonNull<u8>;
-type Opt<T = c_void> = Option<NonNull<T>>;
-type EmitFn = unsafe extern "C" fn(Opt, Buf, usize);
+type PtrBuf = NonNull<u8>;
+
+pub(crate) struct Buf<T> {
+    ptr: NonNull<T>,
+    len: usize,
+    cap: usize,
+}
+unsafe impl<T: Send> Send for Buf<T> {}
+unsafe impl<T: Sync> Sync for Buf<T> {}
+
+impl<T> Buf<T> {
+    pub(crate) const fn new() -> Self {
+        Self {
+            ptr: NonNull::dangling(),
+            len: 0,
+            cap: 0,
+        }
+    }
+    pub(crate) fn with_capacity(cap: usize) -> Option<Self> {
+        let mut out = Self::new();
+        out.reserve(cap)?;
+        Some(out)
+    }
+    fn reserve(&mut self, add: usize) -> Option<()> {
+        let need = self.len.checked_add(add)?;
+        return_if!(need <= self.cap, Some(()));
+        let mut cap = self.cap.max(1);
+        while cap < need {
+            cap = cap.checked_mul(2)?;
+        }
+        let bytes = cap.checked_mul(size_of::<T>())?;
+        let prev = if self.cap == 0 {
+            core::ptr::null_mut()
+        } else {
+            self.ptr.as_ptr().cast()
+        };
+        let raw = unsafe { realloc(prev, bytes) };
+        self.ptr = NonNull::new(raw.cast())?;
+        self.cap = cap;
+        Some(())
+    }
+    pub(crate) fn push(&mut self, value: T) -> Option<()> {
+        self.insert(self.len, value)
+    }
+    pub(crate) fn extend(&mut self, values: &[T]) -> Option<()>
+    where
+        T: Copy,
+    {
+        self.reserve(values.len())?;
+        unsafe {
+            self.ptr
+                .as_ptr()
+                .add(self.len)
+                .copy_from_nonoverlapping(values.as_ptr(), values.len());
+        }
+        self.len += values.len();
+        Some(())
+    }
+    pub(crate) fn append(&mut self, other: &mut Self) -> Option<()> {
+        self.reserve(other.len)?;
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                other.ptr.as_ptr(),
+                self.ptr.as_ptr().add(self.len),
+                other.len,
+            );
+        }
+        self.len += other.len;
+        other.len = 0;
+        Some(())
+    }
+    pub(crate) fn insert(&mut self, idx: usize, value: T) -> Option<()> {
+        return_if!(idx > self.len, None);
+        self.reserve(1)?;
+        unsafe {
+            let dst = self.ptr.as_ptr().add(idx);
+            core::ptr::copy(dst, dst.add(1), self.len - idx);
+            dst.write(value);
+        }
+        self.len += 1;
+        Some(())
+    }
+    pub(crate) fn remove(&mut self, idx: usize) -> Option<T> {
+        return_if!(idx >= self.len, None);
+        unsafe {
+            let dst = self.ptr.as_ptr().add(idx);
+            let value = dst.read();
+            core::ptr::copy(dst.add(1), dst, self.len - idx - 1);
+            self.len -= 1;
+            Some(value)
+        }
+    }
+    pub(crate) fn truncate(&mut self, len: usize) {
+        return_if!(len >= self.len);
+        let count = self.len - len;
+        self.len = len;
+        unsafe {
+            core::ptr::drop_in_place(core::ptr::slice_from_raw_parts_mut(
+                self.ptr.as_ptr().add(len),
+                count,
+            ));
+        }
+    }
+}
+impl<T> Default for Buf<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+impl<T> Drop for Buf<T> {
+    fn drop(&mut self) {
+        self.truncate(0);
+        if self.cap != 0 {
+            unsafe { free(self.ptr.as_ptr().cast()) };
+        }
+    }
+}
+impl<T> core::ops::Deref for Buf<T> {
+    type Target = [T];
+    fn deref(&self) -> &[T] {
+        unsafe { from_raw_parts(self.ptr.as_ptr(), self.len) }
+    }
+}
+impl<T> core::ops::DerefMut for Buf<T> {
+    fn deref_mut(&mut self) -> &mut [T] {
+        unsafe { from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
+    }
+}
+impl<T> Borrow<[T]> for Buf<T> {
+    fn borrow(&self) -> &[T] {
+        self
+    }
+}
+impl<T> AsRef<[T]> for Buf<T> {
+    fn as_ref(&self) -> &[T] {
+        self
+    }
+}
+
+pub(crate) type Bytes = Buf<u8>;
+impl Bytes {
+    pub(crate) fn from_slice(bytes: &[u8]) -> Option<Self> {
+        let mut out = Self::with_capacity(bytes.len())?;
+        out.extend(bytes)?;
+        Some(out)
+    }
+    pub(crate) fn with_len(len: usize) -> Option<Self> {
+        let mut out = Self::new();
+        out.resize(len, 0)?;
+        Some(out)
+    }
+    pub(crate) fn concat(parts: &[&[u8]]) -> Option<Self> {
+        let len = parts
+            .iter()
+            .try_fold(0usize, |acc, part| acc.checked_add(part.len()))?;
+        let mut out = Self::with_capacity(len)?;
+        for part in parts {
+            out.extend(part)?;
+        }
+        Some(out)
+    }
+    pub(crate) fn resize(&mut self, len: usize, value: u8) -> Option<()> {
+        if len <= self.len {
+            self.truncate(len);
+            return Some(());
+        }
+        self.reserve(len - self.len)?;
+        unsafe {
+            self.ptr
+                .as_ptr()
+                .add(self.len)
+                .write_bytes(value, len - self.len)
+        };
+        self.len = len;
+        Some(())
+    }
+    pub(crate) fn try_clone(&self) -> Option<Self> {
+        Self::from_slice(self)
+    }
+}
+impl PartialEq for Bytes {
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
+}
+impl Eq for Bytes {}
+impl PartialOrd for Bytes {
+    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for Bytes {
+    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+        (**self).cmp(&**other)
+    }
+}
+
+pub(crate) struct CStrBuf(Bytes);
+impl CStrBuf {
+    pub(crate) fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        let mut raw = Bytes::with_capacity(bytes.len().checked_add(1)?)?;
+        raw.extend(bytes)?;
+        if raw.last() != Some(&0) {
+            raw.push(0)?;
+        }
+        CStr::from_bytes_with_nul(&raw).ok()?;
+        Some(Self(raw))
+    }
+}
+impl core::ops::Deref for CStrBuf {
+    type Target = CStr;
+    fn deref(&self) -> &CStr {
+        unsafe { CStr::from_bytes_with_nul_unchecked(&self.0) }
+    }
+}
+
+pub(crate) struct Table<K, V>(Buf<(K, V)>);
+impl<K: Ord, V> Default for Table<K, V> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+impl<K: Ord, V> Table<K, V> {
+    pub(crate) const fn new() -> Self {
+        Self(Buf::new())
+    }
+    fn pos<Q: Ord + ?Sized>(&self, key: &Q) -> Result<usize, usize>
+    where
+        K: Borrow<Q>,
+    {
+        self.0
+            .binary_search_by(|(candidate, _)| candidate.borrow().cmp(key))
+    }
+    pub(crate) fn get<Q: Ord + ?Sized>(&self, key: &Q) -> Option<&V>
+    where
+        K: Borrow<Q>,
+    {
+        self.0.get(self.pos(key).ok()?).map(|(_, val)| val)
+    }
+    pub(crate) fn get_mut<Q: Ord + ?Sized>(&mut self, key: &Q) -> Option<&mut V>
+    where
+        K: Borrow<Q>,
+    {
+        let idx = self.pos(key).ok()?;
+        self.0.get_mut(idx).map(|(_, val)| val)
+    }
+    pub(crate) fn insert(&mut self, key: K, value: V) -> Option<Option<V>> {
+        match self.pos(&key) {
+            Ok(idx) => Some(
+                self.0
+                    .get_mut(idx)
+                    .map(|(_, slot)| core::mem::replace(slot, value)),
+            ),
+            Err(idx) => self.0.insert(idx, (key, value)).map(|()| None),
+        }
+    }
+    pub(crate) fn remove<Q: Ord + ?Sized>(&mut self, key: &Q) -> Option<V>
+    where
+        K: Borrow<Q>,
+    {
+        self.0.remove(self.pos(key).ok()?).map(|(_, val)| val)
+    }
+    pub(crate) fn values(&self) -> impl Iterator<Item = &V> {
+        self.0.iter().map(|(_, val)| val)
+    }
+    pub(crate) fn retain(&mut self, mut keep: impl FnMut(&K, &mut V) -> bool) {
+        let mut idx = 0;
+        while idx < self.0.len() {
+            if self.0.get_mut(idx).is_some_and(|(k, v)| keep(k, v)) {
+                idx += 1;
+            } else {
+                let _ = self.0.remove(idx);
+            }
+        }
+    }
+}
+impl<K, V> core::ops::Deref for Table<K, V> {
+    type Target = [(K, V)];
+    fn deref(&self) -> &[(K, V)] {
+        &self.0
+    }
+}
+
+struct SharedInner<T> {
+    strong: AtomicUsize,
+    value: T,
+}
+pub(crate) struct Shared<T>(NonNull<SharedInner<T>>);
+unsafe impl<T: Send + Sync> Send for Shared<T> {}
+unsafe impl<T: Send + Sync> Sync for Shared<T> {}
+impl<T> Shared<T> {
+    pub(crate) fn try_new(value: T) -> Option<Self> {
+        let ptr =
+            NonNull::new(unsafe { malloc(size_of::<SharedInner<T>>()) }.cast::<SharedInner<T>>())?;
+        unsafe {
+            ptr.as_ptr().write(SharedInner {
+                strong: AtomicUsize::new(1),
+                value,
+            })
+        };
+        Some(Self(ptr))
+    }
+    #[cfg(all(test, not(native)))]
+    pub(crate) fn strong_count(&self) -> usize {
+        unsafe { self.0.as_ref().strong.load(Ordering::Acquire) }
+    }
+}
+impl<T> Clone for Shared<T> {
+    fn clone(&self) -> Self {
+        unsafe { self.0.as_ref().strong.fetch_add(1, Ordering::AcqRel) };
+        Self(self.0)
+    }
+}
+impl<T> Drop for Shared<T> {
+    fn drop(&mut self) {
+        if unsafe { self.0.as_ref().strong.fetch_sub(1, Ordering::AcqRel) } == 1 {
+            unsafe {
+                core::ptr::drop_in_place(&mut (*self.0.as_ptr()).value);
+                free(self.0.as_ptr().cast());
+            }
+        }
+    }
+}
+impl<T> core::ops::Deref for Shared<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        unsafe { &self.0.as_ref().value }
+    }
+}
+
+// Reuse Linux OwnedFd / sys::linux wrappers for files, directories, and process spawn.
+pub(crate) fn pread_exact(fd: &OwnedFd, offset: usize, dst: &mut [u8]) -> bool {
+    let mut done = 0;
+    while done < dst.len() {
+        let tail = some_or_return!(dst.get_mut(done..), false);
+        let off = some_or_return!(
+            offset.checked_add(done).and_then(|v| i64::try_from(v).ok()),
+            false
+        );
+        let count = unsafe { pread(fd.as_raw(), tail.as_mut_ptr().cast(), tail.len(), off) };
+        if count < 0 && sys::host_errno() == sys::abi::EINTR as i32 {
+            continue;
+        }
+        return_if!(count <= 0, false);
+        done += count as usize;
+    }
+    true
+}
+pub(crate) fn file_size(fd: &OwnedFd) -> Option<usize> {
+    Some(sys::linux::stat(fd.as_raw(), c"")?[5] as usize)
+}
+pub(crate) struct PatchProbe<'a> {
+    pub program: &'a [u8],
+    pub kernels: &'a [u8],
+    pub attach_type: i32,
+    pub words: &'a [u64],
+}
+
+pub(crate) struct PatchResponse {
+    pub cubins: Buf<Bytes>,
+    pub changed: Buf<Bytes>,
+    pub entries: Buf<Bytes>,
+}
+
+static LATE_PTX_DIR: BoundedLock<Option<Bytes>> = BoundedLock::new(None);
+static DISABLE_CUOBJDUMP: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn set_late_ptx(dir: Option<&[u8]>, disable_cuobjdump: bool) {
+    let dir = dir
+        .filter(|value| !value.is_empty())
+        .and_then(Bytes::from_slice);
+    let _ = LATE_PTX_DIR.try_lock(|slot| *slot = dir);
+    DISABLE_CUOBJDUMP.store(disable_cuobjdump, Ordering::Release);
+}
+
+pub(crate) fn late_ptx_dir() -> Option<Bytes> {
+    LATE_PTX_DIR
+        .try_read(|slot| slot.as_ref().and_then(Bytes::try_clone))
+        .flatten()
+        .or_else(|| {
+            bpftime_runtime::env(c"BPFTIME_CUDA_LATE_PTX_DIR", |value| {
+                value
+                    .filter(|bytes| !bytes.is_empty())
+                    .and_then(Bytes::from_slice)
+            })
+        })
+}
+
+pub(crate) fn cuobjdump_disabled() -> bool {
+    DISABLE_CUOBJDUMP.load(Ordering::Acquire)
+}
+
+fn push_u32(out: &mut Bytes, value: u32) -> Option<()> {
+    out.extend(&value.to_le_bytes())
+}
+
+fn push_bytes(out: &mut Bytes, value: &[u8]) -> Option<()> {
+    push_u32(out, value.len().try_into().ok()?)?;
+    out.extend(value)
+}
+
+fn read_u32(data: &[u8], pos: &mut usize) -> Option<usize> {
+    let end = pos.checked_add(4)?;
+    let value = u32::from_le_bytes(data.get(*pos..end)?.try_into().ok()?) as usize;
+    *pos = end;
+    Some(value)
+}
+
+fn read_section(data: &[u8], pos: &mut usize) -> Option<Buf<Bytes>> {
+    let count = read_u32(data, pos)?;
+    return_if!(count > data.len().checked_sub(*pos)? / 4, None);
+    let mut items = Buf::with_capacity(count)?;
+    for _ in 0..count {
+        let len = read_u32(data, pos)?;
+        let end = pos.checked_add(len)?;
+        items.push(Bytes::from_slice(data.get(*pos..end)?)?)?;
+        *pos = end;
+    }
+    Some(items)
+}
+
+pub(crate) fn run_cuda_patch(
+    sm_arch: u32,
+    mode: u8,
+    payload: &[u8],
+    probes: &[PatchProbe<'_>],
+) -> Option<PatchResponse> {
+    const MAX_RESPONSE: usize = 256 << 20;
+    let mut request = Bytes::with_capacity(payload.len().saturating_add(1024))?;
+    push_u32(&mut request, sm_arch)?;
+    request.push(mode)?;
+    push_bytes(&mut request, payload)?;
+    push_u32(&mut request, probes.len().try_into().ok()?)?;
+    for probe in probes {
+        push_bytes(&mut request, probe.program)?;
+        push_bytes(&mut request, probe.kernels)?;
+        push_u32(&mut request, probe.attach_type as u32)?;
+        push_u32(&mut request, probe.words.len().try_into().ok()?)?;
+        for word in probe.words {
+            request.extend(&word.to_le_bytes())?;
+        }
+    }
+    let mut response = Bytes::new();
+    let mut on_stdout = |chunk: &[u8]| {
+        response
+            .len()
+            .checked_add(chunk.len())
+            .is_some_and(|total| total <= MAX_RESPONSE)
+            && response.extend(chunk).is_some()
+    };
+    let status = run_cli_subcommand(
+        &[c"cuda-patch"],
+        60_000_000_000,
+        |send| send(&request),
+        Some(&mut on_stdout),
+        None,
+    );
+    let Ok(wait_status) = status else {
+        log(4, b"Failed to spawn bpftime cuda-patch worker");
+        return None;
+    };
+    if wait_status & 0x7f != 0 || ((wait_status >> 8) & 0xff) != 0 {
+        log(4, b"bpftime cuda-patch worker exited abnormally");
+        return None;
+    }
+    let mut pos = 0;
+    let parsed = (|| {
+        let cubins = read_section(&response, &mut pos)?;
+        let changed = read_section(&response, &mut pos)?;
+        let entries = read_section(&response, &mut pos)?;
+        (pos == response.len()).then_some(PatchResponse {
+            cubins,
+            changed,
+            entries,
+        })
+    })();
+    if parsed.is_none() {
+        log(4, b"Malformed bpftime cuda-patch response");
+    }
+    parsed
+}
+
+static TLS_KEY: BoundedOnce<u32> = BoundedOnce::new();
+const TLS_STACK_CAPACITY: usize = 16;
+extern "C" fn tls_free(ptr: *mut c_void) {
+    unsafe { free(ptr) };
+}
+#[derive(Default)]
+struct TlsState {
+    entered: bool,
+    len: usize,
+    overflow: usize,
+    stack: [[usize; 3]; TLS_STACK_CAPACITY],
+}
+fn tls_state() -> Option<&'static mut TlsState> {
+    let key = *TLS_KEY.get_or_try_init(|| {
+        let mut key = 0;
+        (unsafe { pthread_key_create(&mut key, Some(tls_free)) } == 0).then_some(key)
+    })?;
+    if let Some(mut cur) = NonNull::new(unsafe { pthread_getspecific(key) }.cast::<TlsState>()) {
+        return Some(unsafe { cur.as_mut() });
+    }
+    let mut state = NonNull::new(unsafe { malloc(size_of::<TlsState>()) }.cast::<TlsState>())?;
+    unsafe {
+        state.as_ptr().write(TlsState::default());
+        if pthread_setspecific(key, state.as_ptr().cast()) != 0 {
+            free(state.as_ptr().cast());
+            return None;
+        }
+        Some(state.as_mut())
+    }
+}
+pub(crate) fn tls_enter() -> bool {
+    let state = some_or_return!(tls_state(), false);
+    return_if!(state.entered, false);
+    state.entered = true;
+    true
+}
+pub(crate) fn tls_clear() {
+    if let Some(state) = tls_state() {
+        state.entered = false;
+    }
+}
+pub(crate) fn tls_push(val: [usize; 3]) -> bool {
+    let state = some_or_return!(tls_state(), false);
+    let Some(slot) = state.stack.get_mut(state.len) else {
+        state.overflow += 1;
+        return false;
+    };
+    *slot = val;
+    state.len += 1;
+    true
+}
+pub(crate) fn tls_pop() -> Option<[usize; 3]> {
+    let state = tls_state()?;
+    if state.overflow > 0 {
+        state.overflow -= 1;
+        return None;
+    }
+    state.len = state.len.checked_sub(1)?;
+    state.stack.get(state.len).copied()
+}
+
+pub(crate) struct Thread(usize);
+impl Thread {
+    pub(crate) fn spawn<F: FnOnce() + Send + 'static>(run: F) -> Option<Self> {
+        let raw = unsafe { malloc(size_of::<F>()) };
+        let closure = NonNull::new(raw.cast::<F>())?;
+        unsafe { closure.as_ptr().write(run) };
+        let mut handle = 0;
+        if unsafe { pthread_create(&mut handle, core::ptr::null(), thread_run::<F>, raw) } != 0 {
+            unsafe {
+                core::ptr::drop_in_place(closure.as_ptr());
+                free(raw);
+            }
+            return None;
+        }
+        Some(Self(handle))
+    }
+    pub(crate) fn join(self) -> i32 {
+        unsafe { pthread_join(self.0, core::ptr::null_mut()) }
+    }
+    pub(crate) fn is_current(&self) -> bool {
+        unsafe { pthread_equal(self.0, pthread_self()) != 0 }
+    }
+}
+unsafe extern "C" fn thread_run<F: FnOnce() + Send>(arg: *mut c_void) -> *mut c_void {
+    unsafe {
+        arg.cast::<F>().read()();
+        free(arg);
+    }
+    core::ptr::null_mut()
+}
+pub(crate) fn sleep_ms(ms: i64) {
+    let req = [ms / 1000, (ms % 1000) * 1_000_000];
+    unsafe {
+        let _ = nanosleep(&req, core::ptr::null_mut());
+    }
+}
 
 // SAFETY: scalar/output-only C functions that cannot dereference forged handles or caller buffers.
 unsafe extern "C" {
@@ -57,7 +655,7 @@ extern "C" {
     fn cuMemcpyAsync(dst: u64, src: u64, len: usize, stream: usize) -> i32;
     fn cuMemHostRegister_v2(base: usize, len: usize, flags: u32) -> i32;
     fn cuMemHostGetDevicePointer_v2(out: &mut u64, host: usize, flags: u32) -> i32;
-    fn cuModuleLoadData(module: &mut usize, image: Buf) -> i32;
+    fn cuModuleLoadData(module: &mut usize, image: PtrBuf) -> i32;
     fn cuModuleGetGlobal_v2(ptr: &mut u64, len: &mut usize, module: usize, name: Sym) -> i32;
     fn cuModuleGetFunction(out: &mut usize, module: usize, name: Sym) -> i32;
     fn cuLaunchKernel(
@@ -77,29 +675,7 @@ extern "C" {
     fn cudaHostGetDevicePointer(out: &mut usize, base: usize, flags: u32) -> i32;
     fn cudaHostRegister(ptr: usize, bytes: usize, flags: u32) -> i32;
     fn cudaHostUnregister(base: usize) -> i32;
-    fn cuPointerGetAttribute(out: Buf, attr: i32, ptr: u64) -> i32;
-    fn nvPTXCompilerCreate(out: &mut usize, len: usize, ptx: Buf) -> i32;
-    fn nvPTXCompilerDestroy(handle: &mut usize) -> i32;
-    fn nvPTXCompilerCompile(handle: usize, count: i32, args: NonNull<Sym>) -> i32;
-    fn nvPTXCompilerGetErrorLogSize(handle: usize, size: &mut usize) -> i32;
-    fn nvPTXCompilerGetErrorLog(handle: usize, out: Buf) -> i32;
-    fn nvPTXCompilerGetCompiledProgramSize(handle: usize, size: &mut usize) -> i32;
-    fn nvPTXCompilerGetCompiledProgram(handle: usize, out: Buf) -> i32;
-    fn ptx_compile(code: NonNull<u64>, len: usize, sm: Sym, nm: Sym, out: Opt, cb: EmitFn) -> bool;
-    fn ptx_pass(
-        id: usize,
-        ptx: Buf,
-        ptx_len: usize,
-        target: Buf,
-        target_len: usize,
-        words: NonNull<u64>,
-        words_len: usize,
-        out: Opt,
-        write: EmitFn,
-    ) -> i32;
-    fn setlocale(category: i32, locale: Sym) -> Opt<c_char>;
-    fn free(ptr: Addr);
-    fn __cxa_demangle(name: Sym, buf: Opt, len: Opt<usize>, status: Opt<i32>) -> Opt<c_char>;
+    fn cuPointerGetAttribute(out: PtrBuf, attr: i32, ptr: u64) -> i32;
 }
 // Teardown-only driver/runtime symbols are omitted in CPU unit tests (which do not link CUDA).
 #[cfg(any(not(test), native))]
@@ -127,8 +703,8 @@ pub(crate) fn output<T: Default>(query: impl FnOnce(&mut T) -> i32) -> Option<T>
 fn handle(call: impl FnOnce(&mut usize) -> i32) -> Option<usize> {
     output(call).filter(|&val| val != 0)
 }
-pub(crate) fn log(level: i32, text: &str) {
-    log_emit(level, text.as_bytes());
+pub(crate) fn log(level: i32, text: &[u8]) {
+    log_emit(level, text);
 }
 
 // SHM slab header accessors stay inside the FFI boundary.
@@ -137,7 +713,8 @@ impl ShmHeader for maps::Map {}
 impl ShmHeader for maps::RingHeader {}
 pub(crate) fn shm_prefix<T: ShmHeader>(storage: &[AtomicU8]) -> Option<(&T, &[AtomicU8])> {
     let (sz, raw) = (size_of::<T>(), storage.as_ptr().cast::<T>());
-    (storage.len() >= sz && raw.is_aligned()).then(|| (unsafe { &*raw }, &storage[sz..]))
+    let tail = storage.get(sz..)?;
+    raw.is_aligned().then(|| (unsafe { &*raw }, tail))
 }
 pub(crate) fn init_map(buf: &mut [u8], build: impl FnOnce() -> Result<maps::Map, i32>) -> i32 {
     let raw = buf.as_mut_ptr().cast::<maps::Map>();
@@ -157,11 +734,27 @@ unsafe fn sym_as<T: Copy>(ptr: Option<NonNull<c_void>>) -> Option<T> {
     const { assert!(size_of::<T>() == size_of::<usize>()) };
     ptr.map(|raw| unsafe { transmute_copy(&raw) })
 }
-// __cxa_demangle returns a malloc-owned string.
-pub(crate) fn demangle(name: &CStr) -> Option<CString> {
-    let raw = unsafe { __cxa_demangle(cstr(name), None, None, None) }?;
+type DemangleFn =
+    unsafe extern "C" fn(*const c_char, *mut c_void, *mut usize, *mut i32) -> *mut c_char;
+static DEMANGLE: BoundedOnce<Option<DemangleFn>> = BoundedOnce::new();
+
+// __cxa_demangle is resolved at runtime so the injected runtime does not link libstdc++.
+pub(crate) fn demangle(name: &CStr) -> Option<CStrBuf> {
+    let demangle =
+        DEMANGLE.get_or_init(|| unsafe { sym_as(dlsym_scope(false, c"__cxa_demangle")) })?;
+    let demangle_fn = demangle.as_ref().copied()?;
+    let raw = unsafe {
+        demangle_fn(
+            name.as_ptr(),
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+        )
+    };
+    let raw = NonNull::new(raw)?;
     let _free = DropGuard::new(raw, |raw| unsafe { free(raw.as_ptr().cast()) });
-    Some(unsafe { CStr::from_ptr(raw.as_ptr()) }.to_owned())
+    let text = unsafe { CStr::from_ptr(raw.as_ptr()) }.to_bytes();
+    CStrBuf::from_bytes(text)
 }
 
 // Private raw CUDA memory/pinning helpers — never exposed with raw caller addresses.
@@ -345,7 +938,7 @@ struct GdrLib {
     map: unsafe extern "C" fn(usize, usize, &mut usize, usize) -> i32,
     unmap: unsafe extern "C" fn(usize, usize, usize, usize) -> i32,
     info: unsafe extern "C" fn(usize, usize, &mut [u64; 6]) -> i32,
-    copy: unsafe extern "C" fn(usize, Buf, usize, usize) -> i32,
+    copy: unsafe extern "C" fn(usize, PtrBuf, usize, usize) -> i32,
 }
 // Zero-initialized `.bss` cache for the optional `libgdrapi` shared library.
 static GDR_LIB: BoundedOnce<Option<GdrLib>> = BoundedOnce::new();
@@ -497,7 +1090,7 @@ impl Module {
         // Copy only the extent exported by the loaded module.
         let Some(raw) = handle(|out| unsafe { cuModuleLoadData(out, ptr(image)) }) else {
             return {
-                log(4, "Cannot load patched CUDA module");
+                log(4, b"Cannot load patched CUDA module");
                 None
             };
         };
@@ -556,8 +1149,10 @@ pub(crate) mod hook {
     pub(crate) fn arg(ctx: &Context, idx: usize) -> usize {
         const REGS: usize = if cfg!(target_arch = "x86_64") { 6 } else { 8 };
         const BASE: usize = if cfg!(target_arch = "x86_64") { 8 } else { 0 };
-        return_if!(idx < REGS, ctx.args[idx] as usize);
-        let off = BASE + (idx - REGS) * size_of::<usize>();
+        if let Some(&reg) = ctx.args.get(idx).filter(|_| idx < REGS) {
+            return reg as usize;
+        }
+        let off = BASE + idx.saturating_sub(REGS) * size_of::<usize>();
         let addr = some_or_return!((ctx.sp as usize).checked_add(off), 0);
         unsafe { with_exposed_provenance::<usize>(addr).read_unaligned() }
     }
@@ -588,14 +1183,14 @@ pub(crate) mod hook {
     // Resolve and attach all CUDA registration/launch/graph hooks; roll back on required failures.
     pub(crate) fn attach_all<H: Handler<(&'static CStr, u8)>>(
         specs: &'static [(&'static CStr, u8)],
-    ) -> Option<Vec<Hook<H, (&'static CStr, u8)>>> {
+    ) -> Option<Buf<Hook<H, (&'static CStr, u8)>>> {
         // Keep global exports available through detach, including rollback.
         let _ = CUDA_SYMS.get_or_init(|| {
-            std::mem::forget(unsafe { DlHandle::open(c"libcuda.so.1", 0x102) });
+            core::mem::forget(unsafe { DlHandle::open(c"libcuda.so.1", 0x102) });
             [c"cuFuncGetName", c"cuKernelGetName"]
                 .map(|nm| unsafe { sym_as(dlsym_scope(false, nm)) })
         });
-        let mut hooks = Vec::new();
+        let mut hooks = Buf::with_capacity(specs.len())?;
         for spec in specs {
             let (name, kind) = *spec;
             let mut addr = dlsym_scope(kind == 0, name).map_or(0, |p| p.addr().get());
@@ -612,13 +1207,21 @@ pub(crate) mod hook {
             if addr != 0 {
                 let mut cfg = HookConfig::default();
                 (cfg.entry, cfg.leave, cfg.flags) = (true, matches!(kind, 0 | 6..=8), IH_LIVE);
-                let attached = unsafe { Hook::attach(addr, spec, cfg) };
-                match attached {
-                    Ok(item) => hooks.push(item),
+                match unsafe { Hook::attach(addr, spec, cfg) } {
+                    Ok(item) => {
+                        let _ = hooks.push(item);
+                    }
                     // Duplicate target aliases (e.g. _ptsz) return -EEXIST (-17).
                     Err((part, rc)) => {
-                        hooks.extend(part);
-                        return_if!(kind < 10 && rc != -17, None);
+                        if let Some(item) = part {
+                            let _ = hooks.push(item);
+                        }
+                        if kind < 10 && rc != -17 {
+                            for hooked in hooks.iter_mut() {
+                                let _ = hooked.detach();
+                            }
+                            return None;
+                        }
                     }
                 }
             }
@@ -684,59 +1287,6 @@ pub(crate) mod hook {
         })
     }
 }
-
-// Copy emitted UTF-8 PTX bytes synchronously into the caller-owned `String`.
-extern "C" fn receive(out: Opt, data: Buf, len: usize) {
-    let bytes = unsafe { from_raw_parts(data.as_ptr(), len) };
-    if let (Some(dst), Ok(text)) = (out, std::str::from_utf8(bytes)) {
-        unsafe { *dst.cast::<String>().as_mut() = text.to_owned() };
-    }
-}
-
-// Query a size-prefixed output buffer (compiled cubin or diagnostic log) from `nvPTXCompiler`.
-type SizeFn = unsafe extern "C" fn(usize, &mut usize) -> i32;
-type ReadFn = unsafe extern "C" fn(usize, Buf) -> i32;
-// Compile PTX directly via `libnvptxcompiler_static` (no separate compiler `.so`).
-pub(crate) fn compile_cubin(source: &[u8], sm: &str, optimize: bool) -> Option<Vec<u8>> {
-    static INIT_LOCALE: BoundedOnce<()> = BoundedOnce::new();
-    // Early character classification in nvPTXCompiler can fault before locale initialization.
-    let _ = INIT_LOCALE.get_or_init(|| _ = unsafe { setlocale(6, cstr(c"")) });
-    let arch = CString::new(format!("--gpu-name={sm}")).ok()?;
-    let args = [cstr(&arch), cstr(c"--verbose"), cstr(c"-O3")];
-    let comp = handle(|out| unsafe { nvPTXCompilerCreate(out, source.len(), ptr(source)) })?;
-    let _drop = DropGuard::new(comp, |mut c| _ = unsafe { nvPTXCompilerDestroy(&mut c) });
-    let read = |sz: SizeFn, rd: ReadFn| {
-        let mut buf = vec![0; output(|out| unsafe { sz(comp, out) }).filter(|&len| len != 0)?];
-        (unsafe { rd(comp, NonNull::from(buf.as_mut_slice()).cast()) } == 0).then_some(buf)
-    };
-    let get_sz = nvPTXCompilerGetCompiledProgramSize;
-    let ok = unsafe { nvPTXCompilerCompile(comp, 2 + i32::from(optimize), ptr(&args)) } == 0;
-    if ok {
-        let bin = read(get_sz, nvPTXCompilerGetCompiledProgram);
-        return_if!(bin.is_some(), bin);
-    }
-    if let Some(mut msg) = read(nvPTXCompilerGetErrorLogSize, nvPTXCompilerGetErrorLog) {
-        msg.truncate(msg.iter().position(|&byte| byte == 0).unwrap_or(msg.len()));
-        log(4, &String::from_utf8_lossy(&msg));
-    }
-    None
-}
-pub(crate) fn compile_ptx(words: &[u64], sm: &CStr, name: &CStr) -> Option<String> {
-    let mut body = String::new();
-    let dst = Some(NonNull::from(&mut body).cast());
-    let (wp, sm_c, nm_c) = (ptr(words), cstr(sm), cstr(name));
-    let ok = unsafe { ptx_compile(wp, words.len(), sm_c, nm_c, dst, receive) };
-    (ok && !body.is_empty()).then_some(body)
-}
-pub(crate) fn run_pass(id: usize, ptx: &str, sym: &str, code: &[u64]) -> Option<Option<String>> {
-    let mut out = String::new();
-    let dst = Some(NonNull::from(&mut out).cast());
-    let (sp, kp, wp) = (ptr(ptx.as_bytes()), ptr(sym.as_bytes()), ptr(code));
-    let (sl, kl, wl) = (ptx.len(), sym.len(), code.len());
-    let status = unsafe { ptx_pass(id, sp, sl, kp, kl, wp, wl, dst, receive) };
-    (status >= 0).then(|| (status == 1).then_some(out))
-}
-
 // Map-only static consumers link with -u bpftime_nv_init to pull this slot.
 // Ordinary unit tests link without the CUDA driver.
 #[cfg(any(not(test), native))]
@@ -753,4 +1303,22 @@ static REGISTER: extern "C" fn() = {
 
 pub fn register() -> bool {
     register_map_backend(true, &crate::maps::BACKEND)
+}
+
+#[cfg(test)]
+mod ffi_tests {
+    use super::*;
+
+    #[test]
+    fn tls_overflow_consumes_one_failed_push() {
+        while tls_pop().is_some() {}
+        for index in 0..TLS_STACK_CAPACITY {
+            assert!(tls_push([index, 0, 0]));
+        }
+        assert!(!tls_push([99, 0, 0]));
+        assert!(tls_pop().is_none());
+        assert_eq!(tls_pop(), Some([TLS_STACK_CAPACITY - 1, 0, 0]));
+        assert_eq!(tls_pop(), Some([TLS_STACK_CAPACITY - 2, 0, 0]));
+        while tls_pop().is_some() {}
+    }
 }
