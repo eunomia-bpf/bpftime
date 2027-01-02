@@ -115,7 +115,10 @@ pub fn register_attach_locked(
     return_if!(dup, EXIST);
     let (idx, start) = (BACKEND_LEN.load(Relaxed), TYPE_LEN.load(Relaxed));
     for (pos, &ty) in types.iter().enumerate() {
-        return_if!(backend(ty).is_some() || types[..pos].contains(&ty), EXIST);
+        return_if!(
+            backend(ty).is_some() || types.get(..pos).is_some_and(|s| s.contains(&ty)),
+            EXIST
+        );
         let entry = some_or_return!(BACKEND_TYPES.get(start + pos), NOMEM);
         entry.store(((idx as u64 + 1) << 32) | ty as u32 as u64, Relaxed);
     }

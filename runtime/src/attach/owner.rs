@@ -8,7 +8,7 @@ use crate::*;
 use core::mem::{DropGuard, ManuallyDrop, MaybeUninit};
 use core::ptr::{from_mut, from_ref, without_provenance, without_provenance_mut, NonNull};
 use core::sync::atomic::{Ordering::*, *};
-use core::{cell::Cell, fmt::NumBuffer, marker::PhantomData, slice};
+use core::{cell::Cell, marker::PhantomData, slice};
 use shm::segment;
 pub use sys::task::{with_active_iter, with_iter_buf, IterSlot};
 use sys::{platform, Input};
@@ -137,8 +137,8 @@ fn parse_event(imp: &dyn Attach, handler: &Handler, late: bool) -> Result<usize,
     let name = handler.label_cstr();
     let direct = handler.custom || matches!(handler.ty, 8 | 9);
     return_if!(direct, imp.parse(name));
-    let (mut buf, mut num) = ([0u8; 2070], NumBuffer::new());
-    let mut parts: [&[u8]; 3] = [&[], &[], handler.value.format_into(&mut num).as_bytes()];
+    let (mut buf, mut num) = ([0u8; 2070], [0u8; 24]);
+    let mut parts: [&[u8]; 3] = [&[], &[], crate::maps::decimal_u64(handler.value, &mut num)];
     if handler.ty != 2 {
         let skip = name.to_bytes().len() >= 2048 || (late && !imp.is_mapped(name));
         return_if!(skip, Err(MISSING));
@@ -524,23 +524,32 @@ fn initialize(guard: &mut AttachGuard, action: i32) -> i32 {
     let failures = errors.clone().count() as i32;
     return_if!(failures == 0, 0);
     let slots = CTX.slots();
-    let errors = errors.filter(|(idx, rc)| slots[*idx as usize].reported.get() != *rc);
+    let errors = errors.filter(|(idx, rc)| {
+        slots
+            .get(*idx as usize)
+            .is_some_and(|s| s.reported.get() != *rc)
+    });
     let unreported = errors.clone().count() as i32;
     return_if!(unreported == 0, failures);
     let (mut buf, mut sep) = ([0u8; logger::MAX + 1], &b""[..]);
-    let (mut num_a, mut num_b) = (NumBuffer::new(), NumBuffer::new());
-    let total = unreported.format_into(&mut num_a).as_bytes();
+    let (mut num_a, mut num_b) = ([0u8; 24], [0u8; 24]);
+    let total = crate::maps::decimal_i64(unreported as i64, &mut num_a);
     let msg = b" handler(s) could not be instantiated: ";
     let mut pos = maps::join(&mut buf, &[b"bpftime: ", total, msg]).unwrap_or(0);
     let _ = errors.clone().try_for_each(|(slot_id, err_code)| {
-        let id_str = slot_id.format_into(&mut num_a).as_bytes();
-        let err_str = err_code.format_into(&mut num_b).as_bytes();
-        pos += maps::join(&mut buf[pos..], &[sep, id_str, b" (", err_str, b")"])?;
+        let id_str = crate::maps::decimal_i64(slot_id as i64, &mut num_a);
+        let err_str = crate::maps::decimal_i64(err_code as i64, &mut num_b);
+        let rest = buf.get_mut(pos..)?;
+        pos += maps::join(rest, &[sep, id_str, b" (", err_str, b")"])?;
         sep = b", ";
         Some(())
     });
-    errors.for_each(|(idx, rc)| slots[idx as usize].reported.set(rc));
-    log_emit(3, &buf[..pos]);
+    errors.for_each(|(idx, rc)| {
+        if let Some(slot) = slots.get(idx as usize) {
+            slot.reported.set(rc);
+        }
+    });
+    log_emit(3, buf.get(..pos).unwrap_or(&[]));
     failures
 }
 pub fn refresh_samples() {

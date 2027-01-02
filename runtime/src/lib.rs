@@ -46,7 +46,6 @@ macro_rules! some_or_return {
         }
     };
 }
-
 // Rust stable has no extern thread_local. Match attach_callback.h's initial-exec
 // accesses so the first callback never needs a dynamic TLS allocation.
 #[macro_export]

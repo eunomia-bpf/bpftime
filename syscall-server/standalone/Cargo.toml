@@ -4,15 +4,19 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
-# Share descriptor and logging code without unifying preload features into executables.
+# The server crate root supplies no_std attributes and gates preload modules.
 [lib]
-path = "../src/standalone.rs"
+path = "../src/lib.rs"
 crate-type = ["rlib", "staticlib"]
 test = false
 doctest = false
 
+[features]
+default = ["standalone"]
+standalone = []
+
 [dependencies]
-bpftime_runtime = { path = "../../runtime", features = ["std"] }
+bpftime_runtime = { path = "../../runtime" }
 
 [lints]
 workspace = true

@@ -273,7 +273,12 @@ fn pwrite_all(fd: i32, mut data: &[u8], mut off: usize) -> Result<(), i32> {
     while !data.is_empty() {
         match linux::pwrite(fd, data, off) {
             -4 => {}
-            written @ 1.. => (data, off) = (&data[written as usize..], off + written as usize),
+            written @ 1.. => {
+                (data, off) = (
+                    data.get(written as usize..).ok_or(-5)?,
+                    off + written as usize,
+                )
+            }
             err => return Err(if err == 0 { -5 } else { err as i32 }),
         }
     }
@@ -282,10 +287,12 @@ fn pwrite_all(fd: i32, mut data: &[u8], mut off: usize) -> Result<(), i32> {
 
 // Write header + payload into a fresh memfd and seal against all mutations.
 fn seal_blob(fd: i32, tag: i32, name: &[u8], payload: &[u8]) -> Result<i32, i32> {
-    let (mut hdr, name_len) = ([0u8; HDR], name.len().min(39));
+    let mut hdr = [0u8; HDR];
     hdr[..8].copy_from_slice(&nonce().to_ne_bytes());
     hdr[8..12].copy_from_slice(&tag.to_ne_bytes());
-    hdr[12..12 + name_len].copy_from_slice(&name[..name_len]);
+    for (dst, &byte) in hdr[12..51].iter_mut().zip(name) {
+        *dst = byte;
+    }
     pwrite_all(fd, &hdr, 0)?;
     pwrite_all(fd, payload, HDR)?;
     // F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE.
@@ -463,7 +470,7 @@ pub fn create(fd: i32, flags: u32) -> i32 {
             return_if!(rc < 0, Err(rc));
             let file = linux::memfd_create(c"iter/task", abi::MFD_CLOEXEC as usize)?;
             // Fresh anonymous descriptor starts at offset zero; pwrite leaves it there.
-            pwrite_all(file.as_raw(), &out[..used], 0)?;
+            pwrite_all(file.as_raw(), out.get(..used).ok_or(-ENOSPC as i32)?, 0)?;
             Ok(file.into_raw())
         })?
     })

@@ -8,8 +8,11 @@ publish.workspace = true
 crate-type = ["cdylib"]
 
 [dependencies]
-bpftime_runtime = { path = "../../runtime", features = ["std"] }
+bpftime_runtime = { path = "../../runtime" }
 bpftime_attach_common = { path = "../common" }
+
+[dev-dependencies]
+bpftime_runtime = { path = "../../runtime", features = ["std"] }
 
 [build-dependencies]
 bpftime_build = { path = "../../tools/build" }

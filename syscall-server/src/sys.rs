@@ -160,7 +160,9 @@ pub(super) fn wait_events(ep: u64, out: &mut [Ev], ms: i32, host: impl Fn() -> i
         return_if!(!local_epoll::live(ep), -EBADF);
         return_if!(rc != 0, rc);
         let ready = local_epoll::poll(ep, out.len() as i32, |idx, data| {
-            out[idx].write(Event { events: 1, data });
+            if let Some(slot) = out.get_mut(idx) {
+                slot.write(Event { events: 1, data });
+            }
         });
         let expired = deadline.is_some_and(|end| clock(1) >= end);
         return_if!(ready != 0 || ms == 0 || expired, ready);

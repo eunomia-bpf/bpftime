@@ -7,7 +7,7 @@ CXXFLAGS = -I../../runtime/include -I../../target/release/include \
 .DEFAULT_GOAL := help
 
 out := ../../target/release
-LDFLAGS = -L$(out)
+LDFLAGS = -L$(out) -Wl,--gc-sections
 LDLIBS = -lbpftimetool -lbpftime_runtime -lpthread -lm -ldl -lrt
 
 # Cargo's native link arguments do not travel with the static archive.

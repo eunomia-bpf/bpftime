@@ -3,10 +3,13 @@
 Use as a LD_PRELOAD to intercept bpf syscalls and mock them in userspace, or trace them and make kernel eBPF run with userspace eBPF.
 
 The Linux preload library implements the syscall context in dependency-free
-`no_std` Rust. Builds with the optional AOT compiler or verifier install
-`libbpftime-syscall-backends.so` beside `libbpftime-syscall-server.so`.
-Keep these files together when copying a build. The preload library opens
-the backend on first use. A missing backend fails the corresponding request.
+`no_std` Rust. The optional LLVM AOT compiler installs
+`libbpftime-syscall-backends.so` beside `libbpftime-syscall-server.so`; keep
+these files together when copying a build. The preload library opens the AOT
+backend on first use, and a missing backend fails compilation. Verification
+runs out of process through `bpftime verify --framed`, so the `bpftime` CLI
+must be installed beside the preload library (or found via
+`BPFTIME_CLI_PATH`).
 
 Initialize `vm/llvm-jit` before enabling AOT. The default build leaves the
 backend out of the workspace so it can build without the compiler submodule.

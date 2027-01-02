@@ -49,8 +49,8 @@ unused_unsafe = "warn"
 missing_abi = "warn"
 non_ascii_idents = "deny"
 unexpected_cfgs = { level = "warn", check-cfg = [
-    "cfg(frida)", "cfg(rocm)", "cfg(native)", "cfg(native_tests)",
-    'cfg(feature, values("notifier", "context"))',
+    "cfg(frida)", "cfg(rocm)", "cfg(native)", "cfg(native_tests)", "cfg(linux_sampler)",
+    'cfg(feature, values("notifier", "context", "preload", "standalone", "bpftime_kernel_user_map", "cuda"))',
 ] }
 
 [workspace.lints.clippy]

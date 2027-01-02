@@ -4,8 +4,12 @@ TARGET := $(OUT)/release
 FLAGS := --locked --offline $(if $(FEATURES),--features $(FEATURES))
 PROGRAMS := bpftime libbpftime-agent.so libbpftime-syscall-server.so libbpftime-agent-transformer.so
 comma := ,
+empty :=
+space := $(empty) $(empty)
 features := $(subst $(comma), ,$(FEATURES))
-backends := $(filter verifier llvm-aot,$(features))
+cli_features := $(filter cuda rocm verifier,$(features))
+CLI_FLAGS := --locked --offline $(if $(cli_features),--features $(subst $(space),$(comma),$(cli_features)))
+backends := $(filter llvm-aot,$(features))
 frida := $(or $(FRIDA),$(filter bpftime_frida,$(features)),$(filter Darwin,$(shell uname -s)))
 ifneq ($(backends),)
 PROGRAMS += libbpftime-syscall-backends.so
@@ -15,9 +19,13 @@ endif
 release: mode := --release
 build release: $(if $(frida),deps)
 ifneq ($(filter cuda,$(features)),)
-	+$(MAKE) -C attach/nv_attach_impl CARGO_TARGET_DIR=$(OUT) host HOST_FLAGS="$(mode) $(FLAGS)"
+	+$(MAKE) -C attach/nv_attach_impl CARGO_TARGET_DIR=$(OUT) host HOST_FLAGS="$(mode) $(FLAGS)" HOST_CLI_FLAGS="$(mode) $(CLI_FLAGS)"
 else
-	+cargo build $(mode) $(FLAGS)
+	# Keep Cargo feature unification away from the CLI's std-enabled runtime.
+	+cargo build $(mode) $(FLAGS) \
+		-p bpftime_runtime -p bpftime_agent -p bpftime_syscall_server_rs \
+		-p bpftime_text_segment_transformer -p bpftime_trap
+	+cargo build $(mode) $(CLI_FLAGS) -p bpftime
 endif
 	ln -sf bpftime $(OUT)/$(if $(mode),release,debug)/bpftimetool
 ifneq ($(backends),)

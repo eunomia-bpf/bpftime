@@ -25,4 +25,8 @@ fn main() {
     }
     native::archive("ubpf", "CC", &flags, &sources);
     println!("cargo:rustc-link-lib=m");
+    println!("cargo:rustc-check-cfg=cfg(coverage_build)");
+    if std::env::var("CARGO_ENCODED_RUSTFLAGS").is_ok_and(|f| f.contains("instrument-coverage")) {
+        println!("cargo:rustc-cfg=coverage_build");
+    }
 }

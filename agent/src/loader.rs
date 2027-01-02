@@ -47,7 +47,8 @@ fn skip_agent(argv: Option<&CStr>) -> bool {
     let (buf, len, fallback) = ([0u8; 0], 0, NonNull::new(sys::os::getprogname().cast_mut()));
     let alt = || fallback.map(|ptr| unsafe { CStr::from_ptr(ptr.as_ptr()) });
     let name = argv.or_else(alt).map_or(&[][..], CStr::to_bytes);
-    filtered(deny, allow, name, &buf[..len])
+    let path = buf.get(..len).unwrap_or(&[]);
+    filtered(deny, allow, name, path)
 }
 
 #[no_mangle]
@@ -207,14 +208,14 @@ fn arm(ctx: Addr, args: &[u8]) -> i32 {
 
     ACTIVE.store(pid, Release);
     // Hook native dlopen return only when uninstantiated handlers remain.
-    let (mut buf, mut num) = ([0u8; 64], core::fmt::NumBuffer::new());
+    let (mut buf, mut num) = ([0u8; 64], [0u8; 24]);
     let mut msg: &[u8] = b"Attach successfully";
     if failed != 0 {
         dlopen_hook(ctx, true);
-        let digits = failed.format_into(&mut num).as_bytes();
+        let digits = bpftime_runtime::maps::decimal_i64(failed as i64, &mut num);
         let tail = b" handler(s) not instantiated";
         let len = maps::join(&mut buf, &[b"Attach finished with ", digits, tail]).unwrap_or(0);
-        msg = &buf[..len];
+        msg = buf.get(..len).unwrap_or(&[]);
     }
     log_emit(if failed == 0 { 2 } else { 3 }, msg);
     0

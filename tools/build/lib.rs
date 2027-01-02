@@ -39,19 +39,17 @@ pub fn library(name: &str) {
         std::os::unix::fs::symlink(target, path).expect("symlink");
     }
     if ext == "so" {
-        // libstd still references _Unwind_* with panic=abort. rustc puts
-        // native archives before libstd and its implicit -lgcc_s.
-        if os == "linux"
-            && name != "bpftime-syscall-backends"
-            && var("CARGO_CFG_TARGET_ENV") == "gnu"
-        {
-            println!("cargo:rustc-link-lib=static:-bundle,+whole-archive=gcc_eh\ncargo:rustc-link-lib=static:-bundle=gcc");
-            // Without LTO, __clear_cache can first appear after ld scans libgcc.a.
-            if var("CARGO_CFG_TARGET_ARCH") == "aarch64" {
-                println!("cargo:rustc-link-arg-cdylib=-Wl,--undefined=__clear_cache");
+        println!("cargo:rustc-link-arg-cdylib=-Wl,--as-needed,-Bsymbolic");
+        if os == "linux" && var("CARGO_CFG_TARGET_ENV") == "gnu" {
+            if name != "bpftime-syscall-backends" {
+                println!("cargo:rustc-link-arg-cdylib=-Wl,--start-group,-Bstatic,--whole-archive,-lgcc_eh,--no-whole-archive,-lgcc,-Bdynamic,-lc,-lpthread,-ldl,-lm,-lrt,--end-group");
+            } else {
+                for lib in ["c", "pthread", "dl", "m", "rt"] {
+                    println!("cargo:rustc-link-lib={lib}");
+                }
             }
         }
-        println!("cargo:rustc-link-arg-cdylib=-Wl,--as-needed,-Bsymbolic\ncargo:rustc-link-arg-cdylib=-Wl,-z,defs");
+        println!("cargo:rustc-link-arg-cdylib=-Wl,-z,defs");
     }
 }
 // Scope CUDA link flags to a binary (`Some(bin)`) or whole crate (`None`).

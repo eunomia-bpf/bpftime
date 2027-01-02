@@ -9,7 +9,7 @@ autotests = false
 crate-type = ["rlib", "staticlib"]
 
 [dependencies]
-bpftime_runtime = { path = "../../runtime", features = ["std"] }
+bpftime_runtime = { path = "../../runtime" }
 bpftime_attach_common = { path = "../common", features = ["inline-hook"] }
 
 [target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]

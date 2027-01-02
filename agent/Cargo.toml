@@ -11,6 +11,9 @@ crate-type = ["cdylib"]
 bpftime_attach_common = { path = "../attach/common" }
 bpftime-nv-attach-impl = { path = "../attach/nv_attach_impl", optional = true }
 bpftime_kernel_user_map = { path = "../attach/kernel_user_map_impl", optional = true }
+bpftime_runtime = { path = "../runtime" }
+
+[dev-dependencies]
 bpftime_runtime = { path = "../runtime", features = ["std"] }
 
 [lints]

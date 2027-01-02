@@ -65,10 +65,10 @@ impl<'a> Input<'a> {
     }
     #[inline(always)]
     pub fn read(self, off: usize, dst: &mut [u8]) {
-        return_if!(off.saturating_add(dst.len()) > self.len());
+        let end = some_or_return!(off.checked_add(dst.len()).filter(|&e| e <= self.len()));
         match self {
-            Self::Local(slice) => dst.copy_from_slice(&slice[off..off + dst.len()]),
-            Self::Shared(slice) => load_bytes(&slice[off..off + dst.len()], dst),
+            Self::Local(slice) => dst.copy_from_slice(some_or_return!(slice.get(off..end))),
+            Self::Shared(slice) => load_bytes(some_or_return!(slice.get(off..end)), dst),
         }
     }
     #[inline(always)]
@@ -81,7 +81,9 @@ impl<'a> Input<'a> {
     pub fn blocks<const N: usize>(self) -> impl ExactSizeIterator<Item = [u8; N]> + Clone + 'a {
         (0..self.len()).step_by(N).map(move |off| {
             let mut word = [0; N];
-            self.read(off, &mut word[..N.min(self.len() - off)]);
+            if let Some(dst) = word.get_mut(..self.len().saturating_sub(off).min(N)) {
+                self.read(off, dst);
+            }
             word
         })
     }

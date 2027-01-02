@@ -190,13 +190,21 @@ impl<T: Default> Table<T> {
     }
     fn retain(&mut self, mut keep: impl FnMut(&mut T) -> bool) {
         let items = self.items_mut();
-        let kept = (0..items.len()).fold(0, |kept, idx| {
-            return_if!(!keep(&mut items[idx]), kept);
-            items.swap(idx, kept);
-            kept + 1
-        });
+        let mut kept = 0;
+        for idx in 0..items.len() {
+            if items.get_mut(idx).is_some_and(&mut keep) {
+                if let Some((head, tail)) = items.split_at_mut_checked(idx) {
+                    if let (Some(dst), Some(src)) = (head.get_mut(kept), tail.first_mut()) {
+                        core::mem::swap(dst, src);
+                    }
+                }
+                kept += 1;
+            }
+        }
         // Reset removed entries to release owned mappings and file descriptors.
-        items[kept..].fill_with(T::default);
+        if let Some(tail) = items.get_mut(kept..) {
+            tail.fill_with(T::default);
+        }
         self.1 = kept;
     }
 }

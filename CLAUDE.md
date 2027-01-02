@@ -303,6 +303,33 @@ follow-up bullets; AI summaries, paraphrases, or automated closing comments
 are not valid quotes. This is enforced by
 `.github/scripts/check_pr_template.py --decisions DECISIONS.md`.
 
+## Rust `no_std` boundary
+
+Every workspace Rust crate except `tools/cli/` must remain `#![no_std]` in
+production code and must not use `std::` APIs. `extern crate std` is allowed
+only in test modules, integration tests, examples, build scripts, explicitly
+test-only fixtures, and the canonical
+`#[cfg(any(feature = "std", panic = "unwind"))] extern crate std` panic-runtime
+boundary in `vm/vm-core`. `tools/build/` is also std-only because it is a Cargo
+build helper. The temporary `attach/nv_attach_impl/` exemption is removed by the
+companion NVIDIA conversion. `.github/scripts/check_rust_style.py` enforces
+this with a tree-sitter AST rule and its `--self-test` cases.
+
+The `bpftime_runtime`/`bpftime_vm` `std` Cargo feature is reserved for the CLI,
+the excluded optional host LLVM AOT compiler feature (`syscall-server/aot`
+`llvmbpf-compiler`, which links `libLLVM`), and `[dev-dependencies]` test builds;
+do not enable it from injected runtime or attach libraries. The Makefile builds
+the no_std library packages before the CLI so Cargo feature unification cannot
+turn injected artifacts into `std` builds. `bpftime-verifier` is host-only CLI
+tooling and is invoked out of process as `bpftime verify --framed`; it must not
+be linked into `libbpftime-syscall-server.so`, `libbpftime-syscall-backends.so`,
+or any injected library.
+`.github/scripts/check_rust_style.py` enforces the `bpftime-verifier` dependency
+boundary. `.github/workflows/test-tools.yml` and
+`runtime/tests/symbol_gate.rs` fail on `rust_begin_unwind`,
+`__bpftime_nostd_panic_forbidden`, `core::panicking`, and `std::` symbols in the
+injected libraries and runtime archive.
+
 ## Trap and RISC-V backend constraints
 
 Trap callbacks execute inside SIGTRAP. Runtime-managed BPF links must reject
