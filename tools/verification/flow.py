@@ -126,7 +126,7 @@ def generate(charon, output):
               sep="\n", file=out)
         for ident, src, line, code, _ in bodies:
             print(f"\n-- {src}:{line}\ndef «{ident}» : Body := ⟨[", file=out)
-            rows = [f"  ⟨{quote(event)}, {edges}, {quote(ops)}⟩" for event, edges, ops in code]
+            rows = [f"  ⟨{quote(event)}, {edges}, [], {quote(ops)}⟩" for event, edges, ops in code]
             print(",\n".join(rows) + "], by decide +kernel⟩", file=out)
         exports = [i for i, _, _, _, export in bodies if export]
         print("\ndef exports : List Body := [\n  " + ",\n  ".join(exports) + "]", file=out)

@@ -1,4 +1,5 @@
 import BpftimeRuntime.Verification.RuntimeOrder
+import BpftimeRuntime.Verification.SymbolicOrder
 import BpftimeRuntime.Verification.Memory
 import BpftimeRuntime.Verification.Values
 import BpftimeRuntime.Verification.Retry
@@ -69,6 +70,7 @@ structure SafetyBoundaries : Prop where
   attach : AttachSafety
   memory : MemorySafety
   ffi : FFISafety
+  symbolic : SymbolicBoundaries
 
 theorem bpftime_safety_boundaries : SafetyBoundaries :=
   ⟨⟨lockOrder, retryOrder, @bounded_retry, stripe_delay_safe, stripe_late_delay_safe,
@@ -79,4 +81,5 @@ theorem bpftime_safety_boundaries : SafetyBoundaries :=
     span_safe, @end_safe, end_filter, instruction_extent, scan_range, scan_bounds, query_values,
     query_available, stride_aligned, map_width, @plan_extent, ring_extent, allocationOrder, viewOrder⟩,
    ⟨valid_buffer_iff, link_fields, link_round_trip, link_encoding, export_targets, export_arithmetic,
-    dispatch_length, @program_before_link, rejected_inputs, @exit_path, bufferOrder, dispatchOrder⟩⟩
+    dispatch_length, @program_before_link, rejected_inputs, @exit_path, bufferOrder, dispatchOrder⟩,
+   symbolicBoundaries⟩

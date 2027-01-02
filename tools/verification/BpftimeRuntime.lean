@@ -9,6 +9,7 @@ import Lean
 #print axioms bpftime_runtime.end_safe
 #print axioms Flow.allocationOrder
 #print axioms Flow.dispatchOrder
+#print axioms Flow.symbolicBoundaries
 
 open Lean in
 run_cmd do
@@ -41,8 +42,8 @@ run_cmd do
           | .thmInfo t => if name == ``Flow.robust_before_init then t.value else t.type
           | _ => info.type
         prop.forEach fun e => do
-          if e.isAppOfArity ``Flow.Requires 6 then orders.modify (· + 1)
-          if e.isAppOfArity ``Flow.Excludes 4 then exclusions.modify (· + 1)
+          if e.isAppOfArity ``Flow.Requires 6 || e.isAppOfArity ``FlowLean.RequiresEvent 3 || e.isAppOfArity ``FlowLean.MustReachBeforeEvent 4 then orders.modify (· + 1)
+          if e.isAppOfArity ``Flow.Excludes 4 || e.isAppOfArity ``FlowLean.ExcludesEvent 2 then exclusions.modify (· + 1)
           if e.isAppOfArity ``Flow.ops 2 then operands.modify (· + 1)
       if mod == `BpftimeRuntime.Extraction.Funs then
         if let .defnInfo d := info then
