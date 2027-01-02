@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 use super::*;
-use crate::map::ringbuf::HEADER;
+use crate::map::ringbuf::{Ring, BUSY, DISCARD, HEADER};
 use core::ptr::NonNull;
+use core::sync::atomic::Ordering::{Acquire, Release};
 
 pub(super) fn ring() {
     create(FD, attr(RINGBUF, 0, 0, get_page()));
@@ -174,3 +175,90 @@ fixture!(
         assert!(got.into_iter().eq(expected));
     }
 );
+
+fn mmap_step(records: &mut Vec<Vec<u8>>) -> u64 {
+    let view = ring_view(FD);
+    let (ring, tail, head, _) = view.parts().expect("mapped ring");
+    let position = tail.load(Acquire);
+    let head_position = head.load(Acquire);
+    assert!(position < head_position);
+    let (offset, remaining) = ring.span(position);
+    // SAFETY: the position and ring geometry describe the mapped record header.
+    let header = unsafe { AtomicU32::from_ptr(view.data.add(offset).cast()) };
+    let length = header.load(Acquire);
+    assert_eq!(length & BUSY, 0);
+    let size = (length & !(BUSY | DISCARD)) as usize;
+    let record_length = Ring::record_size(HEADER, size).expect("valid record");
+    assert!(record_length <= remaining);
+    if length & DISCARD == 0 {
+        // SAFETY: record_length bounds the payload within the mapped ring.
+        let payload = unsafe { core::slice::from_raw_parts(view.data.add(offset + HEADER), size) };
+        records.push(payload.to_vec());
+    }
+    let next = position + record_length as u64;
+    assert!(next <= head_position);
+    tail.store(next, Release);
+    next
+}
+fixture!(
+    in_shm,
+    mmap_recovers_abandoned_busy_and_claim_wrap,
+    || unsafe {
+        ring();
+        reserve(0).submit(b"");
+        assert_eq!(poll(), [Vec::<u8>::new()]);
+        run_child(9, || {
+            reserve(16);
+            raise(9);
+        });
+        reserve(5).submit(b"later");
+        let mut records = Vec::new();
+        assert!(bpftime_ready(FD));
+        mmap_step(&mut records);
+        assert!(records.is_empty());
+        mmap_step(&mut records);
+        assert_eq!(records, [b"later".to_vec()]);
+        assert!(!bpftime_ready(FD));
+
+        let advance_bytes = get_page() as usize - HEADER - ring_view(FD).query(2) as usize - HEADER;
+        reserve(advance_bytes).discard();
+        assert!(poll().is_empty());
+        assert!(!bpftime_ready(FD));
+        run_child(9, || {
+            let claim = ring_view(FD).claim(13).map(|(_, slot, _)| slot.end);
+            assert_eq!(claim, Ok(get_page() as u64 + 24));
+            raise(9);
+        });
+        reserve(5).submit(b"after");
+        let page = get_page() as u64;
+        assert_eq!(ring_view(FD).query(3), page - HEADER as u64);
+        records.clear();
+        assert!(bpftime_ready(FD));
+        assert_eq!(ring_view(FD).query(3), page + 40);
+        assert_eq!(mmap_step(&mut records), page);
+        assert_eq!(mmap_step(&mut records), page + 24);
+        assert!(records.is_empty());
+        assert_eq!(mmap_step(&mut records), page + 40);
+        assert_eq!(records, [b"after".to_vec()]);
+        assert!(!bpftime_ready(FD));
+    }
+);
+fixture!(in_shm, concurrent_claim_and_ready_recovery_no_stall, || {
+    ring();
+    let stop = core::sync::atomic::AtomicBool::new(false);
+    let drained = thread::scope(|scope| {
+        let poller = scope.spawn(|| {
+            while !stop.load(Acquire) {
+                let _ = bpftime_ready(FD);
+                thread::yield_now();
+            }
+        });
+        let got = workers(16, |id| produce(id.into(), 64), || drain(16 * 64));
+        stop.store(true, Release);
+        assert!(poller.join().is_ok());
+        got
+    });
+    let expected = (0..16u64).flat_map(|id| (0..64u64).map(move |seq| [id, seq]));
+    assert!(drained.into_iter().eq(expected));
+    assert!(!bpftime_ready(FD));
+});
